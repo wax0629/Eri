@@ -40,7 +40,7 @@
 - **待深入对齐**：
   - [ ] V1 首批接入哪几家线协议（OpenAI / Anthropic / Gemini 是一次性全接还是分批）？
   - [ ] 跨厂商切模型时，上一轮异构 `thinking` 块与 `tool_call_id` 的标准化转换规则。
-  - [ ] 配置文件格式（YAML / JSON）与快捷键交互载体（TUI 还是 Web，或两者共享 API）。
+  - [ ] 配置文件格式（YAML / JSON）；交互载体已定为本地 Web 控制台 + 极简 CLI 共享 HTTP API（见 [02-interaction-and-scope.md](02-interaction-and-scope.md)），待确认模型切换 API 与快捷键绑定细节。
 
 ---
 
@@ -49,11 +49,11 @@
   - 驱动单次任务/会话的 `LLM 推理 ↔ 工具执行` 主循环，支持流式中断（Interrupt）与人工介入（Attach/Inject）。
   - 步级持久化（Checkpoint / Event Log 落盘 SQLite WAL），保证进程异常退出后可从中断步无损恢复。
   - 确定性熔断守卫（Watchdog）：最大步数、Token/费用预算上限、连续重复失败（Doom Loop）检测。
-- **架构风格待选（单机交互流 vs 后台任务机）**：
-  - **交互会话型（偏 Pi / Claude Code）**：以 `Session`（可分叉消息树）+ `Turn`（`Idle / Streaming / ToolRunning / WaitingApproval`）为核心，天然适合高频对话、随时切模型与回溯分支。
-  - **后台任务型（偏 Codex Cloud / 异步 Runtime）**：以 `Run/Task` 显式状态机（`PENDING → RUNNING → WAITING_APPROVAL → PAUSED → COMPLETED / FAILED / CANCELLED`）为核心，天然适合多任务并发排队、后台挂起与恢复。
+- **已确认的交互前提（详见 [02-interaction-and-scope.md](02-interaction-and-scope.md)）**：
+  - 概念分层：`Session` 为持久会话容器（可选绑定 `Workspace`），`Run` 为一次完整执行过程；不割裂前台对话与后台任务，支持硬停止（Abort）、步间柔和插话（Steer）与单会话非阻塞异步审批。
 - **待深入对齐**：
-  - [ ] M2 底层模型如何统一“交互会话的灵活度”与“后台任务的持久化状态机”（例如 `Session` 承载历史树，`Run/Turn` 承载一次可持久化执行的生命周期）？
+  - [ ] `Session` 历史存储采用线性消息流还是支持可分叉消息树（V1 深度）？以及“独立会话关联/转入工作区携带摘要”的底层实现机制。
+  - [ ] `Run` 显式状态机（如 `PENDING → RUNNING → WAITING_APPROVAL → COMPLETED / FAILED / CANCELLED`）与 SQLite WAL 表结构定义。
   - [ ] 崩溃恢复时，对“正在执行到一半的外部副作用工具”如何界定幂等与人工确认策略？
 
 ---
@@ -89,8 +89,8 @@
   - 统一 **Event Bus**：对外以标准事件流（SSE）广播实时状态（Token 增量、工具起止、审批请求、步骤落盘），实现内核与 CLI/TUI/Web 解耦。
   - 可插拔 `Sandbox` 隔离接口：屏蔽不同隔离后端差异，支持多任务并行互不污染。
 - **待深入对齐**：
-  - [ ] V1 默认隔离后端：先做 **Git Worktree + 路径边界守卫**，还是同步纳入 **Docker 容器沙箱**？
-  - [ ] 交互载体优先级：先出 CLI/TUI + HTTP API，再叠轻量 Web 控制台，还是一开始就以 Web 控制台为主？
+  - [ ] V1 默认隔离后端：针对通用工作目录（路径边界守卫 / 目录隔离）与 Git 仓库（按需启用 Git Worktree），以及是否同步纳入 **Docker 容器沙箱**？
+  - [x] 交互载体优先级：已确认为 **本地服务化内核（HTTP + SSE） + Go `embed` 本地 Web 控制台（类 Codex 布局，不上 Electron） + 极简 CLI（启停/调试/评测）**（详见 [02-interaction-and-scope.md](02-interaction-and-scope.md)）。
 
 ---
 
@@ -116,8 +116,8 @@
 | 模块 | 名称 | 状态 | 备注 |
 | :--- | :--- | :--- | :--- |
 | M1 | Model Provider & 多模型切换 | 待对齐 | 重点确认线协议范围与循环切换机制 |
-| M2 | Agent Loop & State | 待对齐 | 重点确认 Session/Turn 与 Run FSM 融合方式 |
+| M2 | Agent Loop & State | 待对齐 | 交互前提已定为 Session + Run，待对齐数据结构、状态机与崩溃恢复 |
 | M3 | Context, Skill & Memory | 待对齐 | 重点确认 Skill 兼容性与 Compaction 策略 |
 | M4 | Tooling, MCP Host & Policy | 待对齐 | 重点确认 MCP 传输层与安全规则模型 |
-| M5 | Scheduler & Isolation | 待对齐 | 重点确认 V1 沙箱实现与客户端载体 |
+| M5 | Scheduler & Isolation | 待对齐 | 客户端载体已定为 Web + CLI，重点确认 V1 隔离后端与调度细节 |
 | M6 | Telemetry & Eval Harness | 待对齐 | 重点敲定毕设核心对照实验组合 |
