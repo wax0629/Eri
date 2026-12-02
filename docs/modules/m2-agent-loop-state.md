@@ -1,0 +1,188 @@
+# M2：Agent Loop & State（核心执行引擎、状态持久化与扩展插槽）
+
+> **状态**：设计已对齐（v1.0 · 具体 DDL 索引与编码细节推迟至实现期）  
+> **更新日期**：2026-12-02  
+> **关联文档**：[01-core-modules-draft.md](../01-core-modules-draft.md) | [02-interaction-and-scope.md](../02-interaction-and-scope.md) | [m1-model-provider.md](m1-model-provider.md)
+
+---
+
+## 一、模块定位与核心设计原则
+
+M2 是整个 `go-agent-harness` 的执行心脏。它刻意保持**极薄的外层循环骨架**（单主循环 + 工具自治，遵循 Bitter Lesson，不写死垂类业务 DAG），把真正的工程壁垒沉淀在循环夹缝里的**步级持久化、异步审批挂起、崩溃恢复、熔断守卫、并发防重入与正交扩展插槽**中。
+
+### 1. 三类状态严格分离（安全与可靠性铁律）
+
+| 状态类型 | 涵盖内容 | 合法写入方 | 不可违背的约束 |
+| :--- | :--- | :--- | :--- |
+| **工作状态（Work）** | `messages`、`runs.current_step`、工具执行结果 | 主循环引擎（受模型决策推进） | 随 `for` 循环正常演进 |
+| **控制状态（Control）** | `Session.paused` 暂停开关、`Abort` 信号、人工审批裁决、预算与步数上限 | **仅限可信控制入口**（Web UI / CLI / 策略代码） | **永不经 LLM 转发，绝不提供给 LLM 任何能修改控制状态的 Tool**（彻底免疫 Prompt Injection 自我授权或篡改预算） |
+| **知识状态（Knowledge，归 M3）** | 历史摘要、项目记忆、用户偏好 | M3 压缩与记忆模块 | **只作参考与建议，永不作为权限或授权凭据** |
+
+### 2. 架构乘法：4 个正交扩展插槽
+
+为保证后续接入 `/goal`（长跑自动验收）、`Heartbeat`（心跳巡检）、`Cron`（定时任务）、`Webhook / IM` 及插件系统时**零侵入内核主循环**，M2 预留 3 个极简正交插槽（与 M3/M4 共同构成 4 大扩展面）：
+
+1. **`InboundEvent` 统一入口**：所有想唤醒会话的来源（对话、审批回调、子任务回传、Cron、Heartbeat、Webhook）统一封装为事件信封入表，天然共享去重、暂停检查、排队与监控。
+2. **`LoopHook` 生命周期插槽**：主循环暴露 4 个极简钩子（`BeforeStep`、`BeforeToolCall`、`AfterToolCall`、`BeforeRunEnd`）。Watchdog、M4 安检门、M6 埋点、大输出落盘以及未来的 `/goal` 验收续跑均以 Hook 形式接入。
+3. **`metadata_json` 透传扩展字段**：`sessions` 与 `runs` 表均保留内核透明的 `metadata_json` 列，承接上层模式（如 `/goal` 验收配置、M6 实验分组标签）与插件状态，免改内核表结构。
+4. **能力与知识外置（M3/M4）**：`SKILL.md` + `Tool / MCP`。
+
+---
+
+## 二、存储选型与目录分层
+
+### 1. 选型结论：SQLite WAL + 普通文件（Go `Store` 接口抽象）
+- **为什么不选纯 JSONL**：无法低成本支持多会话并发状态查询（全局审批收件箱、M6 聚合统计）与原子跨实体事务（去重、Pause 与审批防竞态）。
+- **为什么不选外部 PostgreSQL / 嵌入式 KV**：PostgreSQL 违背本地 Mac/Windows 零安装单二进制交付目标；嵌入式 KV 缺乏二级索引与 SQL 聚合。
+- **最终方案**：
+  - 使用纯 Go 零 CGO 的 **SQLite WAL**（`modernc.org/sqlite`）存储结构化状态与索引；
+  - 配置文件与超大文本走普通文件，避免数据库膨胀并保留人类可读性；
+  - 代码层通过 Go `Store` 接口解耦，多租户服务端部署场景下可平滑替换至 PostgreSQL。
+
+### 2. 运行时数据目录（`~/.agentd/`，不入 Git）与代码目录分工
+
+```text
+~/.agentd/                     # 运行时个人数据目录（跨 Mac/Win 一致，支持 --home 覆盖）
+├── models.json                # 【普通文件】M1 模型与供应商配置
+├── auth.json                  # 【普通文件】M1 凭据（Unix 权限 0600）
+├── state.db                   # 【SQLite WAL】M2–M6 结构化状态与索引
+├── blobs/                     # 【普通文件目录】超大工具输出原文（如 act_99.txt，DB 只留摘要与路径）
+└── replays/                   # 【普通文件目录】M1 离线录制回放夹具（.jsonl）
+```
+
+> 源码仓库按 `cmd/{agentd,agentctl}` + `internal/{provider,loop,store,context,tool,scheduler,telemetry,server}` + `web/`（经 `//go:embed` 打入 `agentd` 单二进制）+ `eval/` + `skills/` + `docs/` 分层组织。
+
+---
+
+## 三、核心实体关系与数据表设计
+
+### 1. `Step` 的界定与落盘取舍
+- **明确界定**：Agent 主循环是一个 `for` 循环，**完整跑完 1 圈 = 1 个 `Step`**（包含 1 次 LLM 推理 + 该次模型返回的全部工具调用执行完并收回 `tool_result`）。即使模型单次回复并行发起 3 个工具调用，也仍归属同 1 个 `Step`；触发本次 `Run` 的用户输入消息在循环前落盘，记 `step_no = 0`。
+- **落盘取舍**：V1 **不单独建 `steps` 表**，仅作为逻辑编号 `step_no` 挂在 `messages`、`actions` 与 M6 `spans` 上，并在 `runs` 表维护 `current_step`，避免冗余中间表与额外写事务。
+
+### 2. M2 核心实体关系图
+
+```mermaid
+erDiagram
+    WORKSPACE ||--o{ SESSION : "1 : 0..N (workspace_id可空)"
+    SESSION ||--o{ SESSION : "Fork/Handoff (parent_session_id)"
+    SESSION ||--o{ RUN : "1 : N (同会话串行)"
+    SESSION ||--o{ MESSAGE : "1 : N (线性seq)"
+    SESSION ||--o{ INBOUND_EVENT : "归属会话"
+    INBOUND_EVENT ||--o| RUN : "event_id去重 触发/唤醒"
+    RUN ||--o{ RUN : "派发子任务 (parent_run_id)"
+    RUN ||--o{ MESSAGE : "产出 (step_no)"
+    RUN ||--o{ ACTION : "1 : N (step_no)"
+    ACTION ||--o| BLOB_FILE : "0..1 超大输出落盘"
+```
+
+### 3. M2 5 张核心表字段草案（概念级）
+
+1. **`sessions`（会话容器）**：
+   - `id`, `title`, `workspace_id`（可空；空=独立会话，非空=工作区会话）, `parent_session_id`（可空；Fork/转工作区来源）, `active_model`, `paused`（bool，控制状态）, `metadata_json`, `created_at`, `updated_at`
+2. **`runs`（单次完整执行）**：
+   - `id`, `session_id`, `parent_run_id`（可空；父子任务关联）, `trigger_event_id`, `status`（6 态枚举）, `current_step`, `epoch`（单调递增租约号）, `stop_reason`, `error_message`, `usage_total_json`, `metadata_json`, `started_at`, `ended_at`
+3. **`messages`（线性对话历史，M1 Canonical IR 落盘）**：
+   - `id`, `session_id`, `run_id`, `step_no`, `seq`（同会话严格递增序号）, `role`（`user`/`assistant`/`tool_result`）, `content_json`, `provider`, `wire_api`, `model`, `thinking_level`, `stop_reason`, `usage_json`, `created_at`
+4. **`actions`（不可变工具调用快照、审批与崩溃恢复）**：
+   - 不可变快照字段：`id`, `run_id`, `step_no`, `tool_use_id`, `tool_name`, `args_json`, `side_effect`（bool：`false=read_only`, `true=side_effect`）
+   - 可变状态字段：`status`（`pending_policy` / `waiting_approval` / `running` / `ACCEPTED` / `BLOCKED` / `UNKNOWN`）, `approval_note`（用户拒绝或批准附言）, `result_summary`, `blob_path`（可空）, `started_at`, `ended_at`
+5. **`inbound_events`（统一事件收件箱与幂等去重）**：
+   - `event_id`（`UNIQUE` 业务幂等键）, `session_id`, `type`（`user_msg` / `approval` / `subtask_done` / `cron` / `heartbeat` / `webhook`）, `source_session_id`（可空）, `payload_json`, `processed_at`, `created_at`
+
+---
+
+## 四、`Run` 状态机、主循环与主流避坑细则
+
+### 1. `Run` 6 状态流转图
+
+```text
+               (空闲 Worker 领走)
+  [queued] ─────────────────────► [running] ──────► [completed] (模型 stop 且 BeforeRunEnd 放行)
+     ▲                               │   │  │
+     │                               │   │  ├─────► [aborted]   (用户点 Abort)
+     │ (审批完成/恢复确认后            │   │  │
+     │  重新入队续跑)                 │   │  └─────► [failed]    (不可恢复错 / 硬熔断)
+     │                               ▼   │
+     └────────────────────── [waiting_approval]
+                              (含副作用 UNKNOWN 待确认；
+                               立刻落盘并释放 Worker，抗重启！)
+```
+
+- **无状态 Worker 挂起设计**：进入 `waiting_approval` 时，执行协程**不阻塞等待内存 Channel**，而是立刻持久化状态并退出循环、释放 Worker 去服务其他会话；哪怕 3 小时后或重启 `agentd` 后用户才点击审批，仍可无损续跑。
+
+### 2. 主循环骨架与 3 条主流工程避坑细节（对齐 Codex / Claude Code / Pi）
+
+每一圈 `for` 循环执行顺序：
+1. `LoopHook.BeforeStep`（Watchdog 检查 `MaxSteps` / `MaxBudget` / `Session.paused`）；
+2. 清空落盘的 **`Steer` 待注入队列**，将用户步间纠偏消息追加为新 `user` 消息；
+3. 调 M3 组装上下文 → 调 M1 流式推理（绑定 `runCtx`，`Abort` 触发 `cancel()` 毫秒级断流）；
+4. 若 `assistantMsg.StopReason != "toolUse"`：
+   - 正常结束前过 **`LoopHook.BeforeRunEnd`**；若钩子返回 `Continue(prompt)`（如未来 `/goal` 验收未通过），注入该消息继续循环，否则标记 `completed` 退出；
+5. **避坑 ①：`stop_reason == "length"` 截断保护（源自 Pi）**：若输出触及 `max_output` 被截断且含 `tool_use`，参数可能残缺——**一个都不执行**，统一生成合成错误 `tool_result` 令模型拆分重试；
+6. 写入不可变 `actions` 快照 → 过 `LoopHook.BeforeToolCall`（M4 策略安检门）：
+   - 需人工审批 → 置 `waiting_approval` 并释放 Worker；
+   - **避坑 ②：审批「拒绝（Deny）」不杀停循环（源自 Claude Code）**：被策略拒绝或用户点拒绝（可附带理由）时，写入带理由的拒绝 `tool_result` 并续跑，让模型自纠偏换方案（仅用户点 `Abort` 才硬终止）；
+7. **避坑 ③：单步多工具读写串并行降级（源自 Pi）**：若本步所有工具均为 `read_only`，Go 并发执行提速；只要混入任意 `side_effect` 工具，自动退化为按序串行，防止写冲突；
+8. 调 `LoopHook.AfterToolCall`（超大输出截断落 `blobs/`、Watchdog 死循环检测、M6 Trace 打点）。
+
+### 3. 人工介入与 Watchdog 熔断
+- **`Abort`（硬刹停）**：取消 `runCtx`，立刻掐断 SSE 流 / 杀掉正在执行的子进程 / 取消挂起审批；已完成的完整步历史全部保留在 `Session` 中，随时可发新消息继续。
+- **`Steer`（柔和插话）**：不打断正在执行的工具，落盘排队，在当前步工具安全收尾后、下一步调 LLM 前注入。
+- **Watchdog（内置 `LoopHook`）**：
+  - `MaxSteps`（单次 Run 步数上限，如默认 25~30 步）；
+  - `MaxBudget`（累加 M1 互斥桶费用上限）；
+  - **两段式 Doom Loop 检测**：对工具调用算指纹 `hash(tool_name + normalized_args)`；若连续 3 次同指纹失败或连续 5 步全错无进展，**第 1 次注入系统警告给模型自救换思路，紧接着再犯则硬熔断终止 `Run`**。
+
+---
+
+## 五、崩溃恢复、并发保护与跨会话边界
+
+### 1. 崩溃恢复：不可变快照 +「未知 ≠ 未发生」
+1. 每个工具注册时静态声明 `read_only` 或 `side_effect`；
+2. 调用外部工具前先将不可变快照（`tool_name`, `args_json`, `side_effect`）落盘，并先写 `status = running`；
+3. `agentd` 异常强杀重启后扫描未终态 `runs` / `actions`，按三态收口（`ACCEPTED` / `BLOCKED` / `UNKNOWN`）：
+   - **`read_only` 工具**中断于 `running` → 天然幂等，**自动安全重跑、无感续跑**；
+   - **`side_effect` 工具**中断于 `running` → **绝不盲目重跑**，标为 **`UNKNOWN`** 并挂起交人三选一：`[外部已生效，跳过继续]` / `[确认未生效，重新执行]` / `[中止本次 Run]`。
+
+### 2. SQLite 3 项轻量并发与防重入保护
+1. **统一 `InboundEvent` 收件箱、快 ACK、去重与连发合并**：
+   - **业务幂等键去重（`event_id UNIQUE`）**：幂等键绑定在“提交事件本身”（草稿 ID、`approve:<action_id>`、`cron:<job>:<slot>`、外部 Webhook Delivery ID），而非点击瞬间随机生成，彻底防连点与网络重试重复执行；
+   - **入口极快 ACK**：HTTP 接收入口仅做最轻格式校验与写库后立即返回，深层安全检查留到 `Run` 执行期，避免前端/Webhook 超时重试；
+   - **同会话连发 Batch 合并**：Worker 拉取待处理事件时，若同一会话短时间内连续积压了多条待处理用户消息，自动合并进同一次 `Run` 一次性处理并回复；
+   - **与未来定时器物理分离**：`inbound_events` 只存「此刻即可执行」的事件；一次性跟进（`follow_up`）与周期日程（`schedule`）在 M5 单独建 `timers` 表，到点后仅向 `inbound_events` 投递就绪事件。
+2. **跨会话并行、同会话严格串行 + `epoch` 保险丝**：并发上限（可配置 Worker 池数，归 M5 管控）仅限同一时刻全速 `running` 的任务数，不限制总会话数；同会话同一时刻最多 1 个 `running`（其余 `queued`），配合 `runs.epoch` 递增校验防超时旧 Worker 误写。
+3. **Pause 与审批回调同事务校验**：审批接口在同一 SQLite 事务内写 `approved` 并查 `sessions.paused`——若会话已暂停，只记审批结果但不入队唤醒。
+
+### 3. 会话派生、工作区衔接与跨会话通信（第一性原理极简模型）
+- **线性消息流 + 原地绑定 + 统一 `Fork / Handoff`**：
+  - V1 `messages` 采用线性 `seq` 历史（不建复杂树）；
+  - 空闲的独立会话支持直接原地绑定 `workspace_id`（满足“短聊顺手干活”）；
+  - 统一的 **`Fork / Handoff` 原语**（新建 `Session` 并记 `parent_session_id`，自选携带 `copy` 原文或 M3 `summary` 摘要、自选目标 `workspace_id`）一次性覆盖“分叉换思路”、“长讨论提炼转工作区”与“长任务总结换干净窗口”。
+- **跨会话通信 3 层边界**：
+  1. **只读拉取（Pull）**：通过 M4 只读工具按需查看其他会话摘要（零副作用、不打断）；
+  2. **受控父子委托（Spawn → Return）**：派发子 `Run`（记 `parent_run_id`，限制最大嵌套深度防无限套娃），子任务完工自动往父会话 `inbound_events` 写 `subtask_done` 唤醒父会话；
+  3. **平级自由互推（Push）**：V1 默认不对 Agent 开放无约束跨会话互发消息（杜绝跨会话乒乓死循环与低权→高权越权注入）。
+
+---
+
+## 六、核心 Go 接口草案与推迟至编码期细项
+
+```go
+type LoopHook interface {
+    BeforeStep(ctx context.Context, s *StepContext) error
+    BeforeToolCall(ctx context.Context, act *Action) (PolicyDecision, error)
+    AfterToolCall(ctx context.Context, act *Action, res *ToolResult) error
+    BeforeRunEnd(ctx context.Context, run *Run, lastMsg *Message) (EndDecision, error)
+}
+
+type Store interface {
+    // Session / Run / Message / Action / InboundEvent CRUD 与原子事务方法
+    // V1 默认实现：SQLiteStore（modernc.org/sqlite + WAL + busy_timeout）
+}
+```
+
+**推迟至编码期细化的低层实现项**：
+- 5 张表的完整 SQLite DDL 建表语句、二级索引设计与 `PRAGMA user_version` 迁移脚本；
+- Doom Loop 参数规范化哈希细节、具体步数/费用默认阈值；
+- `Store` 事务接口方法签名颗粒度与错误包装。
