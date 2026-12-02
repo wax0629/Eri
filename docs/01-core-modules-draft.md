@@ -116,8 +116,8 @@
 | 模块 | 名称 | 状态 | 备注 |
 | :--- | :--- | :--- | :--- |
 | M1 | Model Provider & 多模型切换 | 设计已对齐 | 已落盘至 [modules/m1-model-provider.md](modules/m1-model-provider.md)（错误枚举、回放 JSONL 等低层细节推迟至编码期） |
-| M2 | Agent Loop & State | 设计已对齐 | 已落盘至 [modules/m2-agent-loop-state.md](modules/m2-agent-loop-state.md)（SQLite+文件混合、6 状态机、LoopHook 插槽、崩溃三态与跨会话边界） |
+| M2 | Agent Loop & State | 设计已对齐 | 已落盘至 [modules/m2-agent-loop-state.md](modules/m2-agent-loop-state.md)（SQLite+文件混合、5 态精简状态机、LoopHook 插槽、崩溃三态与跨会话边界） |
 | M3 | Context, Skill & Memory | 设计已对齐 | 已落盘至 [modules/m3-context-skill-memory.md](modules/m3-context-skill-memory.md)（4层稳定前缀、批处理观察遮蔽+锚定增量摘要、`SKILL.md`渐进披露、白盒Markdown记忆+零代码Dreaming） |
-| M4 | Tooling, MCP Host & Policy | 对齐中 | Round 1–2 已暂定落盘至 [modules/m4-tooling-mcp-policy.md](modules/m4-tooling-mcp-policy.md)（Pi式4原语+元工具、自研Go MCP Host、代理元工具保KV Cache）；Round 3（确定性硬边界与凭证隔离）待对齐 |
-| M5 | Scheduler & Isolation | 待对齐 | 客户端载体已定为 Web + CLI，重点确认 V1 隔离后端与调度细节 |
+| M4 | Tooling, MCP Host & Policy | 设计已对齐 | 已落盘至 [modules/m4-tooling-mcp-policy.md](modules/m4-tooling-mcp-policy.md)（Pi式4原语+4元工具、自研Go MCP Host、`lazy_proxy`保KV Cache、V1纯Pi默认放开+Tool Profile+可选Policy钩子） |
+| M5 | Scheduler & Isolation | 对齐中 | Round 1 已确认落盘至 [modules/m5-scheduler-isolation.md](modules/m5-scheduler-isolation.md)（`Executor` 宿主直跑+容器位、按需 Git Worktree 对齐 Codex 路径）；Round 2（Event Bus/SSE）与 Round 3（Worker 池/Timers）待对齐 |
 | M6 | Telemetry & Eval Harness | 待对齐 | 重点敲定毕设核心对照实验组合 |

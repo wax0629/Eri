@@ -52,13 +52,13 @@ M1 负责屏蔽各家大模型接口差异、管理本地模型注册表与凭�
   4. **异常中断兜底**：跳过未完成的 `aborted` / `error` 助手消息；对缺少对应 `tool_result` 的孤儿 `tool_use` 自动补齐合成错误 `tool_result`，防止后续请求直接被厂商拒收（400）。
 - **互斥 Token 桶（避免 Prompt Cache 重复计费）**：`Usage` 采用互斥分桶字段——`UncachedInputTokens`、`CacheReadTokens`、`CacheWriteTokens`、`OutputTokens`、`ReasoningTokens`。各适配器在解析回包时统一换算为互斥桶（解决 OpenAI/Gemini `prompt_tokens` 包含缓存命中、而 Anthropic `input_tokens` 不包含缓存命中的口径冲突）。
 
-### 4. 认证机制（`AuthProvider`）与本地配置落盘（`~/.agentd/`）
+### 4. 认证机制（`AuthProvider`）与本地配置落盘（`~/.eri/`）
 - **认证解耦与合规边界**：
   - 认证抽象为独立 `AuthProvider` 接口（支持 `api_key`、`bearer` 与标准 `oauth2` 刷新 + `singleflight` 并发锁）；
   - 开源代码内**不硬编码**任何商业厂商官方客户端的私有 OAuth Client ID，避免封号、接口突变或合规争议；V1 演示与评测主线使用标准 API Key 或合法兼容端点。
-- **配置与凭据物理分离**（通过 `os.UserHomeDir()` 默认落盘至 `~/.agentd/`，支持 `--home` 覆盖，**严禁写入项目仓库目录**）：
-  - `~/.agentd/models.json`（非敏感）：存 Provider、Model 元数据、`group`、`compat` 与 `favorites` 列表，可安全跨 macOS/Windows 拷贝；
-  - `~/.agentd/auth.json`（敏感）：仅存凭据（支持明文 API Key 或 `${ENV_VAR}` 引用，以及 OAuth Token）；Unix 下强制权限 `0600`。
+- **配置与凭据物理分离**（通过 `os.UserHomeDir()` 默认落盘至 `~/.eri/`，支持 `--home` 覆盖，**严禁写入项目仓库目录**）：
+  - `~/.eri/models.json`（非敏感）：存 Provider、Model 元数据、`group`、`compat` 与 `favorites` 列表，可安全跨 macOS/Windows 拷贝；
+  - `~/.eri/auth.json`（敏感）：仅存凭据（支持明文 API Key 或 `${ENV_VAR}` 引用，以及 OAuth Token）；Unix 下强制权限 `0600`。
 - **并发与防损**：内存 `ModelRegistry` 使用 `sync.RWMutex` 热生效；落盘走原子替换（写 `.tmp` → `Sync()` → `os.Rename`）；HTTP `GET` 返回时凭据强制脱敏（如 `sk-****9a2b` + `configured: true`）。
 
 ### 5. 中间件装饰器（Retry + Record & Replay）
@@ -74,7 +74,7 @@ M1 负责屏蔽各家大模型接口差异、管理本地模型注册表与凭�
 
 ### 1. 配置文件 Schema 草案
 
-`~/.agentd/models.json`：
+`~/.eri/models.json`：
 ```json
 {
   "version": 1,
@@ -109,7 +109,7 @@ M1 负责屏蔽各家大模型接口差异、管理本地模型注册表与凭�
 }
 ```
 
-`~/.agentd/auth.json`：
+`~/.eri/auth.json`：
 ```json
 {
   "relay-main": {
@@ -182,7 +182,7 @@ type AuthProvider interface {
 }
 ```
 
-### 3. Web 设置页 HTTP API 草案（挂于 `agentd`）
+### 3. Web 设置页 HTTP API 草案（挂于 `eri`）
 - `GET /api/models/config`：获取完整模型配置、预设摘要与自选列表（凭据仅返回脱敏摘要与 `configured` 标记）。
 - `PUT /api/models/providers/{id}` / `DELETE /api/models/providers/{id}`：新增/更新/删除 Provider（含可选凭据写入与单模型参数编辑）。
 - `POST /api/models/providers/{id}/discover`：调用远端 `/models` 拉取候选模型并附带常见模型预设值。

@@ -96,22 +96,22 @@ M3 仅抽象一个极简接口 `ContextCompactor`，V1 内置两个轻量组件�
 <skill-name>/
 ├── SKILL.md        # 顶部 YAML frontmatter（name, description）+ Markdown 操作步骤
 ├── references/     # 可选：详细规范、长参考资料
-└── scripts/        # 可选：辅助脚本（不享任何免审批特权）
+└── scripts/        # 可选：辅助脚本（不享额外提权，按当前 Run 工具档位与策略受控执行）
 ```
 
 ### 2. 三级按需加载
 * **L0 索引层（常驻 Layer 1）**：启动/重建上下文时扫描目录，仅提取 `name + description`（约 30–50 tokens/个）按名称排序注入 System Prompt。
 * **L1 正文层（按需读取）**：模型判断匹配（或用户显式输入 `/skill-name`）时，调用内置只读工具 **`load_skill(name)`** 拉取完整 `SKILL.md` 正文。
-* **L2 附带资源层（用到再动）**：`references/` 与 `scripts/` 仅在正文指引且当前步确有需要时按需读取或经 M4 审批执行。
+* **L2 附带资源层（用到再动）**：`references/` 与 `scripts/` 仅在正文指引且当前步确有需要时按需读取或按当前 `Run` 工具档位经 M4 执行。
 
-> **为什么专设 `load_skill(name)` 而不让模型用通用 `read_file` 直接读？**  
-> M4/M5 沙箱会将 `read_file` 严格限制在 `<workspace>` 目录内，而内置默认 Skill（`go:embed`）与全局 Skill（`~/.agentd/skills/`）位于工作区之外。专设只读元工具既**无需给沙箱开路径后门**，又统一封装了作用域覆盖解析，并天然产出 M6 可观测的 Skill 命中埋点。
+> **为什么专设 `load_skill(name)` 而不让模型用通用 `read` 直接读？**  
+> 内置默认 Skill（`go:embed`）与全局 Skill（`~/.eri/skills/`）位于工作区之外；专设只读元工具不仅在后续开启严格路径沙箱时无需给 `read` 开后门，也统一封装了作用域覆盖解析，并天然产出 M6 可观测的 Skill 命中埋点。
 
 ### 3. 作用域优先级、安全红线与消融开关
-* **三层覆盖（由低到高）**：`程序内置默认（embed）` < `全局用户目录（~/.agentd/skills/）` < `当前工作区（<workspace>/.agentd/skills/）`。
+* **三层覆盖（由低到高）**：`程序内置默认（embed）` < `全局用户目录（~/.eri/skills/）` < `当前工作区（<workspace>/.eri/skills/）`。
 * **安全红线（防恶意仓库注入）**：
-  * Skill 仅作为文本建议，**绝不获得额外权限**；其附带 `scripts/` 严禁自动执行，必须与其他命令同等通过 M4 Policy Gateway 与人工审批。
-  * 对陌生仓库自带的 `<workspace>/.agentd/skills/`，默认要求用户显式确认 **Workspace Trust（信任该工作区）** 后才纳入加载扫描。
+  * Skill 仅作为文本建议，**绝不获得额外权限**；其附带 `scripts/` 严禁加载时自动执行，必须与其他命令同等受当前 `Run` Tool Profile（如 `dream`/`readonly` 禁用 `bash`）与 M4 可选策略钩子约束。
+  * 对陌生仓库自带的 `<workspace>/.eri/skills/`，默认要求用户显式确认 **Workspace Trust（信任该工作区）** 后才纳入加载扫描。
 * **M6 消融开关**：支持 `skill.loading_mode = eager | progressive`，量化渐进披露对 Token 开销与指令遵循率的增益。
 
 ---
@@ -125,10 +125,10 @@ M3 仅抽象一个极简接口 `ContextCompactor`，V1 内置两个轻量组件�
 ### 2. 两类来源与目录结构（零 Git 污染）
 清晰区分“人写的仓库规范”与“Agent 运行态沉淀的长期记忆”：
 
-* **仓库只读规范（人写，可选入 Git）**：`<workspace>/AGENTS.md`（或 `.agentd/instructions.md`），启动时只读注入 Layer 1，Agent 不随意改写。
-* **Agent 运行态记忆（存于 `~/.agentd/memory/`，绝不污染用户工作区 `git status`）**：分 `global/`（个人跨项目偏好）与 `workspaces/<ws_id>/`（同工作区多会话共享）：
+* **仓库只读规范（人写，可选入 Git）**：`<workspace>/AGENTS.md`（或 `.eri/instructions.md`），启动时只读注入 Layer 1，Agent 不随意改写。
+* **Agent 运行态记忆（存于 `~/.eri/memory/`，绝不污染用户工作区 `git status`）**：分 `global/`（个人跨项目偏好）与 `workspaces/<ws_id>/`（同工作区多会话共享）：
   ```text
-  ~/.agentd/memory/
+  ~/.eri/memory/
   ├── global/
   │   ├── MEMORY.md          # 个人全局唯一总索引
   │   └── topics/            # 专题笔记
@@ -154,7 +154,7 @@ M3 仅抽象一个极简接口 `ContextCompactor`，V1 内置两个轻量组件�
 得益于前期架构乘法，**M3 无需编写任何专用的后台调度引擎**：
 * **整理规范** = 一份内置的 `dream/SKILL.md`；
 * **触发入口** = M5 `timers`（空闲/定时向维护会话投递 `InboundEvent`）或用户手动触发 `/dream`；
-* **运行隔离** = M4 策略限制该 `Run` 对工作区源码**只读**，仅放行 `memory_*` 写入工具。
+* **运行隔离** = M4 Tool Profile（`dream` 档位）限制该 `Run` 仅挂载只读工具与 `memory_*`，不暴露源码写工具与 `bash`。
 
 ---
 
@@ -163,7 +163,7 @@ M3 仅抽象一个极简接口 `ContextCompactor`，V1 内置两个轻量组件�
 ### 1. 模块契约
 * **→ M1（Model Provider）**：消费 M1 的 `Message` IR 与 `TransformMessages`；M1 返回的真实 `Usage`（含 `CacheReadTokens`）作为 M3 判断压缩阈值与 M6 评估缓存命中率的依据。
 * **↔ M2（Agent Loop）**：M2 在每步 LLM 调用前请求 M3 `BuildContext(run, messages)`；M2 的 `Fork/Handoff(mode=summary)` 复用 M3 锚定摘要器；大输出 `blobs/` 与子任务隔离由 M2 提供。
-* **↔ M4（Tooling & Policy）**：M3 向 M4 注册内置只读/受控元工具（`load_skill`、`memory_*`）；工作区信任状态与只读记忆挂载由 M4 Policy 强制执行；工具 Schema 懒加载列表拼入 M3 Layer 1。
+* **↔ M4（Tooling & Policy）**：M3 向 M4 注册内置只读/受控元工具（`load_skill`、`memory_*`）；只读记忆挂载与后台 `dream` 隔离由 M4 Tool Profile（`readonly` / `dream`）强制执行，严格安全规则可经 M4 可选 `PolicyHook` 扩展；工具 Schema 懒加载列表拼入 M3 Layer 1。
 * **← M5（Scheduler & Timers）**：未来的 Dreaming 整理通过 M5 `timers` → M2 `inbound_events` 零侵入触发。
 * **→ M6（Telemetry & Eval）**：输出压缩事件（策略名、压缩前后 Token、耗时）、Skill 加载命中、记忆读写与只读拦截 Span；暴露消融实验开关。
 
