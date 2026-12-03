@@ -1,7 +1,7 @@
 # M2：Agent Loop & State（核心执行引擎、状态持久化与扩展插槽）
 
 > **状态**：设计已对齐（v1.0 · 具体 DDL 索引与编码细节推迟至实现期）  
-> **更新日期**：2026-12-02  
+> **更新日期** 2026-12-03\
 > **关联文档**：[01-core-modules-draft.md](../01-core-modules-draft.md) | [02-interaction-and-scope.md](../02-interaction-and-scope.md) | [m1-model-provider.md](m1-model-provider.md)
 
 ---
@@ -26,7 +26,7 @@ M2 是整个 **Eri** 的执行心脏。它刻意保持**极薄的外层循环骨
 
 1. **`InboxEvent`（`event_inbox`）统一入口**：所有想唤醒会话的来源（Web 对话、CLI、子任务回传、Cron/Timers、Heartbeat、未来 IM Webhook/WebSocket）统一封装为事件信封入收件箱表，天然共享去重、暂停检查、排队与监控。
 2. **`LoopHook` 生命周期插槽**：主循环暴露 4 个极简钩子（`BeforeStep`、`BeforeToolCall`、`AfterToolCall`、`BeforeRunEnd`）。Watchdog、M4 可选策略钩子、M6 埋点、大输出落盘以及未来的 `/goal` 验收续跑均以 Hook 形式接入。
-3. **`metadata_json` 透传扩展字段**：`sessions` 与 `runs` 表均保留内核透明的 `metadata_json` 列，承接上层模式（如 `/goal` 验收配置、M6 实验分组标签）与插件状态，免改内核表结构。
+3. **`metadata_json` 透传扩展字段**：`sessions` 与 `runs` 表均保留内核透明的 `metadata_json` 列，承接上层模式（如 `/goal` 验收配置）与插件状态，免改内核表结构。
 4. **能力与知识外置（M3/M4）**：`SKILL.md` + `Tool / MCP`。
 
 ---
@@ -52,7 +52,7 @@ M2 是整个 **Eri** 的执行心脏。它刻意保持**极薄的外层循环骨
 └── replays/                   # 【普通文件目录】M1 离线录制回放夹具（.jsonl）
 ```
 
-> 源码仓库按 `cmd/eri`（单二进制聚合 `eri serve` 服务与 `eri run/ls/eval` CLI 子命令）+ `internal/{provider,loop,store,context,tool,scheduler,telemetry,server}` + `web/`（经 `//go:embed` 打入 `eri` 单二进制）+ `eval/` + `skills/` + `docs/` 分层组织。
+> 源码仓库按 `cmd/eri`（单二进制聚合 `eri serve` 服务与 `eri run`、`eri ls` CLI 子命令）+ `internal/{provider,loop,store,context,tool,scheduler,telemetry,server}` + `web/`（经 `//go:embed` 打入 `eri` 单二进制）+ `skills/` + `docs/` 分层组织。
 
 ---
 
@@ -129,7 +129,7 @@ erDiagram
 - **`Steer`（柔和插话）**：不打断正在执行的工具，落盘排队，在当前步工具安全收尾后、下一步调 LLM 前注入。
 - **Watchdog（内置 `LoopHook`）**：
   - `MaxSteps`（单次 Run 步数上限，如默认 25~30 步）；
-  - `MaxBudget`（按 M6 统一五项互斥用量成本口径累加，含缓存读写、输出、推理与 M3 摘要 LLM 调用；参考价按 `estimated` 计并提示，缺价/无用量标为 `unknown` 时无法按金额硬熔断，回退依赖 `MaxSteps`）；
+  - `MaxBudget` 按 [M6](m6-telemetry-eval.md) 的规则累计每次模型调用费用，含摘要。只上报输入总量时，全部按普通输入价计入预算。使用参考价时提示估算。缺少用量或必要单价时，提示无法按金额硬熔断，仍以 `MaxSteps` 限制步数。
   - **两段式 Doom Loop 检测**：对工具调用算指纹 `hash(tool_name + normalized_args)`；若连续 3 次同指纹失败或连续 5 步全错无进展，**第 1 次注入系统警告给模型自救换思路，紧接着再犯则硬熔断终止 `Run`**。
 
 ---
