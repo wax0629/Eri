@@ -154,7 +154,7 @@ erDiagram
 - **线性消息流 + 原地绑定 + 统一 `Fork / Handoff`**：
   - V1 `messages` 采用线性 `seq` 历史（不建复杂树）；
   - 空闲的独立会话支持直接原地绑定 `workspace_id`（满足“短聊顺手干活”）；
-  - 统一的 **`Fork / Handoff` 原语**（新建 `Session` 并记 `parent_session_id`，自选携带 `copy` 原文或 M3 `summary` 摘要、自选目标 `workspace_id`）一次性覆盖“分叉换思路”、“长讨论提炼转工作区”与“长任务总结换干净窗口”。
+  - 统一的 **`Fork / Handoff` 原语**（新建 `Session` 并记 `parent_session_id`，可选指定 `up_to_step` 从任意历史步截断分叉，自选携带 `copy` 原文或 M3 `summary` 摘要、自选目标 `workspace_id`）一次性覆盖“任意步回退换模型重跑（Fork from here）”、“长讨论提炼转工作区”与“长任务总结换干净窗口”。
 - **跨会话通信 3 层边界**：
   1. **只读拉取（Pull）**：通过 M4 只读工具按需查看其他会话摘要（零副作用、不打断）；
   2. **受控父子委托（Spawn → Return）**：派发子 `Run`（记 `parent_run_id`，限制最大嵌套深度防无限套娃），子任务完工自动往父会话 `event_inbox` 写 `subtask_done` 唤醒父会话；
