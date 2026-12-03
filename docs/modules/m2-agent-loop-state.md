@@ -22,7 +22,7 @@ M2 是整个 `go-agent-harness` 的执行心脏。它刻意保持**极薄的外�
 
 为保证后续接入 `/goal`（长跑自动验收）、`Heartbeat`（心跳巡检）、`Cron`（定时任务）、`Webhook / IM` 及插件系统时**零侵入内核主循环**，M2 预留 3 个极简正交插槽（与 M3/M4 共同构成 4 大扩展面）：
 
-1. **`InboundEvent` 统一入口**：所有想唤醒会话的来源（对话、子任务回传、Cron、Heartbeat、Webhook）统一封装为事件信封入表，天然共享去重、暂停检查、排队与监控。
+1. **`InboxEvent`（`event_inbox`）统一入口**：所有想唤醒会话的来源（Web 对话、CLI、子任务回传、Cron/Timers、Heartbeat、未来 IM Webhook/WebSocket）统一封装为事件信封入收件箱表，天然共享去重、暂停检查、排队与监控。
 2. **`LoopHook` 生命周期插槽**：主循环暴露 4 个极简钩子（`BeforeStep`、`BeforeToolCall`、`AfterToolCall`、`BeforeRunEnd`）。Watchdog、M4 可选策略钩子、M6 埋点、大输出落盘以及未来的 `/goal` 验收续跑均以 Hook 形式接入。
 3. **`metadata_json` 透传扩展字段**：`sessions` 与 `runs` 表均保留内核透明的 `metadata_json` 列，承接上层模式（如 `/goal` 验收配置、M6 实验分组标签）与插件状态，免改内核表结构。
 4. **能力与知识外置（M3/M4）**：`SKILL.md` + `Tool / MCP`。
@@ -68,8 +68,8 @@ erDiagram
     SESSION ||--o{ SESSION : "Fork/Handoff (parent_session_id)"
     SESSION ||--o{ RUN : "1 : N (同会话串行)"
     SESSION ||--o{ MESSAGE : "1 : N (线性seq)"
-    SESSION ||--o{ INBOUND_EVENT : "归属会话"
-    INBOUND_EVENT ||--o| RUN : "event_id去重 触发/唤醒"
+    SESSION ||--o{ EVENT_INBOX : "归属会话"
+    EVENT_INBOX ||--o| RUN : "event_id去重 触发/唤醒"
     RUN ||--o{ RUN : "派发子任务 (parent_run_id)"
     RUN ||--o{ MESSAGE : "产出 (step_no)"
     RUN ||--o{ ACTION : "1 : N (step_no)"
@@ -87,7 +87,7 @@ erDiagram
 4. **`actions`（不可变工具调用快照与崩溃恢复）**：
    - 不可变快照字段：`id`, `run_id`, `step_no`, `tool_use_id`, `tool_name`, `args_json`, `side_effect`（bool：`false=read_only`, `true=side_effect`）
    - 可变状态字段：`status`（`pending` / `running` / `ACCEPTED` / `BLOCKED` / `UNKNOWN`）, `block_reason`（命中可选策略钩子时的拦截说明）, `result_summary`, `blob_path`（可空）, `started_at`, `ended_at`
-5. **`inbound_events`（统一事件收件箱与幂等去重）**：
+5. **`event_inbox`（统一事件收件箱与幂等去重）**：
    - `event_id`（`UNIQUE` 业务幂等键）, `session_id`, `type`（`user_msg` / `subtask_done` / `cron` / `heartbeat` / `webhook`）, `source_session_id`（可空）, `payload_json`, `processed_at`, `created_at`
 
 ---
@@ -142,13 +142,13 @@ erDiagram
    - **`side_effect` 工具**中断于 `running` → **绝不盲目重跑**，将 `action` 标为 **`UNKNOWN`** 并把本次 `Run` 置为 `failed`（在消息流中清晰输出中断的工具名与参数现场），由用户查看后发新消息决定跳过或重跑。
 
 ### 2. SQLite 3 项轻量并发与防重入保护
-1. **统一 `InboundEvent` 收件箱、快 ACK、去重与连发合并**：
-   - **业务幂等键去重（`event_id UNIQUE`）**：幂等键绑定在“提交事件本身”（草稿 ID、`cron:<job>:<slot>`、外部 Webhook Delivery ID），而非点击瞬间随机生成，彻底防连点与网络重试重复执行；
-   - **入口极快 ACK**：HTTP 接收入口仅做最轻格式校验与写库后立即返回，深层检查留到 `Run` 执行期，避免前端/Webhook 超时重试；
+1. **统一 `event_inbox` 收件箱、快 ACK、去重与连发合并**：
+   - **业务幂等键去重（`event_id UNIQUE`）**：幂等键绑定在“提交事件本身”（草稿 ID、`timer:<id>:<slot>`、外部 IM/Webhook Delivery ID），而非点击瞬间随机生成，彻底防连点与网络重试重复执行；
+   - **入口极快 ACK**：HTTP/Adapter 接收入口仅做最轻格式校验与写库后立即返回，深层检查留到 `Run` 执行期，避免前端/Webhook 超时重试；
    - **同会话连发 Batch 合并**：Worker 拉取待处理事件时，若同一会话短时间内连续积压了多条待处理用户消息，自动合并进同一次 `Run` 一次性处理并回复；
-   - **与未来定时器物理分离**：`inbound_events` 只存「此刻即可执行」的事件；一次性跟进（`follow_up`）与周期日程（`schedule`）在 M5 单独建 `timers` 表，到点后仅向 `inbound_events` 投递就绪事件。
+   - **与定时器物理分离**：`event_inbox` 只存「此刻即可执行」的事件；一次性跟进（`once`）与周期日程（`cron`）在 M5 单独建 `timers` 表，到点后仅向 `event_inbox` 投递就绪事件。
 2. **跨会话并行、同会话严格串行 + `epoch` 保险丝**：并发上限（可配置 Worker 池数，归 M5 管控）仅限同一时刻全速 `running` 的任务数，不限制总会话数；同会话同一时刻最多 1 个 `running`（其余 `queued`），配合 `runs.epoch` 递增校验防超时旧 Worker 误写。
-3. **Pause 与事件领跑同事务校验**：Worker 从 `inbound_events` 领跑事件并建 `Run` 时，在同一 SQLite 事务内校验 `sessions.paused`——若会话已暂停，保留事件待处理而不启动新 `Run`，避免暂停开关与后台事件竞态。
+3. **Pause 与事件领跑同事务校验**：Worker 从 `event_inbox` 领跑事件并建 `Run` 时，在同一 SQLite 事务内校验 `sessions.paused`——若会话已暂停，保留事件待处理而不启动新 `Run`，避免暂停开关与后台事件竞态。
 
 ### 3. 会话派生、工作区衔接与跨会话通信（第一性原理极简模型）
 - **线性消息流 + 原地绑定 + 统一 `Fork / Handoff`**：
@@ -157,7 +157,7 @@ erDiagram
   - 统一的 **`Fork / Handoff` 原语**（新建 `Session` 并记 `parent_session_id`，自选携带 `copy` 原文或 M3 `summary` 摘要、自选目标 `workspace_id`）一次性覆盖“分叉换思路”、“长讨论提炼转工作区”与“长任务总结换干净窗口”。
 - **跨会话通信 3 层边界**：
   1. **只读拉取（Pull）**：通过 M4 只读工具按需查看其他会话摘要（零副作用、不打断）；
-  2. **受控父子委托（Spawn → Return）**：派发子 `Run`（记 `parent_run_id`，限制最大嵌套深度防无限套娃），子任务完工自动往父会话 `inbound_events` 写 `subtask_done` 唤醒父会话；
+  2. **受控父子委托（Spawn → Return）**：派发子 `Run`（记 `parent_run_id`，限制最大嵌套深度防无限套娃），子任务完工自动往父会话 `event_inbox` 写 `subtask_done` 唤醒父会话；
   3. **平级自由互推（Push）**：V1 默认不对 Agent 开放无约束跨会话互发消息（杜绝跨会话乒乓死循环与低权→高权越权注入）。
 
 ---
@@ -173,7 +173,7 @@ type LoopHook interface {
 }
 
 type Store interface {
-    // Session / Run / Message / Action / InboundEvent CRUD 与原子事务方法
+    // Session / Run / Message / Action / InboxEvent CRUD 与原子事务方法
     // V1 默认实现：SQLiteStore（modernc.org/sqlite + WAL + busy_timeout）
 }
 ```

@@ -1,17 +1,17 @@
-# M5：Scheduler & Isolation（并发调度、事件总线与环境隔离）
+# M5：Scheduler, Event Bus & Isolation（并发调度、事件总线、定时触发与环境隔离）
 
-> **状态**：对齐中（v0.1 · Round 1 已确认，**Round 2 Event Bus / SSE 与 Round 3 Worker 池 / 优雅退出 / Timers 待下次对齐**）  
-> **更新日期**：2026-12-02  
-> **关联文档**：[01-core-modules-draft.md](../01-core-modules-draft.md) | [02-interaction-and-scope.md](../02-interaction-and-scope.md) | [m2-agent-loop-state.md](m2-agent-loop-state.md) | [m4-tooling-mcp-policy.md](m4-tooling-mcp-policy.md)
+> **状态**：设计已对齐（v1.0 · 低层编码细节推迟至实现期细化）  
+> **更新日期**：2026-12-03  
+> **关联文档**：[01-core-modules-draft.md](../01-core-modules-draft.md) | [02-interaction-and-scope.md](../02-interaction-and-scope.md) | [m2-agent-loop-state.md](m2-agent-loop-state.md) | [m3-context-skill-memory.md](m3-context-skill-memory.md) | [m4-tooling-mcp-policy.md](m4-tooling-mcp-policy.md)
 
 ---
 
-## 一、执行环境与工作区隔离（Round 1 · 已确认）
+## 一、执行环境与工作区隔离（Isolation）
 
 ### 1. 命令执行抽象（`Executor` 接口）
-* M4 `bash` 工具底层命令执行统一收口在 M5 的 `Executor` 接口之后。
-* **V1 默认实现**：`HostExecutor`（宿主机直接执行，对齐 M4 Pi 式极简默认体验）。
-* **后续安全模式演进位**：预留 `DockerExecutor`（或 OS 沙箱执行器）实现同一接口，未来开启安全模式隔离 `bash` 越界时，M2 与 M4 签名零改动。
+* M4 `bash` 工具底层命令执行统一收口在 M5 的 `Executor` 接口之后，与上层工具注册、主循环完全解耦。
+* **V1 默认实现**：`HostExecutor`（宿主机直接执行，对齐 M4 Pi 式极简默认体验，支持进程组回收）。
+* **后续安全模式演进位**：预留 `DockerExecutor`（或 OS 沙箱执行器）实现同一接口；未来开启严格安全模式防止 `bash` 越界时，M2 与 M4 签名零改动。
 
 ### 2. Git Worktree 按需工作区隔离（`WorkspaceIsolator`）
 针对“通用底座不绑死 Git，但同一 Git 仓库多会话并行改代码容易互相覆盖”的现实需求，采用按需隔离策略：
@@ -24,18 +24,102 @@
 
 ---
 
-## 二、Event Bus 与 SSE 推流（Round 2 · 待下次对齐）
+## 二、Event Bus 与 SSE 流式推送
 
-> 已明确浏览器 HTTP/1.1 同域名 6 连接上限约束：单个 Web 标签页统一只维护 **1 条全局 SSE 长连接**（同时承接全局状态总览事件与当前聚焦会话增量流）。
+### 1. 单标签页单全局 SSE 长连接
+* 严格遵循浏览器 HTTP/1.1 同域名 6 连接上限约束：单个 Web 控制台标签页统一只维护 **1 条全局 SSE 长连接**（如 `GET /api/events`），同时承接：
+  * 全局状态总览事件（各会话运行态变更、新增/结束 Run）；
+  * 当前聚焦会话的流式增量事件（Token/Thinking 增量、工具起止与输出预览、步骤完成落盘）。
 
-**待下次拍板**：会话流式吐字途中切走再切回或按 F5 刷新时，采用哪种续接策略：
-* **方案 1（建议）**：SQLite 存已完成步 + M5 内存为活跃 `Run` 缓存当前步半截流式快照与递增 `event_seq`，刷新/切回先 HTTP 拉快照再按 `after_seq` 续接（不丢字、不重字）。
-* **方案 2（极简）**：Event Bus 仅做纯实时广播不缓存半截内容，刷新会丢当前步前半段，等该步跑完落盘再整体显示。
+### 2. 刷新 / 切会话无缝续接：半截快照 + `after_seq`（方案 1）
+为避免每吐一个字就写 SQLite，SQLite 仅持久化**已完成步**；同时 M5 在内存中为每个活跃 `Run` 维护极轻量的**当前步运行态缓冲**（该步落盘或 Run 结束后立刻释放）：
+* **缓冲内容**：当前正在生成的半截流式快照（当前步已拼出的文本/Thinking/活跃工具状态）+ 严格递增的事件流水号 **`event_seq`** + 当前步近期事件的内存环形切片。
+* **两步无缝接力**（用户按 F5 刷新或切走再切回时）：
+  1. **HTTP 拉快照**：前端请求会话快照接口，后端一次性返回「SQLite 完整历史 + 内存当前步半截草稿 + `current_seq`」；
+  2. **SSE 按 `after_seq` 追赶**：前端携带 `after_seq = current_seq` 建连/订阅，M5 先将内存切片中 `seq > after_seq` 的空档增量瞬间补发，再无缝切入实时推流——**既不丢字，也不重字**。
+
+### 3. 慢消费者保护（防拖垮内核）
+* Event Bus 为每个 SSE 订阅者分配独立的**有界缓冲通道**，采用**非阻塞投递**（`select { case ch <- evt: default: ... }`）。
+* 即使某个浏览器标签页休眠或网络卡死消费不过来，也**绝不阻塞 Agent Loop 或 Worker 池**；通道打满时主动断开该慢连接（或下发重同步信号），由前端通过上述“HTTP 快照 + `after_seq`”自动追平。
 
 ---
 
-## 三、Worker 池、优雅关闭与 `timers` 定时表（Round 3 · 待下次对齐）
+## 三、并发调度、事件驱动、优雅关闭与 `timers` 定时表
 
-* Goroutine Worker 池并发上限配置与 M2「跨会话并行、同会话严格串行、`epoch` 租约」对接细节；
-* `SIGINT` / `SIGTERM` 优雅关闭流程（停止接新活、取消/收尾活跃子进程、干净关闭 SQLite WAL）；
-* `timers` 定时表（支撑未来一次性 `follow_up`、周期 `cron` 与 M3 零代码 Dreaming）在 V1 的落地深度。
+### 1. 统一入口管线与事件驱动调度
+所有外部与内部触发源均不直接拉起 `Run`，而是通过最外层薄 Adapter 统一调用 `Enqueue(event)` 写入 M2 的 **`event_inbox`** 表（天然共享业务幂等键去重、连发合并与崩溃不丢消息），再唤醒 M5 调度器：
+
+```text
+Web 控制台发消息 (HTTP POST) ──┐
+CLI 提交任务 ──────────────────┤
+未来 IM Adapter (Webhook / WS) ┼──▶ [ event_inbox ] ──(notifyCh 非阻塞拍醒)──▶ M5 Scheduler ──▶ M2 Run
+M5 Timers 定时扫描器 ──────────┤      (去重 + 落盘)
+子任务结束回传 ────────────────┘
+```
+
+* **有界 Goroutine Worker 池**：可配置最大并发执行数（如默认 `max_concurrent_runs = 4`，支持通过配置调高以供 M6 压测）。
+* **零空转唤醒**：写入 `event_inbox` 后向容量为 1 的 `notifyCh`（`chan struct{}`）做非阻塞发送，毫秒级唤醒调度循环；另配低频兜底 ticker（如每 5s 扫一次）防极端漏唤醒。
+* **严格兑现 M2 并发铁律**：
+  * 跨会话并行（上限受 Worker 池约束，不限制总会话数）；
+  * 同会话严格串行（调度器领活时跳过已有 `running` 或 `sessions.paused = true` 的会话）；
+  * 每次 `Run` 绑定独立 `context.WithCancel` 与单调递增 `runs.epoch` 租约。
+
+### 2. 优雅关闭（Graceful Shutdown：`SIGINT` / `SIGTERM`）
+收到停机信号时按 4 步有序收尾，杜绝数据库损坏与孤儿进程残留：
+1. **停入口**：停止 HTTP 服务器接收新请求，调度器停止从 `event_inbox` 领新任务；
+2. **收活跃任务与子进程**：取消所有活跃 `Run` 的 `ctx`，按进程组干净回收正在运行的 `bash` 子进程，并留短宽限期（如默认 5–10 秒）等待步级收尾落盘；
+3. **停外部挂载**：依次关闭本地 MCP 子进程池与所有 SSE 连接；
+4. **关数据库**：干净关闭 SQLite WAL 连接，确保数据完整性。
+
+### 3. V1 极简 `timers` 定时表（选项 A · 后端落地，前端暂不画管理页）
+为让 M3 的 **零代码自动 Dreaming 记忆整理** 与定时自动化在 V1 即可端到端跑通，M5 在 SQLite 中单独维护 1 张极简 **`timers`** 表，与 `event_inbox` 物理分离：
+
+* **`timers` 表核心字段草案**：
+  * `id`、`session_id`（目标会话或维护会话）、`kind`（`once` 一次性 | `cron` 周期）、`expr`（触发时间点或标准 Cron 表达式）、`payload_json`（待投递指令/参数）、`tool_profile`（如 `dream` / `full`）、`next_fire_at`、`last_fired_at`、`enabled`（bool）、`created_at`。
+* **极简扫描循环**：M5 维护一个轻量 Go 定时扫描器（如每 10–30s 查一次 `enabled = 1 AND next_fire_at <= now`），到点后仅向 M2 `event_inbox` 投递一条带确定性幂等键（`timer:<id>:<fire_slot>`）的就绪事件，并推进 `next_fire_at`（`once` 类置为禁用）——**定时器绝不直接执行 Agent 逻辑**。
+* **V1 交互范围**：前端 V1 **暂不开发**定时任务管理页面（避免表单/Cron 编辑器工作量），通过配置文件与极简 CLI（如 `eri timer list/add/rm`）管理；后端契约完备，后续加前端面板零改造。
+
+---
+
+## 四、核心 Go 接口草案
+
+```go
+type ExecSpec struct {
+    WorkDir string
+    Command string
+    Env     []string
+    Timeout time.Duration
+}
+
+// Executor 屏蔽宿主机与容器/沙箱执行差异（V1 默认 HostExecutor）
+type Executor interface {
+    Run(ctx context.Context, spec ExecSpec) (*ExecResult, error)
+}
+
+// WorkspaceIsolator 按需管理工作区隔离（普通目录直通 / Git Worktree 按需派生）
+type WorkspaceIsolator interface {
+    Prepare(ctx context.Context, workspacePath string, sessionID string, isolate bool) (workDir string, err error)
+    Cleanup(ctx context.Context, sessionID string) error
+}
+
+// EventBus 负责活跃步缓冲、单 SSE 广播与慢消费者隔离
+type EventBus interface {
+    Publish(evt StreamEvent)
+    Snapshot(sessionID string) (*SessionLiveSnapshot, error)
+    Subscribe(ctx context.Context, afterSeq map[string]int64) (<-chan StreamEvent, error)
+}
+```
+
+---
+
+## 五、模块契约与推迟至实现期的低层细节
+
+* **↔ M2（Agent Loop）**：M5 消费 `event_inbox` 驱动 M2 `Run` 执行，负责并发度、取消信号与同会话串行领活；M2 每产生增量或步状态变化即调用 M5 `EventBus.Publish`。
+* **→ M3（Context & Skill）**：M5 `timers` 按计划向 `event_inbox` 投递事件，零侵入驱动 M3 的定时 `dream/SKILL.md` 记忆整理。
+* **← M4（Tooling & MCP）**：M4 `bash` 工具委托 M5 `Executor` 执行命令；优雅关闭时 M5 联动回收 M4 MCP 子进程。
+* **→ M6（Telemetry & Eval）**：输出 Worker 队列等待耗时、并发度、SSE 推送延迟、慢消费断连次数与定时触发 Span，支撑 M6 的 Go 后端并发与流式性能压测。
+
+**推迟至编码期细化的低层实现项**：
+* `HostExecutor` 在 macOS/Linux（`Setpgid` 进程组）与 Windows（Job Object）下的子进程树强杀细节；
+* SSE 心跳保活间隔（keep-alive comment）与前端 `EventSource` 重连退避参数；
+* `timers` 的 Cron 表达式解析库选型与系统休眠/离线错过触发窗口（misfire）时的补触发上限策略（防止电脑合盖三天后瞬间连发 72 次）。

@@ -1,8 +1,8 @@
-# 核心模块草案（v0.1 · 待逐项深入对齐）
+# 核心模块总览与进度索引（v1.0 · M1–M6 全部已对齐）
 
-> **状态**：初稿草案  
-> **定位**：用 Go 从零构建的轻量、通用、可扩展 **Agent Harness（运行底座）**，原生支持 **Skill + MCP** 插件化，内置确定性安全边界与量化评测体系。  
-> **使用方式**：本文先列出 6 个核心模块的职责边界与待敲定问题；下一阶段按模块编号（M1 → M6）逐个深入对齐接口、数据结构和取舍。
+> **状态**：阶段 2 已完成（M1–M6 详细设计均已落盘至 `docs/modules/`，下文第二节保留初期草案脉络供回溯，**最新权威设计以各模块文档为准**）  
+> **定位**：用 Go 从零构建的轻量、通用、可扩展 **Agent Harness（运行底座，项目名 Eri）**，原生支持 **Skill + MCP** 插件化，内置可控上下文治理、事件驱动并发与量化评测体系。  
+> **使用方式**：按第三节进度表直达各模块 `v1.0` 设计文档；下一步进入阶段 3（毕业设计正式题目与一页构想提纲）与阶段 4（Go 垂直切片编码）。
 
 ---
 
@@ -119,5 +119,5 @@
 | M2 | Agent Loop & State | 设计已对齐 | 已落盘至 [modules/m2-agent-loop-state.md](modules/m2-agent-loop-state.md)（SQLite+文件混合、5 态精简状态机、LoopHook 插槽、崩溃三态与跨会话边界） |
 | M3 | Context, Skill & Memory | 设计已对齐 | 已落盘至 [modules/m3-context-skill-memory.md](modules/m3-context-skill-memory.md)（4层稳定前缀、批处理观察遮蔽+锚定增量摘要、`SKILL.md`渐进披露、白盒Markdown记忆+零代码Dreaming） |
 | M4 | Tooling, MCP Host & Policy | 设计已对齐 | 已落盘至 [modules/m4-tooling-mcp-policy.md](modules/m4-tooling-mcp-policy.md)（Pi式4原语+4元工具、自研Go MCP Host、`lazy_proxy`保KV Cache、V1纯Pi默认放开+Tool Profile+可选Policy钩子） |
-| M5 | Scheduler & Isolation | 对齐中 | Round 1 已确认落盘至 [modules/m5-scheduler-isolation.md](modules/m5-scheduler-isolation.md)（`Executor` 宿主直跑+容器位、按需 Git Worktree 对齐 Codex 路径）；Round 2（Event Bus/SSE）与 Round 3（Worker 池/Timers）待对齐 |
-| M6 | Telemetry & Eval Harness | 待对齐 | 重点敲定毕设核心对照实验组合 |
+| M5 | Scheduler & Isolation | 设计已对齐 | 已落盘至 [modules/m5-scheduler-isolation.md](modules/m5-scheduler-isolation.md)（`Executor`、`WorkspaceIsolator` Worktree、单 SSE 快照+`after_seq`、事件驱动 Worker 池、优雅关闭与 V1 `timers` 表） |
+| M6 | Telemetry & Eval Harness | 设计已对齐 | 已落盘至 [modules/m6-telemetry-eval.md](modules/m6-telemetry-eval.md)（SQLite `spans` 零依赖追踪、真实折后费用/KV Cache 口径、离线回放与在线消融双层评测、锁定论文 3 组核心实验） |

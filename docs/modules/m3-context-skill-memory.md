@@ -153,7 +153,7 @@ M3 仅抽象一个极简接口 `ContextCompactor`，V1 内置两个轻量组件�
 
 得益于前期架构乘法，**M3 无需编写任何专用的后台调度引擎**：
 * **整理规范** = 一份内置的 `dream/SKILL.md`；
-* **触发入口** = M5 `timers`（空闲/定时向维护会话投递 `InboundEvent`）或用户手动触发 `/dream`；
+* **触发入口** = M5 `timers`（空闲/定时向维护会话 `event_inbox` 投递事件）或用户手动触发 `/dream`；
 * **运行隔离** = M4 Tool Profile（`dream` 档位）限制该 `Run` 仅挂载只读工具与 `memory_*`，不暴露源码写工具与 `bash`。
 
 ---
@@ -164,7 +164,7 @@ M3 仅抽象一个极简接口 `ContextCompactor`，V1 内置两个轻量组件�
 * **→ M1（Model Provider）**：消费 M1 的 `Message` IR 与 `TransformMessages`；M1 返回的真实 `Usage`（含 `CacheReadTokens`）作为 M3 判断压缩阈值与 M6 评估缓存命中率的依据。
 * **↔ M2（Agent Loop）**：M2 在每步 LLM 调用前请求 M3 `BuildContext(run, messages)`；M2 的 `Fork/Handoff(mode=summary)` 复用 M3 锚定摘要器；大输出 `blobs/` 与子任务隔离由 M2 提供。
 * **↔ M4（Tooling & Policy）**：M3 向 M4 注册内置只读/受控元工具（`load_skill`、`memory_*`）；只读记忆挂载与后台 `dream` 隔离由 M4 Tool Profile（`readonly` / `dream`）强制执行，严格安全规则可经 M4 可选 `PolicyHook` 扩展；工具 Schema 懒加载列表拼入 M3 Layer 1。
-* **← M5（Scheduler & Timers）**：未来的 Dreaming 整理通过 M5 `timers` → M2 `inbound_events` 零侵入触发。
+* **← M5（Scheduler & Timers）**：Dreaming 整理通过 M5 `timers` → M2 `event_inbox` 零侵入触发。
 * **→ M6（Telemetry & Eval）**：输出压缩事件（策略名、压缩前后 Token、耗时）、Skill 加载命中、记忆读写与只读拦截 Span；暴露消融实验开关。
 
 ### 2. 明确推迟至实现期的低层细节
