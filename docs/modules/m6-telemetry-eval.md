@@ -23,7 +23,9 @@
 
 ### 1. Trace 与 Span
 
-每次 `Run` 对应一条 Trace。每次模型调用、工具执行或压缩各记一条 Span。M6 复用本地 `~/.eri/state.db`，按 `run_id` 和 `step_no` 查询，工作台据此绘制耗时瀑布图。
+每次 `Run` 对应一条 Trace。每次模型调用、工具执行或压缩各记一条 Span。M6 复用本地 `~/.eri/state.db`，按 `run_id` 和 `step_no` 查询，工作台据此展示执行时间线。
+
+Inbox 中合并领取的事件共享同一条 Trace。可从 Trace 回看本次领取的所有来源。工具 Span 通过 `action_id` 定位 M2 的参数、结果与历史 Diff，子任务可按 `parent_run_id` 找到独立 Trace。模型 Span 关联 [M3 的 ContextManifest](m3-context-skill-memory.md)，同一步若有摘要和主模型等多次调用，按具体调用打开 Context。面板展示时对敏感字段脱敏。
 
 `spans` 表保留 `id`、`run_id`、`step_no`、可空的 `parent_span_id`、`kind`、`name`、`started_at`、`ended_at`、`latency_ms`、`status`（`ok` / `error` / `denied`）、`error_code`。以下明细放入 `attributes_json`。
 
@@ -111,4 +113,4 @@ type Span interface {
 }
 ```
 
-实现时再确定首个基准、读取运行记录的具体接口和 Trace 面板样式。录制回放样本时应移除认证头和密钥。
+实现时再确定首个基准、读取运行记录的具体接口和 Trace 面板的视觉细节。录制回放样本时应移除认证头和密钥。

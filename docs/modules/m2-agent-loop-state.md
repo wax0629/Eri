@@ -71,7 +71,7 @@ erDiagram
     SESSION ||--o{ RUN : "1 : N (同会话串行)"
     SESSION ||--o{ MESSAGE : "1 : N (线性seq)"
     SESSION ||--o{ EVENT_INBOX : "归属会话"
-    EVENT_INBOX ||--o| RUN : "event_id去重 触发/唤醒"
+    RUN |o--o{ EVENT_INBOX : "领取后通过 run_id 关联，可合并多条"
     RUN ||--o{ RUN : "派发子任务 (parent_run_id)"
     RUN ||--o{ MESSAGE : "产出 (step_no)"
     RUN ||--o{ ACTION : "1 : N (step_no)"
@@ -83,14 +83,15 @@ erDiagram
 1. **`sessions`（会话容器）**：
    - `id`, `title`, `workspace_id`（可空；空=独立会话，非空=工作区会话）, `parent_session_id`（可空；Fork/转工作区来源）, `active_model`, `paused`（bool，控制状态）, `metadata_json`, `created_at`, `updated_at`
 2. **`runs`（单次完整执行）**：
-   - `id`, `session_id`, `parent_run_id`（可空；父子任务关联）, `trigger_event_id`, `tool_profile`（`full`/`dream`/`readonly`）, `status`（5 态枚举）, `current_step`, `epoch`（单调递增租约号）, `stop_reason`, `error_message`, `usage_total_json`, `metadata_json`, `started_at`, `ended_at`
+   - `id`, `session_id`, `parent_run_id`（可空；父子任务关联）, `tool_profile`（`full`/`dream`/`readonly`）, `status`（5 态枚举）, `current_step`, `epoch`（单调递增租约号）, `stop_reason`, `error_message`, `usage_total_json`, `metadata_json`, `started_at`, `ended_at`
 3. **`messages`（线性对话历史，M1 Canonical IR 落盘）**：
    - `id`, `session_id`, `run_id`, `step_no`, `seq`（同会话严格递增序号）, `role`（`user`/`assistant`/`tool_result`）, `content_json`, `provider`, `wire_api`, `model`, `thinking_level`, `stop_reason`, `usage_json`, `created_at`
 4. **`actions`（不可变工具调用快照与崩溃恢复）**：
    - 不可变快照字段：`id`, `run_id`, `step_no`, `tool_use_id`, `tool_name`, `args_json`, `side_effect`（bool：`false=read_only`, `true=side_effect`）
-   - 可变状态字段：`status`（`pending` / `running` / `ACCEPTED` / `BLOCKED` / `UNKNOWN`）, `block_reason`（命中可选策略钩子时的拦截说明）, `result_summary`, `blob_path`（可空）, `started_at`, `ended_at`
+   - 可变状态字段：`status`（`pending` / `running` / `ACCEPTED` / `BLOCKED` / `UNKNOWN`）, `block_reason`（命中可选策略钩子时的拦截说明）, `result_summary`, `blob_path`（可空）, `edit_diff_ref`（可空，指向 [M4 历史编辑](m4-tooling-mcp-policy.md)）, `started_at`, `ended_at`
 5. **`event_inbox`（统一事件收件箱与幂等去重）**：
-   - `event_id`（`UNIQUE` 业务幂等键）, `session_id`, `type`（`user_msg` / `subtask_done` / `cron` / `heartbeat` / `webhook`）, `source_session_id`（可空）, `payload_json`, `processed_at`, `created_at`
+   - `event_id`（`UNIQUE` 业务幂等键）, `session_id`, `type`（`user_msg` / `subtask_done` / `cron` / `heartbeat` / `webhook`）, `source_session_id`（可空）, `source`（入口，如 Web 或 CLI）, `payload_json`, `created_at`, `run_id`（可空，关联同一会话的 Run）, `claimed_at`（可空，首次领取时间）
+   - 待领取时 `run_id` 和 `claimed_at` 均为空，领取时一起写入。每个事件最多关联一个 Run。按 `run_id` 查回所有合并来源。执行结果和结束时间直接读取 `runs`。
 
 ---
 
@@ -99,7 +100,7 @@ erDiagram
 ### 1. `Run` 5 状态流转图（V1 精简版）
 
 ```text
-               (空闲 Worker 领走)
+               (Worker 开始执行)
   [queued] ─────────────────────► [running] ──────► [completed] (模型 stop 且 BeforeRunEnd 放行)
                                      │  │
                                      │  ├─────────► [aborted]   (用户点 Abort)
@@ -108,6 +109,7 @@ erDiagram
                                      │                           side_effect 崩溃 UNKNOWN)
 ```
 
+- `queued` 表示已经有 Run、尚未开始主循环。待领取的 Inbox 事件没有 Run。领取后若进程中断，按原 Run 恢复，保留首次领取时间。
 - **V1 精简说明（与 M4 同步）**：V1 对齐 Pi 极简哲学，取消日常工具调用前的阻塞审批弹窗，同步移除 `waiting_approval` 挂起态，状态机收敛为 5 态；`LoopHook.BeforeToolCall` 钩子位完整保留，后续引入可选安全模式或人工审批时可平滑扩展。
 
 ### 2. 主循环骨架与 3 条主流工程避坑细节（对齐 Codex / Claude Code / Pi）
@@ -146,19 +148,17 @@ erDiagram
 ### 2. 本机并发与防重入
 
 以下 SQLite 规则只约束本机。`runs.epoch` 用于识别旧 Worker。开启[跨端续聊](../03-glassbox-and-sync.md)后，收到的历史消息和远端 Run 状态仅供展示与后续上下文使用，不进入 `event_inbox`，也不作为本机崩溃恢复的待执行任务。原机失联时的“状态无法确认”是同步提示，不增加 Run 状态。
-1. **统一 `event_inbox` 收件箱、快 ACK、去重与连发合并**：
-   - **业务幂等键去重（`event_id UNIQUE`）**：幂等键绑定在“提交事件本身”（草稿 ID、`timer:<id>:<slot>`、外部 IM/Webhook Delivery ID），而非点击瞬间随机生成，彻底防连点与网络重试重复执行；
-   - **入口极快 ACK**：HTTP/Adapter 接收入口仅做最轻格式校验与写库后立即返回，深层检查留到 `Run` 执行期，避免前端/Webhook 超时重试；
-   - **同会话连发 Batch 合并**：Worker 拉取待处理事件时，若同一会话短时间内连续积压了多条待处理用户消息，自动合并进同一次 `Run` 一次性处理并回复；
-   - **与定时器物理分离**：`event_inbox` 只存「此刻即可执行」的事件；一次性跟进（`once`）与周期日程（`cron`）在 M5 单独建 `timers` 表，到点后仅向 `event_inbox` 投递就绪事件。
-2. **跨会话并行、同会话严格串行 + `epoch` 保险丝**：并发上限（可配置 Worker 池数，归 M5 管控）仅限同一时刻全速 `running` 的任务数，不限制总会话数；同会话同一时刻最多 1 个 `running`（其余 `queued`），配合 `runs.epoch` 递增校验防超时旧 Worker 误写。
-3. **Pause 与事件领跑同事务校验**：Worker 从 `event_inbox` 领跑事件并建 `Run` 时，在同一 SQLite 事务内校验 `sessions.paused`——若会话已暂停，保留事件待处理而不启动新 `Run`，避免暂停开关与后台事件竞态。
+
+1. **接收事件时**，先做格式校验并写入事件表。提交成功后立即确认接收。Web/CLI 用本次提交的稳定 ID，定时器用到期批次，外部投递用来源的投递 ID。重试复用同一 `event_id`，返回已有记录，保留原接收时间和领取关系。深层检查留到执行期。针对当前 Run 的 `Steer` 走步间注入，`Abort` 走控制入口。
+2. **领取事件时**，空闲 Worker 在同一个 SQLite 写事务中复查会话未暂停、没有待启动或执行中的 Run、候选事件仍未领取。按稳定的入队顺序取事件（同一时间戳也要保留写入顺序），可以合并同会话相邻的待处理用户消息，逐条保留原文和顺序。创建一个 Run，将这一批事件的 `run_id` 和 `claimed_at` 一起写入。若条件失效或写入不完整则整批回滚。事务提交后才开始执行。
+3. **不同会话可并行**，Worker 数由 [M5](m5-scheduler-isolation.md) 限制。同会话串行，沿用 `runs.epoch` 防止旧 Worker 误写。暂停或容量不足时事件保持待领取。失败、中止或重启不会解除领取关系，也不会让同一事件自动再触发一个 Run。
+4. **查询 Inbox 时**，按当前会话或本机全部会话读取事件，保留还没有 Run 的行。等待时长从 `created_at` 算到 `claimed_at`，尚未领取时算到当前时间。合并的多条事件分别计算等待时长，按 Run 统计执行次数、耗时和费用。未到期的计划只存在 `timers` 中。
 
 ### 3. 会话派生、工作区衔接与跨会话通信（第一性原理极简模型）
 - **线性消息流 + 原地绑定 + 统一 `Fork / Handoff`**：
   - V1 `messages` 采用线性 `seq` 历史（不建复杂树）；
   - 空闲的独立会话支持直接原地绑定 `workspace_id`（满足“短聊顺手干活”）；
-  - 统一的 **`Fork / Handoff` 原语**（新建 `Session` 并记 `parent_session_id`，可选指定 `up_to_step` 从任意历史步截断分叉，自选携带 `copy` 原文或 M3 `summary` 摘要、自选目标 `workspace_id`）一次性覆盖“任意步回退换模型重跑（Fork from here）”、“长讨论提炼转工作区”与“长任务总结换干净窗口”。
+  - `Fork / Handoff` 新建会话并记录 `parent_session_id`。可用 `up_to_step` 选定分叉点，携带原文或 M3 摘要，指定目标 `workspace_id`。分叉只作用于对话，不改动磁盘文件或 Git 状态。
 - **跨会话通信 3 层边界**：
   1. **只读拉取（Pull）**：通过 M4 只读工具按需查看其他会话摘要（零副作用、不打断）；
   2. **受控父子委托（Spawn → Return）**：派发子 `Run`（记 `parent_run_id`，限制最大嵌套深度防无限套娃），子任务完工自动往父会话 `event_inbox` 写 `subtask_done` 唤醒父会话；
