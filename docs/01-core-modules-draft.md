@@ -1,7 +1,7 @@
 # 核心模块总览与进度索引（v1.0 · M1–M6 全部已对齐）
 
 > **状态**：阶段 2 已完成（M1–M6 详细设计均已落盘至 `docs/modules/`，下文第二节保留初期草案脉络供回溯，**最新权威设计以各模块文档为准**）  
-> **定位**：用 Go 从零构建的轻量、通用、可扩展 **Agent Harness（运行底座，项目名 Eri）**，原生支持 **Skill + MCP** 插件化，内置可控上下文治理、事件驱动并发与量化评测体系。  
+> Eri 是用 Go 构建的通用 Agent 运行底座，支持 Skill、MCP、上下文管理、并发调度与运行追踪。外部 benchmark 通过常规任务入口调用 Eri。\
 > **使用方式**：按第三节进度表直达各模块 `v1.0` 设计文档；下一步进入阶段 3（毕业设计正式题目与一页构想提纲）与阶段 4（Go 垂直切片编码）。
 
 ---
@@ -9,14 +9,14 @@
 ## 一、整体模块拓扑（单向依赖）
 
 ```text
-           [ CLI / TUI / 轻量 Web 控制台 / Eval Runner ]  (薄客户端，HTTP + SSE)
+           [ CLI / 轻量 Web 控制台 ]  (HTTP + SSE)
                               │
                      [ Runtime API & Event Bus ]
                               │
          ┌────────────────────┴────────────────────┐
          ▼                                         ▼
-[ M5. Scheduler & Isolation ]             [ M6. Telemetry & Eval ]
- (并发Worker池 / 沙箱隔离)                 (Trace/Span / 录制回放 / 消融评测)
+[ M5. Scheduler & Isolation ]             [ M6. Telemetry ]
+ (并发Worker池 / 沙箱隔离)                 (Trace / 用量 / 费用 / 耗时)
          │                                         ▲
          ▼                                         │ (旁路事件采集)
 [ M2. Agent Loop & State Machine ] ────────────────┘
@@ -29,7 +29,7 @@
 
 ---
 
-## 二、核心模块简明草案
+## 二、核心模块简明草案（历史记录）
 
 ### M1. Model Provider（模型适配、多厂商切换与录制回放）
 - **核心职责**：
@@ -90,24 +90,13 @@
   - 可插拔 `Sandbox` 隔离接口：屏蔽不同隔离后端差异，支持多任务并行互不污染。
 - **待深入对齐**：
   - [ ] V1 默认隔离后端：针对通用工作目录（路径边界守卫 / 目录隔离）与 Git 仓库（按需启用 Git Worktree），以及是否同步纳入 **Docker 容器沙箱**？
-  - [x] 交互载体优先级：已确认为 **本地服务化内核（HTTP + SSE） + Go `embed` 本地 Web 控制台（类 Codex 布局，不上 Electron） + 极简 CLI（启停/调试/评测）**（详见 [02-interaction-and-scope.md](02-interaction-and-scope.md)）。
+  - [x] 交互载体优先级：已确认为 **本地服务化内核（HTTP + SSE） + Go `embed` 本地 Web 控制台（类 Codex 布局，不上 Electron） + 极简 CLI（启停/提交任务）**（详见 [02-interaction-and-scope.md](02-interaction-and-scope.md)）。
 
 ---
 
-### M6. Telemetry & Eval Harness（可观测性与量化评测闭环）
-- **核心职责**：
-  - 全链路结构化 Trace / Span 记录（`Run → Step → Span(LLM / Tool / Policy / Compaction)`），持久化耗时、Token/Cache、费用、策略拦截明细。
-  - 两层评测体系：
-    1. **离线确定性回归层（0 成本）**：基于 `ReplayProvider` 验证状态机流转、崩溃恢复、安全规则拦截与 Go 并发压测；
-    2. **在线控制变量消融层（论文核心）**：锁死同一基座模型，通过开关对比不同 Harness 机制的量化增益。
-- **候选评测维度（5 维）**：
-  1. 任务通过率与稳定性（`Pass@1` / `Pass^k`，抽样自 Terminal-Bench / SWE-bench Lite 或自建工程任务集）；
-  2. 上下文与 Token 效率（MCP/Skill 全量注入 vs 懒加载、KV Cache 命中率、延迟对比）；
-  3. 确定性安全防护（参考 AgentDojo 构造红队注入/越权集，对比纯 Prompt vs Policy Gateway 的拦截率与误拦率）；
-  4. 故障容错与熔断（强杀恢复成功率、恢复耗时、Doom Loop 止损 Token）；
-  5. Go 后端并发与资源开销（多并发会话内存、SSE P99 延迟、SQLite WAL 吞吐）。
-- **待深入对齐**：
-  - [ ] 最终毕业论文聚焦哪 3 组核心对比实验（避免铺太开导致实验周期过长）？
+### M6. 可观测性与外部评测
+
+早期草案考虑过内置评测运行器。现行设计由 Eri 记录 Trace 和用量，外部 benchmark 负责任务和评分，具体分工见 [M6](modules/m6-telemetry-eval.md)。
 
 ---
 
@@ -118,6 +107,6 @@
 | M1 | Model Provider & 多模型切换 | 设计已对齐 | 已落盘至 [modules/m1-model-provider.md](modules/m1-model-provider.md)（错误枚举、回放 JSONL 等低层细节推迟至编码期） |
 | M2 | Agent Loop & State | 设计已对齐 | 已落盘至 [modules/m2-agent-loop-state.md](modules/m2-agent-loop-state.md)（SQLite+文件混合、5 态精简状态机、LoopHook 插槽、崩溃三态与跨会话边界） |
 | M3 | Context, Skill & Memory | 设计已对齐 | 已落盘至 [modules/m3-context-skill-memory.md](modules/m3-context-skill-memory.md)（4层稳定前缀、批处理观察遮蔽+锚定增量摘要、`SKILL.md`渐进披露、白盒Markdown记忆+零代码Dreaming） |
-| M4 | Tooling, MCP Host & Policy | 设计已对齐 | 已落盘至 [modules/m4-tooling-mcp-policy.md](modules/m4-tooling-mcp-policy.md)（Pi式4原语+4元工具、自研Go MCP Host、`lazy_proxy`保KV Cache、V1纯Pi默认放开+Tool Profile+可选Policy钩子） |
+| M4 | Tooling, MCP Host & Policy | 设计已对齐 | [工具与 MCP](modules/m4-tooling-mcp-policy.md)（固定检索与调用入口、Tool Profile 与可选 Policy 钩子） |
 | M5 | Scheduler & Isolation | 设计已对齐 | 已落盘至 [modules/m5-scheduler-isolation.md](modules/m5-scheduler-isolation.md)（`Executor`、`WorkspaceIsolator` Worktree、单 SSE 快照+`after_seq`、事件驱动 Worker 池、优雅关闭与 V1 `timers` 表） |
-| M6 | Telemetry & Eval Harness | 设计已对齐 | 已落盘至 [modules/m6-telemetry-eval.md](modules/m6-telemetry-eval.md)（SQLite `spans` 零依赖追踪、真实折后费用/KV Cache 口径、离线回放与在线消融双层评测、锁定论文 3 组核心实验） |
+| M6 | Telemetry | 设计已对齐 | [运行追踪与外部评测](modules/m6-telemetry-eval.md)（SQLite `spans`、用量与费用、离线回归、复用现成 benchmark） |

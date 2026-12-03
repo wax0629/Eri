@@ -1,7 +1,7 @@
 # M4：Tooling, MCP Host & Policy Hook（工具宿主、MCP 与可选策略钩子）
 
 > **状态**：设计已对齐（v1.0 · 低层编码细节推迟至实现期细化）  
-> **更新日期**：2026-12-02  
+> **更新日期** 2026-12-03\
 > **关联文档**：[01-core-modules-draft.md](../01-core-modules-draft.md) | [02-interaction-and-scope.md](../02-interaction-and-scope.md) | [m2-agent-loop-state.md](m2-agent-loop-state.md) | [m3-context-skill-memory.md](m3-context-skill-memory.md)
 
 ---
@@ -46,16 +46,14 @@
 * MCP Server 注册信息独立存于 `~/.eri/mcp.json`（与 M1 的 `models.json` 同级，不入项目仓库）；
 * 支持在每个 Server 配置中声明其专属 `env`（支持 `${ENV_VAR}` 占位符引用）或 HTTP `headers` 认证；敏感凭据不落项目仓库。
 
-### 3. 工具 Schema 懒加载与 KV Cache 保护
-为避免接入多台 MCP Server 后数十上百个工具 Schema 撑爆 Layer 1，同时防止动态修改顶部 `tools` 数组击穿 Prompt / KV Cache：
+### 3. 通过固定入口检索和调用 MCP 工具
 
-* **默认策略：方案 A · 固定代理元工具（`lazy_proxy`）**
-  * Layer 1 仅常驻上述核心工具 + 2 个固定元工具：**`search_tools(query)`** 与 **`call_mcp_tool(server, tool, args)`**（外加精简的已连接 MCP Server 名称清单）。
-  * 工作流：模型调用 `search_tools` 获取目标工具的完整 JSON Schema 说明（作为普通 `tool_result` 落在 Layer 3 尾部），随后通过 `call_mcp_tool` 发起调用；Go 侧对 `args` 做 JSON Schema 校验并将清晰报错返回给模型自纠。
-  * **核心收益**：整个会话内 Layer 1 前缀**字节级零变更**，KV Cache 命中率 100% 不受解锁新工具影响。
-* **备选对比策略：方案 B · 动态展开进 Layer 1（`lazy_expand`）**
-  * 命中 `search_tools` 后将真实 MCP 工具 Schema 动态注入下一轮 Layer 1 `tools` 列表，走模型原生 Function Calling（代价是新解锁当步击穿一次 KV Cache）。
-* **M6 消融实验开关**：通过 `tool.loading_mode = eager | lazy_proxy | lazy_expand` 一键对照全量加载、代理保缓存与动态展开三种策略的 Token 成本、KV Cache 命中率与工具调用准确率。
+允许使用 MCP 的 Run 在 Layer 1 放入已连接的服务名和两个固定工具。具体工具的 Schema 按需获取。
+
+1. 模型调用 `search_tools(query)`。宿主返回匹配的服务、工具名和参数 Schema，结果作为普通 `tool_result` 追加到 Layer 3。
+2. 模型通过 `call_mcp_tool(server, tool, args)` 调用目标。宿主按目标 Schema 校验参数，校验失败时返回具体错误，供模型修正。
+
+发现新工具不会改写 Layer 1 的工具列表。实际缓存命中以供应商上报为准。
 
 ---
 
@@ -79,8 +77,8 @@
 | **`readonly`** | 只读调研子任务 / 不可信外部输入 | `read / glob / grep` + `memory_read` + `load_skill`（屏蔽写工具、`bash` 与 `memory_write`，直接落实 M3 防记忆投毒） |
 
 ### 3. 可插拔「安全模式（Safe Mode）」扩展位（零侵入接入）
-虽然 V1 默认彻底放开，但架构层完整保留后续开启安全模式与 M6 安全评测的扩展位，接入时**无需修改 M2 主循环**：
-1. **`BeforeToolCall` 钩子位（`ALLOW | DENY`）**：挂接在 M2 `LoopHook.BeforeToolCall` 上，V1 默认使用空实现（全放行）；开启安全模式或 M6 跑红队规则拦截实验时，加载声明式规则文件（如 `~/.eri/policy.yaml`），即可零侵入启用：
+后续安全模式复用 M2 的工具调用钩子。
+1. **`BeforeToolCall`（`ALLOW | DENY`）** 挂接在 M2 `LoopHook.BeforeToolCall` 上，V1 默认使用空实现。开启安全模式后，可通过声明式规则文件（如 `~/.eri/policy.yaml`）配置以下限制。
    * 中枢文件保护（拦截对 `~/.eri/auth.json`、`~/.eri/state.db*`、`~/.eri/policy.yaml` 的直接读写）；
    * 工作区路径边界白名单（防路径穿越读取工作区外宿主机文件）；
    * 特定高危工具/MCP 禁令（被 `DENY` 时返回明确拒绝理由的 `tool_result`，不掐断循环）。
@@ -144,9 +142,9 @@ type PolicyHook interface {
 ## 五、模块契约与推迟至实现期的低层细节
 
 * **↔ M2（Agent Loop）**：M4 向 M2 提供 `ToolRegistry`（按 `ToolProfile` 返回可见工具并执行）与 `PolicyHook`（挂入 `BeforeToolCall`）；工具 `SideEffect` 供 M2 决定单步读写串并行与崩溃 `UNKNOWN` 判定。
-* **↔ M3（Context & Skill）**：M4 为 M3 Layer 1 提供按名排序的稳定工具定义（默认 `lazy_proxy` 零变更保 KV Cache）；托管 M3 注册的 `load_skill`、`memory_read`、`memory_write` 元工具。
+* **↔ M3（Context & Skill）**：M4 为 M3 Layer 1 提供按名排序的稳定工具定义（MCP 使用固定检索与调用入口）；托管 M3 注册的 `load_skill`、`memory_read`、`memory_write` 元工具。
 * **→ M5（Scheduler & Isolation）**：`bash` 工具底层执行委托给 M5 的 `Executor` 抽象（V1 默认宿主机直跑，后续可平滑切换容器/沙箱后端）。
-* **→ M6（Telemetry & Eval）**：记录工具执行耗时、输出截断、MCP 健康状态、`search_tools` 命中与 `PolicyHook` 裁决 Span；暴露 `tool.loading_mode` 与可选 `policy.yaml` 开关服务消融实验。
+* **→ M6（Telemetry）** 上报工具执行耗时、输出截断、MCP 健康状态、`search_tools` 命中与 `PolicyHook` 裁决。
 
 **推迟至编码期细化的低层实现项**：
 * `edit` 工具行号/模糊匹配策略与超大文件分页读取细节；

@@ -57,7 +57,7 @@ M5 Timers 定时扫描器 ──────────┤      (去重 + 落�
 子任务结束回传 ────────────────┘
 ```
 
-* **有界 Goroutine Worker 池**：可配置最大并发执行数（如默认 `max_concurrent_runs = 4`，支持通过配置调高以供 M6 压测）。
+* **有界 Goroutine Worker 池**支持配置最大并发执行数（如默认 `max_concurrent_runs = 4`），并发测试可按负载调整。
 * **零空转唤醒**：写入 `event_inbox` 后向容量为 1 的 `notifyCh`（`chan struct{}`）做非阻塞发送，毫秒级唤醒调度循环；另配低频兜底 ticker（如每 5s 扫一次）防极端漏唤醒。
 * **严格兑现 M2 并发铁律**：
   * 跨会话并行（上限受 Worker 池约束，不限制总会话数）；
@@ -117,7 +117,7 @@ type EventBus interface {
 * **↔ M2（Agent Loop）**：M5 消费 `event_inbox` 驱动 M2 `Run` 执行，负责并发度、取消信号与同会话串行领活；M2 每产生增量或步状态变化即调用 M5 `EventBus.Publish`。
 * **→ M3（Context & Skill）**：M5 `timers` 按计划向 `event_inbox` 投递事件，零侵入驱动 M3 的定时 `dream/SKILL.md` 记忆整理。
 * **← M4（Tooling & MCP）**：M4 `bash` 工具委托 M5 `Executor` 执行命令；优雅关闭时 M5 联动回收 M4 MCP 子进程。
-* **→ M6（Telemetry & Eval）**：输出 Worker 队列等待耗时、并发度、SSE 推送延迟、慢消费断连次数与定时触发 Span，支撑 M6 的 Go 后端并发与流式性能压测。
+* **→ M6（Telemetry）** 上报 Worker 队列等待耗时、并发度、SSE 推送延迟、慢消费断连次数与定时触发事件，供日常排查和并发测试使用。
 
 **推迟至编码期细化的低层实现项**：
 * `HostExecutor` 在 macOS/Linux（`Setpgid` 进程组）与 Windows（Job Object）下的子进程树强杀细节；

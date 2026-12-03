@@ -1,7 +1,7 @@
 # M3：Context, Skill & Memory（工作上下文、渐进技能与分层记忆）
 
 > **状态**：设计已对齐（v1.0 · 具体 Token 估算实现、DDL 索引与 Prompt 措辞细节推迟至实现期）  
-> **更新日期**：2026-12-02  
+> **更新日期** 2026-12-03\
 > **关联文档**：[01-core-modules-draft.md](../01-core-modules-draft.md) | [02-interaction-and-scope.md](../02-interaction-and-scope.md) | [m1-model-provider.md](m1-model-provider.md) | [m2-agent-loop-state.md](m2-agent-loop-state.md)
 
 ---
@@ -48,42 +48,16 @@ M3 负责在每次调用 M1 之前**精准构造模型能看到的一切上下�
 
 ---
 
-## 三、工作上下文减负：`ContextCompactor` 策略与三层防线
+## 三、长任务如何压缩上下文
 
-### 1. 与 M2 的复用边界（零重复建设）
-上下文膨胀的防御天然分四级，其中**外围两级直接复用 M2 已有能力**，M3 自身只需聚焦实现中间两个极轻量策略：
-* **预防（复用 M2）**：单次超大工具输出在 `AfterToolCall` 时直接落盘 `blobs/<action_id>.txt`，消息体仅留预览与路径；脏探索通过 M2 `parent_run_id` 派生子任务隔离，仅将结果折叠回主线。
-* **重度清场（复用 M2）**：超长跨阶段任务或严重上下文焦虑（Context Anxiety）时，直接走 M2 的 `Fork/Handoff(mode=summary)` 另起干净会话（复用下方 Tier 2 同一套结构化摘要模板）。
+M2 负责在工具输出过大时保存原文并返回预览，也可以把独立探索交给子任务。M3 在组装下一步请求时，按同一流程处理累积的历史消息。日常任务和评测都走这条路径。
 
-### 2. M3 内部实现：统一 `ContextCompactor` 接口 + 默认两级链（方案 A）
+1. 上下文占用超过约 60% 时，先**批量缩短旧工具输出（Tier 1）**。保留最近若干步的完整输出，把更早且较长的 `tool_result` 换成一行指针，注明原文位置，确保需要时可以重读。保留模型的动作记录，并在两次批处理之间保持占位内容稳定。这一步无需调用模型。
+2. 若重新估算后占用仍超过约 75%，再**增量更新摘要（Tier 2）**。调用一次模型，将上次摘要与新超出保留范围的消息合并。摘要按任务目标、已改文件、关键约束、踩过的坑和下一步组织，最近几轮保留原文。M2 的 `Fork/Handoff(mode=summary)` 复用同一生成器。
 
-M3 仅抽象一个极简接口 `ContextCompactor`，V1 内置两个轻量组件按默认链串联，**并允许通过配置一键切换单一策略以直接服务 M6 消融实验**：
+例如，占用从 80% 降到 55% 时直接继续任务。若历史主要是长对话，缩短工具结果后仍占 78%，才生成摘要。两个阈值是待实测的初值。
 
-```text
-上下文占用超 ~60% ──▶ [Tier 1 · 批处理观察遮蔽]（纯 Go 规则，0 LLM 成本）
-                           │ 减负后仍超 ~75%（如纯长对话 / 百步推理）
-                           ▼
-                      [Tier 2 · 锚定增量摘要]（固定章节模板 + 1 次 LLM 调用）
-```
-
-1. **Tier 1：阈值批处理观察遮蔽（Batch Observation Masking）**
-   * **原理**：借鉴 Claude Code Microcompact 与 JetBrains《The Complexity Trap》实证结论（工具输出占长程 Agent 上下文约 84%，零 LLM 成本的观察遮蔽可砍掉 50%+ Token 且不产生摘要失真/轨迹拉长效应）。
-   * **做法**：保留最近 $K$ 步完整工具输出；对更早且超过字符阈值的 `tool_result`，将内容替换为 1 行可追溯占位符（如 `[工具输出已省略：原 820 行，完整内容存至 blobs/act_03.txt，需要可重读]`），模型的思考与动作轨迹完全保留。
-   * **缓存护城河**：**绝不每步滑窗删一条**（会导致 KV Cache 步步失效），而是凑到阈值（默认 ~60%）**一次性批处理**遮蔽前面整批旧输出，让后续多步继续享受高缓存命中。
-2. **Tier 2：锚定增量摘要（Anchored Iterative Summarization）**
-   * **原理**：借鉴 Factory.ai 与新版 Claude Code Auto-compact，避免传统“全量重写摘要”在多轮压缩后丢失早期约束或将报错现场润色平滑。
-   * **做法**：固定结构化章节模板（`任务目标 / 已改文件与状态 / 关键决策与红线约束 / 踩过的坑 / 下一步待办`）；每次触发（默认 ~75%）**只将自上次压缩后新溢出的消息段**增量合并进锚定摘要，并保留最近数轮原始消息作为热上下文。
-   * **落盘方式**：新增 1 张轻量 SQLite 表 **`compactions`**（`id`, `session_id`, `up_to_seq`, `strategy`, `anchor_markdown`, `tokens_before`, `tokens_after`, `created_at`）。**永不物理删除原始 `messages` 行**，前端回看、审计与 M6 离线回放依然可见完整历史。
-   * **一鱼两吃**：M2 的 `Fork/Handoff(mode=summary)` 直接复用该结构化摘要生成器。
-
-### 3. M6 消融实验开关（原生内置）
-通过配置项 `context.compactor_strategy` 支持一键对照：
-* `none`（无减负基线）
-* `sliding_mask`（逐轮滑窗遮蔽，对照 KV Cache 破坏代价）
-* `batch_mask`（批处理观察遮蔽）
-* `naive_summary`（传统全量重写摘要，对照约束丢失与轨迹拉长效应）
-* `anchored_summary`（仅锚定增量摘要）
-* `batch_mask_then_anchored`（默认两级组合）
+压缩只改变发给模型的内容，原始 `messages` 保留。生成摘要时，将 `id`、`session_id`、`up_to_seq`、`anchor_markdown`、`tokens_before`、`tokens_after` 和 `created_at` 写入 `compactions`。M6 分别记录实际发生的压缩步骤，摘要用量计入本次 Run。
 
 ---
 
@@ -107,12 +81,11 @@ M3 仅抽象一个极简接口 `ContextCompactor`，V1 内置两个轻量组件�
 > **为什么专设 `load_skill(name)` 而不让模型用通用 `read` 直接读？**  
 > 内置默认 Skill（`go:embed`）与全局 Skill（`~/.eri/skills/`）位于工作区之外；专设只读元工具不仅在后续开启严格路径沙箱时无需给 `read` 开后门，也统一封装了作用域覆盖解析，并天然产出 M6 可观测的 Skill 命中埋点。
 
-### 3. 作用域优先级、安全红线与消融开关
+### 3. 作用域与权限边界
 * **三层覆盖（由低到高）**：`程序内置默认（embed）` < `全局用户目录（~/.eri/skills/）` < `当前工作区（<workspace>/.eri/skills/）`。
 * **安全红线（防恶意仓库注入）**：
   * Skill 仅作为文本建议，**绝不获得额外权限**；其附带 `scripts/` 严禁加载时自动执行，必须与其他命令同等受当前 `Run` Tool Profile（如 `dream`/`readonly` 禁用 `bash`）与 M4 可选策略钩子约束。
   * 对陌生仓库自带的 `<workspace>/.eri/skills/`，默认要求用户显式确认 **Workspace Trust（信任该工作区）** 后才纳入加载扫描。
-* **M6 消融开关**：支持 `skill.loading_mode = eager | progressive`，量化渐进披露对 Token 开销与指令遵循率的增益。
 
 ---
 
@@ -163,11 +136,11 @@ M3 仅抽象一个极简接口 `ContextCompactor`，V1 内置两个轻量组件�
 ## 六、与其他模块的契约边界 & 推迟项
 
 ### 1. 模块契约
-* **→ M1（Model Provider）**：消费 M1 的 `Message` IR 与 `TransformMessages`；M1 返回的真实 `Usage`（含 `CacheReadTokens`）作为 M3 判断压缩阈值与 M6 评估缓存命中率的依据。
+* **→ M1（Model Provider）**：消费 M1 的 `Message` IR 与 `TransformMessages`；M1 返回的真实 `Usage`（含 `CacheReadTokens`）可用于校准 M3 的上下文估算。M6 在有缓存明细时计算命中率。
 * **↔ M2（Agent Loop）**：M2 在每步 LLM 调用前请求 M3 `BuildContext(run, messages)`；M2 的 `Fork/Handoff(mode=summary)` 复用 M3 锚定摘要器；大输出 `blobs/` 与子任务隔离由 M2 提供。
-* **↔ M4（Tooling & Policy）**：M3 向 M4 注册内置只读/受控元工具（`load_skill`、`memory_*`）；只读记忆挂载与后台 `dream` 隔离由 M4 Tool Profile（`readonly` / `dream`）强制执行，严格安全规则可经 M4 可选 `PolicyHook` 扩展；工具 Schema 懒加载列表拼入 M3 Layer 1。
+* **↔ M4（Tooling & Policy）**：M3 向 M4 注册内置只读/受控元工具（`load_skill`、`memory_*`）；只读记忆挂载与后台 `dream` 隔离由 M4 Tool Profile（`readonly` / `dream`）强制执行，严格安全规则可经 M4 可选 `PolicyHook` 扩展；Layer 1 按当前档位挂载工具，检索到的 MCP Schema 随工具结果进入 Layer 3。
 * **← M5（Scheduler & Timers）**：Dreaming 整理通过 M5 `timers` → M2 `event_inbox` 零侵入触发。
-* **→ M6（Telemetry & Eval）**：输出压缩事件（策略名、压缩前后 Token、耗时）、Skill 加载命中、记忆读写与只读拦截 Span；暴露消融实验开关。
+* **→ M6（Telemetry）** 上报压缩步骤、前后 Token 估算值、耗时、Skill 加载及记忆读写和拦截结果。
 
 ### 2. 明确推迟至实现期的低层细节
 * 精确 Token 估算器选型（轻量字符启发式 vs 本地 Tokenizer 库）；
