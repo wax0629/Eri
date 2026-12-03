@@ -143,7 +143,9 @@ erDiagram
    - **`read_only` 工具**中断于 `running` → 天然幂等，**自动安全重跑、无感续跑**；
    - **`side_effect` 工具**中断于 `running` → **绝不盲目重跑**，将 `action` 标为 **`UNKNOWN`** 并把本次 `Run` 置为 `failed`（在消息流中清晰输出中断的工具名与参数现场），由用户查看后发新消息决定跳过或重跑。
 
-### 2. SQLite 3 项轻量并发与防重入保护
+### 2. 本机并发与防重入
+
+以下 SQLite 规则只约束本机。`runs.epoch` 用于识别旧 Worker。开启[跨端续聊](../03-glassbox-and-sync.md)后，收到的历史消息和远端 Run 状态仅供展示与后续上下文使用，不进入 `event_inbox`，也不作为本机崩溃恢复的待执行任务。原机失联时的“状态无法确认”是同步提示，不增加 Run 状态。
 1. **统一 `event_inbox` 收件箱、快 ACK、去重与连发合并**：
    - **业务幂等键去重（`event_id UNIQUE`）**：幂等键绑定在“提交事件本身”（草稿 ID、`timer:<id>:<slot>`、外部 IM/Webhook Delivery ID），而非点击瞬间随机生成，彻底防连点与网络重试重复执行；
    - **入口极快 ACK**：HTTP/Adapter 接收入口仅做最轻格式校验与写库后立即返回，深层检查留到 `Run` 执行期，避免前端/Webhook 超时重试；
