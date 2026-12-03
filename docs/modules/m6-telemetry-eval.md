@@ -27,16 +27,40 @@ M6 承担 **Eri** 的可观测性与量化验证闭环，服务双重目标：
 * **`spans` 表核心字段草案**：
   * `id`, `run_id`, `step_no`, `parent_span_id`（可空）, `kind`（`llm` / `tool` / `compaction` / `policy`）, `name`（如模型名、工具名、策略名）, `started_at`, `ended_at`, `latency_ms`, `status`（`ok` / `error` / `denied`）, `error_code`, `attributes_json`（各类型专属明细）。
 * **4 类 Span 关键属性**：
-  1. **`llm`**：`provider`、`model`、`ttft_ms`（首字延迟）、M1 互斥三桶 Token（`input_uncached`、`cache_read`、`cache_write`、`output`）、`cache_hit_ratio`、`cost_usd`、`stop_reason`；
+  1. **`llm`**：`provider`、`model`、`purpose`（`main` / `compaction` / `subtask`）、`ttft_ms`（首字延迟）、M1 五项互斥 Token（`input_uncached`、`cache_read`、`cache_write`、`output`、`reasoning`）、`has_cache_breakdown`、`cache_hit_ratio`（未上报缓存拆分时为 `null`）、`cost_usd`（可空）、`cost_status`（`exact` / `estimated` / `unknown`）、`stop_reason`；
   2. **`tool`**：`tool_name`、`source`（`builtin` / `mcp:<server>`）、`side_effect`、`truncated_to_blob`、`output_bytes`；
   3. **`compaction`**：`strategy`（如 `batch_mask` / `anchored_summary`）、`tokens_before`、`tokens_after`、`masked_count`；
   4. **`policy`**：`allow`、`rule_name`、`reason`（V1 默认 `NoopPolicy` 不产生噪音；开启可选安全模式时自动记录）。
 
-### 2. 真实折后费用与 KV Cache 命中率口径
-* 在 M1 `~/.eri/models.json` 的模型条目中可选维护单价元数据（未命中输入 / 缓存读取 / 缓存写入 / 输出单价，每百万 Token 美元价）；
-* 基于 M1 互斥三桶 `Usage` 计算两项核心效率指标：
-  * **KV Cache 命中率**：`cache_read / (input_uncached + cache_read + cache_write)`（总输入为 0 时记 0）；
-  * **真实折后成本**：分别按三桶对应单价加权求和，避免“仅看标称总 Token 数”掩盖 KV Cache 破坏带来的真实费用飙升。
+### 2. 统一费用、预算与实验报表口径
+M2 Watchdog `MaxBudget`、M6 `spans` / `runs` 账单、Web 控制台 `Trace & Lab` 与 `eri eval` 报表**强制共用同一套单价与算式**：
+
+* **单价元数据（`~/.eri/models.json` 中模型条目的可选 `pricing` 对象，单位：美元 / 百万 Token）**：
+  * `input_uncached_per_1m`、`cache_read_per_1m`、`cache_write_per_1m`、`output_per_1m`；
+  * `reasoning_per_1m`（**可选**；若省略则默认等于 `output_per_1m`，与主流厂商推理 Token 按输出价计费的规则一致）；
+  * `source`：`configured`（用户填写的实际/合同单价 → `cost_status = exact`）或 `estimated`（内置/参考价 → `cost_status = estimated`，界面与报表显式标为**估算**）。若模型缺价、缺少该次非零分桶对应的单价，或供应商未返回 `usage`，则 `cost_usd = null` 且 `cost_status = unknown`（标为**未知**，**绝不按 `0` 静默混算**；报表需标注缺失条数，`MaxBudget` 提示无法按金额硬熔断并回退依赖 `MaxSteps`）。
+* **两项核心效率算式**（基于 M1 五项互斥 `Usage`）：
+  * **KV Cache 命中率**：当 `has_cache_breakdown = true` 且总输入 `total_in = input_uncached + cache_read + cache_write > 0` 时，记为 `cache_read / total_in`；若 `has_cache_breakdown = false` 或未返回 `usage`，记为 `unknown`（`null`），避免误显示为 `0%`；
+  * **单次 `llm` Span 折后成本（USD）**：
+    ```text
+    cost_usd = (
+        input_uncached * input_uncached_per_1m
+      + cache_read     * cache_read_per_1m
+      + cache_write    * cache_write_per_1m
+      + output         * output_per_1m
+      + reasoning      * reasoning_per_1m   // 未配置时取 output_per_1m
+    ) / 1_000_000
+    ```
+* **摘要调用计入规则**：M3 Tier 2 锚定摘要（或 `naive_summary`）触发的 LLM 调用必须记录为独立的 `llm` Span（通过 `parent_span_id` 挂在对应 `compaction` Span 下，`purpose = "compaction"`），按该摘要模型自身单价计费，并**全额计入所属 `Run` 总费用、M2 `MaxBudget` 与 `eval_cases.cost_usd`**（报表可拆列主循环费用 vs 摘要费用；KV Cache 命中率默认统计主循环 `purpose = "main"`，避免一次性摘要调用扭曲主循环缓存命中曲线）。
+* **完整计算样例（从原始用量到 `Run` 总费用）**：
+  * 假设模型单价（`/ 1M tokens`）：`input_uncached = $3.00`、`cache_read = $0.30`、`cache_write = $3.75`、`output = $15.00`（`reasoning_per_1m` 未单独配置，沿用 `$15.00`）。
+  * **主循环 Step 1（`purpose = "main"`）**：假设供应商原始回包 `completion_tokens = 3,000`（含 `reasoning_tokens = 2,000`），经 M1 归一化为互斥桶：`input_uncached = 2,000`、`cache_read = 80,000`、`cache_write = 10,000`、`output = 1,000`、`reasoning = 2,000`。
+    * 输入费用：`(2,000×3.00 + 80,000×0.30 + 10,000×3.75) / 1,000,000 = 0.0060 + 0.0240 + 0.0375 = $0.0675`
+    * 输出+推理费用：`(1,000×15.00 + 2,000×15.00) / 1,000,000 = 0.0150 + 0.0300 = $0.0450`
+    * Step 1 小计：`$0.1125`；主循环 KV Cache 命中率：`80,000 / (2,000 + 80,000 + 10,000) = 86.96%`
+  * **压缩摘要调用（`purpose = "compaction"`，假设同模型）**：`input_uncached = 20,000`、`cache_read = 0`、`cache_write = 0`、`output = 800`、`reasoning = 0`。
+    * 摘要小计：`(20,000×3.00 + 800×15.00) / 1,000,000 = 0.0600 + 0.0120 = $0.0720`
+  * **`Run` 总费用（同步累加至 `MaxBudget` 与实验报表）**：`$0.1125 + $0.0720 = $0.1845`（若其中任一 Span 为 `unknown`，总费用同时标出 `unknown` / 已知下界与缺失 Span 数；若含 `estimated` 且无 `unknown`，整体标为 `estimated`）。
 
 ---
 
@@ -51,8 +75,8 @@ M6 承担 **Eri** 的可观测性与量化验证闭环，服务双重目标：
 
 ### 2. 统一运行器与 2 张评测表
 通过极简 CLI 子命令 **`eri eval run --suite <path> --matrix <path>`** 驱动批量实验，结果写入 SQLite：
-* **`eval_runs`（实验批次表）**：`id`, `suite_name`, `mode`（`offline` / `online`）, `model`, `config_matrix_json`（记录本次实验的策略开关组合）, `total_cases`, `passed_cases`, `total_cost_usd`, `avg_cache_hit_ratio`, `started_at`, `ended_at`。
-* **`eval_cases`（单题成绩单）**：`id`, `eval_run_id`, `case_id`, `run_id`（外键关联至真实 `runs` 与 `spans`，支持一键回溯每道题的完整 Trace）, `passed`（bool）, `steps`, `input_tokens`, `cache_read_tokens`, `output_tokens`, `cache_hit_ratio`, `cost_usd`, `latency_ms`, `failure_tag`（如 `F1/F2/F3` 压缩错误归因或异常分类）。
+* **`eval_runs`（实验批次表）**：`id`, `suite_name`, `mode`（`offline` / `online`）, `model`, `config_matrix_json`（记录本次实验的策略开关组合）, `total_cases`, `passed_cases`, `total_cost_usd`（可空）, `cost_status`（`exact` / `estimated` / `unknown`）, `unknown_cost_cases`, `avg_cache_hit_ratio`（可空）, `started_at`, `ended_at`。
+* **`eval_cases`（单题成绩单）**：`id`, `eval_run_id`, `case_id`, `run_id`（外键关联至真实 `runs` 与 `spans`，支持一键回溯每道题的完整 Trace）, `passed`（bool）, `steps`, `input_uncached_tokens`, `cache_read_tokens`, `cache_write_tokens`, `output_tokens`, `reasoning_tokens`, `cache_hit_ratio`（可空）, `cost_usd`（可空，含摘要调用）, `cost_status`（`exact` / `estimated` / `unknown`）, `latency_ms`, `failure_tag`（如 `F1/F2/F3` 压缩错误归因或异常分类）。
 * **一键出表**：`eri eval report --compare <id1,id2,...> --format md|csv` 直接输出论文对比表。
 
 ---
@@ -69,15 +93,17 @@ M6 承担 **Eri** 的可观测性与量化验证闭环，服务双重目标：
   3. `batch_mask`（阈值批处理观察遮蔽）
   4. `naive_summary`（传统全量重写摘要 —— 验证约束遗忘与轨迹拉长效应）
   5. `batch_mask_then_anchored`（Eri 默认两级链：批处理遮蔽 + 锚定增量摘要）
-* **核心指标**：`Pass@1` 通过率、真实折后费用（\$）、KV Cache 命中率（%）、平均完成步数、压缩相关失败归因（F1 触发误判 / F2 信息丢失 / F3 漏读）。
+* **核心指标**：`Pass@1` 通过率、真实折后费用（\$，含摘要调用）、KV Cache 命中率（%）、首字延迟（TTFT）、平均完成步数、压缩相关失败归因（F1 触发误判 / F2 信息丢失 / F3 漏读），并固定记录基座模型、题集与缓存状态。
 
 ### 实验 2（在线真模型）：M3+M4 工具与 Skill 渐进懒加载消融
 * **研究问题**：在挂载大量外部 MCP 工具（如 50–80 个真实/模拟工具）与多个 `SKILL.md` 时，全量注入 vs 懒加载（以及“动态改 Layer 1” vs “固定代理保缓存”）对 **Token 成本、KV Cache 命中率、工具选择准确率与端到端延迟** 的定量增益。
-* **控制变量**：锁死同一真实模型与 15–20 道跨工具/多 Skill 综合任务，仅切换 **`tool.loading_mode` + `skill.loading_mode`**：
-  1. `eager` + `eager`（全量 MCP 工具 Schema 与全量 Skill 正文直接注入 Layer 1）
-  2. `lazy_expand` + `progressive`（检索后动态将工具 Schema 注入 Layer 1 `tools` 列表）
-  3. `lazy_proxy` + `progressive`（Eri 默认方案：固定 `search_tools` + `call_mcp_tool` 代理元工具 + `load_skill`，保持 Layer 1 字节零变更）
-* **核心指标**：首轮与总输入 Token 降幅、KV Cache 命中率、首步工具/Skill 命中准确率、任务通过率、端到端耗时。
+* **控制变量**：锁死同一真实模型与 15–20 道跨工具/多 Skill 综合任务，切换 **`tool.loading_mode` + `skill.loading_mode`** 共 **4 组对照**（确保工具与 Skill 的收益可分别独立归因）：
+  1. `eager` + `eager`（全量基线：全量 MCP 工具 Schema 与全量 Skill 正文直接注入 Layer 1）
+  2. `eager` + `progressive`（**Skill 单变量对照**：工具仍全量，仅 Skill 改为 L0 索引 + `load_skill` 按需加载）
+  3. `lazy_expand` + `progressive`（工具动态展开对照：固定 Skill 渐进，检索后动态将工具 Schema 注入 Layer 1 `tools` 列表）
+  4. `lazy_proxy` + `progressive`（Eri 默认方案：固定 Skill 渐进，工具走固定 `search_tools` + `call_mcp_tool` 代理元工具，保持 Layer 1 字节零变更）
+* **归因对照关系**：`① vs ②` 单独归因 **Skill 渐进披露** 收益；`② vs ③ / ④` 单独归因 **工具懒加载** 收益；`③ vs ④` 单独归因 **固定代理保 KV Cache** 收益；`① vs ④` 为组合总收益。
+* **核心指标**：首轮与总输入 Token 降幅、KV Cache 命中率、首步工具/Skill 命中准确率、任务通过率、真实折后费用、首字延迟（TTFT）与端到端耗时（实验报表须记录基座模型、题集版本与缓存状态）。
 
 ### 实验 3（离线 \$0 成本）：M2+M5 Go 运行底座可靠性与高并发 SSE 压测
 * **研究问题**：作为 Go 服务化 Agent 运行底座，Eri 在崩溃强杀、死循环与高并发流式推流场景下的可靠性、内存与延迟表现如何？

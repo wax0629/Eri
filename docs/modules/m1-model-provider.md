@@ -50,7 +50,9 @@ M1 负责屏蔽各家大模型接口差异、管理本地模型注册表与凭�
   2. **异构思考块处理**：切模型或跨厂商后，剥离不可验证的异构 `thinking` 签名块（或按策略降级/丢弃），跨离 Gemini 时剥离 `tool_use` 上附带的 `thoughtSignature`；
   3. **`tool_call_id` 配对归一化**：按目标协议字符集与长度限制确定性改写 `tool_use.id`，并通过 `idMap` 同步改写对应的 `tool_result.tool_use_id`，保证配对不断裂；
   4. **异常中断兜底**：跳过未完成的 `aborted` / `error` 助手消息；对缺少对应 `tool_result` 的孤儿 `tool_use` 自动补齐合成错误 `tool_result`，防止后续请求直接被厂商拒收（400）。
-- **互斥 Token 桶（避免 Prompt Cache 重复计费）**：`Usage` 采用互斥分桶字段——`UncachedInputTokens`、`CacheReadTokens`、`CacheWriteTokens`、`OutputTokens`、`ReasoningTokens`。各适配器在解析回包时统一换算为互斥桶（解决 OpenAI/Gemini `prompt_tokens` 包含缓存命中、而 Anthropic `input_tokens` 不包含缓存命中的口径冲突）。
+- **互斥 Token 分桶（避免缓存与推理重复计费）**：`Usage` 采用 **5 个互斥分桶字段**（输入 3 桶 + 输出 2 桶），各适配器在解析回包时统一换算：
+  - **输入侧（3 桶互斥，总输入 = 三者之和）**：`UncachedInputTokens`、`CacheReadTokens`、`CacheWriteTokens`（解决 OpenAI/Gemini `prompt_tokens` 包含缓存命中、而 Anthropic `input_tokens` 不包含缓存命中的口径冲突）；
+  - **输出侧（2 桶互斥，总输出 = 二者之和）**：`OutputTokens`（可见文本与 `tool_use` 参数，**不含**推理 Token）与 `ReasoningTokens`（思考/推理 Token）。若供应商返回的 `completion_tokens` 已包含 `reasoning_tokens`（如 OpenAI 推理模型），适配器须先扣减再填入 `OutputTokens`，严禁重复计费；若供应商未单独拆分推理用量，`ReasoningTokens` 记 `0`；若中转站完全未返回 `usage` 或缺少缓存拆分字段，保留未上报标记供 M6 标记为 `unknown`。
 
 ### 4. 认证机制（`AuthProvider`）与本地配置落盘（`~/.eri/`）
 - **认证解耦与合规边界**：
@@ -99,8 +101,13 @@ M1 负责屏蔽各家大模型接口差异、管理本地模型注册表与凭�
           "supports_tools": true,
           "thinking_levels": ["off", "low", "medium", "high"],
           "default_thinking": "medium",
-          "price_per_1m_in": 3.0,
-          "price_per_1m_out": 15.0,
+          "pricing": {
+            "input_uncached_per_1m": 3.0,
+            "cache_read_per_1m": 0.3,
+            "cache_write_per_1m": 3.75,
+            "output_per_1m": 15.0,
+            "source": "configured"
+          },
           "compat": {}
         }
       ]
@@ -154,11 +161,12 @@ type Message struct {
 }
 
 type Usage struct {
-    UncachedInputTokens int // 互斥桶：未命中缓存的输入 Token
-    CacheReadTokens     int // 互斥桶：命中 Prompt Cache 读取的 Token
-    CacheWriteTokens    int // 互斥桶：写入 Prompt Cache 的 Token
-    OutputTokens        int
-    ReasoningTokens     int
+    UncachedInputTokens int  // 输入互斥桶：未命中缓存的输入 Token
+    CacheReadTokens     int  // 输入互斥桶：命中 Prompt Cache 读取的 Token
+    CacheWriteTokens    int  // 输入互斥桶：写入 Prompt Cache 的 Token
+    OutputTokens        int  // 输出互斥桶：可见输出 Token（不含 ReasoningTokens）
+    ReasoningTokens     int  // 输出互斥桶：推理/思考 Token（未单独拆分时为 0）
+    HasCacheBreakdown   bool // 供应商是否明确返回了缓存读写拆分（false 时 M6 不将命中率误记为 0%）
 }
 
 type GenerateRequest struct {
