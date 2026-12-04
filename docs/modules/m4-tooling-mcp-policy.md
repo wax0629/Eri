@@ -1,7 +1,7 @@
 # M4：Tooling, MCP Host & Policy Hook（工具宿主、MCP 与可选策略钩子）
 
 > **状态**：设计已对齐（v1.0 · 低层编码细节推迟至实现期细化）  
-> **更新日期** 2026-12-03\
+> **更新日期** 2026-12-04\
 > **关联文档**：[01-core-modules-draft.md](../01-core-modules-draft.md) | [02-interaction-and-scope.md](../02-interaction-and-scope.md) | [m2-agent-loop-state.md](m2-agent-loop-state.md) | [m3-context-skill-memory.md](m3-context-skill-memory.md)
 
 ---
@@ -20,7 +20,7 @@
 ### 2. 极简内置工具集（对齐 Pi 极简原语哲学）
 内核绝不硬编码任何垂类领域工具（联网搜索、数据库、GitHub、PDF、浏览器等全部通过 MCP 或 Skill 接入），仅保留两类最小工具：
 
-1. **工作区核心原语（默认暴露 4 个，向 Pi 对齐）**
+1. **本机工作目录的工具（默认 4 个）**
    * `read`：读取文件内容（支持行号/分段读取）；
    * `write`：新建或整份覆写文件；
    * `edit`：局部精准替换（`path + old_text + new_text` 唯一匹配修改，省 Token 防误删）；
@@ -28,14 +28,16 @@
    * *只读模式按需补充*：内核同步内置纯 Go 只读检索工具 **`glob`**（按路径模式找文件）与 **`grep`**（按内容关键字/正则检索），**默认关闭不注入 Layer 1**，仅在禁用 `bash` 的受限 `Run`（如 `dream`、`readonly` 档位）或显式配置开启时挂载。
 
 2. **Harness 内核元工具（4 个，服务 M2/M3 架构边界）**
-   * `load_skill(name)`：按需读取内置/全局/工作区 `SKILL.md` 正文（M3 L0→L1 渐进披露，并产出 M6 Skill 命中埋点）；
+   * `load_skill(name)` 按需读取内置、全局或当前工作目录中的 `SKILL.md` 正文，并记录 M6 Skill 命中情况。
    * `memory_read(path)`：读取 `~/.eri/memory/` 专题笔记（传空路径顺带列出目录）；
-   * `memory_write(path, content)`：写入/更新跨会话长期记忆（Go 进程内互斥锁 + 临时文件原子 `rename`；独立拆出以便只读档位直接屏蔽防投毒）；
+   * `memory_write(path, content)` 写入个人或当前项目的记忆，已有笔记按 [M3](m3-context-skill-memory.md) 的版本核对规则更新。只读档位可单独屏蔽该工具。
    * `spawn_subtask(goal, ...)`：派生 M2 `parent_run_id` 子任务隔离脏探索，仅带回精炼结论。
 
 ### 3. 文件编辑记录
 
 `edit` 和 `write` 在实际写入时取得修改前内容，成功后将本次文本差异关联到 M2 的 `action`，包括路径、操作类型和可独立展示的补丁。新建文件标为新增。整文件覆写也保留被替换的内容，避免事后从工作目录推算。记录仅供查看，按 Run 和调用顺序打开。缺少差异或写入结果未知时明确标注，不为补记录而重试写入。
+
+Files 和依赖工作目录的工具共用[同一套本机目录选择规则](m5-scheduler-isolation.md)。未绑定、路径已失效或专用 Worktree 尚未就绪时，提示关联并停止此次文件访问或命令执行。此时仍可聊天、查看历史、使用已在本机的记忆及不依赖该目录的工具。
 
 Files 中用户直接保存的内容由本地服务写入，遵守当前工作目录边界和版本冲突检查。Git 变更视图会反映磁盘现状。用户手动保存不计为 Agent 工具调用。
 
@@ -68,7 +70,7 @@ Files 中用户直接保存的内容由本地服务写入，遵守当前工作�
 ### 1. V1 默认运行哲学：对齐 Pi，彻底放开、零审批弹窗
 * **取消日常事前审批弹窗**：V1 不在前端提供权限档位下拉框，也不做工具调用前阻塞审批；避免审批疲劳与“安全作秀”（M2 `Run` 状态机同步精简为 5 态）。
 * **默认无隐形拦截、环境变量透传与适用信任边界**：
-  * **V1 默认信任范围**：`full` 档位定位于**用户信任的本地工作区、用户自行配置的 MCP Server 以及经确认的 Skill**（陌生仓库自带的 `<workspace>/.eri/skills/` 仍须显式确认 Workspace Trust 后才扫描加载）。在此模式下，M2 的控制状态隔离仅保证**不向 LLM 暴露修改控制状态的 Tool**，不提供 OS 级强沙箱（进程以当前 OS 用户身份运行，不可信仓库请勿直接以 `full` 档位跑 `bash`）；
+  * `full` 适用于用户信任的本机目录、用户配置的 MCP Server 和已确认的 Skill。陌生仓库中的 `<workdir>/.eri/skills/` 需确认目录信任（Workspace Trust）后才扫描。M2 在工具接口层隔离控制状态，宿主机进程仍以当前 OS 用户身份运行，避免在不可信仓库直接使用 `full` 运行 `bash`。
   * **中途接触不可信内容**：若 `full` 主会话中途需要查看陌生网页、外部 Issue 或未审 PR，推荐通过 `spawn_subtask` 派发 **`readonly` 子任务**隔离处理（屏蔽 `write`/`edit`/`bash` 与 `memory_write`）；V1 默认不在 `full` 进程内做自动污点追踪；
   * 主会话不对普通文件路径加隐形暗规则，不在 M4 写脆弱的 `bash` 字符串正则拦截；
   * `bash` 与本地 MCP 子进程默认透传宿主机环境变量（保障 `PATH`/`GOPROXY`/`HTTP_PROXY`/本地测试变量与终端直跑体验一致），同时 MCP 支持在 `mcp.json` 中为特定 Server 追加专属 `env`。

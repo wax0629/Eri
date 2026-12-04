@@ -1,26 +1,30 @@
 # M5：Scheduler, Event Bus & Isolation（并发调度、事件总线、定时触发与环境隔离）
 
 > **状态**：设计已对齐（v1.0 · 低层编码细节推迟至实现期细化）  
-> **更新日期**：2026-12-03  
+> **更新日期** 2026-12-04\
 > **关联文档**：[01-core-modules-draft.md](../01-core-modules-draft.md) | [02-interaction-and-scope.md](../02-interaction-and-scope.md) | [m2-agent-loop-state.md](m2-agent-loop-state.md) | [m3-context-skill-memory.md](m3-context-skill-memory.md) | [m4-tooling-mcp-policy.md](m4-tooling-mcp-policy.md)
 
 ---
 
-## 一、执行环境与工作区隔离（Isolation）
+## 一、执行环境与本机工作目录
 
 ### 1. 命令执行抽象（`Executor` 接口）
 * M4 `bash` 工具底层命令执行统一收口在 M5 的 `Executor` 接口之后，与上层工具注册、主循环完全解耦。
 * **V1 默认实现**：`HostExecutor`（宿主机直接执行，对齐 M4 Pi 式极简默认体验，支持进程组回收）。
 * **后续安全模式演进位**：预留 `DockerExecutor`（或 OS 沙箱执行器）实现同一接口；未来开启严格安全模式防止 `bash` 越界时，M2 与 M4 签名零改动。
 
-### 2. Git Worktree 按需工作区隔离（`WorkspaceIsolator`）
-针对“通用底座不绑死 Git，但同一 Git 仓库多会话并行改代码容易互相覆盖”的现实需求，采用按需隔离策略：
-* **普通非 Git 目录 / 未开启隔离的会话**：直接共用原工作区目录，不做无谓拷贝。
-* **Git 仓库工作区**：新建会话时支持按需勾选/指定启用独立 Worktree 分支，由 M5 自动管理 `git worktree add`，实现同仓库多会话并行修改互不污染。
-* **Worktree 存放路径（对齐 Codex 做法）**：
-  * 默认集中存放在 `$ERI_HOME/worktrees/`（`$ERI_HOME` 默认为 `~/.eri`），避免污染原项目仓库与 `.gitignore`；
-  * 允许用户通过 `--home` / `$ERI_HOME` 环境变量或配置项 `worktree_root` 自行挪至其他盘符（如 Windows D 盘避免 C 盘膨胀）；
-  * 会话删除或归档时支持 `git worktree remove` + `git worktree prune` 清理回收。
+### 2. 项目默认目录与会话专用目录
+
+Files 和本地工具按 [M2 的目录绑定](m2-agent-loop-state.md) 取得会话在**当前设备**的工作目录。
+
+| 会话选择 | 使用哪条本机绑定 | 目录不可用时 |
+| --- | --- | --- |
+| 沿用项目默认目录 | 按 `project_id` 查本机绑定的普通文件夹或 Git 仓库 | 提示关联项目目录 |
+| 使用专用目录或 Worktree | 只按 `session_id` 查本机绑定，并核对已指定的仓库和 Git 引用 | 提示选择或准备专用目录，禁止退回项目默认目录 |
+
+没有有效目录时停止依赖目录的操作，即使进程的当前目录可用也不能代用。确认后的路径才传给 `ExecSpec.WorkDir`。修改本机目录绑定不改变会话的项目归属。
+
+需要独立 Worktree 时，用户可选择已有目录，或让 Eri 用 Git 为目标分支或 PR 准备一个。Eri 创建的 Worktree 默认位于 `$ERI_HOME/worktrees/`，可通过 `worktree_root` 调整。解绑保留用户选择的目录。清理仅针对 Eri 创建的 Worktree，使用 Git 的正常移除检查，保留未处理的本地改动。
 
 ---
 
@@ -99,9 +103,9 @@ type Executor interface {
     Run(ctx context.Context, spec ExecSpec) (*ExecResult, error)
 }
 
-// WorkspaceIsolator 按需管理工作区隔离（普通目录直通 / Git Worktree 按需派生）
-type WorkspaceIsolator interface {
-    Prepare(ctx context.Context, workspacePath string, sessionID string, isolate bool) (workDir string, err error)
+// WorktreeManager 在用户选择准备独立 Worktree 时调用
+type WorktreeManager interface {
+    Prepare(ctx context.Context, repoDir, gitRef, sessionID string) (workDir string, err error)
     Cleanup(ctx context.Context, sessionID string) error
 }
 

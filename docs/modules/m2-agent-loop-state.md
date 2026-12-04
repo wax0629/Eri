@@ -1,7 +1,7 @@
 # M2：Agent Loop & State（核心执行引擎、状态持久化与扩展插槽）
 
 > **状态**：设计已对齐（v1.0 · 具体 DDL 索引与编码细节推迟至实现期）  
-> **更新日期** 2026-12-03\
+> **更新日期** 2026-12-04\
 > **关联文档**：[01-core-modules-draft.md](../01-core-modules-draft.md) | [02-interaction-and-scope.md](../02-interaction-and-scope.md) | [m1-model-provider.md](m1-model-provider.md)
 
 ---
@@ -48,6 +48,7 @@ M2 是整个 **Eri** 的执行心脏。它刻意保持**极薄的外层循环骨
 ├── models.json                # 【普通文件】M1 模型与供应商配置
 ├── auth.json                  # 【普通文件】M1 凭据（Unix 权限 0600）
 ├── state.db                   # 【SQLite WAL】M2–M6 结构化状态与索引
+├── memory/                    # 个人笔记在 global/，项目笔记在 projects/<project_id>/
 ├── blobs/                     # 【普通文件目录】超大工具输出原文（如 act_99.txt，DB 只留摘要与路径）
 └── replays/                   # 【普通文件目录】M1 离线录制回放夹具（.jsonl）
 ```
@@ -66,7 +67,7 @@ M2 是整个 **Eri** 的执行心脏。它刻意保持**极薄的外层循环骨
 
 ```mermaid
 erDiagram
-    WORKSPACE ||--o{ SESSION : "1 : 0..N (workspace_id可空)"
+    PROJECT |o--o{ SESSION : "sessions.project_id 可空"
     SESSION ||--o{ SESSION : "Fork/Handoff (parent_session_id)"
     SESSION ||--o{ RUN : "1 : N (同会话串行)"
     SESSION ||--o{ MESSAGE : "1 : N (线性seq)"
@@ -78,10 +79,13 @@ erDiagram
     ACTION ||--o| BLOB_FILE : "0..1 超大输出落盘"
 ```
 
-### 3. M2 5 张核心表字段草案（概念级）
+### 3. 项目、会话与执行记录（概念级）
+
+`projects` 保存项目的 `id`、`name` 和可选的仓库关联。ID 在创建时分配，跨设备沿用。即使两个项目关联同一仓库，也保留各自的会话和记忆。
 
 1. **`sessions`（会话容器）**：
-   - `id`, `title`, `workspace_id`（可空；空=独立会话，非空=工作区会话）, `parent_session_id`（可空；Fork/转工作区来源）, `active_model`, `paused`（bool，控制状态）, `metadata_json`, `created_at`, `updated_at`
+   - `id`, `title`, `project_id`（引用 `projects.id`，独立会话为空）, `parent_session_id`（可空，记录 Fork 来源）, `active_model`, `paused`（bool，控制状态）, `metadata_json`, `created_at`, `updated_at`
+   - 项目会话默认沿用项目目录。需要独立目录时，在会话元数据中记录这项要求及可选的仓库、分支或 PR 引用，随会话同步。单独关联一个 PR 不会自动切换目录。
 2. **`runs`（单次完整执行）**：
    - `id`, `session_id`, `parent_run_id`（可空；父子任务关联）, `tool_profile`（`full`/`dream`/`readonly`）, `status`（5 态枚举）, `current_step`, `epoch`（单调递增租约号）, `stop_reason`, `error_message`, `usage_total_json`, `metadata_json`, `started_at`, `ended_at`
 3. **`messages`（线性对话历史，M1 Canonical IR 落盘）**：
@@ -92,6 +96,8 @@ erDiagram
 5. **`event_inbox`（统一事件收件箱与幂等去重）**：
    - `event_id`（`UNIQUE` 业务幂等键）, `session_id`, `type`（`user_msg` / `subtask_done` / `cron` / `heartbeat` / `webhook`）, `source_session_id`（可空）, `source`（入口，如 Web 或 CLI）, `payload_json`, `created_at`, `run_id`（可空，关联同一会话的 Run）, `claimed_at`（可空，首次领取时间）
    - 待领取时 `run_id` 和 `claimed_at` 均为空，领取时一起写入。每个事件最多关联一个 Run。按 `run_id` 查回所有合并来源。执行结果和结束时间直接读取 `runs`。
+
+**本机目录绑定**单独存在本机的 `state.db`。项目默认目录按 `project_id` 查，会话专用目录按 `session_id` 查。绑定中的绝对路径不写入可漫游的项目或会话元数据。解绑只清除本机映射，保留项目、会话和另一台设备的绑定。目录选择与缺失时的行为见 [M5](m5-scheduler-isolation.md)。
 
 ---
 
@@ -154,11 +160,11 @@ erDiagram
 3. **不同会话可并行**，Worker 数由 [M5](m5-scheduler-isolation.md) 限制。同会话串行，沿用 `runs.epoch` 防止旧 Worker 误写。暂停或容量不足时事件保持待领取。失败、中止或重启不会解除领取关系，也不会让同一事件自动再触发一个 Run。
 4. **查询 Inbox 时**，按当前会话或本机全部会话读取事件，保留还没有 Run 的行。等待时长从 `created_at` 算到 `claimed_at`，尚未领取时算到当前时间。合并的多条事件分别计算等待时长，按 Run 统计执行次数、耗时和费用。未到期的计划只存在 `timers` 中。
 
-### 3. 会话派生、工作区衔接与跨会话通信（第一性原理极简模型）
+### 3. 会话派生、项目归属与跨会话通信
 - **线性消息流 + 原地绑定 + 统一 `Fork / Handoff`**：
   - V1 `messages` 采用线性 `seq` 历史（不建复杂树）；
-  - 空闲的独立会话支持直接原地绑定 `workspace_id`（满足“短聊顺手干活”）；
-  - `Fork / Handoff` 新建会话并记录 `parent_session_id`。可用 `up_to_step` 选定分叉点，携带原文或 M3 摘要，指定目标 `workspace_id`。分叉只作用于对话，不改动磁盘文件或 Git 状态。
+  - 空闲的独立会话可原地设置 `project_id`，会话 ID 和已有消息保留。选择本机工作目录是另一项操作。
+  - `Fork / Handoff` 新建会话并记录 `parent_session_id`。可用 `up_to_step` 选定分叉点，携带原文或 M3 摘要，指定目标 `project_id`。新会话可沿用目标项目的默认目录或另选 Worktree。分叉保留磁盘文件和 Git 状态。
 - **跨会话通信 3 层边界**：
   1. **只读拉取（Pull）**：通过 M4 只读工具按需查看其他会话摘要（零副作用、不打断）；
   2. **受控父子委托（Spawn → Return）**：派发子 `Run`（记 `parent_run_id`，限制最大嵌套深度防无限套娃），子任务完工自动往父会话 `event_inbox` 写 `subtask_done` 唤醒父会话；
@@ -177,12 +183,12 @@ type LoopHook interface {
 }
 
 type Store interface {
-    // Session / Run / Message / Action / InboxEvent CRUD 与原子事务方法
+    // Project / Session / Run / Message / Action / InboxEvent 和本机目录绑定的存取与原子事务
     // V1 默认实现：SQLiteStore（modernc.org/sqlite + WAL + busy_timeout）
 }
 ```
 
 **推迟至编码期细化的低层实现项**：
-- 5 张表的完整 SQLite DDL 建表语句、二级索引设计与 `PRAGMA user_version` 迁移脚本；
+- 项目、会话、执行记录和本机目录绑定的 SQLite DDL、索引与迁移脚本。
 - Doom Loop 参数规范化哈希细节、具体步数/费用默认阈值；
 - `Store` 事务接口方法签名颗粒度与错误包装。

@@ -50,9 +50,9 @@
   - 步级持久化（Checkpoint / Event Log 落盘 SQLite WAL），保证进程异常退出后可从中断步无损恢复。
   - 确定性熔断守卫（Watchdog）：最大步数、Token/费用预算上限、连续重复失败（Doom Loop）检测。
 - **已确认的交互前提（详见 [02-interaction-and-scope.md](02-interaction-and-scope.md)）**：
-  - 概念分层：`Session` 为持久会话容器（可选绑定 `Workspace`），`Run` 为一次完整执行过程；不割裂前台对话与后台任务，支持硬停止（Abort）、步间柔和插话（Steer）与单会话非阻塞异步审批。
+  - `Session` 是持久会话，可归入一个 `Project`。`Run` 是一次执行，操作文件时使用会话在本机绑定的工作目录。前台或后台任务均支持硬停止（Abort）和步间插话（Steer）。
 - **待深入对齐**：
-  - [ ] `Session` 历史存储采用线性消息流还是支持可分叉消息树（V1 深度）？以及“独立会话关联/转入工作区携带摘要”的底层实现机制。
+  - [ ] `Session` 历史存储采用线性消息流还是支持可分叉消息树（V1 深度）？独立会话如何带着历史或摘要转入项目？
   - [ ] `Run` 显式状态机（如 `PENDING → RUNNING → WAITING_APPROVAL → COMPLETED / FAILED / CANCELLED`）与 SQLite WAL 表结构定义。
   - [ ] 崩溃恢复时，对“正在执行到一半的外部副作用工具”如何界定幂等与人工确认策略？
 
@@ -63,7 +63,7 @@
   - 独立上下文组装管道（Context Pipeline）：优化静态前缀稳定度以提升 KV Cache 命中率。
   - **Skill 渐进式加载（Progressive Disclosure）**：启动只注入 Skill 索引元数据，按需加载完整 SOP 与参考文档，保持内核业务无关。
   - **上下文压缩（Compaction）**：超长工具输出自动截断落盘、早期历史按阈值摘要压缩，防止上下文膨胀与注意力退化。
-  - **分层记忆**：区分会话/任务级工作记忆与项目/工作区级共享记忆（V1 优先轻量结构化文件 + SQLite 索引，暂不引入重型向量库）。
+  - **分层记忆**按个人和项目组织，可跨会话使用。一次任务中的上下文压缩由同模块单独处理。
 - **待深入对齐**：
   - [ ] Skill 规范是否直接兼容主流 `SKILL.md`（YAML frontmatter + Markdown 正文）目录约定？
   - [ ] 压缩触发策略（Token 比例阈值 / 轮次阈值）以及摘要后如何保留可追溯指针？
@@ -108,5 +108,5 @@
 | M2 | Agent Loop & State | 设计已对齐 | 已落盘至 [modules/m2-agent-loop-state.md](modules/m2-agent-loop-state.md)（SQLite+文件混合、5 态精简状态机、LoopHook 插槽、崩溃三态与跨会话边界） |
 | M3 | Context, Skill & Memory | 设计已对齐 | 已落盘至 [modules/m3-context-skill-memory.md](modules/m3-context-skill-memory.md)（4层稳定前缀、批处理观察遮蔽+锚定增量摘要、`SKILL.md`渐进披露、白盒Markdown记忆+零代码Dreaming） |
 | M4 | Tooling, MCP Host & Policy | 设计已对齐 | [工具与 MCP](modules/m4-tooling-mcp-policy.md)（固定检索与调用入口、Tool Profile 与可选 Policy 钩子） |
-| M5 | Scheduler & Isolation | 设计已对齐 | 已落盘至 [modules/m5-scheduler-isolation.md](modules/m5-scheduler-isolation.md)（`Executor`、`WorkspaceIsolator` Worktree、单 SSE 快照+`after_seq`、事件驱动 Worker 池、优雅关闭与 V1 `timers` 表） |
+| M5 | Scheduler & Isolation | 设计已对齐 | [调度与本机执行](modules/m5-scheduler-isolation.md)涵盖 `Executor`、项目默认目录与专用 Worktree、SSE、事件驱动 Worker 池和 `timers` 表。 |
 | M6 | Telemetry | 设计已对齐 | [运行追踪与外部评测](modules/m6-telemetry-eval.md)（SQLite `spans`、用量与费用、离线回归、复用现成 benchmark） |
