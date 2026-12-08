@@ -1,35 +1,31 @@
 # Eri
 
-> **当前阶段**：项目命名定为 **Eri**（命令 `eri`，数据目录 `~/.eri/`）；**M1–M6 核心模块架构与「玻璃盒交互 + 跨端漫游」核心定位已全部对齐落盘**，即将进入阶段 3（毕设题目与提纲）及阶段 4（Go 垂直切片编码实现）。
+> **架构基线**：[Issue #5 — Proposal: Eri 可裁剪 Go Agent 微内核与标准工作台架构基线](https://github.com/wax0629/Eri/issues/5)
 
-**Eri** 是一个从零使用 **Go** 构建的**轻量、极速、透明可透视（Glass-Box），且支持 Mac / Windows / 手机跨端无缝漫游**的通用 Agent Harness（运行底座与本地工作台）。
+**Eri** 是一个从零使用 **Go（零 CGO 单二进制）** 构建的**可裁剪、可嵌入通用 Agent 微内核（SDK + Runtime）**，同时提供一套开箱即用的**本地 Web 工作台与 CLI（`cmd/eri`）**。
 
-项目同时承载双重目标：
-- **开源实用工具（自己天天用、社区愿意用）**：单二进制零依赖开箱即用，解决长程任务“刷屏看不清、缓存黑盒烧钱、换台电脑会话就断片”三大日常痛点；
-- 作为 **2027 届计算机本科毕业设计与 Go 工程实践**，项目用回归测试验证并发、持久化和流式传输，用现成 benchmark 衡量任务表现，结合运行记录分析 Token、费用和耗时。
+开发者既可以直接运行 `eri` 作为日常研发与通用任务助理，也可以将 `pkg/core` 与 `pkg/ext/*` 作为 Go 库按需裁剪组装（或基于后续声明式 `Eri Pack` 扩展机制），构建独立的垂类 Agent 应用（如交易复盘画布工作台），无需重复编写多模型适配、执行循环、记忆管理、定时调度与流式推流底座。
 
-## 核心差异化特征
+---
 
-1. Eri 以**纯 Go 单二进制**交付，内嵌 SQLite 和 Web 控制台，复用连接并并发执行只读工具。长任务分批缩短旧工具输出，MCP 使用固定调用入口，尽量保持请求前缀稳定。首字延迟（TTFT）和费用改善幅度待实测。
-2. **工作台**左侧展示项目（`Project`）和独立会话，中间对话。项目归集会话与项目记忆，可以先创建、以后再绑定目录。右侧 **Files** 使用会话在本机的工作目录。**Inbox**、**Trace** 和 **Context** 分别用于查看事件领取、任务执行过程和模型输入。
-3. **跨设备续聊**时在同步中心选择上传或拉取的项目与会话。换到 Windows 可以先查看历史，再关联本机默认目录或为某个会话准备独立 Worktree。已启动的任务留在原设备执行。详见[跨端续聊规则](docs/03-glassbox-and-sync.md)。
-4. **通用底座**通过 Skill 和 MCP 接入垂类能力。日常使用和评测共用一套上下文压缩、Skill 加载与 MCP 调用流程。优先复用现成题集、环境和评分器，按 `run_id` 关联 [M6 运行记录](docs/modules/m6-telemetry-eval.md)。
+## 核心能力
 
-## 设计推进进度总览
+1. **微内核与按需扩展（`pkg/core` + `pkg/ext/*`）**
+   * **常驻微内核（`pkg/core`）**：内置三大线协议模型适配（OpenAI-Compatible / Anthropic Messages / Google Gemini）、跨厂商消息清洗、5 桶互斥计费、`$0` 离线录制回放、SQLite WAL 状态存储、单主循环与生命周期钩子、统一 `Tool` 接口及本地 HTTP + 单连接 SSE 事件总线。
+   * **按需扩展（`pkg/ext/*`）**：通过 Go Functional Options 按需挂载上下文两级压缩（`ext/context`）、`SKILL.md` 与白盒 Markdown 记忆（`ext/knowledge`）、自研 Go MCP Host（`ext/mcp`）、逐 Action 崩溃恢复与熔断（`ext/reliability`）、文件/命令工具与 Worktree 隔离（`ext/coding`）、定时触发与外部 IM 通道（`ext/automation`）及 Span 追踪与外部基准关联（`ext/telemetry`）。
+2. **本地服务化与四栏运行工作台（`cmd/eri`）**
+   * 单二进制内嵌 SQLite WAL 与本地 Web 工作台（后续排期可选独立桌面端外壳封装）；
+   * 左侧按跨设备 `Project` 与独立会话组织（与本机工作目录绑定物理分离），中间为主对话流（支持切模型、`Steer` 与历史分叉），右侧提供 **`Files` / `Inbox` / `Trace` / `Context`** 四栏运行视图，直接核对文件变更、事件队列、步级耗时费用与实际请求上下文。
+3. **跨设备按需续聊（`eri-sync`）**
+   * 支持在多设备间按需同步项目、会话、记忆与客户端端到端加密凭据（`auth.json`）；执行中的任务留在发起设备，换机无需手动交接。
+4. **单套主流程与外部 Benchmark 验证**
+   * 日常运行与评测共用同一套实现，优先接入现成外部基准与评分器，按 `run_id` 关联运行 Trace 评估任务表现、Token、费用与首字延迟（TTFT）。
 
-| 阶段 | 内容 | 状态 | 对应文档 |
-| :--- | :--- | :--- | :--- |
-| 阶段 0 | 立项背景、招聘 JD 对齐、形态矛盾梳理与行业反思 | 已完成 | [docs/00-background.md](docs/00-background.md) |
-| 阶段 1 | 宏观技术边界、玻璃盒交互与跨端无缝漫游核心定位 | 已完成 | [docs/02-interaction-and-scope.md](docs/02-interaction-and-scope.md)、[docs/03-glassbox-and-sync.md](docs/03-glassbox-and-sync.md) |
-| 阶段 2 | 核心模块（M1–M6）接口契约、数据结构与关键架构取舍逐项对齐 | 已完成 | [docs/01-core-modules-draft.md](docs/01-core-modules-draft.md) 与 `docs/modules/m1..m6` |
-| 阶段 3 | 毕设正式题目、一页构想提纲与导师确认 | 待推进 | 待创建 |
-| 阶段 4 | Go 垂直切片代码实现、本地 Web 控制台、极薄同步服务与外部基准评测 | 未开始 | 待推进 |
+---
 
-## 文档索引
+## 协作与演进规范
 
-按设计演进顺序阅读，可直接还原项目全部决策脉络与最新架构：
+本仓库遵循 **Proposal 文化与异步决策工程规范**（详见仓库内 Skill：[`.agents/skills/proposal-workflow/SKILL.md`](.agents/skills/proposal-workflow/SKILL.md)）：
 
-1. [前期讨论背景与演进历程](docs/00-background.md)：目标岗位对齐、产品形态矛盾梳理与“苦涩教训”下的行业反思。
-2. [宏观边界与交互基线](docs/02-interaction-and-scope.md)说明 Go 本地服务、项目与独立会话的组织方式，以及 `Session / Run` 的分工。
-3. [工作台与跨端漫游](docs/03-glassbox-and-sync.md)介绍右侧栏的使用流程、设计验收场景与跨设备续聊规则。
-4. [核心模块总览与进度索引（M1–M6 已全部对齐）](docs/01-core-modules-draft.md)：6 大核心模块单向依赖拓扑与各模块详细设计入口（`m1`–`m6`）。
+* **演进留痕，不入代码库**：架构与功能决策统一通过 GitHub Issues 管理（早期设计草稿归档于 Git 历史提交 `43542e7`），代码库仅维护面向用户的源头文档与协作 Skill。
+* **先决议，后编码**：重要体验、架构与功能变更须先创建标题为 `Proposal: <主题>` 的 Issue，设置对应原生 Issue Type（`UED-Design` / `SysArch-Design` / `Feat-Design`）与 `Proposal` 字段状态；评审通过并打上 **`Resolution`** 标签后，按 `Milestone` 拆分为小 PR 绑定对应 Issue 合入。
