@@ -1,4 +1,10 @@
-# Eri
+<h1>
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/brand/svg/eri-lockup-dark.svg" />
+    <source media="(prefers-color-scheme: light)" srcset="assets/brand/svg/eri-lockup-light.svg" />
+    <img alt="Eri" src="assets/brand/svg/eri-lockup-light.svg" height="72" />
+  </picture>
+</h1>
 
 > **架构基线**：[Issue #5 — Proposal: Eri 可裁剪 Go Agent 微内核与可扩展工作台架构基线](https://github.com/wax0629/Eri/issues/5)
 
