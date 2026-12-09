@@ -1,0 +1,39 @@
+# yaml-language-server: $schema=https://coderabbit.ai/integrations/schema.v2.json
+language: "zh-CN"
+
+reviews:
+  profile: "chill"
+  poem: false
+  auto_review:
+    enabled: true
+    drafts: false
+    auto_incremental_review: true
+  path_filters:
+    - "!web/package-lock.json"
+    - "!assets/**"
+    - "!**/*_gen.go"
+    - "!**/*.pb.go"
+  path_instructions:
+    - path: "pkg/core/**/*.go"
+      instructions: |
+        重点审查：
+        1. 零 CGO 与 5 层单向依赖（pkg/core/model 零仓内依赖，pkg/core 禁引 pkg/ext/* 与 internal/*）。
+        2. 业务不变量：未知费用 cost_usd 必须序列化为 JSON null 而非 0；无缓存拆分命中率为 null 而非 0%；截断(length)绝不执行工具；未知 side_effect 绝不重跑；持久化历史不可变。
+        3. 边界与并发安全：nil 解引用、int64/float64 溢出与 NaN/Inf、Clone 深拷贝、RWMutex 竞态、HTTP resp.Body 与文件句柄关闭。
+        4. 下游 API 可用性：检查导出类型与函数是否支持崩溃重启后的 JSON 持久化恢复、增量累加/合并以及历史只读记录汇总（避免强迫下游拿可变配置重算历史账单）。
+    - path: "pkg/ext/**/*.go"
+      instructions: |
+        重点审查：纯 Headless（零 UI 假设）、各 pkg/ext/* 之间零交叉依赖、禁引 internal/*、并发写版本锁冲突保护及错误链使用 errors.Is/errors.As。
+    - path: "**/*_test.go"
+      instructions: |
+        按仓库 testing-workflow 规范审查测试有效性，重点抓假绿测试与逃逸变异：
+        1. 浮点断言是否防护 NaN/Inf（避免仅用 math.Abs(a-b) > tol）。
+        2. 汇总/加权/多状态用例是否覆盖不等权重与不同排列顺序，能否击杀常见逻辑变异。
+        3. JSON 契约断言是否做结构化校验而非易误匹配的宽松子串匹配。
+        4. 禁止 sqlmock、禁止外网真实付费请求、禁止读写 ~/.eri/ 或 ./.runtime/；临时文件/SQLite 必须用 t.TempDir()，并发测必用真实 goroutine；避免大段重复裸结构体，优先复用 internal/testkit。
+    - path: "web/**"
+      instructions: |
+        检查 Core Shell 与 UI Module 6 大扩展点解耦边界；禁止 UI Module 绕过 Core Shell 读取明文凭据或劫持核心运行控制。
+  tools:
+    golangci-lint:
+      enabled: true
