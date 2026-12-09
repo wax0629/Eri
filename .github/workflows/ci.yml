@@ -34,6 +34,17 @@ jobs:
           args: --build-tags e2e ./...
       - name: Check 5-layer package dependency whitelist
         run: go run ./scripts/checkdeps
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: web/package-lock.json
+      - name: Install web dependencies
+        run: npm --prefix web ci
+      - name: Lint and typecheck web
+        run: |
+          npm --prefix web run lint
+          npm --prefix web run typecheck
 
   test:
     name: Unit & Component Tests (-race)
@@ -49,7 +60,7 @@ jobs:
         run: go run ./scripts/checkcoverage -file coverage.out
 
   build:
-    name: Zero-CGO Build
+    name: Zero-CGO Build (API + EmbedWeb)
     needs: lint
     runs-on: ubuntu-latest
     steps:
@@ -57,9 +68,22 @@ jobs:
       - uses: actions/setup-go@v5
         with:
           go-version-file: go.mod
-      - name: Build single binary (CGO_ENABLED=0)
-        run: CGO_ENABLED=0 go build -o bin/eri ./cmd/eri
-      - name: Smoke check binary
+      - name: Build Go-only single binary (CGO_ENABLED=0)
+        run: CGO_ENABLED=0 go build -o bin/eri-api ./cmd/eri
+      - name: Smoke check Go-only binary
+        run: ./bin/eri-api version
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: web/package-lock.json
+      - name: Install and build web assets into internal/webui/dist
+        run: |
+          npm --prefix web ci
+          npm --prefix web run build
+      - name: Build full single binary with embedded web UI (CGO_ENABLED=0 -tags embedweb)
+        run: CGO_ENABLED=0 go build -tags embedweb -o bin/eri ./cmd/eri
+      - name: Smoke check embedded binary
         run: ./bin/eri version
 
   e2e:
