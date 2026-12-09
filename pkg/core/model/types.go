@@ -144,6 +144,9 @@ func (s CostStatus) IsValid() bool {
 type UsagePurpose string
 
 const (
+	// MetadataKeyPurpose is the conventional GenerateRequest.Metadata key carrying a UsagePurpose value.
+	MetadataKeyPurpose = "purpose"
+
 	// UsagePurposeMain marks primary agent-loop inference calls included in main cache hit rate.
 	UsagePurposeMain UsagePurpose = "main"
 	// UsagePurposeCompaction marks context-compaction summary calls counted in total cost
@@ -234,7 +237,7 @@ const (
 	StreamEventToolUseDelta StreamEventType = "tool_use_delta"
 	// StreamEventToolUseEnd signals completion of a tool call with finalized input JSON.
 	StreamEventToolUseEnd StreamEventType = "tool_use_end"
-	// StreamEventUsage carries normalized 5-bucket token accounting updates.
+	// StreamEventUsage carries the latest cumulative normalized 5-bucket token snapshot (not a delta).
 	StreamEventUsage StreamEventType = "usage"
 	// StreamEventDone marks normal stream completion with the terminal StopReason.
 	StreamEventDone StreamEventType = "done"

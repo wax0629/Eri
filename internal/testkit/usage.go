@@ -44,12 +44,3 @@ func UsageNoCache(input, output, reasoning int64) *model.Usage {
 		HasCacheBreakdown:   false,
 	}
 }
-
-// UsageRecord constructs a model.UsageRecord for multi-call aggregation tests.
-func UsageRecord(purpose model.UsagePurpose, usage *model.Usage, pricing *model.Pricing) model.UsageRecord {
-	return model.UsageRecord{
-		Purpose: purpose,
-		Usage:   usage,
-		Pricing: pricing,
-	}
-}
