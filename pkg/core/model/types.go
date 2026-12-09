@@ -118,6 +118,52 @@ func (s PricingSource) IsValid() bool {
 	}
 }
 
+// CostStatus indicates the confidence level of a computed USD cost.
+type CostStatus string
+
+const (
+	// CostStatusExact indicates cost was computed from configured pricing rates.
+	CostStatusExact CostStatus = "exact"
+	// CostStatusEstimated indicates cost used at least one reference/estimated pricing rate.
+	CostStatusEstimated CostStatus = "estimated"
+	// CostStatusUnknown indicates cost could not be determined (missing usage or required rate).
+	CostStatusUnknown CostStatus = "unknown"
+)
+
+// IsValid reports whether s is a supported CostStatus.
+func (s CostStatus) IsValid() bool {
+	switch s {
+	case CostStatusExact, CostStatusEstimated, CostStatusUnknown:
+		return true
+	default:
+		return false
+	}
+}
+
+// UsagePurpose classifies why a model call was made for cost and cache aggregation.
+type UsagePurpose string
+
+const (
+	// MetadataKeyPurpose is the conventional GenerateRequest.Metadata key carrying a UsagePurpose value.
+	MetadataKeyPurpose = "purpose"
+
+	// UsagePurposeMain marks primary agent-loop inference calls included in main cache hit rate.
+	UsagePurposeMain UsagePurpose = "main"
+	// UsagePurposeCompaction marks context-compaction summary calls counted in total cost
+	// but excluded from main-loop cache hit rate.
+	UsagePurposeCompaction UsagePurpose = "compaction"
+)
+
+// IsValid reports whether p is a supported UsagePurpose.
+func (p UsagePurpose) IsValid() bool {
+	switch p {
+	case UsagePurposeMain, UsagePurposeCompaction:
+		return true
+	default:
+		return false
+	}
+}
+
 // ThinkingLevel controls reasoning budget / effort requested from capable models.
 type ThinkingLevel string
 
@@ -191,7 +237,7 @@ const (
 	StreamEventToolUseDelta StreamEventType = "tool_use_delta"
 	// StreamEventToolUseEnd signals completion of a tool call with finalized input JSON.
 	StreamEventToolUseEnd StreamEventType = "tool_use_end"
-	// StreamEventUsage carries normalized 5-bucket token accounting updates.
+	// StreamEventUsage carries the latest cumulative normalized 5-bucket token snapshot (not a delta).
 	StreamEventUsage StreamEventType = "usage"
 	// StreamEventDone marks normal stream completion with the terminal StopReason.
 	StreamEventDone StreamEventType = "done"
