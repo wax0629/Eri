@@ -131,12 +131,15 @@ func TestEnumIsValid(t *testing.T) {
 			want bool
 		}{
 			{model.ThinkingLevelOff, true},
-			{model.ThinkingLevelMinimal, true},
 			{model.ThinkingLevelLow, true},
 			{model.ThinkingLevelMedium, true},
 			{model.ThinkingLevelHigh, true},
+			{model.ThinkingLevelXHigh, true},
+			{model.ThinkingLevelMax, true},
+			{model.ThinkingLevelUltra, true},
 			{"", false},
-			{"xhigh", false},
+			{"minimal", false},
+			{"extra_high", false},
 			{"HIGH", false},
 		}
 		for _, tc := range cases {
@@ -456,7 +459,7 @@ func TestJSONRoundtrip(t *testing.T) {
 						ContextWindow:   200000,
 						MaxOutput:       16384,
 						SupportsTools:   true,
-						ThinkingLevels:  []model.ThinkingLevel{model.ThinkingLevelOff, model.ThinkingLevelLow, model.ThinkingLevelHigh},
+						ThinkingLevels:  []model.ThinkingLevel{model.ThinkingLevelOff, model.ThinkingLevelLow, model.ThinkingLevelHigh, model.ThinkingLevelXHigh, model.ThinkingLevelMax, model.ThinkingLevelUltra},
 						DefaultThinking: model.ThinkingLevelMedium,
 						Pricing: &model.Pricing{
 							Source:             model.PricingSourceConfigured,

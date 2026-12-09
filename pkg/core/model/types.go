@@ -84,7 +84,7 @@ const (
 	WireAPIAnthropicMessages WireAPI = "anthropic-messages"
 	// WireAPIGoogleGemini uses the Google Gemini generateContent streaming protocol.
 	WireAPIGoogleGemini WireAPI = "google-gemini"
-	// WireAPIOpenAIResponses is reserved for P1 OpenAI Responses API support.
+	// WireAPIOpenAIResponses uses the OpenAI Responses SSE protocol.
 	WireAPIOpenAIResponses WireAPI = "openai-responses"
 )
 
@@ -124,20 +124,30 @@ type ThinkingLevel string
 const (
 	// ThinkingLevelOff disables extended reasoning output.
 	ThinkingLevelOff ThinkingLevel = "off"
-	// ThinkingLevelMinimal requests minimal reasoning effort.
-	ThinkingLevelMinimal ThinkingLevel = "minimal"
 	// ThinkingLevelLow requests low reasoning effort.
 	ThinkingLevelLow ThinkingLevel = "low"
 	// ThinkingLevelMedium requests balanced reasoning effort.
 	ThinkingLevelMedium ThinkingLevel = "medium"
-	// ThinkingLevelHigh requests maximum reasoning effort.
+	// ThinkingLevelHigh requests high reasoning effort.
 	ThinkingLevelHigh ThinkingLevel = "high"
+	// ThinkingLevelXHigh requests extra-high reasoning effort.
+	ThinkingLevelXHigh ThinkingLevel = "xhigh"
+	// ThinkingLevelMax requests maximum model-supported reasoning effort.
+	ThinkingLevelMax ThinkingLevel = "max"
+	// ThinkingLevelUltra requests ultra reasoning effort on models supporting extended tiers.
+	ThinkingLevelUltra ThinkingLevel = "ultra"
 )
 
 // IsValid reports whether l is a supported ThinkingLevel value.
 func (l ThinkingLevel) IsValid() bool {
 	switch l {
-	case ThinkingLevelOff, ThinkingLevelMinimal, ThinkingLevelLow, ThinkingLevelMedium, ThinkingLevelHigh:
+	case ThinkingLevelOff,
+		ThinkingLevelLow,
+		ThinkingLevelMedium,
+		ThinkingLevelHigh,
+		ThinkingLevelXHigh,
+		ThinkingLevelMax,
+		ThinkingLevelUltra:
 		return true
 	default:
 		return false
