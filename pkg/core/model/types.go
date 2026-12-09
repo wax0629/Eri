@@ -1,0 +1,197 @@
+package model
+
+// Role identifies the speaker or source of a message in the Canonical IR.
+type Role string
+
+const (
+	// RoleUser represents an end-user or injected control prompt message.
+	RoleUser Role = "user"
+	// RoleAssistant represents a model-generated response message.
+	RoleAssistant Role = "assistant"
+	// RoleToolResult represents tool execution output returned to the model.
+	RoleToolResult Role = "tool_result"
+)
+
+// IsValid reports whether r is a supported Canonical IR message role.
+func (r Role) IsValid() bool {
+	switch r {
+	case RoleUser, RoleAssistant, RoleToolResult:
+		return true
+	default:
+		return false
+	}
+}
+
+// BlockType identifies the kind of payload stored inside a ContentBlock.
+type BlockType string
+
+const (
+	// BlockTypeText holds plain text content.
+	BlockTypeText BlockType = "text"
+	// BlockTypeThinking holds model reasoning text and optional vendor signatures.
+	BlockTypeThinking BlockType = "thinking"
+	// BlockTypeToolUse holds a model-requested tool invocation.
+	BlockTypeToolUse BlockType = "tool_use"
+	// BlockTypeToolResult holds the output of an executed tool invocation.
+	BlockTypeToolResult BlockType = "tool_result"
+	// BlockTypeMedia holds a reserved multimodal media reference.
+	BlockTypeMedia BlockType = "media"
+)
+
+// IsValid reports whether t is a supported ContentBlock type.
+func (t BlockType) IsValid() bool {
+	switch t {
+	case BlockTypeText, BlockTypeThinking, BlockTypeToolUse, BlockTypeToolResult, BlockTypeMedia:
+		return true
+	default:
+		return false
+	}
+}
+
+// StopReason identifies why a model generation turn ended.
+type StopReason string
+
+const (
+	// StopReasonStop indicates natural completion without pending tool calls.
+	StopReasonStop StopReason = "stop"
+	// StopReasonToolUse indicates the model stopped to invoke one or more tools.
+	StopReasonToolUse StopReason = "toolUse"
+	// StopReasonLength indicates output was truncated by max tokens / context limit.
+	StopReasonLength StopReason = "length"
+	// StopReasonAborted indicates generation was canceled by the caller or user.
+	StopReasonAborted StopReason = "aborted"
+	// StopReasonError indicates generation failed due to an upstream or transport error.
+	StopReasonError StopReason = "error"
+)
+
+// IsValid reports whether s is a supported terminal StopReason.
+func (s StopReason) IsValid() bool {
+	switch s {
+	case StopReasonStop, StopReasonToolUse, StopReasonLength, StopReasonAborted, StopReasonError:
+		return true
+	default:
+		return false
+	}
+}
+
+// WireAPI identifies the wire protocol spoken by a model provider endpoint.
+type WireAPI string
+
+const (
+	// WireAPIOpenAICompletions uses the OpenAI Chat Completions SSE protocol.
+	WireAPIOpenAICompletions WireAPI = "openai-completions"
+	// WireAPIAnthropicMessages uses the Anthropic Messages SSE protocol.
+	WireAPIAnthropicMessages WireAPI = "anthropic-messages"
+	// WireAPIGoogleGemini uses the Google Gemini generateContent streaming protocol.
+	WireAPIGoogleGemini WireAPI = "google-gemini"
+	// WireAPIOpenAIResponses uses the OpenAI Responses SSE protocol.
+	WireAPIOpenAIResponses WireAPI = "openai-responses"
+)
+
+// IsValid reports whether w is a known WireAPI protocol identifier.
+func (w WireAPI) IsValid() bool {
+	switch w {
+	case WireAPIOpenAICompletions, WireAPIAnthropicMessages, WireAPIGoogleGemini, WireAPIOpenAIResponses:
+		return true
+	default:
+		return false
+	}
+}
+
+// PricingSource indicates how a model's token pricing rates were obtained.
+type PricingSource string
+
+const (
+	// PricingSourceConfigured indicates user- or registry-configured exact rates.
+	PricingSourceConfigured PricingSource = "configured"
+	// PricingSourceEstimated indicates reference/fallback estimated rates.
+	PricingSourceEstimated PricingSource = "estimated"
+)
+
+// IsValid reports whether s is a supported PricingSource.
+func (s PricingSource) IsValid() bool {
+	switch s {
+	case PricingSourceConfigured, PricingSourceEstimated:
+		return true
+	default:
+		return false
+	}
+}
+
+// ThinkingLevel controls reasoning budget / effort requested from capable models.
+type ThinkingLevel string
+
+const (
+	// ThinkingLevelOff disables extended reasoning output.
+	ThinkingLevelOff ThinkingLevel = "off"
+	// ThinkingLevelLow requests low reasoning effort.
+	ThinkingLevelLow ThinkingLevel = "low"
+	// ThinkingLevelMedium requests balanced reasoning effort.
+	ThinkingLevelMedium ThinkingLevel = "medium"
+	// ThinkingLevelHigh requests high reasoning effort.
+	ThinkingLevelHigh ThinkingLevel = "high"
+	// ThinkingLevelXHigh requests extra-high reasoning effort.
+	ThinkingLevelXHigh ThinkingLevel = "xhigh"
+	// ThinkingLevelMax requests maximum model-supported reasoning effort.
+	ThinkingLevelMax ThinkingLevel = "max"
+	// ThinkingLevelUltra requests ultra reasoning effort on models supporting extended tiers.
+	ThinkingLevelUltra ThinkingLevel = "ultra"
+)
+
+// IsValid reports whether l is a supported ThinkingLevel value.
+func (l ThinkingLevel) IsValid() bool {
+	switch l {
+	case ThinkingLevelOff,
+		ThinkingLevelLow,
+		ThinkingLevelMedium,
+		ThinkingLevelHigh,
+		ThinkingLevelXHigh,
+		ThinkingLevelMax,
+		ThinkingLevelUltra:
+		return true
+	default:
+		return false
+	}
+}
+
+// StreamEventType identifies the kind of incremental event emitted by Provider.Stream.
+type StreamEventType string
+
+const (
+	// StreamEventTextDelta carries an incremental assistant text chunk.
+	StreamEventTextDelta StreamEventType = "text_delta"
+	// StreamEventThinkingDelta carries an incremental assistant reasoning chunk.
+	StreamEventThinkingDelta StreamEventType = "thinking_delta"
+	// StreamEventThinkingSignature carries a vendor thinking verification signature.
+	StreamEventThinkingSignature StreamEventType = "thinking_signature"
+	// StreamEventToolUseStart signals the start of a tool call with its ID and name.
+	StreamEventToolUseStart StreamEventType = "tool_use_start"
+	// StreamEventToolUseDelta carries an incremental JSON argument fragment for a tool call.
+	StreamEventToolUseDelta StreamEventType = "tool_use_delta"
+	// StreamEventToolUseEnd signals completion of a tool call with finalized input JSON.
+	StreamEventToolUseEnd StreamEventType = "tool_use_end"
+	// StreamEventUsage carries normalized 5-bucket token accounting updates.
+	StreamEventUsage StreamEventType = "usage"
+	// StreamEventDone marks normal stream completion with the terminal StopReason.
+	StreamEventDone StreamEventType = "done"
+	// StreamEventError reports a stream-level error before or during generation.
+	StreamEventError StreamEventType = "error"
+)
+
+// IsValid reports whether t is a supported StreamEventType.
+func (t StreamEventType) IsValid() bool {
+	switch t {
+	case StreamEventTextDelta,
+		StreamEventThinkingDelta,
+		StreamEventThinkingSignature,
+		StreamEventToolUseStart,
+		StreamEventToolUseDelta,
+		StreamEventToolUseEnd,
+		StreamEventUsage,
+		StreamEventDone,
+		StreamEventError:
+		return true
+	default:
+		return false
+	}
+}
