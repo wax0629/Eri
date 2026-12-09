@@ -1,0 +1,78 @@
+package server_test
+
+import (
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"testing"
+
+	"github.com/wax0629/eri/internal/server"
+	"github.com/wax0629/eri/pkg/core"
+)
+
+func TestServerEndpoints(t *testing.T) {
+	t.Parallel()
+
+	home := t.TempDir()
+	rt, err := core.New(core.WithHome(home))
+	if err != nil {
+		t.Fatalf("core.New() unexpected error: %v", err)
+	}
+
+	srv, err := server.New(rt)
+	if err != nil {
+		t.Fatalf("server.New() unexpected error: %v", err)
+	}
+	handler := srv.Handler()
+
+	t.Run("healthz", func(t *testing.T) {
+		t.Parallel()
+		req := httptest.NewRequest(http.MethodGet, "/healthz", http.NoBody)
+		rec := httptest.NewRecorder()
+		handler.ServeHTTP(rec, req)
+
+		if rec.Code != http.StatusOK {
+			t.Fatalf("GET /healthz status = %d, want %d", rec.Code, http.StatusOK)
+		}
+		var body map[string]any
+		if err := json.Unmarshal(rec.Body.Bytes(), &body); err != nil {
+			t.Fatalf("GET /healthz invalid json: %v", err)
+		}
+		if body["status"] != "ok" || body["home_dir"] != home {
+			t.Fatalf("GET /healthz body = %v, want status=ok home_dir=%s", body, home)
+		}
+	})
+
+	t.Run("capabilities", func(t *testing.T) {
+		t.Parallel()
+		req := httptest.NewRequest(http.MethodGet, "/api/capabilities", http.NoBody)
+		rec := httptest.NewRecorder()
+		handler.ServeHTTP(rec, req)
+
+		if rec.Code != http.StatusOK {
+			t.Fatalf("GET /api/capabilities status = %d, want %d", rec.Code, http.StatusOK)
+		}
+		var caps server.Capabilities
+		if err := json.Unmarshal(rec.Body.Bytes(), &caps); err != nil {
+			t.Fatalf("GET /api/capabilities invalid json: %v", err)
+		}
+		if len(caps.Modules) == 0 || caps.Modules[0] != "core" {
+			t.Fatalf("capabilities.Modules = %v, want [core]", caps.Modules)
+		}
+	})
+
+	t.Run("dev fallback", func(t *testing.T) {
+		t.Parallel()
+		req := httptest.NewRequest(http.MethodGet, "/", http.NoBody)
+		rec := httptest.NewRecorder()
+		handler.ServeHTTP(rec, req)
+
+		if rec.Code != http.StatusOK {
+			t.Fatalf("GET / status = %d, want %d", rec.Code, http.StatusOK)
+		}
+		if !strings.Contains(rec.Body.String(), "embedweb") {
+			t.Fatalf("GET / body = %q, want mention of embedweb", rec.Body.String())
+		}
+	})
+}

@@ -1,0 +1,79 @@
+version: "3"
+
+vars:
+  BIN_PATH: bin/eri
+  DEV_HOME: ./.runtime/dev
+
+tasks:
+  dev:api:
+    desc: Start local Eri API server using isolated ./.runtime/dev home (Go-only)
+    cmds:
+      - go run ./cmd/eri serve --home {{.DEV_HOME}}
+
+  dev:
+    desc: Start full-stack dev servers (API + web HMR; falls back to dev:api before Slice 4 web/ exists)
+    cmds:
+      - |
+        if [ -f web/package.json ]; then
+          echo "Starting API and web dev servers..."
+          (go run ./cmd/eri serve --home {{.DEV_HOME}}) &
+          API_PID=$!
+          trap "kill $API_PID 2>/dev/null || true" EXIT INT TERM
+          (cd web && npm run dev)
+        else
+          echo "web/ not initialized yet (Slice 4); starting Go API server only..."
+          go run ./cmd/eri serve --home {{.DEV_HOME}}
+        fi
+
+  build:api:
+    desc: Build zero-CGO Go-only binary (without embedded web assets)
+    cmds:
+      - mkdir -p bin
+      - CGO_ENABLED=0 go build -o {{.BIN_PATH}} ./cmd/eri
+
+  build:
+    desc: Build web/ assets into internal/webui/dist and compile zero-CGO single binary (-tags embedweb)
+    cmds:
+      - |
+        if [ ! -f web/package.json ]; then
+          echo "error: web/package.json not found (web/ lands in Slice 4); use 'task build:api' for Go-only builds" >&2
+          exit 1
+        fi
+      - (cd web && npm run build)
+      - mkdir -p bin
+      - CGO_ENABLED=0 go build -tags embedweb -o {{.BIN_PATH}} ./cmd/eri
+
+  lint:
+    desc: Run gofmt check, golangci-lint, package dependency whitelist, and web lint (if web/ exists)
+    cmds:
+      - |
+        UNFORMATTED=$(gofmt -l cmd pkg internal scripts)
+        if [ -n "$UNFORMATTED" ]; then
+          echo "Unformatted Go files (run gofmt -w):" >&2
+          echo "$UNFORMATTED" >&2
+          exit 1
+        fi
+      - golangci-lint run --build-tags e2e ./...
+      - go run ./scripts/checkdeps
+      - |
+        if [ -f web/package.json ]; then
+          (cd web && npm run lint && npx tsc --noEmit)
+        fi
+
+  test:
+    desc: Run unit & SQLite component tests with -race and -shuffle=on (zero external services)
+    cmds:
+      - CGO_ENABLED=1 go test -race -shuffle=on -coverprofile=coverage.out ./...
+
+  test:e2e:
+    desc: Run offline $0 ReplayProvider end-to-end tests (-tags e2e)
+    cmds:
+      - CGO_ENABLED=1 go test -race -tags e2e ./...
+
+  check:
+    desc: Pre-PR local gate equivalent to PR CI (lint + test + coverage thresholds + zero-CGO build)
+    cmds:
+      - task: lint
+      - task: test
+      - go run ./scripts/checkcoverage -file coverage.out
+      - task: build:api

@@ -1,5 +1,7 @@
 # Binaries & build artifacts
 /bin/
+/internal/webui/dist/
+/.worktrees/
 *.exe
 *.exe~
 *.dll
@@ -8,6 +10,7 @@
 *.test
 *.out
 coverage.out
+coverage.html
 
 # Go workspace / local caches
 vendor/
