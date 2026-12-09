@@ -1,87 +1,241 @@
 version: "3"
 
+silent: true
+
 vars:
   BIN_PATH: bin/eri
-  DEV_HOME: ./.runtime/dev
+  DEV_HOME: '{{.DEV_HOME | default "./.runtime/dev"}}'
+  API_ADDR: '{{.API_ADDR | default "127.0.0.1:8080"}}'
 
 tasks:
-  dev:api:
-    desc: Start local Eri API server using isolated ./.runtime/dev home (Go-only)
+  default:
+    desc: 列出全部可用命令（同 task --list）
     cmds:
-      - go run ./cmd/eri serve --home {{.DEV_HOME}}
+      - task --list
+
+  web:deps:
+    desc: 安装前端依赖（若 web/node_modules 已存在则自动跳过）
+    status:
+      - test -d web/node_modules
+    cmds:
+      - |
+        if ! command -v npm >/dev/null 2>&1; then
+          printf '\n✖ [web:deps] 未找到 npm，无法安装前端依赖\n' >&2
+          printf '  HINT: 安装 Node.js 22+，或仅跑纯后端命令：task lint:go / task test / task build:api\n\n' >&2
+          exit 1
+        fi
+        printf '==> [web:deps] 检测到新工作树缺少 web/node_modules，执行 npm ci...\n'
+        if ! npm --prefix web ci; then
+          printf '\n✖ [web:deps] 前端依赖安装失败\n' >&2
+          printf '  HINT: 检查网络/npm 源后重试：npm --prefix web ci\n\n' >&2
+          exit 1
+        fi
+
+  dev:api:
+    desc: 启动纯 Go 后端（隔离目录 ./.runtime/dev，可用 API_ADDR 改端口）
+    cmds:
+      - |
+        printf '==> [dev:api] 启动纯后端 http://%s (home=%s)\n' '{{.API_ADDR}}' '{{.DEV_HOME}}'
+        if ! go run ./cmd/eri serve --home '{{.DEV_HOME}}' --addr '{{.API_ADDR}}'; then
+          printf '\n✖ [dev:api] 后端启动失败或异常退出\n' >&2
+          printf '  HINT: 若端口被另一工作树占用，可改端口运行：API_ADDR=127.0.0.1:8081 task dev:api\n\n' >&2
+          exit 1
+        fi
+
+  dev:web:
+    desc: 仅启动前端 Vite 热更新（代理指向 API_ADDR）
+    deps: [web:deps]
+    cmds:
+      - |
+        printf '==> [dev:web] 启动 Vite 开发服务 (API 代理 -> http://%s)\n' '{{.API_ADDR}}'
+        ERI_API_ORIGIN="http://{{.API_ADDR}}" npm --prefix web run dev
 
   dev:
-    desc: Start full-stack dev servers (Go API on :8080 + Vite HMR on :5179)
+    desc: 启动全栈联调（Go API + Vite HMR，Ctrl+C 自动清理后端进程）
+    deps: [web:deps]
     cmds:
       - |
-        if [ -f web/package.json ]; then
-          if [ ! -d web/node_modules ]; then
-            echo "Installing web dependencies..."
-            (cd web && npm ci)
-          fi
-          echo "Starting API (127.0.0.1:8080) and web dev server (http://localhost:5179)..."
-          (go run ./cmd/eri serve --home {{.DEV_HOME}}) &
-          API_PID=$!
-          trap "kill $API_PID 2>/dev/null || true" EXIT INT TERM
-          (cd web && npm run dev)
-        else
-          echo "web/ not initialized yet; starting Go API server only..."
-          go run ./cmd/eri serve --home {{.DEV_HOME}}
-        fi
-
-  build:api:
-    desc: Build zero-CGO Go-only binary (without embedded web assets)
-    cmds:
-      - mkdir -p bin
-      - CGO_ENABLED=0 go build -o {{.BIN_PATH}} ./cmd/eri
-
-  build:
-    desc: Build web/ assets into internal/webui/dist and compile zero-CGO single binary (-tags embedweb)
-    cmds:
-      - |
-        if [ ! -f web/package.json ]; then
-          echo "error: web/package.json not found (web/ lands in Slice 4); use 'task build:api' for Go-only builds" >&2
+        printf '==> [dev] 构建临时后端 ./.runtime/dev-eri...\n'
+        mkdir -p ./.runtime
+        if ! go build -o ./.runtime/dev-eri ./cmd/eri; then
+          printf '\n✖ [dev] 后端编译失败，请先修复上述 Go 编译错误\n\n' >&2
           exit 1
         fi
-      - (cd web && npm run build)
-      - mkdir -p bin
-      - CGO_ENABLED=0 go build -tags embedweb -o {{.BIN_PATH}} ./cmd/eri
+        printf '==> [dev] 启动全栈联调：API=http://%s | Web=http://localhost:5179 (home=%s)\n' '{{.API_ADDR}}' '{{.DEV_HOME}}'
+        sh -c '
+          API_ADDR="$1"
+          DEV_HOME="$2"
+          ./.runtime/dev-eri serve --home "$DEV_HOME" --addr "$API_ADDR" &
+          API_PID=$!
+          cleanup() {
+            kill "$API_PID" 2>/dev/null || true
+            wait "$API_PID" 2>/dev/null || true
+          }
+          trap cleanup INT TERM EXIT
 
-  lint:
-    desc: Run gofmt check, golangci-lint, package dependency whitelist, and web lint (if web/ exists)
+          sleep 0.3
+          if ! kill -0 "$API_PID" 2>/dev/null; then
+            printf "\n✖ [dev] 后端未能监听 %s（可能端口已被占用）\n" "$API_ADDR" >&2
+            printf "  HINT: 换端口同时联调多工作树：API_ADDR=127.0.0.1:8081 task dev\n\n" >&2
+            exit 1
+          fi
+
+          ERI_API_ORIGIN="http://$API_ADDR" npm --prefix web run dev
+        ' -- '{{.API_ADDR}}' '{{.DEV_HOME}}'
+
+  fmt:
+    desc: 自动格式化全部 Go 源码（gofmt -w）
+    cmds:
+      - gofmt -w cmd pkg internal scripts
+      - printf '✓ [fmt] Go 代码格式化完成\n'
+
+  lint:go:
+    desc: Go 静态检查（gofmt + golangci-lint + 5 层依赖与零 CGO 白名单）
     cmds:
       - |
+        printf '==> [lint:go] 1/3 检查 gofmt 格式...\n'
         UNFORMATTED=$(gofmt -l cmd pkg internal scripts)
         if [ -n "$UNFORMATTED" ]; then
-          echo "Unformatted Go files (run gofmt -w):" >&2
-          echo "$UNFORMATTED" >&2
+          printf '\n✖ [lint:go] 以下 Go 文件未格式化：\n' >&2
+          printf '%s\n' "$UNFORMATTED" | sed 's/^/  - /' >&2
+          printf '  HINT: 运行 '\''task fmt'\'' 一键格式化\n\n' >&2
           exit 1
         fi
-      - golangci-lint run --build-tags e2e ./...
-      - go run ./scripts/checkdeps
       - |
-        if [ -f web/package.json ]; then
-          (cd web && npm run lint && npm run typecheck)
+        printf '==> [lint:go] 2/3 运行 golangci-lint (--build-tags e2e)...\n'
+        if ! command -v golangci-lint >/dev/null 2>&1; then
+          printf '\n✖ [lint:go] 未在 PATH 中找到 golangci-lint\n' >&2
+          printf '  HINT: 请安装 golangci-lint v2.15.0（版本见 .github/workflows/ci.yml）\n\n' >&2
+          exit 1
+        fi
+        if ! golangci-lint run --build-tags e2e ./...; then
+          printf '\n✖ [lint:go] golangci-lint 发现静态检查问题（详见上方定位）\n\n' >&2
+          exit 1
+        fi
+      - |
+        printf '==> [lint:go] 3/3 校验 5 层包依赖白名单与零 CGO 禁令...\n'
+        if ! go run ./scripts/checkdeps; then
+          printf '\n✖ [lint:go] 依赖方向或零 CGO 校验未通过\n' >&2
+          printf '  HINT: 核对 Issue #6 §2.2 的 5 层单向依赖白名单（pkg/core 禁引 pkg/ext/*，ext 彼此零互引）\n\n' >&2
+          exit 1
         fi
 
-  test:
-    desc: Run unit & SQLite component tests with -race and -shuffle=on (zero external services)
+  lint:web:
+    desc: 前端静态检查（oxlint + tsc 类型检查）
+    deps: [web:deps]
     cmds:
-      - CGO_ENABLED=1 go test -race -shuffle=on -coverprofile=coverage.out ./...
+      - |
+        printf '==> [lint:web] 1/2 运行 oxlint...\n'
+        if ! npm --prefix web run lint; then
+          printf '\n✖ [lint:web] 前端 oxlint 检查未通过（详见上方报错）\n\n' >&2
+          exit 1
+        fi
+        printf '==> [lint:web] 2/2 运行 TypeScript 类型检查...\n'
+        if ! npm --prefix web run typecheck; then
+          printf '\n✖ [lint:web] 前端 tsc 类型检查未通过（详见上方报错）\n\n' >&2
+          exit 1
+        fi
+
+  lint:
+    desc: 全量静态检查（lint:go + lint:web）
+    cmds:
+      - task: lint:go
+      - task: lint:web
+
+  test:
+    desc: 运行 Go 单测与真 SQLite 组件测（-race -shuffle=on，零外库）
+    cmds:
+      - |
+        printf '==> [test] 运行全量 Go 测试 (-race -shuffle=on)...\n'
+        if ! CGO_ENABLED=1 go test -race -shuffle=on -coverprofile=coverage.out ./...; then
+          printf '\n✖ [test] Go 测试或竞态检查失败（详见上方 FAIL 用例）\n' >&2
+          printf '  HINT: 单跑失败用例定位：go test -race -v -run <TestName> ./<pkg>\n\n' >&2
+          exit 1
+        fi
 
   test:e2e:
-    desc: Run offline $0 ReplayProvider end-to-end tests (-tags e2e)
+    desc: 运行离线 $0 ReplayProvider 端到端测试（-tags e2e）
     cmds:
-      - CGO_ENABLED=1 go test -race -tags e2e ./...
+      - |
+        printf '==> [test:e2e] 运行离线 E2E 测试 (-race -tags e2e)...\n'
+        if ! CGO_ENABLED=1 go test -race -tags e2e ./...; then
+          printf '\n✖ [test:e2e] 离线 E2E 测试失败（详见上方输出）\n\n' >&2
+          exit 1
+        fi
+
+  cov:check:
+    internal: true
+    cmds:
+      - |
+        printf '==> [cov] 校验分层覆盖率门槛 (core>=80%%, 其余>=70%%)...\n'
+        if ! go run ./scripts/checkcoverage -file coverage.out; then
+          printf '\n✖ [cov] 语句覆盖率低于分层门槛\n' >&2
+          printf '  HINT: 运行 '\''task cov:html'\'' 在浏览器定位未覆盖的关键路径（禁刷无意义 getter）\n\n' >&2
+          exit 1
+        fi
+
+  cov:
+    desc: 运行测试并校验分层覆盖率门槛
+    cmds:
+      - task: test
+      - task: cov:check
+
+  cov:html:
+    desc: 在浏览器打开覆盖率红绿行视图
+    cmds:
+      - |
+        if [ ! -f coverage.out ]; then
+          task test
+        fi
+        go tool cover -html=coverage.out
+
+  build:api:
+    desc: 构建零 CGO 纯 Go 后端二进制（不含前端）
+    cmds:
+      - |
+        printf '==> [build:api] 构建纯后端零 CGO 二进制 (%s)...\n' '{{.BIN_PATH}}'
+        mkdir -p bin
+        if ! CGO_ENABLED=0 go build -o '{{.BIN_PATH}}' ./cmd/eri; then
+          printf '\n✖ [build:api] 纯后端零 CGO 构建失败\n' >&2
+          printf '  HINT: 检查是否误引了 CGO 依赖（运行 task lint:go 排查）\n\n' >&2
+          exit 1
+        fi
+
+  build:
+    desc: 构建 web/ 产物并用 -tags embedweb 打包零 CGO 单二进制
+    deps: [web:deps]
+    cmds:
+      - |
+        printf '==> [build] 1/2 构建前端静态产物 -> internal/webui/dist...\n'
+        if ! npm --prefix web run build; then
+          printf '\n✖ [build] 前端构建失败（详见上方 Vite/tsc 报错）\n\n' >&2
+          exit 1
+        fi
+        printf '==> [build] 2/2 打包零 CGO 单二进制 (-tags embedweb -> %s)...\n' '{{.BIN_PATH}}'
+        mkdir -p bin
+        if ! CGO_ENABLED=0 go build -tags embedweb -o '{{.BIN_PATH}}' ./cmd/eri; then
+          printf '\n✖ [build] embedweb 单二进制构建失败\n\n' >&2
+          exit 1
+        fi
+
+  clean:
+    desc: 清理构建与覆盖率临时产物（保留 .runtime/dev 与 .worktrees）
+    cmds:
+      - rm -rf bin coverage.out coverage.html internal/webui/dist ./.runtime/dev-eri
+      - printf '✓ [clean] 已清理 bin/、coverage.out、internal/webui/dist/ 与临时 dev-eri\n'
+
+  dev:reset:
+    desc: 重置本地开发沙盒目录 ./.runtime/dev（绝不触碰 ~/.eri）
+    cmds:
+      - rm -rf '{{.DEV_HOME}}'
+      - printf '✓ [dev:reset] 已重置本地开发目录 %s\n' '{{.DEV_HOME}}'
 
   check:
-    desc: Pre-PR local gate equivalent to PR CI (lint + test + coverage thresholds + zero-CGO builds)
+    desc: 提交 PR 前一键总门禁（等价 PR CI：lint + test + 覆盖率 + 双轨零 CGO 构建）
     cmds:
       - task: lint
       - task: test
-      - go run ./scripts/checkcoverage -file coverage.out
+      - task: cov:check
       - task: build:api
-      - |
-        if [ -f web/package.json ]; then
-          task build
-        fi
+      - task: build
+      - printf '\n✓ [check] 全部 PR 门禁通过（lint + test + coverage + api/embedweb 零 CGO 构建）\n'
