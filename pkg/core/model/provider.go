@@ -62,27 +62,42 @@ func (c *CompatConfig) Clone() *CompatConfig {
 //
 //nolint:revive // ModelSpec is the canonical IR type name specified in Issues #20 and #22.
 type ModelSpec struct {
-	Provider        string          `json:"provider"`
-	Model           string          `json:"model"`
-	WireAPI         WireAPI         `json:"wire_api"`
-	BaseURL         string          `json:"base_url,omitempty"`
-	DisplayName     string          `json:"display_name,omitempty"`
-	ContextWindow   int             `json:"context_window,omitempty"`
-	MaxOutput       int             `json:"max_output,omitempty"`
-	SupportsTools   bool            `json:"supports_tools,omitempty"`
-	ThinkingLevels  []ThinkingLevel `json:"thinking_levels,omitempty"`
-	DefaultThinking ThinkingLevel   `json:"default_thinking,omitempty"`
-	Pricing         *Pricing        `json:"pricing,omitempty"`
-	Compat          *CompatConfig   `json:"compat,omitempty"`
+	Provider          string                    `json:"provider"`
+	Model             string                    `json:"model"`
+	WireAPI           WireAPI                   `json:"wire_api"`
+	BaseURL           string                    `json:"base_url,omitempty"`
+	DisplayName       string                    `json:"display_name,omitempty"`
+	ContextWindow     int                       `json:"context_window,omitempty"`
+	MaxOutput         int                       `json:"max_output,omitempty"`
+	SupportsTools     bool                      `json:"supports_tools,omitempty"`
+	Inputs            []string                  `json:"inputs,omitempty"`
+	Reasoning         bool                      `json:"reasoning,omitempty"`
+	DefaultThinking   ThinkingLevel             `json:"default_thinking,omitempty"`
+	ThinkingLevelMap  map[ThinkingLevel]*string `json:"thinking_level_map,omitempty"`
+	ThinkingMapSource ThinkingMapSource         `json:"thinking_map_source,omitempty"`
+	Pricing           *Pricing                  `json:"pricing,omitempty"`
+	Compat            *CompatConfig             `json:"compat,omitempty"`
 }
 
 // Clone returns a deep copy of s.
 func (s ModelSpec) Clone() ModelSpec {
 	cp := s
-	cp.ThinkingLevels = cloneSlice(s.ThinkingLevels)
+	cp.Inputs = cloneSlice(s.Inputs)
+	cp.ThinkingLevelMap = cloneThinkingLevelMap(s.ThinkingLevelMap)
 	cp.Pricing = s.Pricing.Clone()
 	cp.Compat = s.Compat.Clone()
 	return cp
+}
+
+func cloneThinkingLevelMap(src map[ThinkingLevel]*string) map[ThinkingLevel]*string {
+	if src == nil {
+		return nil
+	}
+	dst := make(map[ThinkingLevel]*string, len(src))
+	for k, v := range src {
+		dst[k] = clonePtr(v)
+	}
+	return dst
 }
 
 // ToolDefinition declares a tool schema exposed to an LLM provider.

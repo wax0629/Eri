@@ -14,6 +14,7 @@ import (
 
 func float64Ptr(v float64) *float64 { return &v }
 func boolPtr(v bool) *bool          { return &v }
+func stringPtr(v string) *string    { return &v }
 
 func TestEnumIsValid(t *testing.T) {
 	t.Parallel()
@@ -145,6 +146,25 @@ func TestEnumIsValid(t *testing.T) {
 		for _, tc := range cases {
 			if got := tc.val.IsValid(); got != tc.want {
 				t.Errorf("ThinkingLevel(%q).IsValid() = %v, want %v", tc.val, got, tc.want)
+			}
+		}
+	})
+
+	t.Run("ThinkingMapSource", func(t *testing.T) {
+		t.Parallel()
+		cases := []struct {
+			val  model.ThinkingMapSource
+			want bool
+		}{
+			{model.ThinkingMapSourceAuto, true},
+			{model.ThinkingMapSourceUser, true},
+			{"", false},
+			{"request-probe", false},
+			{"USER", false},
+		}
+		for _, tc := range cases {
+			if got := tc.val.IsValid(); got != tc.want {
+				t.Errorf("ThinkingMapSource(%q).IsValid() = %v, want %v", tc.val, got, tc.want)
 			}
 		}
 	})
@@ -459,8 +479,19 @@ func TestJSONRoundtrip(t *testing.T) {
 						ContextWindow:   200000,
 						MaxOutput:       16384,
 						SupportsTools:   true,
-						ThinkingLevels:  []model.ThinkingLevel{model.ThinkingLevelOff, model.ThinkingLevelLow, model.ThinkingLevelHigh, model.ThinkingLevelXHigh, model.ThinkingLevelMax, model.ThinkingLevelUltra},
+						Inputs:          []string{"text", "image"},
+						Reasoning:       true,
 						DefaultThinking: model.ThinkingLevelMedium,
+						ThinkingLevelMap: map[model.ThinkingLevel]*string{
+							model.ThinkingLevelOff:    stringPtr("none"),
+							model.ThinkingLevelLow:    stringPtr("low"),
+							model.ThinkingLevelMedium: stringPtr("medium"),
+							model.ThinkingLevelHigh:   stringPtr("high"),
+							model.ThinkingLevelXHigh:  stringPtr("extra_high"),
+							model.ThinkingLevelMax:    stringPtr("max"),
+							model.ThinkingLevelUltra:  nil,
+						},
+						ThinkingMapSource: model.ThinkingMapSourceUser,
 						Pricing: &model.Pricing{
 							Source:             model.PricingSourceConfigured,
 							InputUncachedPer1M: float64Ptr(3.0),
@@ -636,10 +667,17 @@ func TestCloneRequestAndStreamEventImmutability(t *testing.T) {
 
 	req := &model.GenerateRequest{
 		Model: model.ModelSpec{
-			Provider:       "openai",
-			Model:          "gpt-4.1",
-			WireAPI:        model.WireAPIOpenAICompletions,
-			ThinkingLevels: []model.ThinkingLevel{model.ThinkingLevelLow, model.ThinkingLevelHigh},
+			Provider:  "openai",
+			Model:     "gpt-5.6-sol",
+			WireAPI:   model.WireAPIOpenAIResponses,
+			Inputs:    []string{"text", "image"},
+			Reasoning: true,
+			ThinkingLevelMap: map[model.ThinkingLevel]*string{
+				model.ThinkingLevelOff:   stringPtr("none"),
+				model.ThinkingLevelXHigh: stringPtr("extra_high"),
+				model.ThinkingLevelUltra: nil,
+			},
+			ThinkingMapSource: model.ThinkingMapSourceAuto,
 			Pricing: &model.Pricing{
 				Source:             model.PricingSourceEstimated,
 				InputUncachedPer1M: float64Ptr(2.5),
@@ -675,11 +713,13 @@ func TestCloneRequestAndStreamEventImmutability(t *testing.T) {
 		},
 	}
 	minimalClone := minimalReq.Clone()
-	if minimalClone.Messages != nil || minimalClone.Tools != nil || minimalClone.StopSequences != nil || minimalClone.Metadata != nil || minimalClone.Model.ThinkingLevels != nil || minimalClone.Model.Compat.Headers != nil {
+	if minimalClone.Messages != nil || minimalClone.Tools != nil || minimalClone.StopSequences != nil || minimalClone.Metadata != nil || minimalClone.Model.Inputs != nil || minimalClone.Model.ThinkingLevelMap != nil || minimalClone.Model.Compat.Headers != nil {
 		t.Fatalf("GenerateRequest.Clone() did not preserve nil collections: %#v", minimalClone)
 	}
 
-	reqCopy.Model.ThinkingLevels[0] = model.ThinkingLevelOff
+	reqCopy.Model.Inputs[0] = "audio"
+	*reqCopy.Model.ThinkingLevelMap[model.ThinkingLevelXHigh] = "tampered"
+	reqCopy.Model.ThinkingLevelMap[model.ThinkingLevelUltra] = stringPtr("ultra")
 	*reqCopy.Model.Pricing.InputUncachedPer1M = 999.0
 	*reqCopy.Model.Compat.SupportsStore = false
 	reqCopy.Model.Compat.Headers["X-Test"] = "2"
@@ -689,8 +729,11 @@ func TestCloneRequestAndStreamEventImmutability(t *testing.T) {
 	reqCopy.StopSequences[0] = "MUTATED"
 	reqCopy.Metadata["purpose"] = "compaction"
 
-	if req.Model.ThinkingLevels[0] != model.ThinkingLevelLow {
-		t.Fatalf("original ThinkingLevels mutated: %v", req.Model.ThinkingLevels)
+	if req.Model.Inputs[0] != "text" {
+		t.Fatalf("original Inputs mutated: %v", req.Model.Inputs)
+	}
+	if *req.Model.ThinkingLevelMap[model.ThinkingLevelXHigh] != "extra_high" || req.Model.ThinkingLevelMap[model.ThinkingLevelUltra] != nil {
+		t.Fatalf("original ThinkingLevelMap mutated: %#v", req.Model.ThinkingLevelMap)
 	}
 	if *req.Model.Pricing.InputUncachedPer1M != 2.5 {
 		t.Fatalf("original Pricing mutated: %v", *req.Model.Pricing.InputUncachedPer1M)
