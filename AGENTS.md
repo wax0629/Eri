@@ -26,6 +26,7 @@
 | :--- | :--- |
 | 撰写/评审 `UED-Design` / `SysArch-Design` / `Feat-Design` Proposal、配置 Issue 元数据、界定 Git 文档边界 | [.agents/skills/proposal-workflow/SKILL.md](.agents/skills/proposal-workflow/SKILL.md) |
 | 拆分子 Issue、创建/重命名/清理 PR 独立 Worktree、提交 PR、核对 `Refs`/`Closes` 与合后收尾 | [.agents/skills/pr-worktree-workflow/SKILL.md](.agents/skills/pr-worktree-workflow/SKILL.md) |
+| 编写/重构单测、真 SQLite 组件测、契约测试或离线 E2E，设计 `internal/testkit` 夹具与控制测试信噪比 | [.agents/skills/testing-workflow/SKILL.md](.agents/skills/testing-workflow/SKILL.md) |
 
 ---
 
@@ -45,7 +46,7 @@
 4. **测试与运行目录隔离红线**：
    * 提交 PR 前必须在当前 worktree 内跑通 **`task check`**（与 PR CI 等价）。
    * 严禁 `sqlmock`（SQLite 必须用 `t.TempDir()` 起真库测）；并发测试必用真 goroutine + `-race`；默认测试与 CI 严禁调外网付费 LLM API（用 `ReplayProvider` / `httptest`）。
-   * 分层覆盖率：`pkg/core/...` ≥ 80%，`pkg/ext` & `internal/{cli,server,builtin}` ≥ 70%；严禁刷无意义 getter 单测，严禁放过 flaky test。
+   * 分层覆盖率：`pkg/core/...` ≥ 80%，`pkg/ext` & `internal/{cli,server,builtin}` ≥ 70%；复杂结构用轻量 Builder 构造高信噪比表驱动用例，严禁刷无意义 getter/本地假 mock 单测或整块复制大字面量，严禁放过 flaky test。
    * 三套运行目录隔离：日常 `~/.eri/`、本地开发 `./.runtime/dev/`（`task dev:api`）、测试 `t.TempDir()`；**严禁开发调试或测试读写 `~/.eri/`**。
 5. **业务核心不变量红线**：
    * 改动内核、主循环、存储、工具、MCP、计费或 Pack 逻辑前，必须逐条核对 `#5 §3.2` 的 10 条不变量（截断零执行、未知 `side_effect` 不重跑、专用 Worktree 不回退、同步历史不触发执行、Layer 1 纯净与历史不可变、未知费用存 `null`、边界 `Steer` 恰一次、并发写不静默覆盖、Pack 零跨包依赖与 `auth.json 0600` 脱敏）。
