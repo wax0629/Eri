@@ -154,6 +154,27 @@ func (l ThinkingLevel) IsValid() bool {
 	}
 }
 
+// ThinkingMapSource tracks whether a model's ThinkingLevelMap came from automatic inference
+// or explicit user customization (which must not be overwritten by subsequent auto-inference).
+type ThinkingMapSource string
+
+const (
+	// ThinkingMapSourceAuto indicates an automatically inferred ThinkingLevelMap.
+	ThinkingMapSourceAuto ThinkingMapSource = "auto"
+	// ThinkingMapSourceUser indicates a user-edited ThinkingLevelMap.
+	ThinkingMapSourceUser ThinkingMapSource = "user"
+)
+
+// IsValid reports whether s is a supported ThinkingMapSource.
+func (s ThinkingMapSource) IsValid() bool {
+	switch s {
+	case ThinkingMapSourceAuto, ThinkingMapSourceUser:
+		return true
+	default:
+		return false
+	}
+}
+
 // StreamEventType identifies the kind of incremental event emitted by Provider.Stream.
 type StreamEventType string
 
