@@ -27,17 +27,22 @@ type pendingToolCall struct {
 // ToolInput, Media, or Usage data:
 //   - Native thinking signatures (Signature) and Gemini ThoughtSignature are kept
 //     only when an assistant message's provenance matches target on provider,
-//     wire_api, and model (all non-empty). Across different providers, wire APIs,
-//     or models, thinking blocks with text are safely downgraded to plain text
-//     blocks, empty/redacted thinking blocks are dropped, and all Signature and
-//     ThoughtSignature fields are stripped.
+//     wire_api, and model (all non-empty). For protocols that mandate a block-level
+//     signature on every native thinking block (anthropic-messages and
+//     openai-responses), unsigned thinking blocks are also safely downgraded even
+//     on the same model (e.g., max_tokens truncation before signature_delta).
+//     Across different providers, wire APIs, or models, thinking blocks with text
+//     are downgraded to plain text blocks, empty/redacted thinking blocks are
+//     dropped, and all Signature and ThoughtSignature fields are stripped.
 //   - Tool call IDs are normalized to target.WireAPI's character set and length
-//     constraints, and matching tool_result.tool_use_id values are remapped 1:1.
+//     constraints, and matching tool_result.tool_use_id values are remapped 1:1
+//     (backfilling missing ToolName from the matched tool_use for Gemini safety).
 //   - Aborted and error assistant messages (along with any dangling tool results
 //     belonging exclusively to them) are skipped.
-//   - Orphan tool_use blocks without a paired tool_result receive a synthetic
-//     error tool_result (IsError: true) before the next non-tool-result turn or
-//     at the end of the message history.
+//   - Orphan tool_use blocks without a paired tool_result receive synthetic error
+//     tool_result blocks (IsError: true), coalesced into the trailing tool_result
+//     message when partial results already exist or appended before the next
+//     non-tool-result turn / end of history.
 func TransformMessages(msgs []Message, target ModelSpec) []Message {
 	if msgs == nil {
 		return nil
@@ -50,8 +55,15 @@ func TransformMessages(msgs []Message, target ModelSpec) []Message {
 	var pending []pendingToolCall
 
 	flushPending := func() {
-		if synth, ok := buildSyntheticOrphanResult(pending); ok {
-			out = append(out, synth)
+		if blocks := buildSyntheticOrphanBlocks(pending); len(blocks) > 0 {
+			if len(out) > 0 && out[len(out)-1].Role == RoleToolResult {
+				out[len(out)-1].Content = append(out[len(out)-1].Content, blocks...)
+			} else {
+				out = append(out, Message{
+					Role:    RoleToolResult,
+					Content: blocks,
+				})
+			}
 		}
 		pending = pending[:0]
 	}
@@ -65,13 +77,13 @@ func TransformMessages(msgs []Message, target ModelSpec) []Message {
 				continue
 			}
 
-			flushPending()
-			clear(skippedToolUseIDs)
-
 			transformed, newPending, keep := transformAssistantMessage(msg, target, normalizer, lastMapped)
 			if !keep {
 				continue
 			}
+
+			flushPending()
+			clear(skippedToolUseIDs)
 			out = append(out, transformed)
 			pending = append(pending, newPending...)
 
@@ -102,9 +114,13 @@ func isSameModel(msg Message, target ModelSpec) bool {
 		msg.Model == target.Model
 }
 
+func requiresThinkingSignature(wireAPI WireAPI) bool {
+	return wireAPI == WireAPIAnthropicMessages || wireAPI == WireAPIOpenAIResponses
+}
+
 func recordSkippedToolUses(blocks []ContentBlock, skipped map[string]struct{}) {
 	for i := range blocks {
-		if blocks[i].Type == BlockTypeToolUse && blocks[i].ToolUseID != "" {
+		if blocks[i].Type == BlockTypeToolUse {
 			skipped[blocks[i].ToolUseID] = struct{}{}
 		}
 	}
@@ -124,7 +140,7 @@ func transformAssistantMessage(
 		b := msg.Content[i].Clone()
 		switch b.Type {
 		case BlockTypeThinking:
-			if sameModel {
+			if sameModel && (!requiresThinkingSignature(target.WireAPI) || b.Signature != "") {
 				if b.Signature == "" && b.ThoughtSignature == "" && strings.TrimSpace(b.Text) == "" {
 					continue
 				}
@@ -214,8 +230,11 @@ func remapToolResultBlock(
 	normalizer *toolUseIDNormalizer,
 	lastMapped map[string]string,
 ) (ContentBlock, bool) {
-	if normID, matched := resolvePendingToolCall(pending, b.ToolUseID); matched {
+	if normID, toolName, matched := resolvePendingToolCall(pending, b.ToolUseID); matched {
 		b.ToolUseID = normID
+		if b.ToolName == "" && toolName != "" {
+			b.ToolName = toolName
+		}
 		return b, true
 	}
 	if _, wasSkipped := skippedToolUseIDs[b.ToolUseID]; wasSkipped {
@@ -234,17 +253,17 @@ func remapToolResultBlock(
 	return b, true
 }
 
-func resolvePendingToolCall(pending []pendingToolCall, rawID string) (string, bool) {
+func resolvePendingToolCall(pending []pendingToolCall, rawID string) (string, string, bool) {
 	for i := range pending {
 		if !pending[i].resolved && pending[i].rawID == rawID {
 			pending[i].resolved = true
-			return pending[i].normID, true
+			return pending[i].normID, pending[i].toolName, true
 		}
 	}
-	return "", false
+	return "", "", false
 }
 
-func buildSyntheticOrphanResult(pending []pendingToolCall) (Message, bool) {
+func buildSyntheticOrphanBlocks(pending []pendingToolCall) []ContentBlock {
 	var blocks []ContentBlock
 	for i := range pending {
 		if pending[i].resolved {
@@ -258,13 +277,7 @@ func buildSyntheticOrphanResult(pending []pendingToolCall) (Message, bool) {
 			IsError:    true,
 		})
 	}
-	if len(blocks) == 0 {
-		return Message{}, false
-	}
-	return Message{
-		Role:    RoleToolResult,
-		Content: blocks,
-	}, true
+	return blocks
 }
 
 type toolUseIDNormalizer struct {
