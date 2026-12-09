@@ -1,6 +1,9 @@
 package model
 
-import "math"
+import (
+	"encoding/json"
+	"math"
+)
 
 const tokensPerMillion = 1_000_000.0
 
@@ -309,6 +312,16 @@ func (s UsageSummary) Clone() UsageSummary {
 	cp.Cost = s.Cost.Clone()
 	cp.MainCacheHitRate = clonePtr(s.MainCacheHitRate)
 	return cp
+}
+
+// MarshalJSON canonicalizes a zero-value UsageSummary to NewUsageSummary()
+// so persisting an uninitialized summary never emits invalid status "".
+func (s UsageSummary) MarshalJSON() ([]byte, error) {
+	type usageSummaryJSON UsageSummary
+	if s == (UsageSummary{}) {
+		return json.Marshal(usageSummaryJSON(NewUsageSummary()))
+	}
+	return json.Marshal(usageSummaryJSON(s))
 }
 
 // Add folds a single UsageRecord into s in place. Safe on a zero-value UsageSummary; no-op if s is nil.

@@ -349,9 +349,17 @@ func TestInvariant6_UnknownCostIsNullAndUnreportedCacheIsNil(t *testing.T) {
 	assertKey(mPartial, "known_cost_usd", 0.1125)
 	assertKey(mPartial, "unknown_cost_count", float64(1))
 
+	var zeroSummary model.UsageSummary
+	mZeroSummary := decodeMap(zeroSummary)
+	zeroCostMap, _ := mZeroSummary["cost"].(map[string]any)
+	assertKey(zeroCostMap, "cost_usd", float64(0))
+	assertKey(zeroCostMap, "status", "exact")
+	assertKey(mZeroSummary, "main_cache_hit_rate", nil)
+
 	// Roundtrip across Cost, UsageRecord (including nil Usage), and UsageSummary states.
 	testkit.AssertJSONRoundtrip(t, unknownCost)
 	testkit.AssertJSONRoundtrip(t, zeroCost)
+	testkit.AssertJSONRoundtrip(t, model.NewUsageSummary())
 	testkit.AssertJSONRoundtrip(t, model.NewUsageRecord(model.UsagePurposeMain, testkit.UsageWithCache(2_000, 80_000, 10_000, 1_000, 2_000), std))
 	testkit.AssertJSONRoundtrip(t, model.NewUsageRecord(model.UsagePurposeCompaction, nil, std))
 	testkit.AssertJSONRoundtrip(t, unreportedSummary)
