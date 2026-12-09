@@ -1,6 +1,6 @@
 # AGENTS.md — Eri 仓库级研发规则索引
 
-**Eri** 是零 CGO 单二进制 Go Agent 微内核（SDK + Runtime）与可扩展本地 Web 工作台。后端使用 Go（版本与依赖以 [go.mod](go.mod) 为准），命令入口以 [Taskfile.yml](Taskfile.yml) 为准，前端原型位于 `eri-ui-prototype/`（Slice 4 迁入 `web/` 后退役）。
+**Eri** 是零 CGO 单二进制 Go Agent 微内核（SDK + Runtime）与可扩展本地 Web 工作台。后端使用 Go（版本与依赖以 [go.mod](go.mod) 为准），正式前端工作台位于 [web/](web/)（`eri-ui-prototype/` 仅作早期参考原型留存，不纳入 Go/CI 门禁），命令入口以 [Taskfile.yml](Taskfile.yml) 为准。
 
 ---
 
@@ -14,7 +14,7 @@
 | **Issue #6** | `Feat-Design`（常开） | 目标目录形态、5 层依赖白名单、双轨 `go:embed`、测试/覆盖率/CI 与 Worktree 规范 |
 | **Issue #7** | `UED-Design`（常开） | 可扩展工作台交互体验与视觉设计规范 |
 | `docs/api/` | 对外接口契约（Slice 1 起） | 随代码版本同步的 HTTP/SSE 路径、字段、错误码与分页契约 |
-| 子目录 `AGENTS.md` | 局部模块规则 | 改动该路径时叠加读取（如 [eri-ui-prototype/AGENTS.md](eri-ui-prototype/AGENTS.md) 或未来的 `web/AGENTS.md`） |
+| 子目录 `AGENTS.md` | 局部模块规则 | 改动对应路径时叠加读取（如后续 `web/AGENTS.md`；[eri-ui-prototype/AGENTS.md](eri-ui-prototype/AGENTS.md) 仅适用于旧原型） |
 
 > 冲突处理：用户当前明确指令优先于仓库静态约定；若发现文档与源码或规则冲突，显式指出后再按约定推进。
 
@@ -55,10 +55,14 @@
 ## 4. 高频命令
 
 ```sh
-task check      # 提交前一键总门禁（gofmt + golangci-lint + checkdeps + -race 测试 + 分层覆盖率 + 零 CGO 构建）
-task lint       # 仅跑静态检查与 5 层包依赖白名单
+task            # 列出全部可用命令（同 task --list）
+task check      # 提交前一键总门禁（等价 PR CI：lint + test + 覆盖率 + 双轨零 CGO 构建）
+task fmt        # 自动格式化 Go 源码（gofmt -w）
+task lint       # 全量静态检查（lint:go + lint:web）
 task test       # 单测 + 真 SQLite 组件测（-race -shuffle=on）
 task test:e2e   # 离线 $0 Replay 端到端测试（-tags e2e）
-task build:api  # 零 CGO 纯后端构建（输出 bin/eri）
-task dev:api    # 启动本地开发服务（隔离目录 ./.runtime/dev）
+task cov        # 运行测试并校验分层覆盖率（task cov:html 可看浏览器红绿行）
+task dev        # 全栈联调（Go API + Vite HMR，可用 API_ADDR 改端口）
+task dev:api    # 仅启动纯 Go 后端（隔离目录 ./.runtime/dev）
+task build      # 构建带内置前端的单二进制（task build:api 仅编纯后端）
 ```
