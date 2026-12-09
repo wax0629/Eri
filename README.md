@@ -1,14 +1,17 @@
-<p>
+<p align="center">
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="assets/brand/svg/eri-icon-macos.svg" />
     <source media="(prefers-color-scheme: light)" srcset="assets/brand/svg/eri-mark.svg" />
-    <img alt="Eri" src="assets/brand/svg/eri-mark.svg" width="96" height="96" />
+    <img alt="Eri" src="assets/brand/svg/eri-mark.svg" width="120" height="120" />
   </picture>
 </p>
 
-# Eri
+<h1 align="center">Eri</h1>
 
-> **架构基线**：[Issue #5 — Proposal: Eri 可裁剪 Go Agent 微内核与可扩展工作台架构基线](https://github.com/wax0629/Eri/issues/5)
+<p align="center">
+  可裁剪、可嵌入 Go Agent 微内核（SDK + Runtime）与可扩展本地工作台<br />
+  <a href="https://github.com/wax0629/Eri/issues/5">架构基线 · Issue #5</a>
+</p>
 
 **Eri** 是一个从零使用 **Go（零 CGO 单二进制）** 构建的**可裁剪、可嵌入通用 Agent 微内核（SDK + Runtime）**，并附带一套开箱即用的**可扩展本地 Web 工作台与 CLI（`cmd/eri`）**。
 
