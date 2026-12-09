@@ -1,0 +1,127 @@
+// Package cli implements the command-line interface for cmd/eri
+// (serve, version, and future run / ls / timer subcommands).
+package cli
+
+import (
+	"context"
+	"errors"
+	"flag"
+	"fmt"
+	"io"
+	"net"
+	"net/http"
+	"os"
+	"time"
+
+	"github.com/wax0629/eri/internal/server"
+	"github.com/wax0629/eri/pkg/core"
+)
+
+const (
+	// Version is the development version string reported by `eri version`.
+	Version = "0.0.0-dev"
+
+	defaultListenAddr = "127.0.0.1:8080"
+	readHeaderTimeout = 10 * time.Second
+	shutdownTimeout   = 5 * time.Second
+)
+
+// Run executes the Eri CLI and returns a process exit code.
+func Run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
+	if len(args) == 0 {
+		printUsage(stderr)
+		return 2
+	}
+
+	switch args[0] {
+	case "version":
+		_, _ = fmt.Fprintf(stdout, "eri %s\n", Version)
+		return 0
+	case "serve":
+		return runServe(ctx, args[1:], stdout, stderr)
+	case "-h", "--help", "help":
+		printUsage(stdout)
+		return 0
+	default:
+		_, _ = fmt.Fprintf(stderr, "unknown command %q\n", args[0])
+		printUsage(stderr)
+		return 2
+	}
+}
+
+func runServe(ctx context.Context, args []string, stdout, stderr io.Writer) int {
+	fs := flag.NewFlagSet("serve", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+
+	homeFlag := fs.String("home", "", "override runtime home directory (default $ERI_HOME or ~/.eri)")
+	addrFlag := fs.String("addr", defaultListenAddr, "HTTP listen address")
+
+	if err := fs.Parse(args); err != nil {
+		return 2
+	}
+
+	var opts []core.Option
+	if *homeFlag != "" {
+		opts = append(opts, core.WithHome(*homeFlag))
+	}
+
+	rt, err := core.New(opts...)
+	if err != nil {
+		_, _ = fmt.Fprintf(stderr, "init runtime failed: %v\n", err)
+		return 1
+	}
+
+	if err := os.MkdirAll(rt.HomeDir(), 0o700); err != nil {
+		_, _ = fmt.Fprintf(stderr, "create home directory failed: %v\n", err)
+		return 1
+	}
+
+	srv, err := server.New(rt)
+	if err != nil {
+		_, _ = fmt.Fprintf(stderr, "init server failed: %v\n", err)
+		return 1
+	}
+
+	var lc net.ListenConfig
+	ln, err := lc.Listen(ctx, "tcp", *addrFlag)
+	if err != nil {
+		_, _ = fmt.Fprintf(stderr, "listen %s failed: %v\n", *addrFlag, err)
+		return 1
+	}
+
+	httpServer := &http.Server{
+		Handler:           srv.Handler(),
+		ReadHeaderTimeout: readHeaderTimeout,
+	}
+
+	errCh := make(chan error, 1)
+	go func() {
+		errCh <- httpServer.Serve(ln)
+	}()
+
+	_, _ = fmt.Fprintf(stdout, "eri listening on http://%s (home=%s)\n", ln.Addr().String(), rt.HomeDir())
+
+	select {
+	case <-ctx.Done():
+		shutdownCtx, cancel := context.WithTimeout(context.Background(), shutdownTimeout)
+		defer cancel()
+		if err := httpServer.Shutdown(shutdownCtx); err != nil {
+			_, _ = fmt.Fprintf(stderr, "shutdown error: %v\n", err)
+			return 1
+		}
+		return 0
+	case err := <-errCh:
+		if err != nil && !errors.Is(err, http.ErrServerClosed) {
+			_, _ = fmt.Fprintf(stderr, "server error: %v\n", err)
+			return 1
+		}
+		return 0
+	}
+}
+
+func printUsage(w io.Writer) {
+	_, _ = fmt.Fprintln(w, "Usage: eri <command> [flags]")
+	_, _ = fmt.Fprintln(w, "Commands:")
+	_, _ = fmt.Fprintln(w, "  serve    Start the local Eri HTTP/SSE runtime server")
+	_, _ = fmt.Fprintln(w, "  version  Print Eri version")
+}

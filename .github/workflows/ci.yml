@@ -1,0 +1,76 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  lint:
+    name: Lint & Dep Check
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - name: Check gofmt
+        run: |
+          UNFORMATTED=$(gofmt -l cmd pkg internal scripts)
+          if [ -n "$UNFORMATTED" ]; then
+            echo "Unformatted files:"
+            echo "$UNFORMATTED"
+            exit 1
+          fi
+      - name: Run golangci-lint
+        uses: golangci/golangci-lint-action@v7
+        with:
+          version: v2.15.0
+          args: --build-tags e2e ./...
+      - name: Check 5-layer package dependency whitelist
+        run: go run ./scripts/checkdeps
+
+  test:
+    name: Unit & Component Tests (-race)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - name: Run tests with -race and -shuffle=on
+        run: CGO_ENABLED=1 go test -race -shuffle=on -coverprofile=coverage.out ./...
+      - name: Check tiered coverage thresholds
+        run: go run ./scripts/checkcoverage -file coverage.out
+
+  build:
+    name: Zero-CGO Build
+    needs: lint
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - name: Build single binary (CGO_ENABLED=0)
+        run: CGO_ENABLED=0 go build -o bin/eri ./cmd/eri
+      - name: Smoke check binary
+        run: ./bin/eri version
+
+  e2e:
+    name: Offline E2E ($0 Replay)
+    needs: test
+    if: github.event_name == 'push' || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - name: Run offline e2e suite
+        run: CGO_ENABLED=1 go test -race -tags e2e ./...
