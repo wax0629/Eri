@@ -11,17 +11,21 @@ tasks:
       - go run ./cmd/eri serve --home {{.DEV_HOME}}
 
   dev:
-    desc: Start full-stack dev servers (API + web HMR; falls back to dev:api before Slice 4 web/ exists)
+    desc: Start full-stack dev servers (Go API on :8080 + Vite HMR on :5179)
     cmds:
       - |
         if [ -f web/package.json ]; then
-          echo "Starting API and web dev servers..."
+          if [ ! -d web/node_modules ]; then
+            echo "Installing web dependencies..."
+            (cd web && npm ci)
+          fi
+          echo "Starting API (127.0.0.1:8080) and web dev server (http://localhost:5179)..."
           (go run ./cmd/eri serve --home {{.DEV_HOME}}) &
           API_PID=$!
           trap "kill $API_PID 2>/dev/null || true" EXIT INT TERM
           (cd web && npm run dev)
         else
-          echo "web/ not initialized yet (Slice 4); starting Go API server only..."
+          echo "web/ not initialized yet; starting Go API server only..."
           go run ./cmd/eri serve --home {{.DEV_HOME}}
         fi
 
@@ -57,7 +61,7 @@ tasks:
       - go run ./scripts/checkdeps
       - |
         if [ -f web/package.json ]; then
-          (cd web && npm run lint && npx tsc --noEmit)
+          (cd web && npm run lint && npm run typecheck)
         fi
 
   test:
@@ -71,9 +75,13 @@ tasks:
       - CGO_ENABLED=1 go test -race -tags e2e ./...
 
   check:
-    desc: Pre-PR local gate equivalent to PR CI (lint + test + coverage thresholds + zero-CGO build)
+    desc: Pre-PR local gate equivalent to PR CI (lint + test + coverage thresholds + zero-CGO builds)
     cmds:
       - task: lint
       - task: test
       - go run ./scripts/checkcoverage -file coverage.out
       - task: build:api
+      - |
+        if [ -f web/package.json ]; then
+          task build
+        fi

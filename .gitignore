@@ -2,6 +2,7 @@
 /bin/
 /internal/webui/dist/
 /.worktrees/
+/web/node_modules/
 *.exe
 *.exe~
 *.dll
