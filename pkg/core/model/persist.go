@@ -1,0 +1,234 @@
+package model
+
+import (
+	"encoding/json"
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"runtime"
+	"strings"
+)
+
+const (
+	privateDirPerm  os.FileMode = 0o700
+	privateFilePerm os.FileMode = 0o600
+	configFilePerm  os.FileMode = 0o600
+
+	maskLiteral       = "****"
+	maskPrefixRunes   = 3
+	maskSuffixRunes   = 4
+	minPartialMaskLen = 16
+)
+
+var (
+	// ErrInvalidEnvPlaceholder indicates malformed ${ENV_VAR} syntax in a credential value.
+	ErrInvalidEnvPlaceholder = errors.New("invalid environment variable placeholder")
+	// ErrMissingEnvVar indicates a referenced ${ENV_VAR} is unset or empty.
+	ErrMissingEnvVar = errors.New("referenced environment variable is unset or empty")
+	// ErrInsecureCredentialFile indicates auth.json is a symlink, directory, or has unsafe permissions.
+	ErrInsecureCredentialFile = errors.New("insecure credential file")
+)
+
+// MaskSecret returns a redacted representation of a secret suitable for HTTP responses and UI display.
+// Empty secrets return "", short secrets (< 16 runes) are fully masked as "****" without exposing any
+// plaintext fragments, and longer secrets expose only the first 3 and last 4 runes (e.g. "sk-****9a2b").
+func MaskSecret(secret string) string {
+	if secret == "" {
+		return ""
+	}
+	runes := []rune(secret)
+	if len(runes) < minPartialMaskLen {
+		return maskLiteral
+	}
+	return string(runes[:maskPrefixRunes]) + maskLiteral + string(runes[len(runes)-maskSuffixRunes:])
+}
+
+func atomicWriteJSON(path string, payload any, perm os.FileMode, isPrivate bool) error {
+	raw, err := json.MarshalIndent(payload, "", "  ")
+	if err != nil {
+		return fmt.Errorf("marshal %s: %w", filepath.Base(path), err)
+	}
+	raw = append(raw, '\n')
+	return atomicWriteFile(path, raw, perm, isPrivate)
+}
+
+func atomicWriteFile(path string, data []byte, perm os.FileMode, isPrivate bool) (retErr error) {
+	cleanPath := filepath.Clean(path)
+	dir := filepath.Dir(cleanPath)
+	if err := os.MkdirAll(dir, privateDirPerm); err != nil {
+		return fmt.Errorf("create directory %s: %w", dir, err)
+	}
+
+	if isPrivate {
+		if info, err := os.Lstat(cleanPath); err == nil {
+			if info.Mode()&os.ModeSymlink != 0 {
+				return fmt.Errorf("%w: %s must not be a symlink", ErrInsecureCredentialFile, cleanPath)
+			}
+			if info.IsDir() {
+				return fmt.Errorf("%w: %s is a directory", ErrInsecureCredentialFile, cleanPath)
+			}
+		} else if !errors.Is(err, os.ErrNotExist) {
+			return fmt.Errorf("stat %s: %w", cleanPath, err)
+		}
+	}
+
+	tmp, err := os.CreateTemp(dir, "."+filepath.Base(cleanPath)+".*.tmp")
+	if err != nil {
+		return fmt.Errorf("create temp file in %s: %w", dir, err)
+	}
+	tmpPath := tmp.Name()
+	renamed := false
+	defer func() {
+		if !renamed {
+			_ = os.Remove(tmpPath)
+		}
+	}()
+
+	if err := tmp.Chmod(perm); err != nil {
+		_ = tmp.Close()
+		return fmt.Errorf("chmod temp file %s: %w", tmpPath, err)
+	}
+	if _, err := tmp.Write(data); err != nil {
+		_ = tmp.Close()
+		return fmt.Errorf("write temp file %s: %w", tmpPath, err)
+	}
+	if err := tmp.Sync(); err != nil {
+		_ = tmp.Close()
+		return fmt.Errorf("sync temp file %s: %w", tmpPath, err)
+	}
+	if err := tmp.Close(); err != nil {
+		return fmt.Errorf("close temp file %s: %w", tmpPath, err)
+	}
+	if err := os.Rename(tmpPath, cleanPath); err != nil {
+		return fmt.Errorf("rename %s to %s: %w", tmpPath, cleanPath, err)
+	}
+	renamed = true
+
+	if isPrivate {
+		if err := verifyPrivateFilePerm(cleanPath); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func ensurePrivateFilePerm(path string) error {
+	info, err := os.Lstat(path)
+	if err != nil {
+		return err
+	}
+	if info.Mode()&os.ModeSymlink != 0 {
+		return fmt.Errorf("%w: %s must not be a symlink", ErrInsecureCredentialFile, path)
+	}
+	if info.IsDir() {
+		return fmt.Errorf("%w: %s is a directory", ErrInsecureCredentialFile, path)
+	}
+	if runtime.GOOS == "windows" {
+		return nil
+	}
+	if info.Mode().Perm() != privateFilePerm {
+		if err := os.Chmod(path, privateFilePerm); err != nil {
+			return fmt.Errorf("%w: chmod 0600 %s: %w", ErrInsecureCredentialFile, path, err)
+		}
+		return verifyPrivateFilePerm(path)
+	}
+	return nil
+}
+
+func verifyPrivateFilePerm(path string) error {
+	if runtime.GOOS == "windows" {
+		return nil
+	}
+	info, err := os.Lstat(path)
+	if err != nil {
+		return fmt.Errorf("%w: stat %s: %w", ErrInsecureCredentialFile, path, err)
+	}
+	if info.Mode()&os.ModeSymlink != 0 {
+		return fmt.Errorf("%w: %s must not be a symlink", ErrInsecureCredentialFile, path)
+	}
+	if got := info.Mode().Perm(); got != privateFilePerm {
+		return fmt.Errorf("%w: %s has mode %04o, want %04o", ErrInsecureCredentialFile, path, got, privateFilePerm)
+	}
+	return nil
+}
+
+func expandEnvPlaceholders(raw string, lookup func(string) (string, bool)) (string, []string, error) {
+	return scanEnvPlaceholders(raw, true, lookup)
+}
+
+func extractEnvPlaceholders(raw string) ([]string, error) {
+	_, vars, err := scanEnvPlaceholders(raw, false, nil)
+	return vars, err
+}
+
+func scanEnvPlaceholders(raw string, resolve bool, lookup func(string) (string, bool)) (string, []string, error) {
+	if !strings.Contains(raw, "${") {
+		return raw, nil, nil
+	}
+	if resolve && lookup == nil {
+		lookup = os.LookupEnv
+	}
+
+	var b strings.Builder
+	if resolve {
+		b.Grow(len(raw))
+	}
+	var vars []string
+	i := 0
+	for i < len(raw) {
+		idx := strings.Index(raw[i:], "${")
+		if idx < 0 {
+			if resolve {
+				b.WriteString(raw[i:])
+			}
+			break
+		}
+		if resolve {
+			b.WriteString(raw[i : i+idx])
+		}
+		start := i + idx + 2
+		endRel := strings.IndexByte(raw[start:], '}')
+		if endRel < 0 {
+			return "", nil, fmt.Errorf("%w: unclosed placeholder in credential", ErrInvalidEnvPlaceholder)
+		}
+		name := raw[start : start+endRel]
+		if !isValidEnvVarName(name) {
+			return "", nil, fmt.Errorf("%w: %q", ErrInvalidEnvPlaceholder, name)
+		}
+		vars = append(vars, name)
+		if resolve {
+			val, ok := lookup(name)
+			if !ok || val == "" {
+				return "", vars, fmt.Errorf("%w: %s", ErrMissingEnvVar, name)
+			}
+			b.WriteString(val)
+		}
+		i = start + endRel + 1
+	}
+	if !resolve {
+		return "", vars, nil
+	}
+	return b.String(), vars, nil
+}
+
+func isValidEnvVarName(name string) bool {
+	if name == "" {
+		return false
+	}
+	for i := 0; i < len(name); i++ {
+		c := name[i]
+		isLetter := (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || c == '_'
+		isDigit := c >= '0' && c <= '9'
+		if i == 0 {
+			if !isLetter {
+				return false
+			}
+			continue
+		}
+		if !isLetter && !isDigit {
+			return false
+		}
+	}
+	return true
+}

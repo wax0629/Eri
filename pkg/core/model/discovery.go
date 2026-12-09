@@ -1,0 +1,652 @@
+package model
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"net/url"
+	"slices"
+	"strings"
+	"time"
+)
+
+const (
+	defaultDiscoveryTimeout   = 15 * time.Second
+	maxDiscoveryBodyBytes     = 8 << 20 // 8 MiB metadata response cap
+	anthropicVersionHeaderKey = "anthropic-version"
+	anthropicDefaultVersion   = "2023-06-01"
+)
+
+// DiscoveryErrorKind categorizes failures encountered while calling GET /models.
+type DiscoveryErrorKind string
+
+const (
+	// DiscoveryErrorInvalidInput indicates invalid discovery inputs such as a malformed base URL.
+	DiscoveryErrorInvalidInput DiscoveryErrorKind = "invalid_input"
+	// DiscoveryErrorAuth indicates authentication/authorization failure (HTTP 401/403 or missing credential).
+	DiscoveryErrorAuth DiscoveryErrorKind = "auth"
+	// DiscoveryErrorNotFound indicates GET /models (and /v1/models fallback) returned HTTP 404.
+	DiscoveryErrorNotFound DiscoveryErrorKind = "not_found"
+	// DiscoveryErrorRateLimited indicates upstream rate limiting (HTTP 429).
+	DiscoveryErrorRateLimited DiscoveryErrorKind = "rate_limited"
+	// DiscoveryErrorUpstream indicates a non-2xx upstream HTTP failure (e.g. 5xx or 400).
+	DiscoveryErrorUpstream DiscoveryErrorKind = "upstream"
+	// DiscoveryErrorNetwork indicates transport, DNS, TLS, timeout, or context cancellation failures.
+	DiscoveryErrorNetwork DiscoveryErrorKind = "network"
+	// DiscoveryErrorInvalidResponse indicates HTTP 200 returned malformed or unexpected metadata JSON.
+	DiscoveryErrorInvalidResponse DiscoveryErrorKind = "invalid_response"
+)
+
+var (
+	// ErrDiscoveryInvalidInput matches DiscoveryError with kind DiscoveryErrorInvalidInput.
+	ErrDiscoveryInvalidInput = errors.New("model discovery invalid input")
+	// ErrDiscoveryAuth matches DiscoveryError with kind DiscoveryErrorAuth.
+	ErrDiscoveryAuth = errors.New("model discovery authentication failed")
+	// ErrDiscoveryNotFound matches DiscoveryError with kind DiscoveryErrorNotFound.
+	ErrDiscoveryNotFound = errors.New("model discovery endpoint not found")
+	// ErrDiscoveryRateLimited matches DiscoveryError with kind DiscoveryErrorRateLimited.
+	ErrDiscoveryRateLimited = errors.New("model discovery rate limited")
+	// ErrDiscoveryUpstream matches DiscoveryError with kind DiscoveryErrorUpstream.
+	ErrDiscoveryUpstream = errors.New("model discovery upstream error")
+	// ErrDiscoveryNetwork matches DiscoveryError with kind DiscoveryErrorNetwork.
+	ErrDiscoveryNetwork = errors.New("model discovery network error")
+	// ErrDiscoveryInvalidResponse matches DiscoveryError with kind DiscoveryErrorInvalidResponse.
+	ErrDiscoveryInvalidResponse = errors.New("model discovery invalid response")
+)
+
+// DiscoveryError reports a categorized GET /models discovery failure.
+type DiscoveryError struct {
+	Kind       DiscoveryErrorKind
+	StatusCode int
+	URL        string
+	Message    string
+	Err        error
+}
+
+// Error formats a concise diagnostic message without exposing credential headers.
+func (e *DiscoveryError) Error() string {
+	var parts []string
+	parts = append(parts, fmt.Sprintf("model discovery (%s)", e.Kind))
+	if e.StatusCode > 0 {
+		parts = append(parts, fmt.Sprintf("status=%d", e.StatusCode))
+	}
+	if e.URL != "" {
+		parts = append(parts, fmt.Sprintf("url=%s", e.URL))
+	}
+	if e.Message != "" {
+		parts = append(parts, e.Message)
+	}
+	msg := strings.Join(parts, ": ")
+	if e.Err != nil {
+		return fmt.Sprintf("%s: %v", msg, e.Err)
+	}
+	return msg
+}
+
+// Unwrap returns the underlying wrapped error, if any.
+func (e *DiscoveryError) Unwrap() error {
+	return e.Err
+}
+
+// Is supports errors.Is checks against the ErrDiscovery* sentinel errors.
+func (e *DiscoveryError) Is(target error) bool {
+	switch target {
+	case ErrDiscoveryInvalidInput:
+		return e.Kind == DiscoveryErrorInvalidInput
+	case ErrDiscoveryAuth:
+		return e.Kind == DiscoveryErrorAuth
+	case ErrDiscoveryNotFound:
+		return e.Kind == DiscoveryErrorNotFound
+	case ErrDiscoveryRateLimited:
+		return e.Kind == DiscoveryErrorRateLimited
+	case ErrDiscoveryUpstream:
+		return e.Kind == DiscoveryErrorUpstream
+	case ErrDiscoveryNetwork:
+		return e.Kind == DiscoveryErrorNetwork
+	case ErrDiscoveryInvalidResponse:
+		return e.Kind == DiscoveryErrorInvalidResponse
+	default:
+		return false
+	}
+}
+
+// DiscoverRequest configures a free GET /models metadata discovery call (never sends inference requests).
+type DiscoverRequest struct {
+	ProviderID string
+	WireAPI    WireAPI
+	BaseURL    string
+	Auth       AuthProvider
+	Headers    map[string]string
+	HTTPClient *http.Client
+}
+
+// DiscoveredModel pairs an upstream model ID with its auto-inferred ModelConfig defaults.
+type DiscoveredModel struct {
+	RawID  string      `json:"raw_id"`
+	Config ModelConfig `json:"config"`
+}
+
+// DiscoveryResult captures the discovered models and endpoint resolution outcome.
+type DiscoveryResult struct {
+	EndpointURL  string            `json:"endpoint_url"`
+	UsedFallback bool              `json:"used_fallback"`
+	Models       []DiscoveredModel `json:"models"`
+}
+
+// DiscoverModels queries GET /models (falling back to /v1/models on 404 when base_url lacks a version suffix)
+// and returns auto-inferred ModelConfig candidates without making any inference/probe POST requests.
+func DiscoverModels(ctx context.Context, req DiscoverRequest) (DiscoveryResult, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if req.WireAPI != "" && !req.WireAPI.IsValid() {
+		return DiscoveryResult{}, &DiscoveryError{
+			Kind:    DiscoveryErrorInvalidInput,
+			Message: fmt.Sprintf("unsupported wire_api %q", req.WireAPI),
+		}
+	}
+
+	candidates, err := buildDiscoveryURLs(req.BaseURL)
+	if err != nil {
+		return DiscoveryResult{}, err
+	}
+
+	client := req.HTTPClient
+	if client == nil {
+		client = &http.Client{Timeout: defaultDiscoveryTimeout}
+	}
+
+	for idx, endpointURL := range candidates {
+		status, body, fetchErr := fetchDiscoveryEndpoint(ctx, client, endpointURL, req)
+		if fetchErr != nil {
+			if status == http.StatusNotFound && idx+1 < len(candidates) {
+				continue
+			}
+			return DiscoveryResult{}, fetchErr
+		}
+		models, parseErr := parseDiscoveredModels(body, req.WireAPI)
+		if parseErr != nil {
+			return DiscoveryResult{}, &DiscoveryError{
+				Kind:       DiscoveryErrorInvalidResponse,
+				StatusCode: status,
+				URL:        endpointURL,
+				Message:    "parse discovery response",
+				Err:        parseErr,
+			}
+		}
+		return DiscoveryResult{
+			EndpointURL:  endpointURL,
+			UsedFallback: idx > 0,
+			Models:       models,
+		}, nil
+	}
+
+	return DiscoveryResult{}, &DiscoveryError{
+		Kind:       DiscoveryErrorNotFound,
+		StatusCode: http.StatusNotFound,
+		URL:        candidates[len(candidates)-1],
+		Message:    "models metadata endpoint returned 404",
+	}
+}
+
+// DiscoveryOption configures ModelRegistry.DiscoverModels and DiscoverAndMerge.
+type DiscoveryOption func(*discoveryOptions)
+
+type discoveryOptions struct {
+	httpClient *http.Client
+	auth       AuthProvider
+	authStore  *AuthStore
+	headers    map[string]string
+}
+
+// WithDiscoveryHTTPClient sets a custom *http.Client for model discovery.
+func WithDiscoveryHTTPClient(client *http.Client) DiscoveryOption {
+	return func(o *discoveryOptions) {
+		o.httpClient = client
+	}
+}
+
+// WithDiscoveryAuth sets an explicit AuthProvider for model discovery.
+func WithDiscoveryAuth(auth AuthProvider) DiscoveryOption {
+	return func(o *discoveryOptions) {
+		o.auth = auth
+	}
+}
+
+// WithDiscoveryAuthStore resolves credentials from store when no explicit AuthProvider is passed.
+func WithDiscoveryAuthStore(store *AuthStore) DiscoveryOption {
+	return func(o *discoveryOptions) {
+		o.authStore = store
+	}
+}
+
+// WithDiscoveryHeaders supplies extra HTTP headers for model discovery requests.
+func WithDiscoveryHeaders(headers map[string]string) DiscoveryOption {
+	return func(o *discoveryOptions) {
+		if len(headers) > 0 {
+			o.headers = cloneMap(headers)
+		}
+	}
+}
+
+// DiscoverModels queries GET /models for an existing provider in r without mutating models.json.
+func (r *ModelRegistry) DiscoverModels(ctx context.Context, providerID string, opts ...DiscoveryOption) (DiscoveryResult, error) {
+	prov, ok := r.Provider(providerID)
+	if !ok {
+		return DiscoveryResult{}, fmt.Errorf("%w: %s", ErrProviderNotFound, providerID)
+	}
+
+	var optCfg discoveryOptions
+	for _, opt := range opts {
+		if opt != nil {
+			opt(&optCfg)
+		}
+	}
+
+	auth := optCfg.auth
+	if auth == nil && optCfg.authStore != nil {
+		resolvedAuth, err := optCfg.authStore.AuthProvider(providerID, prov.WireAPI)
+		if err != nil && !errors.Is(err, ErrAuthNotFound) {
+			return DiscoveryResult{}, &DiscoveryError{
+				Kind:    DiscoveryErrorAuth,
+				Message: "resolve provider auth",
+				Err:     err,
+			}
+		}
+		if err == nil {
+			auth = resolvedAuth
+		}
+	}
+
+	headers := mergeHeaders(prov.Compat, optCfg.headers)
+	return DiscoverModels(ctx, DiscoverRequest{
+		ProviderID: providerID,
+		WireAPI:    prov.WireAPI,
+		BaseURL:    prov.BaseURL,
+		Auth:       auth,
+		Headers:    headers,
+		HTTPClient: optCfg.httpClient,
+	})
+}
+
+// DiscoverAndMerge queries GET /models for providerID and merges inferred candidates into models.json
+// while preserving user overrides and locking models where thinking_map_source == "user".
+func (r *ModelRegistry) DiscoverAndMerge(ctx context.Context, providerID string, opts ...DiscoveryOption) (DiscoveryResult, error) {
+	res, err := r.DiscoverModels(ctx, providerID, opts...)
+	if err != nil {
+		return DiscoveryResult{}, err
+	}
+	configs := make([]ModelConfig, len(res.Models))
+	for i := range res.Models {
+		configs[i] = res.Models[i].Config
+	}
+	if err := r.MergeDiscoveredModels(providerID, configs); err != nil {
+		return DiscoveryResult{}, err
+	}
+	return res, nil
+}
+
+func mergeHeaders(compat *CompatConfig, extra map[string]string) map[string]string {
+	var out map[string]string
+	if compat != nil && len(compat.Headers) > 0 {
+		out = cloneMap(compat.Headers)
+	}
+	if len(extra) > 0 {
+		if out == nil {
+			out = make(map[string]string, len(extra))
+		}
+		for k, v := range extra {
+			out[k] = v
+		}
+	}
+	return out
+}
+
+func buildDiscoveryURLs(rawBaseURL string) ([]string, error) {
+	trimmed := strings.TrimSpace(rawBaseURL)
+	if trimmed == "" {
+		return nil, &DiscoveryError{
+			Kind:    DiscoveryErrorInvalidInput,
+			Message: "base_url is required for model discovery",
+		}
+	}
+	u, err := url.Parse(trimmed)
+	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
+		return nil, &DiscoveryError{
+			Kind:    DiscoveryErrorInvalidInput,
+			Message: fmt.Sprintf("invalid base_url %q", rawBaseURL),
+			Err:     err,
+		}
+	}
+
+	cleanPath := strings.TrimRight(u.Path, "/")
+	if strings.HasSuffix(cleanPath, "/models") {
+		cp := *u
+		cp.Path = cleanPath
+		return []string{cp.String()}, nil
+	}
+
+	primary := *u
+	primary.Path = cleanPath + "/models"
+
+	if hasVersionPathSuffix(cleanPath) {
+		return []string{primary.String()}, nil
+	}
+
+	fallback := *u
+	fallback.Path = cleanPath + "/v1/models"
+	return []string{primary.String(), fallback.String()}, nil
+}
+
+func hasVersionPathSuffix(cleanPath string) bool {
+	for _, suffix := range []string{"/v1", "/v1beta", "/v1alpha", "/v2"} {
+		if strings.HasSuffix(cleanPath, suffix) {
+			return true
+		}
+	}
+	return false
+}
+
+func fetchDiscoveryEndpoint(
+	ctx context.Context,
+	client *http.Client,
+	endpointURL string,
+	req DiscoverRequest,
+) (int, []byte, error) {
+	httpReq, err := http.NewRequestWithContext(ctx, http.MethodGet, endpointURL, nil)
+	if err != nil {
+		return 0, nil, &DiscoveryError{
+			Kind:    DiscoveryErrorInvalidInput,
+			URL:     endpointURL,
+			Message: "build HTTP GET request",
+			Err:     err,
+		}
+	}
+	httpReq.Header.Set("Accept", "application/json")
+	for k, v := range req.Headers {
+		httpReq.Header.Set(k, v)
+	}
+	if req.WireAPI == WireAPIAnthropicMessages && httpReq.Header.Get(anthropicVersionHeaderKey) == "" {
+		httpReq.Header.Set(anthropicVersionHeaderKey, anthropicDefaultVersion)
+	}
+	if req.Auth != nil {
+		if err := req.Auth.Apply(ctx, httpReq); err != nil {
+			return 0, nil, &DiscoveryError{
+				Kind:    DiscoveryErrorAuth,
+				URL:     endpointURL,
+				Message: "apply auth credentials",
+				Err:     err,
+			}
+		}
+	}
+
+	// #nosec G704 -- endpointURL is validated as an explicit user/provider http(s) base_url in buildDiscoveryURLs.
+	resp, err := client.Do(httpReq)
+	if err != nil {
+		return 0, nil, &DiscoveryError{
+			Kind:    DiscoveryErrorNetwork,
+			URL:     endpointURL,
+			Message: "GET /models transport failed",
+			Err:     err,
+		}
+	}
+	body, readErr := io.ReadAll(io.LimitReader(resp.Body, maxDiscoveryBodyBytes+1))
+	_ = resp.Body.Close()
+	if readErr != nil {
+		return resp.StatusCode, nil, &DiscoveryError{
+			Kind:       DiscoveryErrorNetwork,
+			StatusCode: resp.StatusCode,
+			URL:        endpointURL,
+			Message:    "read response body",
+			Err:        readErr,
+		}
+	}
+	if len(body) > maxDiscoveryBodyBytes {
+		return resp.StatusCode, nil, &DiscoveryError{
+			Kind:       DiscoveryErrorInvalidResponse,
+			StatusCode: resp.StatusCode,
+			URL:        endpointURL,
+			Message:    "response body exceeded maximum metadata limit",
+		}
+	}
+
+	if resp.StatusCode >= 200 && resp.StatusCode < 300 {
+		return resp.StatusCode, body, nil
+	}
+
+	return resp.StatusCode, body, classifyHTTPStatusError(resp.StatusCode, endpointURL, body)
+}
+
+func classifyHTTPStatusError(statusCode int, endpointURL string, body []byte) error {
+	detail := extractErrorMessage(body)
+	kind := DiscoveryErrorUpstream
+	switch statusCode {
+	case http.StatusUnauthorized, http.StatusForbidden:
+		kind = DiscoveryErrorAuth
+	case http.StatusNotFound:
+		kind = DiscoveryErrorNotFound
+	case http.StatusTooManyRequests:
+		kind = DiscoveryErrorRateLimited
+	}
+	msg := http.StatusText(statusCode)
+	if detail != "" {
+		msg = detail
+	}
+	return &DiscoveryError{
+		Kind:       kind,
+		StatusCode: statusCode,
+		URL:        endpointURL,
+		Message:    msg,
+	}
+}
+
+func extractErrorMessage(body []byte) string {
+	trimmed := bytes.TrimSpace(body)
+	if len(trimmed) == 0 || trimmed[0] != '{' {
+		return ""
+	}
+	var payload struct {
+		Error   any    `json:"error"`
+		Message string `json:"message"`
+	}
+	if err := json.Unmarshal(trimmed, &payload); err != nil {
+		return ""
+	}
+	switch v := payload.Error.(type) {
+	case string:
+		if v != "" {
+			return v
+		}
+	case map[string]any:
+		if msg, ok := v["message"].(string); ok && msg != "" {
+			return msg
+		}
+	}
+	return payload.Message
+}
+
+type rawDiscoveredModel struct {
+	ID                  string   `json:"id"`
+	Name                string   `json:"name"`
+	DisplayName         string   `json:"display_name"`
+	DisplayNameCamel    string   `json:"displayName"`
+	ContextWindow       int      `json:"context_window"`
+	ContextLength       int      `json:"context_length"`
+	MaxContextLength    int      `json:"max_context_length"`
+	InputTokenLimit     int      `json:"inputTokenLimit"`
+	InputTokenLimitSn   int      `json:"input_token_limit"`
+	MaxOutput           int      `json:"max_output"`
+	MaxOutputTokens     int      `json:"max_output_tokens"`
+	MaxCompletionTokens int      `json:"max_completion_tokens"`
+	OutputTokenLimit    int      `json:"outputTokenLimit"`
+	OutputTokenLimitSn  int      `json:"output_token_limit"`
+	Inputs              []string `json:"inputs"`
+	InputModalities     []string `json:"input_modalities"`
+	Reasoning           *bool    `json:"reasoning"`
+	Thinking            *bool    `json:"thinking"`
+	SupportsTools       *bool    `json:"supports_tools"`
+	SupportedParameters []string `json:"supported_parameters"`
+	Architecture        *struct {
+		InputModalities []string `json:"input_modalities"`
+	} `json:"architecture"`
+	Capabilities *struct {
+		Reasoning *bool `json:"reasoning"`
+		Tools     *bool `json:"tools"`
+		Vision    *bool `json:"vision"`
+	} `json:"capabilities"`
+	TopProvider *struct {
+		ContextLength       int `json:"context_length"`
+		MaxCompletionTokens int `json:"max_completion_tokens"`
+	} `json:"top_provider"`
+}
+
+func parseDiscoveredModels(body []byte, wireAPI WireAPI) ([]DiscoveredModel, error) {
+	trimmed := bytes.TrimSpace(body)
+	if len(trimmed) == 0 {
+		return nil, errors.New("empty JSON response")
+	}
+
+	var items []rawDiscoveredModel
+	switch trimmed[0] {
+	case '[':
+		if err := json.Unmarshal(trimmed, &items); err != nil {
+			return nil, err
+		}
+	case '{':
+		var envelope struct {
+			Data   json.RawMessage `json:"data"`
+			Models json.RawMessage `json:"models"`
+		}
+		if err := json.Unmarshal(trimmed, &envelope); err != nil {
+			return nil, err
+		}
+		switch {
+		case len(envelope.Data) > 0 && string(envelope.Data) != "null":
+			if err := json.Unmarshal(envelope.Data, &items); err != nil {
+				return nil, err
+			}
+		case len(envelope.Models) > 0 && string(envelope.Models) != "null":
+			if err := json.Unmarshal(envelope.Models, &items); err != nil {
+				return nil, err
+			}
+		default:
+			return nil, errors.New("JSON object missing \"data\" or \"models\" array")
+		}
+	default:
+		return nil, errors.New("unexpected non-JSON response payload")
+	}
+
+	seen := make(map[string]struct{}, len(items))
+	out := make([]DiscoveredModel, 0, len(items))
+	for i := range items {
+		hint, ok := items[i].toHint()
+		if !ok {
+			continue
+		}
+		if _, dup := seen[hint.ID]; dup {
+			continue
+		}
+		seen[hint.ID] = struct{}{}
+		out = append(out, DiscoveredModel{
+			RawID:  hint.ID,
+			Config: InferModelConfig(wireAPI, hint),
+		})
+	}
+	return out, nil
+}
+
+func (r rawDiscoveredModel) toHint() (MetadataHint, bool) {
+	id := strings.TrimSpace(r.ID)
+	if id == "" && r.Name != "" {
+		id = strings.TrimPrefix(strings.TrimSpace(r.Name), "models/")
+	}
+	if id == "" {
+		return MetadataHint{}, false
+	}
+
+	displayName := firstNonEmpty(r.DisplayName, r.DisplayNameCamel)
+	if displayName == "" && r.ID != "" && r.Name != "" && r.Name != r.ID {
+		displayName = r.Name
+	}
+
+	ctxWin := firstPositive(r.ContextWindow, r.ContextLength, r.MaxContextLength, r.InputTokenLimit, r.InputTokenLimitSn)
+	if ctxWin == 0 && r.TopProvider != nil {
+		ctxWin = r.TopProvider.ContextLength
+	}
+
+	maxOut := firstPositive(r.MaxOutput, r.MaxOutputTokens, r.MaxCompletionTokens, r.OutputTokenLimit, r.OutputTokenLimitSn)
+	if maxOut == 0 && r.TopProvider != nil {
+		maxOut = r.TopProvider.MaxCompletionTokens
+	}
+
+	var inputs []string
+	switch {
+	case len(r.Inputs) > 0:
+		inputs = r.Inputs
+	case len(r.InputModalities) > 0:
+		inputs = r.InputModalities
+	case r.Architecture != nil && len(r.Architecture.InputModalities) > 0:
+		inputs = r.Architecture.InputModalities
+	case r.Capabilities != nil && r.Capabilities.Vision != nil && *r.Capabilities.Vision:
+		inputs = []string{"text", "image"}
+	}
+
+	reasoning := firstBoolPtr(r.Reasoning, r.Thinking)
+	if reasoning == nil && r.Capabilities != nil {
+		reasoning = r.Capabilities.Reasoning
+	}
+	if reasoning == nil && slices.Contains(r.SupportedParameters, "reasoning") {
+		v := true
+		reasoning = &v
+	}
+
+	supportsTools := r.SupportsTools
+	if supportsTools == nil && r.Capabilities != nil {
+		supportsTools = r.Capabilities.Tools
+	}
+	if supportsTools == nil && slices.Contains(r.SupportedParameters, "tools") {
+		v := true
+		supportsTools = &v
+	}
+
+	return MetadataHint{
+		ID:            id,
+		DisplayName:   displayName,
+		ContextWindow: ctxWin,
+		MaxOutput:     maxOut,
+		Inputs:        inputs,
+		HasReasoning:  reasoning,
+		SupportsTools: supportsTools,
+	}, true
+}
+
+func firstNonEmpty(vals ...string) string {
+	for _, v := range vals {
+		if strings.TrimSpace(v) != "" {
+			return v
+		}
+	}
+	return ""
+}
+
+func firstPositive(vals ...int) int {
+	for _, v := range vals {
+		if v > 0 {
+			return v
+		}
+	}
+	return 0
+}
+
+func firstBoolPtr(vals ...*bool) *bool {
+	for _, v := range vals {
+		if v != nil {
+			return v
+		}
+	}
+	return nil
+}
