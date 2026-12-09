@@ -19,11 +19,21 @@ tasks:
             echo "Installing web dependencies..."
             (cd web && npm ci)
           fi
-          echo "Starting API (127.0.0.1:8080) and web dev server (http://localhost:5179)..."
-          (go run ./cmd/eri serve --home {{.DEV_HOME}}) &
-          API_PID=$!
-          trap "kill $API_PID 2>/dev/null || true" EXIT INT TERM
-          (cd web && npm run dev)
+          mkdir -p ./.runtime
+          go build -o ./.runtime/dev-eri ./cmd/eri
+          echo "Starting API (http://127.0.0.1:8080) and web dev server (http://localhost:5179)..."
+          sh -c '
+            ./.runtime/dev-eri serve --home "$1" &
+            API_PID=$!
+            (cd web && exec ./node_modules/.bin/vite) &
+            WEB_PID=$!
+            cleanup() {
+              kill "$API_PID" "$WEB_PID" 2>/dev/null || true
+              wait "$API_PID" "$WEB_PID" 2>/dev/null || true
+            }
+            trap cleanup INT TERM EXIT
+            wait "$WEB_PID"
+          ' -- "{{.DEV_HOME}}"
         else
           echo "web/ not initialized yet; starting Go API server only..."
           go run ./cmd/eri serve --home {{.DEV_HOME}}
