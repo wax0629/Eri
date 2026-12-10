@@ -83,29 +83,24 @@ func drainToClose(tb testing.TB, sub *core.Subscription) []core.Event {
 	}
 }
 
-func assertResyncTerminal(tb testing.TB, sub *core.Subscription, wantReason core.ResyncReason, wantAfter, wantLatest, wantOldest uint64) {
+func assertSingleResyncFrame(tb testing.TB, sub *core.Subscription, wantReason core.ResyncReason, wantAfter, wantLatest, wantOldest uint64) core.Event {
 	tb.Helper()
 	events := drainToClose(tb, sub)
-	if len(events) == 0 {
-		tb.Fatalf("expected resync_required event before close, got none")
+	if len(events) != 1 {
+		tb.Fatalf("expected exactly 1 resync_required frame before close, got %d: %+v", len(events), events)
 	}
-	last := events[len(events)-1]
-	if last.Type != core.EventResyncRequired {
-		tb.Fatalf("terminal event type = %q, want %q", last.Type, core.EventResyncRequired)
+	ev := events[0]
+	if ev.Type != core.EventResyncRequired || ev.Seq != 0 || ev.Resync == nil {
+		tb.Fatalf("unexpected resync frame: %+v", ev)
 	}
-	if last.Seq != 0 {
-		tb.Fatalf("resync_required Seq = %d, want 0", last.Seq)
+	if ev.Resync.Reason != wantReason ||
+		ev.Resync.RequestedAfterSeq != wantAfter ||
+		ev.Resync.LatestSeq != wantLatest ||
+		ev.Resync.OldestBufferedSeq != wantOldest {
+		tb.Fatalf("resync payload = %+v, want reason=%q after=%d latest=%d oldest=%d",
+			*ev.Resync, wantReason, wantAfter, wantLatest, wantOldest)
 	}
-	if last.Resync == nil {
-		tb.Fatalf("resync_required Resync payload is nil")
-	}
-	if last.Resync.Reason != wantReason {
-		tb.Fatalf("resync reason = %q, want %q", last.Resync.Reason, wantReason)
-	}
-	if last.Resync.RequestedAfterSeq != wantAfter || last.Resync.LatestSeq != wantLatest || last.Resync.OldestBufferedSeq != wantOldest {
-		tb.Fatalf("resync watermarks = %+v, want after=%d latest=%d oldest=%d",
-			*last.Resync, wantAfter, wantLatest, wantOldest)
-	}
+	return ev
 }
 
 func assertSeqValues(tb testing.TB, events []core.Event, want []uint64) {
@@ -121,6 +116,18 @@ func assertSeqValues(tb testing.TB, events []core.Event, want []uint64) {
 		if ev.Seq != want[i] {
 			tb.Fatalf("event[%d].Seq = %d, want %d", i, ev.Seq, want[i])
 		}
+	}
+}
+
+func waitForGoroutines(tb testing.TB, maxAllowed int) {
+	tb.Helper()
+	deadline := time.Now().Add(2 * time.Second)
+	for runtime.NumGoroutine() > maxAllowed && time.Now().Before(deadline) {
+		runtime.Gosched()
+		time.Sleep(5 * time.Millisecond)
+	}
+	if got := runtime.NumGoroutine(); got > maxAllowed {
+		tb.Fatalf("goroutine count = %d, want <= %d", got, maxAllowed)
 	}
 }
 
@@ -223,7 +230,7 @@ func TestEventBusOptionsAndPublishValidation(t *testing.T) {
 		)
 		t.Cleanup(func() { _ = bus.Close() })
 
-		// DefaultSubscriberBuffer (256): 256 unread publishes stay within buffer; 257th triggers slow_consumer.
+		// DefaultSubscriberBuffer (256): 256 unread publishes fit cleanly; 257th triggers slow_consumer.
 		slowSub := mustSubscribe(t, bus, core.SubscribeOptions{})
 		for i := range core.DefaultSubscriberBuffer {
 			ev := mustPublish(t, bus, core.Event{Type: core.EventInboxUpdated, SessionID: "s1", StepNo: i + 1})
@@ -234,13 +241,12 @@ func TestEventBusOptionsAndPublishValidation(t *testing.T) {
 				t.Fatalf("unexpected Timestamp %v", ev.Timestamp)
 			}
 		}
-		// Remaining events up to DefaultRingCapacity (4096) overflow slowSub on the 257th publish.
 		for i := core.DefaultSubscriberBuffer; i < core.DefaultRingCapacity; i++ {
 			mustPublish(t, bus, core.Event{Type: core.EventInboxUpdated, SessionID: "s1", StepNo: i + 1})
 		}
-		assertResyncTerminal(t, slowSub, core.ResyncReasonSlowConsumer, 0, uint64(core.DefaultSubscriberBuffer+1), 1)
+		assertSingleResyncFrame(t, slowSub, core.ResyncReasonSlowConsumer, 0, uint64(core.DefaultSubscriberBuffer+1), 1)
 
-		// DefaultRingCapacity (4096): after_seq=0 still replays 1..4096 before 4097th evicts seq=1.
+		// DefaultRingCapacity (4096): after_seq=0 replays 1..4096 before 4097th evicts seq=1.
 		catchup := mustSubscribe(t, bus, core.SubscribeOptions{AfterSeq: testkit.Ptr[uint64](0), BufferSize: 8})
 		got := readN(t, catchup, core.DefaultRingCapacity)
 		if got[0].Seq != 1 || got[len(got)-1].Seq != core.DefaultRingCapacity {
@@ -250,31 +256,86 @@ func TestEventBusOptionsAndPublishValidation(t *testing.T) {
 
 		mustPublish(t, bus, core.Event{Type: core.EventInboxUpdated, SessionID: "s1"})
 		evicted := mustSubscribe(t, bus, core.SubscribeOptions{AfterSeq: testkit.Ptr[uint64](0)})
-		assertResyncTerminal(t, evicted, core.ResyncReasonCursorEvicted, 0, uint64(core.DefaultRingCapacity+1), 2)
+		assertSingleResyncFrame(t, evicted, core.ResyncReasonCursorEvicted, 0, uint64(core.DefaultRingCapacity+1), 2)
 	})
 
-	t.Run("validation clock normalization and deep-copy isolation", func(t *testing.T) {
+	t.Run("rejects poison JSON and reserved resync payload without advancing seq", func(t *testing.T) {
 		t.Parallel()
 
 		fixed := time.Date(2026, 12, 10, 18, 0, 0, 0, time.FixedZone("UTC+8", 8*3600))
 		bus := core.NewEventBus(core.WithRingCapacity(8), core.WithEventClock(func() time.Time { return fixed }))
 		t.Cleanup(func() { _ = bus.Close() })
 
-		if bus.SnapshotSeq() != 0 {
-			t.Fatalf("initial SnapshotSeq = %d, want 0", bus.SnapshotSeq())
+		// Publish 2 valid events (including empty non-nil RawMessage normalized to nil).
+		mustPublish(t, bus, core.Event{
+			Type:      core.EventRunStarted,
+			SessionID: "s1",
+			Data:      json.RawMessage{},
+		})
+		mustPublish(t, bus, core.Event{
+			Type:      core.EventStreamEvent,
+			SessionID: "s1",
+			Stream:    &model.StreamEvent{Type: model.StreamEventToolUseStart, ToolInput: json.RawMessage{}},
+		})
+		if bus.SnapshotSeq() != 2 {
+			t.Fatalf("SnapshotSeq = %d, want 2", bus.SnapshotSeq())
 		}
 
-		for _, bad := range []core.EventType{"", "bogus", core.EventResyncRequired} {
-			if _, err := bus.Publish(core.Event{Type: bad}); !errors.Is(err, core.ErrInvalidEventType) {
-				t.Fatalf("Publish(%q) err = %v, want %v", bad, err, core.ErrInvalidEventType)
+		for _, badType := range []core.EventType{"", "bogus", core.EventResyncRequired} {
+			if _, err := bus.Publish(core.Event{Type: badType}); !errors.Is(err, core.ErrInvalidEventType) {
+				t.Fatalf("Publish(%q) err = %v, want %v", badType, err, core.ErrInvalidEventType)
 			}
 		}
-		if bus.SnapshotSeq() != 0 {
-			t.Fatalf("SnapshotSeq changed after invalid publish: %d", bus.SnapshotSeq())
+
+		badPayloads := []core.Event{
+			{Type: core.EventActionUpdated, Data: json.RawMessage("{bad")},
+			{Type: core.EventActionUpdated, Data: json.RawMessage("   ")},
+			{
+				Type:   core.EventStreamEvent,
+				Stream: &model.StreamEvent{Type: model.StreamEventToolUseEnd, ToolInput: json.RawMessage("{bad")},
+			},
+			{
+				Type:   core.EventRunStarted,
+				Resync: &core.ResyncPayload{Reason: core.ResyncReasonCursorEvicted},
+			},
+		}
+		for i, ev := range badPayloads {
+			if _, err := bus.Publish(ev); !errors.Is(err, core.ErrInvalidEventPayload) {
+				t.Fatalf("badPayloads[%d] err = %v, want %v", i, err, core.ErrInvalidEventPayload)
+			}
+		}
+		if bus.SnapshotSeq() != 2 {
+			t.Fatalf("SnapshotSeq changed after rejected publishes: %d", bus.SnapshotSeq())
 		}
 
-		sub := mustSubscribe(t, bus, core.SubscribeOptions{})
-		defer func() { _ = sub.Close() }()
+		// Ring remains clean and every replayed event marshals to JSON cleanly.
+		replaySub := mustSubscribe(t, bus, core.SubscribeOptions{AfterSeq: testkit.Ptr[uint64](0)})
+		defer func() { _ = replaySub.Close() }()
+		for _, ev := range readN(t, replaySub, 2) {
+			if _, err := json.Marshal(ev); err != nil {
+				t.Fatalf("json.Marshal(seq=%d) failed: %v", ev.Seq, err)
+			}
+		}
+
+		// Immediate resync_required frame has strictly 1 event and uses UTC clock.
+		futureSub := mustSubscribe(t, bus, core.SubscribeOptions{AfterSeq: testkit.Ptr[uint64](99)})
+		resyncEv := assertSingleResyncFrame(t, futureSub, core.ResyncReasonFutureCursor, 99, 2, 1)
+		if !resyncEv.Timestamp.Equal(fixed.UTC()) || resyncEv.Timestamp.Location() != time.UTC {
+			t.Fatalf("resync Timestamp = %v (%v), want %v", resyncEv.Timestamp, resyncEv.Timestamp.Location(), fixed.UTC())
+		}
+	})
+
+	t.Run("clock normalization and end-to-end deep-copy isolation across subscribers and replays", func(t *testing.T) {
+		t.Parallel()
+
+		fixed := time.Date(2026, 12, 10, 18, 0, 0, 0, time.FixedZone("UTC+8", 8*3600))
+		bus := core.NewEventBus(core.WithRingCapacity(8), core.WithEventClock(func() time.Time { return fixed }))
+		t.Cleanup(func() { _ = bus.Close() })
+
+		sub1 := mustSubscribe(t, bus, core.SubscribeOptions{})
+		defer func() { _ = sub1.Close() }()
+		sub2 := mustSubscribe(t, bus, core.SubscribeOptions{})
+		defer func() { _ = sub2.Close() }()
 
 		input := core.Event{
 			Seq:       999, // must be overwritten by EventBus
@@ -283,7 +344,7 @@ func TestEventBusOptionsAndPublishValidation(t *testing.T) {
 			Stream: &model.StreamEvent{
 				Type:      model.StreamEventToolUseEnd,
 				ToolInput: json.RawMessage(`{"k":"v1"}`),
-				Usage:     &model.Usage{UncachedInputTokens: 42},
+				Usage:     &model.Usage{UncachedInputTokens: 42, OutputTokens: 7},
 			},
 			Data: json.RawMessage(`{"flag":true}`),
 		}
@@ -295,31 +356,52 @@ func TestEventBusOptionsAndPublishValidation(t *testing.T) {
 			t.Fatalf("published.Timestamp = %v (%v), want %v", published.Timestamp, published.Timestamp.Location(), fixed.UTC())
 		}
 
-		// Mutate caller input and returned copy after Publish; subscriber and replay must see original bytes.
-		input.Stream.ToolInput[2] = 'X'
-		input.Stream.Usage.UncachedInputTokens = 9999
-		input.Data[2] = 'Z'
-		published.Stream.ToolInput[2] = 'Y'
-		published.Data[2] = 'W'
+		// Mutate caller input and Publish return value.
+		input.Stream.ToolInput[2] = 'A'
+		input.Stream.Usage.UncachedInputTokens = 1111
+		input.Data[2] = 'B'
+		published.Stream.ToolInput[2] = 'C'
+		published.Data[2] = 'D'
 
-		liveEv := readN(t, sub, 1)[0]
-		if string(liveEv.Stream.ToolInput) != `{"k":"v1"}` || liveEv.Stream.Usage.UncachedInputTokens != 42 || string(liveEv.Data) != `{"flag":true}` {
-			t.Fatalf("live subscriber observed mutated payload: %+v", liveEv)
+		assertIntact := func(label string, ev core.Event) {
+			t.Helper()
+			if string(ev.Stream.ToolInput) != `{"k":"v1"}` ||
+				ev.Stream.Usage.UncachedInputTokens != 42 ||
+				ev.Stream.Usage.OutputTokens != 7 ||
+				string(ev.Data) != `{"flag":true}` {
+				t.Fatalf("%s observed mutated payload: %+v (stream=%+v)", label, ev, ev.Stream)
+			}
 		}
 
-		// Also verify explicit non-UTC timestamp is normalized to UTC and replay copy is isolated.
+		// Consumer 1 mutates its delivered event in-place; consumer 2 and replays must remain unaffected.
+		evSub1 := readN(t, sub1, 1)[0]
+		assertIntact("sub1", evSub1)
+		evSub1.Stream.ToolInput[2] = 'X'
+		evSub1.Stream.Usage.OutputTokens = 999
+		evSub1.Data[2] = 'Y'
+
+		evSub2 := readN(t, sub2, 1)[0]
+		assertIntact("sub2", evSub2)
+
+		// Replay consumer 1 mutates its replayed event in-place; replay consumer 2 must remain unaffected.
+		replay1 := mustSubscribe(t, bus, core.SubscribeOptions{AfterSeq: testkit.Ptr[uint64](0)})
+		defer func() { _ = replay1.Close() }()
+		evRep1 := readN(t, replay1, 1)[0]
+		assertIntact("replay1", evRep1)
+		evRep1.Stream.ToolInput[2] = 'M'
+		evRep1.Stream.Usage.OutputTokens = 888
+		evRep1.Data[2] = 'N'
+
+		replay2 := mustSubscribe(t, bus, core.SubscribeOptions{AfterSeq: testkit.Ptr[uint64](0)})
+		defer func() { _ = replay2.Close() }()
+		evRep2 := readN(t, replay2, 1)[0]
+		assertIntact("replay2", evRep2)
+
+		// Explicit non-UTC timestamp is normalized to UTC.
 		explicitTS := time.Date(2026, 12, 10, 20, 0, 0, 0, time.FixedZone("UTC+2", 2*3600))
 		ev2 := mustPublish(t, bus, core.Event{Type: core.EventRunStarted, Timestamp: explicitTS, SessionID: "sess_iso"})
 		if ev2.Seq != 2 || ev2.Timestamp.Location() != time.UTC || !ev2.Timestamp.Equal(explicitTS.UTC()) {
 			t.Fatalf("explicit timestamp normalization failed: %+v", ev2)
-		}
-		_ = readN(t, sub, 1)
-
-		replaySub := mustSubscribe(t, bus, core.SubscribeOptions{AfterSeq: testkit.Ptr[uint64](0)})
-		defer func() { _ = replaySub.Close() }()
-		replayed := readN(t, replaySub, 2)
-		if string(replayed[0].Stream.ToolInput) != `{"k":"v1"}` || string(replayed[0].Data) != `{"flag":true}` {
-			t.Fatalf("replay observed mutated payload: %+v", replayed[0])
 		}
 	})
 }
@@ -350,28 +432,23 @@ func TestEventBusAfterSeqBranches(t *testing.T) {
 			mustPublish(t, bus, core.Event{Type: core.EventMessageAppended, SessionID: "s1"})
 		}
 
-		// 1. nil => live only (7, 8)
 		subNil := mustSubscribe(t, bus, core.SubscribeOptions{AfterSeq: nil})
 		defer func() { _ = subNil.Close() }()
 
-		// 2. *AfterSeq == latestSeq (6) => zero replay, seamless live (7, 8)
 		subExact := mustSubscribe(t, bus, core.SubscribeOptions{AfterSeq: testkit.Ptr[uint64](6)})
 		defer func() { _ = subExact.Close() }()
 
-		// 3. *AfterSeq < latestSeq inside window: afterSeq=2 (firstNeeded=3 == oldest) => replay [3..6] + live [7..8]
 		subBoundary := mustSubscribe(t, bus, core.SubscribeOptions{AfterSeq: testkit.Ptr[uint64](2)})
 		defer func() { _ = subBoundary.Close() }()
 
-		// 4a. *AfterSeq < latestSeq evicted: afterSeq=1 (firstNeeded=2 < oldest=3) & afterSeq=0 => cursor_evicted
 		subEvicted1 := mustSubscribe(t, bus, core.SubscribeOptions{AfterSeq: testkit.Ptr[uint64](1)})
-		assertResyncTerminal(t, subEvicted1, core.ResyncReasonCursorEvicted, 1, 6, 3)
+		assertSingleResyncFrame(t, subEvicted1, core.ResyncReasonCursorEvicted, 1, 6, 3)
 
 		subEvicted0 := mustSubscribe(t, bus, core.SubscribeOptions{AfterSeq: testkit.Ptr[uint64](0)})
-		assertResyncTerminal(t, subEvicted0, core.ResyncReasonCursorEvicted, 0, 6, 3)
+		assertSingleResyncFrame(t, subEvicted0, core.ResyncReasonCursorEvicted, 0, 6, 3)
 
-		// 4b. *AfterSeq > latestSeq (server restarted) => server_restarted
 		subFuture := mustSubscribe(t, bus, core.SubscribeOptions{AfterSeq: testkit.Ptr[uint64](99)})
-		assertResyncTerminal(t, subFuture, core.ResyncReasonFutureCursor, 99, 6, 3)
+		assertSingleResyncFrame(t, subFuture, core.ResyncReasonFutureCursor, 99, 6, 3)
 
 		mustPublish(t, bus, core.Event{Type: core.EventMessageAppended, SessionID: "s1"})
 		mustPublish(t, bus, core.Event{Type: core.EventRunFinished, SessionID: "s1"})
@@ -398,6 +475,10 @@ func TestEventBusAfterSeqBranches(t *testing.T) {
 			want[i] = uint64(i + 1)
 		}
 		assertSeqValues(t, readN(t, sub, 20), want)
+
+		// After replay drains and hands off to direct mode, live events still arrive seamlessly.
+		mustPublish(t, bus, core.Event{Type: core.EventRunFinished, SessionID: "s1"})
+		assertSeqValues(t, readN(t, sub, 1), []uint64{21})
 	})
 }
 
@@ -411,12 +492,12 @@ func TestEventBusConcurrentReplayToLiveTransition(t *testing.T) {
 		totalEvents = preSeeded + publishers*perPub
 		subscribers = 12
 	)
-	bus := core.NewEventBus(core.WithRingCapacity(2048), core.WithSubscriberBuffer(512))
+	// Buffer >= publishers*perPub (550) so heavy CI scheduling never causes a spurious slow_consumer drop.
+	bus := core.NewEventBus(core.WithRingCapacity(2048), core.WithSubscriberBuffer(publishers*perPub+64))
 	t.Cleanup(func() { _ = bus.Close() })
 
-	// Pre-seed events so subscribers can enter mid-stream while concurrent publishers run.
 	for range preSeeded {
-		mustPublish(t, bus, core.Event{Type: core.EventStreamEvent, SessionID: "s_concurrent"})
+		mustPublish(t, bus, core.Event{Type: core.EventStreamEvent, SessionID: "s_concurrent", StepNo: 1})
 	}
 
 	var pubWG sync.WaitGroup
@@ -430,7 +511,7 @@ func TestEventBusConcurrentReplayToLiveTransition(t *testing.T) {
 				mustPublish(t, bus, core.Event{
 					Type:      core.EventStreamEvent,
 					SessionID: "s_concurrent",
-					StepNo:    pid*1000 + i,
+					StepNo:    pid*1000 + i + 1,
 				})
 			}
 		}(p)
@@ -566,33 +647,116 @@ func TestEventBus50ConcurrentSessionsAndSlowConsumerIsolation(t *testing.T) {
 		t.Fatalf("SnapshotSeq = %d, want %d", bus.SnapshotSeq(), totalEvents)
 	}
 
-	// Slow consumer must receive resync_required(slow_consumer) triggered at overflow (BufferSize+1 == 9) and terminate cleanly.
-	assertResyncTerminal(t, slowSub, core.ResyncReasonSlowConsumer, 0, 9, 1)
+	// Slow consumer must receive exactly 1 resync_required(slow_consumer) triggered at overflow (BufferSize+1 == 9).
+	assertSingleResyncFrame(t, slowSub, core.ResyncReasonSlowConsumer, 0, 9, 1)
 }
 
-func TestEventBusSlowConsumerExactBufferBoundary(t *testing.T) {
+func TestEventBusSlowConsumerBoundariesAndBufferSizeOneInterleaving(t *testing.T) {
 	t.Parallel()
 
-	bus := core.NewEventBus(core.WithRingCapacity(32))
-	t.Cleanup(func() { _ = bus.Close() })
+	t.Run("exact BufferSize unread boundary", func(t *testing.T) {
+		t.Parallel()
+		bus := core.NewEventBus(core.WithRingCapacity(32))
+		t.Cleanup(func() { _ = bus.Close() })
 
-	// Exactly BufferSize (4) unread publishes must succeed once consumer starts draining.
-	subOK := mustSubscribe(t, bus, core.SubscribeOptions{BufferSize: 4})
-	defer func() { _ = subOK.Close() }()
-	for range 4 {
-		mustPublish(t, bus, core.Event{Type: core.EventInboxUpdated, SessionID: "s1"})
-	}
-	assertSeqValues(t, readN(t, subOK, 4), []uint64{1, 2, 3, 4})
+		// Exactly BufferSize (4) unread publishes must succeed once consumer starts draining.
+		subOK := mustSubscribe(t, bus, core.SubscribeOptions{BufferSize: 4})
+		defer func() { _ = subOK.Close() }()
+		for range 4 {
+			mustPublish(t, bus, core.Event{Type: core.EventInboxUpdated, SessionID: "s1"})
+		}
+		assertSeqValues(t, readN(t, subOK, 4), []uint64{1, 2, 3, 4})
 
-	// BufferSize + 1 (5) unread publishes triggers slow_consumer on the 5th event.
-	subSlow := mustSubscribe(t, bus, core.SubscribeOptions{
-		AfterSeq:   testkit.Ptr[uint64](4),
-		BufferSize: 4,
+		// BufferSize + 1 (5) unread publishes triggers slow_consumer on the 5th event.
+		subSlow := mustSubscribe(t, bus, core.SubscribeOptions{
+			AfterSeq:   testkit.Ptr[uint64](4),
+			BufferSize: 4,
+		})
+		for range 5 {
+			mustPublish(t, bus, core.Event{Type: core.EventInboxUpdated, SessionID: "s1"})
+		}
+		assertSingleResyncFrame(t, subSlow, core.ResyncReasonSlowConsumer, 4, 9, 1)
 	})
-	for range 5 {
-		mustPublish(t, bus, core.Event{Type: core.EventInboxUpdated, SessionID: "s1"})
-	}
-	assertResyncTerminal(t, subSlow, core.ResyncReasonSlowConsumer, 4, 9, 1)
+
+	t.Run("BufferSize=1 receive then immediate publish never false-overflows", func(t *testing.T) {
+		t.Parallel()
+		bus := core.NewEventBus(core.WithRingCapacity(64))
+		t.Cleanup(func() { _ = bus.Close() })
+
+		// Direct mode: receive e_i then immediately publish e_{i+1} with BufferSize=1.
+		subDirect := mustSubscribe(t, bus, core.SubscribeOptions{BufferSize: 1})
+		defer func() { _ = subDirect.Close() }()
+		for i := 1; i <= 100; i++ {
+			mustPublish(t, bus, core.Event{Type: core.EventStreamEvent, SessionID: "s1", StepNo: i})
+			got := readN(t, subDirect, 1)[0]
+			if got.Seq != uint64(i) {
+				t.Fatalf("direct seq = %d, want %d", got.Seq, i)
+			}
+		}
+
+		// Replay-to-direct handoff with BufferSize=1.
+		subReplay := mustSubscribe(t, bus, core.SubscribeOptions{
+			AfterSeq:   testkit.Ptr[uint64](98),
+			BufferSize: 1,
+		})
+		defer func() { _ = subReplay.Close() }()
+		assertSeqValues(t, readN(t, subReplay, 2), []uint64{99, 100})
+		for i := 101; i <= 150; i++ {
+			mustPublish(t, bus, core.Event{Type: core.EventStreamEvent, SessionID: "s1", StepNo: i})
+			got := readN(t, subReplay, 1)[0]
+			if got.Seq != uint64(i) {
+				t.Fatalf("replay-handoff seq = %d, want %d", got.Seq, i)
+			}
+		}
+	})
+
+	t.Run("SessionID filtered backlog during replay overflows to single slow_consumer frame", func(t *testing.T) {
+		t.Parallel()
+		fixed := time.Date(2026, 12, 10, 19, 15, 0, 0, time.FixedZone("UTC+8", 8*3600))
+		bus := core.NewEventBus(core.WithRingCapacity(64), core.WithEventClock(func() time.Time { return fixed }))
+		t.Cleanup(func() { _ = bus.Close() })
+
+		// Pre-publish 5 sess-a events so replay holds 5 items while BufferSize=2.
+		for step := 1; step <= 5; step++ {
+			mustPublish(t, bus, core.Event{Type: core.EventRunStepStarted, SessionID: "sess-a", StepNo: step})
+		}
+		sub := mustSubscribe(t, bus, core.SubscribeOptions{
+			AfterSeq:   testkit.Ptr[uint64](0),
+			SessionID:  "sess-a",
+			BufferSize: 2,
+		})
+
+		// 10 sess-b events must NOT affect sess-a's buffer.
+		for range 10 {
+			mustPublish(t, bus, core.Event{Type: core.EventStreamEvent, SessionID: "sess-b"})
+		}
+		// 3 unread sess-a live events while pump is stalled on full s.out overflow s.live (BufferSize=2).
+		for step := 6; step <= 8; step++ {
+			mustPublish(t, bus, core.Event{Type: core.EventRunStepStarted, SessionID: "sess-a", StepNo: step})
+		}
+
+		// Backlogged replay frames (Seq 2..5) must be cleared without leaking; at most the single
+		// pre-buffered out slot (Seq 1) could be read if drainToClose raced pump's drain, followed by resync.
+		events := drainToClose(t, sub)
+		if len(events) == 0 || len(events) > 2 {
+			t.Fatalf("expected 1..2 frames (at most 1 pre-buffered + resync_required), got %d: %+v", len(events), events)
+		}
+		if len(events) == 2 && events[0].Seq != 1 {
+			t.Fatalf("unexpected non-resync frame leaked from backlog: %+v", events[0])
+		}
+		ev := events[len(events)-1]
+		if ev.Type != core.EventResyncRequired || ev.Seq != 0 || ev.Resync == nil ||
+			ev.Resync.Reason != core.ResyncReasonSlowConsumer ||
+			ev.Resync.RequestedAfterSeq != 0 || ev.Resync.LatestSeq != 18 || ev.Resync.OldestBufferedSeq != 1 {
+			t.Fatalf("unexpected terminal resync frame: %+v", ev)
+		}
+		if ev.SessionID != "sess-a" {
+			t.Fatalf("resync SessionID = %q, want sess-a", ev.SessionID)
+		}
+		if !ev.Timestamp.Equal(fixed.UTC()) || ev.Timestamp.Location() != time.UTC {
+			t.Fatalf("resync Timestamp = %v (%v), want %v", ev.Timestamp, ev.Timestamp.Location(), fixed.UTC())
+		}
+	})
 }
 
 func TestEventBusSessionFiltering(t *testing.T) {
@@ -614,7 +778,6 @@ func TestEventBusSessionFiltering(t *testing.T) {
 		})
 		defer func() { _ = subA.Close() }()
 
-		// Publish 10 events to sess-b (exceeds subA's BufferSize=2) -> must NOT overflow subA.
 		for range 10 {
 			mustPublish(t, bus, core.Event{Type: core.EventStreamEvent, SessionID: "sess-b"})
 		}
@@ -627,6 +790,24 @@ func TestEventBusSessionFiltering(t *testing.T) {
 				t.Fatalf("unexpected session %q in sess-a stream", ev.SessionID)
 			}
 		}
+	})
+
+	t.Run("zero-match session replay seamlessly enters live stream", func(t *testing.T) {
+		t.Parallel()
+		bus := core.NewEventBus(core.WithRingCapacity(16))
+		t.Cleanup(func() { _ = bus.Close() })
+
+		for range 10 {
+			mustPublish(t, bus, core.Event{Type: core.EventStreamEvent, SessionID: "sess-b"})
+		}
+		subA := mustSubscribe(t, bus, core.SubscribeOptions{
+			AfterSeq:  testkit.Ptr[uint64](0),
+			SessionID: "sess-a",
+		})
+		defer func() { _ = subA.Close() }()
+
+		mustPublish(t, bus, core.Event{Type: core.EventRunStarted, SessionID: "sess-a"}) // 11
+		assertSeqValues(t, readN(t, subA, 1), []uint64{11})
 	})
 
 	t.Run("cursor validity still uses global seq when SessionID is set", func(t *testing.T) {
@@ -642,21 +823,18 @@ func TestEventBusSessionFiltering(t *testing.T) {
 			AfterSeq:  testkit.Ptr[uint64](0),
 			SessionID: "sess-a",
 		})
-		events := drainToClose(t, sub)
-		if len(events) != 1 || events[0].Type != core.EventResyncRequired || events[0].Resync.Reason != core.ResyncReasonCursorEvicted {
-			t.Fatalf("got %+v, want single cursor_evicted resync frame", events)
-		}
-		if events[0].SessionID != "sess-a" {
-			t.Fatalf("resync SessionID = %q, want sess-a", events[0].SessionID)
+		ev := assertSingleResyncFrame(t, sub, core.ResyncReasonCursorEvicted, 0, 3, 2)
+		if ev.SessionID != "sess-a" {
+			t.Fatalf("resync SessionID = %q, want sess-a", ev.SessionID)
 		}
 	})
 }
 
-func TestEventBusContextCancelAndCloseLifecycle(t *testing.T) {
+func TestEventBusContextCancelAbandonedSlowAndCloseBarrier(t *testing.T) {
 	// Sequential so runtime.NumGoroutine baseline cannot race with parallel tests.
 	baseline := runtime.NumGoroutine()
 
-	bus := core.NewEventBus(core.WithRingCapacity(16), core.WithSubscriberBuffer(4))
+	bus := core.NewEventBus(core.WithRingCapacity(64), core.WithSubscriberBuffer(4))
 
 	// Already-canceled context returns ctx.Err() without leaking.
 	canceledCtx, cancelNow := context.WithCancel(context.Background())
@@ -664,6 +842,24 @@ func TestEventBusContextCancelAndCloseLifecycle(t *testing.T) {
 	if _, err := bus.Subscribe(canceledCtx, core.SubscribeOptions{}); !errors.Is(err, context.Canceled) {
 		t.Fatalf("Subscribe(canceled ctx) err = %v, want context.Canceled", err)
 	}
+
+	// Abandoned slow consumers (both direct and replay-pumping) using context.Background() must
+	// terminate immediately on overflow without waiting for reads, Close(), or EventBus.Close().
+	for range 5 {
+		mustPublish(t, bus, core.Event{Type: core.EventStreamEvent, SessionID: "s_abandoned"})
+	}
+	abandonedDirect := mustSubscribe(t, bus, core.SubscribeOptions{BufferSize: 2})
+	abandonedReplay := mustSubscribe(t, bus, core.SubscribeOptions{
+		AfterSeq:   testkit.Ptr[uint64](0),
+		BufferSize: 2,
+	})
+	for range 4 {
+		mustPublish(t, bus, core.Event{Type: core.EventStreamEvent, SessionID: "s_abandoned"})
+	}
+	// Even BEFORE reading either channel or closing bus, all pump goroutines must have exited.
+	waitForGoroutines(t, baseline)
+	assertSingleResyncFrame(t, abandonedDirect, core.ResyncReasonSlowConsumer, 0, 8, 1)
+	assertSingleResyncFrame(t, abandonedReplay, core.ResyncReasonSlowConsumer, 0, 8, 1)
 
 	// Active subscription canceled mid-stream while unread closes channel cleanly.
 	ctx, cancel := context.WithCancel(context.Background())
@@ -676,40 +872,63 @@ func TestEventBusContextCancelAndCloseLifecycle(t *testing.T) {
 	if err := subCtx.Close(); err != nil {
 		t.Fatalf("subCtx.Close() error: %v", err)
 	}
-	// Idempotent Subscription.Close().
 	if err := subCtx.Close(); err != nil {
 		t.Fatalf("second subCtx.Close() error: %v", err)
 	}
 
-	// One-shot resync subscription Close() is also idempotent.
-	resyncSub := mustSubscribe(t, bus, core.SubscribeOptions{AfterSeq: testkit.Ptr[uint64](99)})
+	// One-shot resync subscription Close() is idempotent.
+	resyncSub := mustSubscribe(t, bus, core.SubscribeOptions{AfterSeq: testkit.Ptr[uint64](999)})
 	if err := resyncSub.Close(); err != nil {
 		t.Fatalf("resyncSub.Close() error: %v", err)
 	}
 
-	// Keep one healthy active sub and one overflowed unread slow sub when EventBus.Close runs.
-	activeSub := mustSubscribe(t, bus, core.SubscribeOptions{})
-	unreadSlowSub := mustSubscribe(t, bus, core.SubscribeOptions{BufferSize: 2})
-	for range 4 {
-		mustPublish(t, bus, core.Event{Type: core.EventStreamEvent, SessionID: "s2"})
+	// Race concurrent ctx cancel + Subscription.Close against EventBus.Close; Close must act as a strict barrier.
+	const racingSubs = 20
+	subs := make([]*core.Subscription, racingSubs)
+	cancels := make([]context.CancelFunc, racingSubs)
+	for i := range racingSubs {
+		c, fn := context.WithCancel(context.Background())
+		cancels[i] = fn
+		opts := core.SubscribeOptions{BufferSize: 2}
+		if i%2 == 0 {
+			opts.AfterSeq = testkit.Ptr[uint64](0) // triggers replay pump
+		}
+		subs[i] = mustSubscribeCtx(c, t, bus, opts)
 	}
 
-	// Concurrent/idempotent EventBus.Close() waits for all subscription pumps to exit.
-	var closeWG sync.WaitGroup
+	var raceWG sync.WaitGroup
+	start := make(chan struct{})
+	for i := range racingSubs {
+		raceWG.Add(1)
+		go func(idx int) {
+			defer raceWG.Done()
+			<-start
+			switch idx % 3 {
+			case 0:
+				cancels[idx]()
+			case 1:
+				_ = subs[idx].Close()
+			}
+		}(i)
+	}
 	for range 4 {
-		closeWG.Add(1)
+		raceWG.Add(1)
 		go func() {
-			defer closeWG.Done()
+			defer raceWG.Done()
+			<-start
 			if err := bus.Close(); err != nil {
 				t.Errorf("bus.Close() error: %v", err)
 			}
 		}()
 	}
-	closeWG.Wait()
+	close(start)
+	raceWG.Wait()
 
-	// Channels must drain/close cleanly without blocking.
-	_ = drainToClose(t, activeSub)
-	_ = drainToClose(t, unreadSlowSub)
+	// After EventBus.Close returns, every subscription's Events() channel must already be closed.
+	for i, s := range subs {
+		cancels[i]()
+		_ = drainToClose(t, s)
+	}
 
 	// Subsequent Publish and Subscribe fail with ErrEventBusClosed.
 	if _, err := bus.Publish(core.Event{Type: core.EventRunStarted}); !errors.Is(err, core.ErrEventBusClosed) {
@@ -722,13 +941,5 @@ func TestEventBusContextCancelAndCloseLifecycle(t *testing.T) {
 		t.Fatalf("Subscribe(canceled) after Close err = %v, want %v", err, core.ErrEventBusClosed)
 	}
 
-	// Verify no goroutines leaked from EventBus subscriptions or context watchers.
-	deadline := time.Now().Add(2 * time.Second)
-	for runtime.NumGoroutine() > baseline && time.Now().Before(deadline) {
-		runtime.Gosched()
-		time.Sleep(5 * time.Millisecond)
-	}
-	if got := runtime.NumGoroutine(); got > baseline {
-		t.Fatalf("goroutine count = %d after EventBus.Close, baseline = %d", got, baseline)
-	}
+	waitForGoroutines(t, baseline)
 }

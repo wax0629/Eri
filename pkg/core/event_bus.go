@@ -2,6 +2,7 @@ package core
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"sort"
@@ -21,6 +22,8 @@ var (
 	ErrEventBusClosed = errors.New("event bus is closed")
 	// ErrInvalidEventType indicates Publish received an unrecognized or bus-reserved EventType.
 	ErrInvalidEventType = errors.New("invalid event type")
+	// ErrInvalidEventPayload indicates Publish received malformed JSON or a reserved payload field.
+	ErrInvalidEventPayload = errors.New("invalid event payload")
 )
 
 type eventBusConfig struct {
@@ -96,6 +99,12 @@ type EventBus struct {
 	nextSubID uint64
 	subs      map[uint64]*Subscription
 	allSubs   map[uint64]*Subscription
+
+	// subWG tracks every active Subscription until its out and done channels have closed.
+	// pumpWG tracks every temporary replay pump goroutine until it has returned.
+	// Both are incremented under b.mu while !b.closed, making Close() a strict completion barrier.
+	subWG  sync.WaitGroup
+	pumpWG sync.WaitGroup
 }
 
 // NewEventBus constructs an EventBus configured by opts.
@@ -128,21 +137,31 @@ func (b *EventBus) SnapshotSeq() uint64 {
 	return b.latestSeq
 }
 
-// Publish assigns the next strictly monotonic sequence number, normalizes the UTC timestamp,
-// records the event in the ring buffer, and fans out deep copies to matching subscribers without blocking.
+// Publish validates the event, assigns the next strictly monotonic sequence number, normalizes
+// the UTC timestamp, records the event in the ring buffer, and fans out deep copies to matching
+// subscribers without blocking.
+//
+// Serializable payload buffers (Data, Stream.ToolInput, Stream.Usage) are isolated via Event.Clone;
+// in-process Stream.Err (json:"-") is passed through as read-only diagnostic metadata.
 func (b *EventBus) Publish(ev Event) (Event, error) {
 	b.mu.Lock()
-	defer b.mu.Unlock()
-
 	if b.closed {
+		b.mu.Unlock()
 		return Event{}, ErrEventBusClosed
 	}
-	if !ev.Type.IsValid() || ev.Type == EventResyncRequired {
-		return Event{}, fmt.Errorf("%w: %q", ErrInvalidEventType, ev.Type)
+	if err := validatePublishEvent(ev); err != nil {
+		b.mu.Unlock()
+		return Event{}, err
 	}
 
 	b.latestSeq++
 	stored := ev.Clone()
+	if len(stored.Data) == 0 {
+		stored.Data = nil
+	}
+	if stored.Stream != nil && len(stored.Stream.ToolInput) == 0 {
+		stored.Stream.ToolInput = nil
+	}
 	stored.Seq = b.latestSeq
 	if stored.Timestamp.IsZero() {
 		stored.Timestamp = b.now()
@@ -152,16 +171,45 @@ func (b *EventBus) Publish(ev Event) (Event, error) {
 	b.ring.pushOverwrite(stored)
 	oldestSeq := b.oldestSeqLocked()
 
+	var stopCTXs []func() bool
 	for id, sub := range b.subs {
 		if sub.sessionID != "" && stored.SessionID != sub.sessionID {
 			continue
 		}
-		if !sub.enqueueOrEvictSlow(stored.Clone(), b.latestSeq, oldestSeq) {
+		keep, finished, stopCtx := sub.enqueueOrEvictSlow(stored.Clone(), b.latestSeq, oldestSeq)
+		if !keep {
 			delete(b.subs, id)
 		}
+		if finished {
+			delete(b.allSubs, id)
+		}
+		if stopCtx != nil {
+			stopCTXs = append(stopCTXs, stopCtx)
+		}
 	}
+	out := stored.Clone()
+	b.mu.Unlock()
 
-	return stored.Clone(), nil
+	for _, stop := range stopCTXs {
+		stop()
+	}
+	return out, nil
+}
+
+func validatePublishEvent(ev Event) error {
+	if !ev.Type.IsValid() || ev.Type == EventResyncRequired {
+		return fmt.Errorf("%w: %q", ErrInvalidEventType, ev.Type)
+	}
+	if ev.Resync != nil {
+		return fmt.Errorf("%w: non-control event must not carry resync payload", ErrInvalidEventPayload)
+	}
+	if len(ev.Data) > 0 && !json.Valid(ev.Data) {
+		return fmt.Errorf("%w: data is not valid JSON", ErrInvalidEventPayload)
+	}
+	if ev.Stream != nil && len(ev.Stream.ToolInput) > 0 && !json.Valid(ev.Stream.ToolInput) {
+		return fmt.Errorf("%w: stream tool_input is not valid JSON", ErrInvalidEventPayload)
+	}
+	return nil
 }
 
 // Subscribe creates an active event stream or a single-frame resync stream according to opts.AfterSeq.
@@ -210,30 +258,46 @@ func (b *EventBus) Subscribe(ctx context.Context, opts SubscribeOptions) (*Subsc
 	if opts.BufferSize > 0 {
 		subCap = opts.BufferSize
 	}
+	needPump := len(replay) > 0
+	outCap := subCap
+	if needPump {
+		outCap = 1
+	}
+
 	b.nextSubID++
 	sub := &Subscription{
 		bus:               b,
 		id:                b.nextSubID,
 		sessionID:         opts.SessionID,
 		requestedAfterSeq: requestedAfterSeq,
+		pumping:           needPump,
 		replay:            replay,
-		live:              newEventRing(subCap),
-		wakeCh:            make(chan struct{}, 1),
-		resyncCh:          make(chan struct{}),
-		stopCh:            make(chan struct{}),
-		out:               make(chan Event),
+		out:               make(chan Event, outCap),
 		done:              make(chan struct{}),
+	}
+	if needPump {
+		sub.live = newEventRing(subCap)
+		sub.wakeCh = make(chan struct{}, 1)
+		sub.resyncCh = make(chan struct{})
+		sub.stopCh = make(chan struct{})
+		b.pumpWG.Add(1)
 	}
 	b.subs[sub.id] = sub
 	b.allSubs[sub.id] = sub
+	b.subWG.Add(1)
+	sub.mu.Lock()
+	sub.stopCtx = context.AfterFunc(ctx, sub.shutdown)
+	sub.mu.Unlock()
 	b.mu.Unlock()
 
-	stopCtx := context.AfterFunc(ctx, sub.shutdown)
-	go sub.pump(stopCtx)
+	if needPump {
+		go sub.pump()
+	}
 	return sub, nil
 }
 
-// Close idempotently closes the EventBus, terminates all active subscriptions, and waits for pump exit.
+// Close idempotently closes the EventBus, terminates all active subscriptions, releases the ring
+// buffer, and blocks until every subscription channel is closed and every replay pump has exited.
 // Subsequent Publish and Subscribe calls return ErrEventBusClosed.
 func (b *EventBus) Close() error {
 	b.mu.Lock()
@@ -250,14 +314,14 @@ func (b *EventBus) Close() error {
 	}
 	b.subs = nil
 	b.allSubs = nil
+	b.ring = eventRing{}
 	b.mu.Unlock()
 
 	for _, sub := range subs {
 		sub.markClosed()
 	}
-	for _, sub := range subs {
-		<-sub.done
-	}
+	b.subWG.Wait()
+	b.pumpWG.Wait()
 	close(b.closeDone)
 	return nil
 }
@@ -303,12 +367,14 @@ type Subscription struct {
 	requestedAfterSeq uint64
 
 	mu          sync.Mutex
+	pumping     bool
 	replay      []Event
 	replayIdx   int
 	live        eventRing
 	slowDropped bool
 	resyncEv    *Event
 	closed      bool
+	stopCtx     func() bool
 
 	wakeCh   chan struct{}
 	resyncCh chan struct{}
@@ -336,7 +402,7 @@ func (s *Subscription) Events() <-chan Event {
 	return s.out
 }
 
-// Close idempotently unregisters the subscription from EventBus and waits until its delivery loop exits.
+// Close idempotently unregisters the subscription from EventBus and waits until Events() is closed.
 func (s *Subscription) Close() error {
 	if s.bus != nil {
 		s.shutdown()
@@ -346,8 +412,8 @@ func (s *Subscription) Close() error {
 }
 
 func (s *Subscription) shutdown() {
-	s.bus.removeSubscription(s.id)
 	s.markClosed()
+	s.bus.removeSubscription(s.id)
 }
 
 func (s *Subscription) markClosed() {
@@ -356,41 +422,86 @@ func (s *Subscription) markClosed() {
 		s.mu.Unlock()
 		return
 	}
-	s.closed = true
-	s.replay = nil
-	s.replayIdx = 0
-	s.live.clear()
-	s.resyncEv = nil
-	close(s.stopCh)
+	if s.pumping {
+		s.closed = true
+		s.replay = nil
+		s.replayIdx = 0
+		s.live = eventRing{}
+		s.resyncEv = nil
+		close(s.stopCh)
+		s.mu.Unlock()
+		return
+	}
+	stopCtx := s.finishClosedLocked()
 	s.mu.Unlock()
+
+	if stopCtx != nil {
+		stopCtx()
+	}
 }
 
-func (s *Subscription) enqueueOrEvictSlow(ev Event, latestSeq, oldestSeq uint64) bool {
+// finishClosedLocked closes s.out and s.done exactly once and decrements b.subWG.
+// Caller must hold s.mu and own write/close access to s.out (either !s.pumping, or caller is pump).
+func (s *Subscription) finishClosedLocked() func() bool {
+	s.closed = true
+	s.pumping = false
+	s.replay = nil
+	s.replayIdx = 0
+	s.live = eventRing{}
+	s.resyncEv = nil
+	stopCtx := s.stopCtx
+	s.stopCtx = nil
+	close(s.out)
+	close(s.done)
+	s.bus.subWG.Done()
+	return stopCtx
+}
+
+func (s *Subscription) enqueueOrEvictSlow(ev Event, latestSeq, oldestSeq uint64) (keep, finished bool, stopCtx func() bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
 	if s.closed || s.slowDropped {
-		return false
+		return false, false, nil
 	}
-	if s.live.tryPush(ev) {
-		// Only signal wakeCh when the combined delivery queue transitions from empty to non-empty.
-		if s.replayIdx >= len(s.replay) && s.live.count == 1 {
-			select {
-			case s.wakeCh <- struct{}{}:
-			default:
-			}
+
+	// Steady-state direct mode (0 background goroutines): write directly into bounded s.out.
+	if !s.pumping {
+		select {
+		case s.out <- ev:
+			return true, false, nil
+		default:
+			s.slowDropped = true
+			resyncEv := s.newSlowResyncEvent(ev.Timestamp, latestSeq, oldestSeq)
+			drainOutAndSendResync(s.out, resyncEv)
+			return false, true, s.finishClosedLocked()
 		}
-		return true
+	}
+
+	// Replay-backed subscription: queue live events behind replay without consuming replay slots.
+	if s.live.tryPush(ev) {
+		select {
+		case s.wakeCh <- struct{}{}:
+		default:
+		}
+		return true, false, nil
 	}
 
 	s.slowDropped = true
 	s.replay = nil
 	s.replayIdx = 0
-	s.live.clear()
-	s.resyncEv = &Event{
+	s.live = eventRing{}
+	resyncEv := s.newSlowResyncEvent(ev.Timestamp, latestSeq, oldestSeq)
+	s.resyncEv = &resyncEv
+	close(s.resyncCh)
+	return false, false, nil
+}
+
+func (s *Subscription) newSlowResyncEvent(ts time.Time, latestSeq, oldestSeq uint64) Event {
+	return Event{
 		Seq:       0,
 		Type:      EventResyncRequired,
-		Timestamp: ev.Timestamp,
+		Timestamp: ts,
 		SessionID: s.sessionID,
 		Resync: &ResyncPayload{
 			Reason:            ResyncReasonSlowConsumer,
@@ -399,97 +510,83 @@ func (s *Subscription) enqueueOrEvictSlow(ev Event, latestSeq, oldestSeq uint64)
 			OldestBufferedSeq: oldestSeq,
 		},
 	}
-	close(s.resyncCh)
-	return false
 }
 
-type pumpState uint8
+// drainOutAndSendResync discards any unread buffered events in out and enqueues resyncEv without blocking.
+// Caller must be the sole writer to out (holding s.mu while !s.pumping, or pump itself while s.pumping)
+// and cap(out) must be >= 1.
+func drainOutAndSendResync(out chan Event, resyncEv Event) {
+	for {
+		select {
+		case <-out:
+		default:
+			out <- resyncEv
+			return
+		}
+	}
+}
+
+type pumpAction uint8
 
 const (
-	pumpStateEmpty pumpState = iota
-	pumpStateReady
-	pumpStateResync
-	pumpStateClosed
+	pumpActionSend pumpAction = iota
+	pumpActionWait
+	pumpActionFinish
 )
 
-func (s *Subscription) nextEvent() (Event, pumpState) {
+func (s *Subscription) popForPump() (Event, pumpAction, func() bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
 	if s.closed {
-		return Event{}, pumpStateClosed
+		return Event{}, pumpActionFinish, s.finishClosedLocked()
 	}
 	if s.slowDropped && s.resyncEv != nil {
-		return *s.resyncEv, pumpStateResync
+		drainOutAndSendResync(s.out, *s.resyncEv)
+		return Event{}, pumpActionFinish, s.finishClosedLocked()
 	}
 	if s.replayIdx < len(s.replay) {
-		return s.replay[s.replayIdx], pumpStateReady
-	}
-	if ev, ok := s.live.peek(); ok {
-		return ev, pumpStateReady
-	}
-	return Event{}, pumpStateEmpty
-}
-
-func (s *Subscription) ackEvent() {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-
-	if s.closed || s.slowDropped {
-		return
-	}
-	if s.replayIdx < len(s.replay) {
+		ev := s.replay[s.replayIdx]
 		s.replay[s.replayIdx] = Event{}
 		s.replayIdx++
 		if s.replayIdx == len(s.replay) {
 			s.replay = nil
 			s.replayIdx = 0
 		}
-		return
+		return ev, pumpActionSend, nil
 	}
-	s.live.pop()
+	if ev, ok := s.live.peek(); ok {
+		s.live.pop()
+		return ev, pumpActionSend, nil
+	}
+	return Event{}, pumpActionWait, nil
 }
 
-func (s *Subscription) pump(stopCtx func() bool) {
-	defer func() {
-		if stopCtx != nil {
-			stopCtx()
-		}
-		if s.bus != nil {
-			s.bus.removeSubscription(s.id)
-		}
-		close(s.out)
-		close(s.done)
-	}()
+func (s *Subscription) pump() {
+	defer s.bus.pumpWG.Done()
 
 	for {
-		ev, state := s.nextEvent()
-		switch state {
-		case pumpStateClosed:
-			return
-
-		case pumpStateResync:
-			select {
-			case s.out <- ev:
-			case <-s.stopCh:
-			}
-			return
-
-		case pumpStateEmpty:
+		ev, action, stopCtx := s.popForPump()
+		switch action {
+		case pumpActionWait:
 			select {
 			case <-s.wakeCh:
 			case <-s.resyncCh:
 			case <-s.stopCh:
-				return
 			}
 
-		case pumpStateReady:
+		case pumpActionFinish:
+			if stopCtx != nil {
+				stopCtx()
+			}
+			s.bus.removeSubscription(s.id)
+			return
+
+		case pumpActionSend:
 			select {
 			case s.out <- ev:
-				s.ackEvent()
 			case <-s.resyncCh:
 			case <-s.stopCh:
-				return
 			}
 		}
 	}
@@ -542,12 +639,6 @@ func (r *eventRing) pop() {
 	r.count--
 }
 
-func (r *eventRing) clear() {
-	clear(r.buf)
-	r.head = 0
-	r.count = 0
-}
-
 func (r *eventRing) collectFrom(firstSeq uint64, sessionID string) []Event {
 	start := sort.Search(r.count, func(i int) bool {
 		return r.buf[(r.head+i)%len(r.buf)].Seq >= firstSeq
@@ -555,7 +646,20 @@ func (r *eventRing) collectFrom(firstSeq uint64, sessionID string) []Event {
 	if start >= r.count {
 		return nil
 	}
-	out := make([]Event, 0, r.count-start)
+	capacity := r.count - start
+	if sessionID != "" {
+		matched := 0
+		for i := start; i < r.count; i++ {
+			if r.buf[(r.head+i)%len(r.buf)].SessionID == sessionID {
+				matched++
+			}
+		}
+		if matched == 0 {
+			return nil
+		}
+		capacity = matched
+	}
+	out := make([]Event, 0, capacity)
 	for i := start; i < r.count; i++ {
 		ev := r.buf[(r.head+i)%len(r.buf)]
 		if sessionID != "" && ev.SessionID != sessionID {

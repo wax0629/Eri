@@ -93,6 +93,9 @@ func (p *ResyncPayload) Clone() *ResyncPayload {
 // Seq is strictly monotonically assigned starting at 1 by EventBus.Publish. Out-of-band
 // EventResyncRequired control frames carry Seq == 0 (with server watermarks stored in Resync)
 // so they never pollute the global monotonic event sequence.
+//
+// StepNo is 1-based for step-scoped run events; 0 denotes non-step events (such as
+// session.updated, inbox.updated, or resync_required) and is omitted in JSON.
 type Event struct {
 	Seq       uint64             `json:"seq"`
 	Type      EventType          `json:"type"`
@@ -105,7 +108,12 @@ type Event struct {
 	Data      json.RawMessage    `json:"data,omitempty"`
 }
 
-// Clone returns a deep copy of e with independent Stream, Resync, and Data buffers.
+// Clone returns a deep copy of e with independent serializable payload buffers
+// (Stream.ToolInput, Stream.Usage, Resync, and Data).
+//
+// In-process Stream.Err (excluded from JSON via json:"-") is an opaque Go error
+// interface value copied shallowly for read-only diagnostic inspection; callers
+// must not mutate it.
 func (e Event) Clone() Event {
 	cp := e
 	if e.Stream != nil {
