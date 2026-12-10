@@ -67,6 +67,11 @@ func TestEnumIsValid(t *testing.T) {
 		[]model.ThinkingMapSource{"", "request-probe", "USER"},
 		model.ThinkingMapSource.IsValid,
 	)
+	assertEnumValidity(t, "AuthType",
+		[]model.AuthType{model.AuthTypeAPIKey, model.AuthTypeBearer},
+		[]model.AuthType{"", "oauth", "API_KEY"},
+		model.AuthType.IsValid,
+	)
 	assertEnumValidity(t, "StreamEventType",
 		[]model.StreamEventType{
 			model.StreamEventTextDelta, model.StreamEventThinkingDelta, model.StreamEventThinkingSignature,

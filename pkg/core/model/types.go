@@ -221,6 +221,26 @@ func (s ThinkingMapSource) IsValid() bool {
 	}
 }
 
+// AuthType identifies the credential mechanism stored in auth.json.
+type AuthType string
+
+const (
+	// AuthTypeAPIKey sends credentials in a dedicated API key header (e.g. x-api-key, x-goog-api-key).
+	AuthTypeAPIKey AuthType = "api_key"
+	// AuthTypeBearer sends credentials as an Authorization: Bearer <token> header.
+	AuthTypeBearer AuthType = "bearer"
+)
+
+// IsValid reports whether t is a supported AuthType.
+func (t AuthType) IsValid() bool {
+	switch t {
+	case AuthTypeAPIKey, AuthTypeBearer:
+		return true
+	default:
+		return false
+	}
+}
+
 // StreamEventType identifies the kind of incremental event emitted by Provider.Stream.
 type StreamEventType string
 
