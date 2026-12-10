@@ -19,23 +19,47 @@ func TestRunLifecycleAndMonotonicEpoch(t *testing.T) {
 	_, sess := seedProjectSession(t, st)
 
 	run, err := st.CreateRun(ctx, store.Run{SessionID: sess.ID, Status: store.RunStatusQueued})
-	if err != nil || run.Epoch != 0 || run.Status != store.RunStatusQueued || run.ToolProfile != "full" {
+	if err != nil || run.Epoch != 0 || run.Status != store.RunStatusQueued || run.ToolProfile != "full" || run.StartedAt != nil {
 		t.Fatalf("CreateRun(queued) = (%+v, %v)", run, err)
 	}
 
-	// AcquireRunLease increments epoch monotonically and rejects stale epochs.
+	// AcquireRunLease increments epoch monotonically, sets StartedAt once, and rejects stale epochs.
 	run, err = st.AcquireRunLease(ctx, run.ID, 0)
-	if err != nil || run.Epoch != 1 || run.Status != store.RunStatusRunning {
+	if err != nil || run.Epoch != 1 || run.Status != store.RunStatusRunning || run.StartedAt == nil {
 		t.Fatalf("AcquireRunLease(0->1) = (%+v, %v)", run, err)
 	}
+	firstStartedAt := *run.StartedAt
 	_, err = st.AcquireRunLease(ctx, run.ID, 0)
 	assertErrIs(t, err, store.ErrStaleEpoch)
 	assertErrIs(t, err, store.ErrConflict)
 
-	// Re-acquiring lease during recovery bumps epoch 1 -> 2.
+	// DB partial unique index enforces at most 1 running Run per session while allowing parallel child sessions.
+	_, dupRunningErr := st.CreateRun(ctx, store.Run{SessionID: sess.ID, Status: store.RunStatusRunning})
+	assertErrIs(t, dupRunningErr, store.ErrConflict)
+	queuedSibling, err := st.CreateRun(ctx, store.Run{SessionID: sess.ID, Status: store.RunStatusQueued})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, dupLeaseErr := st.AcquireRunLease(ctx, queuedSibling.ID, 0)
+	assertErrIs(t, dupLeaseErr, store.ErrConflict)
+	if _, err := st.TransitionRunStatus(ctx, store.TransitionRunParams{
+		RunID: queuedSibling.ID, ExpectedEpoch: 0, ToStatus: store.RunStatusAborted,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	subSess, err := st.CreateSession(ctx, store.Session{Title: "Subagent Session"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	subRun, err := st.CreateRun(ctx, store.Run{SessionID: subSess.ID, ParentRunID: run.ID, Status: store.RunStatusRunning})
+	if err != nil || subRun.StartedAt == nil || subRun.ParentRunID != run.ID {
+		t.Fatalf("parallel child session run = (%+v, %v)", subRun, err)
+	}
+
+	// Re-acquiring lease during recovery bumps epoch 1 -> 2 and preserves original StartedAt.
 	run, err = st.AcquireRunLease(ctx, run.ID, 1)
-	if err != nil || run.Epoch != 2 {
-		t.Fatalf("AcquireRunLease(1->2) = (%+v, %v)", run, err)
+	if err != nil || run.Epoch != 2 || run.StartedAt == nil || !run.StartedAt.Equal(firstStartedAt) {
+		t.Fatalf("AcquireRunLease(1->2) = (%+v, %v), want StartedAt=%v", run, err, firstStartedAt)
 	}
 
 	// UpdateRunProgress respects epoch fencing and monotonic step numbers.
@@ -99,8 +123,8 @@ func TestRunLifecycleAndMonotonicEpoch(t *testing.T) {
 		}
 	}
 	runs, err := st.ListRuns(ctx, sess.ID)
-	if err != nil || len(runs) != 3 || runs[0].ID != run.ID {
-		t.Fatalf("ListRuns() = (len=%d, %v), want 3", len(runs), err)
+	if err != nil || len(runs) != 4 || runs[0].ID != run.ID {
+		t.Fatalf("ListRuns() = (len=%d, %v), want 4", len(runs), err)
 	}
 	_, invalidRunErr := st.CreateRun(ctx, store.Run{SessionID: sess.ID, Status: store.RunStatusCompleted})
 	assertErrIs(t, invalidRunErr, store.ErrInvalidInput)

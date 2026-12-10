@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -41,6 +42,14 @@ func TestOpenPragmasAndLifecycle(t *testing.T) {
 	}
 	if err := db.QueryRow("PRAGMA busy_timeout;").Scan(&busy); err != nil || busy != 2500 {
 		t.Fatalf("busy_timeout = %d (err=%v), want 2500", busy, err)
+	}
+	if n := rawCount(t, db, `SELECT COUNT(*) FROM sqlite_master WHERE type = 'index' AND name = 'idx_actions_run_step'`); n != 0 {
+		t.Fatalf("redundant idx_actions_run_step exists (%d), want 0", n)
+	}
+	for _, idxName := range []string{"idx_runs_one_running_per_session", "idx_event_inbox_unclaimed"} {
+		if n := rawCount(t, db, `SELECT COUNT(*) FROM sqlite_master WHERE type = 'index' AND name = ?`, idxName); n != 1 {
+			t.Fatalf("expected index %q count = %d, want 1", idxName, n)
+		}
 	}
 
 	// Close is idempotent and subsequent operations return ErrClosed.
@@ -255,4 +264,88 @@ func TestRegisterMigrationMultiNamespaceIdempotencyAndIsolation(t *testing.T) {
 	if n := rawCount(t, st.DB(), `SELECT COUNT(*) FROM schema_migrations WHERE namespace = 'ext/coding'`); n != 2 {
 		t.Fatalf("ext/coding recorded versions = %d, want 2", n)
 	}
+}
+
+func TestResourceIDGenerationAndStrictValidation(t *testing.T) {
+	t.Parallel()
+
+	// All core generators and extension NewID emit valid <prefix>_<24-lowercase-hex> IDs.
+	samples := []struct {
+		prefix string
+		id     string
+	}{
+		{store.IDPrefixProject, store.NewProjectID()},
+		{store.IDPrefixSession, store.NewSessionID()},
+		{store.IDPrefixRun, store.NewRunID()},
+		{store.IDPrefixMessage, store.NewMessageID()},
+		{store.IDPrefixAction, store.NewActionID()},
+		{store.IDPrefixEvent, store.NewEventID()},
+	}
+	extID, err := store.NewID("tmr")
+	if err != nil {
+		t.Fatalf("NewID(tmr) failed: %v", err)
+	}
+	samples = append(samples, struct {
+		prefix string
+		id     string
+	}{"tmr", extID})
+	for _, tc := range samples {
+		if err := store.ValidateID(tc.id, tc.prefix); err != nil {
+			t.Fatalf("ValidateID(%q, %q) unexpected error: %v", tc.id, tc.prefix, err)
+		}
+	}
+
+	// Concurrent ID generation produces unique IDs with zero collisions.
+	const workers, perWorker = 8, 64
+	var mu sync.Mutex
+	seen := make(map[string]struct{}, workers*perWorker)
+	var wg sync.WaitGroup
+	for range workers {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			local := make([]string, 0, perWorker)
+			for range perWorker {
+				local = append(local, store.NewSessionID())
+			}
+			mu.Lock()
+			for _, id := range local {
+				if _, dup := seen[id]; dup {
+					t.Errorf("duplicate generated ID %q", id)
+				}
+				seen[id] = struct{}{}
+			}
+			mu.Unlock()
+		}()
+	}
+	wg.Wait()
+
+	// Invalid prefixes and malformed resource IDs are strictly rejected.
+	for _, badPrefix := range []string{"", "p", "PRJ", "1prj", "bad_pfx", "bad/pfx", "waytoolongprefix1"} {
+		_, err := store.NewID(badPrefix)
+		assertErrIs(t, err, store.ErrInvalidInput)
+		assertErrIs(t, store.ValidateID(samples[0].id, badPrefix), store.ErrInvalidInput)
+	}
+	validHex := strings.TrimPrefix(store.NewProjectID(), store.IDPrefixProject+"_")
+	for _, badID := range []string{
+		"prj_fixed",
+		"ses_" + validHex,
+		"prj_" + strings.ToUpper(validHex),
+		"prj_" + validHex[:23],
+		"prj_" + validHex + "0",
+		"prj_../etc/passwd000000000",
+		" prj_" + validHex,
+	} {
+		assertErrIs(t, store.ValidateID(badID, store.IDPrefixProject), store.ErrInvalidInput)
+	}
+
+	// Store creation APIs enforce strict validation on explicit caller-supplied IDs.
+	st := openTestStore(t)
+	ctx := context.Background()
+	_, err = st.CreateProject(ctx, store.Project{ID: store.NewSessionID(), Name: "WrongPrefix"})
+	assertErrIs(t, err, store.ErrInvalidInput)
+	_, err = st.CreateProject(ctx, store.Project{ID: "prj_manual", Name: "NonObjectID"})
+	assertErrIs(t, err, store.ErrInvalidInput)
+	_, err = st.CreateSession(ctx, store.Session{ID: "ses_bad", Title: "Bad"})
+	assertErrIs(t, err, store.ErrInvalidInput)
 }

@@ -6,12 +6,13 @@ import (
 	"encoding/json"
 	"fmt"
 	"strings"
+	"time"
 )
 
 const (
 	projectCols = `id, name, repo_ref, metadata_json, created_at, updated_at`
-	sessionCols = `id, project_id, parent_session_id, forked_from_run_id, forked_up_to_seq,
-		title, active_model, paused, version, metadata_json, created_at, updated_at`
+	sessionCols = `id, project_id, parent_session_id, forked_up_to_seq,
+		title, active_model, paused, archived_at, version, metadata_json, created_at, updated_at`
 )
 
 // CreateProject persists a new Project, generating a stable ID when p.ID is empty.
@@ -19,7 +20,7 @@ func (s *Store) CreateProject(ctx context.Context, p Project) (Project, error) {
 	if strings.TrimSpace(p.Name) == "" {
 		return Project{}, fmt.Errorf("%w: project name is required", ErrInvalidInput)
 	}
-	id, err := resolveID(p.ID, "prj")
+	id, err := resolveID(p.ID, IDPrefixProject)
 	if err != nil {
 		return Project{}, err
 	}
@@ -84,7 +85,7 @@ func (s *Store) CreateSession(ctx context.Context, sess Session) (Session, error
 	if sess.ForkedUpToSeq < 0 {
 		return Session{}, fmt.Errorf("%w: negative forked_up_to_seq", ErrInvalidInput)
 	}
-	id, err := resolveID(sess.ID, "ses")
+	id, err := resolveID(sess.ID, IDPrefixSession)
 	if err != nil {
 		return Session{}, err
 	}
@@ -94,18 +95,23 @@ func (s *Store) CreateSession(ctx context.Context, sess Session) (Session, error
 	}
 	now := nowUTC()
 	nowStr := formatTime(now)
+	var archivedAt *time.Time
+	if sess.ArchivedAt != nil {
+		t := sess.ArchivedAt.UTC()
+		archivedAt = &t
+	}
 	out := Session{
 		ID: id, ProjectID: sess.ProjectID, ParentSessionID: sess.ParentSessionID,
-		ForkedFromRunID: sess.ForkedFromRunID, ForkedUpToSeq: sess.ForkedUpToSeq,
-		Title: sess.Title, ActiveModel: sess.ActiveModel, Paused: sess.Paused,
+		ForkedUpToSeq: sess.ForkedUpToSeq, Title: sess.Title, ActiveModel: sess.ActiveModel,
+		Paused: sess.Paused, ArchivedAt: archivedAt,
 		Version: 1, Metadata: json.RawMessage(meta), CreatedAt: now, UpdatedAt: now,
 	}
 	err = s.WithTx(ctx, func(tx *sql.Tx) error {
 		return execSQL(ctxOrBG(ctx), tx,
 			`INSERT INTO sessions (`+sessionCols+`) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?)`,
 			out.ID, nullString(out.ProjectID), nullString(out.ParentSessionID),
-			nullString(out.ForkedFromRunID), out.ForkedUpToSeq,
-			out.Title, out.ActiveModel, boolToInt(out.Paused), meta, nowStr, nowStr,
+			out.ForkedUpToSeq, out.Title, out.ActiveModel, boolToInt(out.Paused),
+			nullTime(out.ArchivedAt), meta, nowStr, nowStr,
 		)
 	})
 	return out, err
@@ -116,12 +122,24 @@ func (s *Store) GetSession(ctx context.Context, id string) (Session, error) {
 	return readOne(ctx, s, `SELECT `+sessionCols+` FROM sessions WHERE id = ?`, scanSession, id)
 }
 
-// ListSessions lists sessions, optionally filtered by projectID when non-empty.
-func (s *Store) ListSessions(ctx context.Context, projectID string) ([]Session, error) {
-	if projectID == "" {
-		return readList(ctx, s, `SELECT `+sessionCols+` FROM sessions ORDER BY created_at ASC, id ASC`, scanSession)
+// ListSessions lists sessions ordered by most recently updated first.
+// By default archived sessions are excluded unless filter.IncludeArchived is true.
+func (s *Store) ListSessions(ctx context.Context, filter ListSessionsFilter) ([]Session, error) {
+	var conds []string
+	var args []any
+	if filter.ProjectID != "" {
+		conds = append(conds, `project_id = ?`)
+		args = append(args, filter.ProjectID)
 	}
-	return readList(ctx, s, `SELECT `+sessionCols+` FROM sessions WHERE project_id = ? ORDER BY created_at ASC, id ASC`, scanSession, projectID)
+	if !filter.IncludeArchived {
+		conds = append(conds, `archived_at IS NULL`)
+	}
+	query := `SELECT ` + sessionCols + ` FROM sessions`
+	if len(conds) > 0 {
+		query += ` WHERE ` + strings.Join(conds, ` AND `)
+	}
+	query += ` ORDER BY updated_at DESC, id DESC`
+	return readList(ctx, s, query, scanSession, args...)
 }
 
 // UpdateSession performs an optimistic-locked update on mutable session fields.
@@ -136,10 +154,10 @@ func (s *Store) UpdateSession(ctx context.Context, sess Session) (Session, error
 	}
 	return withTxVal(ctx, s, func(c context.Context, tx *sql.Tx) (Session, error) {
 		res, err := tx.ExecContext(c,
-			`UPDATE sessions SET project_id = ?, title = ?, active_model = ?, paused = ?,
+			`UPDATE sessions SET project_id = ?, title = ?, active_model = ?, paused = ?, archived_at = ?,
 			 metadata_json = ?, version = version + 1, updated_at = ? WHERE id = ? AND version = ?`,
 			nullString(sess.ProjectID), sess.Title, sess.ActiveModel, boolToInt(sess.Paused),
-			meta, formatTime(nowUTC()), sess.ID, sess.Version,
+			nullTime(sess.ArchivedAt), meta, formatTime(nowUTC()), sess.ID, sess.Version,
 		)
 		if err != nil {
 			return Session{}, mapSQLiteErr(err)
@@ -156,13 +174,24 @@ func (s *Store) UpdateSession(ctx context.Context, sess Session) (Session, error
 	})
 }
 
+// DeleteSession permanently removes a session by ID, cascading to its runs, messages, actions,
+// and inbox events while preserving forked child sessions (parent_session_id set to NULL).
+func (s *Store) DeleteSession(ctx context.Context, id string) error {
+	if id == "" {
+		return fmt.Errorf("%w: session id is required", ErrInvalidInput)
+	}
+	return s.WithTx(ctx, func(tx *sql.Tx) error {
+		return execAffected(ctxOrBG(ctx), tx, `DELETE FROM sessions WHERE id = ?`, id)
+	})
+}
+
 // ForkSession atomically creates a child session copying messages with seq <= up_to_seq
 // (resolved via (RunID, StepNo) when UpToSeq == 0), without altering disk or Git state.
 func (s *Store) ForkSession(ctx context.Context, p ForkSessionParams) (Session, error) {
 	if p.SourceSessionID == "" || p.UpToSeq < 0 || p.StepNo < 0 {
 		return Session{}, fmt.Errorf("%w: invalid fork session parameters", ErrInvalidInput)
 	}
-	newIDVal, err := resolveID(p.NewSessionID, "ses")
+	newIDVal, err := resolveID(p.NewSessionID, IDPrefixSession)
 	if err != nil {
 		return Session{}, err
 	}
@@ -187,8 +216,8 @@ func (s *Store) ForkSession(ctx context.Context, p ForkSessionParams) (Session, 
 		now := nowUTC()
 		nowStr := formatTime(now)
 		if err := execSQL(c, tx,
-			`INSERT INTO sessions (`+sessionCols+`) VALUES (?, ?, ?, ?, ?, ?, ?, 0, 1, ?, ?, ?)`,
-			newIDVal, nullString(src.ProjectID), nullString(src.ID), nullString(p.RunID),
+			`INSERT INTO sessions (`+sessionCols+`) VALUES (?, ?, ?, ?, ?, ?, 0, NULL, 1, ?, ?, ?)`,
+			newIDVal, nullString(src.ProjectID), nullString(src.ID),
 			upToSeq, title, activeModel, string(src.Metadata), nowStr, nowStr,
 		); err != nil {
 			return Session{}, err
@@ -210,8 +239,7 @@ func (s *Store) ForkSession(ctx context.Context, p ForkSessionParams) (Session, 
 		}
 		return Session{
 			ID: newIDVal, ProjectID: src.ProjectID, ParentSessionID: src.ID,
-			ForkedFromRunID: p.RunID, ForkedUpToSeq: upToSeq,
-			Title: title, ActiveModel: activeModel, Version: 1,
+			ForkedUpToSeq: upToSeq, Title: title, ActiveModel: activeModel, Version: 1,
 			Metadata: src.Metadata, CreatedAt: now, UpdatedAt: now,
 		}, nil
 	})
@@ -229,16 +257,20 @@ func scanProject(s rowScanner) (Project, error) {
 
 func scanSession(s rowScanner) (Session, error) {
 	var sess Session
-	var projID, parentID, forkRunID sql.NullString
+	var projID, parentID, archivedRaw sql.NullString
 	var pausedInt int
 	var meta, created, updated string
 	if err := s.Scan(
-		&sess.ID, &projID, &parentID, &forkRunID, &sess.ForkedUpToSeq,
-		&sess.Title, &sess.ActiveModel, &pausedInt, &sess.Version, &meta, &created, &updated,
+		&sess.ID, &projID, &parentID, &sess.ForkedUpToSeq,
+		&sess.Title, &sess.ActiveModel, &pausedInt, &archivedRaw, &sess.Version, &meta, &created, &updated,
 	); err != nil {
 		return Session{}, err
 	}
-	sess.ProjectID, sess.ParentSessionID, sess.ForkedFromRunID = projID.String, parentID.String, forkRunID.String
+	sess.ProjectID, sess.ParentSessionID = projID.String, parentID.String
 	sess.Paused, sess.Metadata = pausedInt == 1, json.RawMessage(meta)
+	var err error
+	if sess.ArchivedAt, err = parseTimePtr(archivedRaw); err != nil {
+		return Session{}, err
+	}
 	return sess, parseCreatedUpdated(created, updated, &sess.CreatedAt, &sess.UpdatedAt)
 }

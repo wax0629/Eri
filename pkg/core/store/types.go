@@ -71,13 +71,20 @@ type Project struct {
 
 // Session represents a conversation thread with optimistic concurrency versioning.
 type Session struct {
-	ID, ProjectID, ParentSessionID, ForkedFromRunID string
-	ForkedUpToSeq                                   int64
-	Title, ActiveModel                              string
-	Paused                                          bool
-	Version                                         int64
-	Metadata                                        json.RawMessage
-	CreatedAt, UpdatedAt                            time.Time
+	ID, ProjectID, ParentSessionID string
+	ForkedUpToSeq                  int64
+	Title, ActiveModel             string
+	Paused                         bool
+	ArchivedAt                     *time.Time
+	Version                        int64
+	Metadata                       json.RawMessage
+	CreatedAt, UpdatedAt           time.Time
+}
+
+// ListSessionsFilter filters sessions returned by ListSessions.
+type ListSessionsFilter struct {
+	ProjectID       string
+	IncludeArchived bool
 }
 
 // ForkSessionParams specifies how to fork a Session up to an inclusive message boundary.
@@ -98,6 +105,7 @@ type Run struct {
 	ErrorMessage                            string
 	UsageTotal                              model.UsageSummary
 	Metadata                                json.RawMessage
+	StartedAt                               *time.Time
 	CreatedAt, UpdatedAt                    time.Time
 	FinishedAt                              *time.Time
 }
@@ -176,13 +184,13 @@ type TransitionActionParams struct {
 	BlobPath, EditDiffRef       string
 }
 
-// InboxEvent represents a persisted event_inbox record keyed by idempotency EventID.
+// InboxEvent represents a persisted event_inbox record keyed by IdempotencyKey.
 type InboxEvent struct {
-	ID, EventID, SessionID, Type string
-	Payload                      json.RawMessage
-	RunID                        string
-	ClaimedAt                    *time.Time
-	CreatedAt                    time.Time
+	ID, IdempotencyKey, SessionID, Type string
+	Payload                             json.RawMessage
+	RunID                               string
+	ClaimedAt                           *time.Time
+	CreatedAt                           time.Time
 }
 
 // ClaimedSessionRun pairs a newly created running Run with the inbox event it claimed.

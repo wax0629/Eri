@@ -7,6 +7,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/wax0629/eri/pkg/core/model"
 	"github.com/wax0629/eri/pkg/core/store"
@@ -23,7 +24,7 @@ func TestEventInboxIdempotentDedup(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// Concurrent 16 goroutines enqueueing identical EventID: exactly 1 inserts, 15 deduplicate.
+	// Concurrent 16 goroutines enqueueing identical IdempotencyKey: exactly 1 inserts, 15 deduplicate.
 	const racers = 16
 	var insertedCount atomic.Int32
 	var wg sync.WaitGroup
@@ -34,15 +35,15 @@ func TestEventInboxIdempotentDedup(t *testing.T) {
 			defer wg.Done()
 			<-start
 			ev, inserted, err := st.EnqueueEvent(ctx, store.InboxEvent{
-				EventID: "evt_dedup_1", SessionID: sess1.ID, Type: "user_message",
+				IdempotencyKey: "github:pr46:review:1", SessionID: sess1.ID, Type: "user_message",
 				Payload: json.RawMessage(`{"text":"hello"}`),
 			})
 			if err != nil {
 				t.Errorf("EnqueueEvent() failed: %v", err)
 				return
 			}
-			if ev.EventID != "evt_dedup_1" {
-				t.Errorf("got EventID %q, want evt_dedup_1", ev.EventID)
+			if ev.IdempotencyKey != "github:pr46:review:1" {
+				t.Errorf("got IdempotencyKey %q, want github:pr46:review:1", ev.IdempotencyKey)
 			}
 			if inserted {
 				insertedCount.Add(1)
@@ -55,25 +56,25 @@ func TestEventInboxIdempotentDedup(t *testing.T) {
 	if insertedCount.Load() != 1 {
 		t.Fatalf("insertedCount = %d, want 1", insertedCount.Load())
 	}
-	if n := rawCount(t, st.DB(), `SELECT COUNT(*) FROM event_inbox WHERE event_id = 'evt_dedup_1'`); n != 1 {
+	if n := rawCount(t, st.DB(), `SELECT COUNT(*) FROM event_inbox WHERE idempotency_key = 'github:pr46:review:1'`); n != 1 {
 		t.Fatalf("db row count = %d, want 1", n)
 	}
-	gotEv, err := st.GetEvent(ctx, "evt_dedup_1")
+	gotEv, err := st.GetEvent(ctx, "github:pr46:review:1")
 	if err != nil || gotEv.SessionID != sess1.ID {
 		t.Fatalf("GetEvent() = (%+v, %v)", gotEv, err)
 	}
 	_, missingEvErr := st.GetEvent(ctx, "missing_evt")
 	assertErrIs(t, missingEvErr, store.ErrNotFound)
 
-	// Reusing the same EventID across a different session fails with ErrConflict.
+	// Reusing the same IdempotencyKey across a different session fails with ErrConflict.
 	_, _, err = st.EnqueueEvent(ctx, store.InboxEvent{
-		EventID: "evt_dedup_1", SessionID: sess2.ID, Type: "user_message",
+		IdempotencyKey: "github:pr46:review:1", SessionID: sess2.ID, Type: "user_message",
 	})
 	assertErrIs(t, err, store.ErrConflict)
-	_, _, err = st.EnqueueEvent(ctx, store.InboxEvent{EventID: "", SessionID: sess1.ID, Type: "user_message"})
+	_, _, err = st.EnqueueEvent(ctx, store.InboxEvent{IdempotencyKey: "", SessionID: sess1.ID, Type: "user_message"})
 	assertErrIs(t, err, store.ErrInvalidInput)
 	_, _, err = st.EnqueueEvent(ctx, store.InboxEvent{
-		EventID: "bad_payload", SessionID: sess1.ID, Type: "user_message", Payload: json.RawMessage("{bad"),
+		IdempotencyKey: "bad_payload", SessionID: sess1.ID, Type: "user_message", Payload: json.RawMessage("{bad"),
 	})
 	assertErrIs(t, err, store.ErrInvalidInput)
 }
@@ -96,9 +97,14 @@ func TestClaimNextRunnableSessionSerialPerSessionAndPausedQueue(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	archAt := time.Now().UTC()
+	sessD, err := st.CreateSession(ctx, store.Session{Title: "D-Archived", ArchivedAt: &archAt})
+	if err != nil {
+		t.Fatal(err)
+	}
 
-	enqueue := func(sessID, eventID string) {
-		if _, _, err := st.EnqueueEvent(ctx, store.InboxEvent{EventID: eventID, SessionID: sessID, Type: "user_message"}); err != nil {
+	enqueue := func(sessID, key string) {
+		if _, _, err := st.EnqueueEvent(ctx, store.InboxEvent{IdempotencyKey: key, SessionID: sessID, Type: "user_message"}); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -106,9 +112,10 @@ func TestClaimNextRunnableSessionSerialPerSessionAndPausedQueue(t *testing.T) {
 	enqueue(sessA.ID, "a2")
 	enqueue(sessB.ID, "b1")
 	enqueue(sessC.ID, "c1")
+	enqueue(sessD.ID, "d1")
 
 	// 12 workers concurrently race ClaimNextRunnableSession:
-	// at most 1 run for A (a1), 1 run for B (b1), and 0 for paused C.
+	// at most 1 run for A (a1), 1 run for B (b1), and 0 for paused C or archived D.
 	const workers = 12
 	var mu sync.Mutex
 	var claimed []*store.ClaimedSessionRun
@@ -139,8 +146,8 @@ func TestClaimNextRunnableSessionSerialPerSessionAndPausedQueue(t *testing.T) {
 	}
 	seenSessions := map[string]string{}
 	for _, c := range claimed {
-		seenSessions[c.Event.SessionID] = c.Event.EventID
-		if c.Run.Epoch != 1 || c.Run.Status != store.RunStatusRunning {
+		seenSessions[c.Event.SessionID] = c.Event.IdempotencyKey
+		if c.Run.Epoch != 1 || c.Run.Status != store.RunStatusRunning || c.Run.StartedAt == nil {
 			t.Fatalf("claimed run invalid: %+v", c.Run)
 		}
 	}
@@ -161,13 +168,13 @@ func TestClaimNextRunnableSessionSerialPerSessionAndPausedQueue(t *testing.T) {
 		t.Fatal(err)
 	}
 	nextA, err := st.ClaimNextRunnableSession(ctx, "readonly")
-	if err != nil || nextA == nil || nextA.Event.EventID != "a2" || nextA.Run.ToolProfile != "readonly" {
+	if err != nil || nextA == nil || nextA.Event.IdempotencyKey != "a2" || nextA.Run.ToolProfile != "readonly" {
 		t.Fatalf("next claim after A completed = (%+v, %v), want a2", nextA, err)
 	}
 
 	// Paused C remains pending until unpaused via optimistic UpdateSession.
 	pendingC, err := st.ListPendingEvents(ctx, sessC.ID)
-	if err != nil || len(pendingC) != 1 || pendingC[0].EventID != "c1" {
+	if err != nil || len(pendingC) != 1 || pendingC[0].IdempotencyKey != "c1" {
 		t.Fatalf("pendingC = (%+v, %v), want [c1]", pendingC, err)
 	}
 	sessC.Paused = false
@@ -175,8 +182,21 @@ func TestClaimNextRunnableSessionSerialPerSessionAndPausedQueue(t *testing.T) {
 		t.Fatal(err)
 	}
 	nextC, err := st.ClaimNextRunnableSession(ctx, "full")
-	if err != nil || nextC == nil || nextC.Event.EventID != "c1" {
+	if err != nil || nextC == nil || nextC.Event.IdempotencyKey != "c1" {
 		t.Fatalf("next claim after unpausing C = (%+v, %v), want c1", nextC, err)
+	}
+
+	// Archived D remains skipped until unarchived (ArchivedAt = nil).
+	if none, err := st.ClaimNextRunnableSession(ctx, "full"); err != nil || none != nil {
+		t.Fatalf("archived session claimed = (%+v, %v), want nil", none, err)
+	}
+	sessD.ArchivedAt = nil
+	if _, err := st.UpdateSession(ctx, sessD); err != nil {
+		t.Fatal(err)
+	}
+	nextD, err := st.ClaimNextRunnableSession(ctx, "full")
+	if err != nil || nextD == nil || nextD.Event.IdempotencyKey != "d1" {
+		t.Fatalf("next claim after unarchiving D = (%+v, %v), want d1", nextD, err)
 	}
 }
 
@@ -190,13 +210,13 @@ func TestClaimSessionEventsCoalescingAndMultiHandleWAL(t *testing.T) {
 
 	for i := range 3 {
 		if _, _, err := st1.EnqueueEvent(ctx, store.InboxEvent{
-			EventID: fmt.Sprintf("batch_%d", i), SessionID: sess.ID, Type: "user_message",
+			IdempotencyKey: fmt.Sprintf("batch_%d", i), SessionID: sess.ID, Type: "user_message",
 		}); err != nil {
 			t.Fatal(err)
 		}
 	}
 	claimed, err := st1.ClaimSessionEvents(ctx, sess.ID, run.ID, 2)
-	if err != nil || len(claimed) != 2 || claimed[0].EventID != "batch_0" || claimed[1].EventID != "batch_1" {
+	if err != nil || len(claimed) != 2 || claimed[0].IdempotencyKey != "batch_0" || claimed[1].IdempotencyKey != "batch_1" {
 		t.Fatalf("ClaimSessionEvents(limit=2) = (%+v, %v)", claimed, err)
 	}
 
@@ -221,7 +241,7 @@ func TestClaimSessionEventsCoalescingAndMultiHandleWAL(t *testing.T) {
 		go func(n int) {
 			defer wg.Done()
 			if _, _, err := st2.EnqueueEvent(ctx, store.InboxEvent{
-				EventID: fmt.Sprintf("cross_%d", n), SessionID: sess.ID, Type: "timer_cron",
+				IdempotencyKey: fmt.Sprintf("cross_%d", n), SessionID: sess.ID, Type: "timer_cron",
 			}); err != nil {
 				t.Errorf("st2 EnqueueEvent: %v", err)
 			}
@@ -242,13 +262,23 @@ func TestClaimSessionEventsCoalescingAndMultiHandleWAL(t *testing.T) {
 		t.Fatalf("ListPendingEvents(all) = (len=%d, %v), want 11", len(allPending), err)
 	}
 
-	// ClaimSessionEvents rejects paused sessions and cross-session runs.
+	// ClaimSessionEvents rejects paused sessions, archived sessions, and cross-session runs.
 	sess.Paused = true
 	if sess, err = st1.UpdateSession(ctx, sess); err != nil {
 		t.Fatal(err)
 	}
 	_, pausedClaimErr := st1.ClaimSessionEvents(ctx, sess.ID, run.ID, 1)
 	assertErrIs(t, pausedClaimErr, store.ErrConflict)
+
+	nowArch := time.Now().UTC()
+	sess.Paused = false
+	sess.ArchivedAt = &nowArch
+	if sess, err = st1.UpdateSession(ctx, sess); err != nil {
+		t.Fatal(err)
+	}
+	_, archivedClaimErr := st1.ClaimSessionEvents(ctx, sess.ID, run.ID, 1)
+	assertErrIs(t, archivedClaimErr, store.ErrConflict)
+
 	otherSess, err := st1.CreateSession(ctx, store.Session{Title: "Other"})
 	if err != nil {
 		t.Fatal(err)

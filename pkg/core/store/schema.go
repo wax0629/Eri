@@ -20,14 +20,14 @@ var coreMigrations = []string{
 		id TEXT PRIMARY KEY,
 		project_id TEXT REFERENCES projects(id) ON DELETE SET NULL,
 		parent_session_id TEXT REFERENCES sessions(id) ON DELETE SET NULL,
-		forked_from_run_id TEXT,
 		forked_up_to_seq INTEGER NOT NULL DEFAULT 0 CHECK (forked_up_to_seq >= 0),
 		title TEXT NOT NULL DEFAULT '', active_model TEXT NOT NULL DEFAULT '',
 		paused INTEGER NOT NULL DEFAULT 0 CHECK (paused IN (0, 1)),
+		archived_at TEXT,
 		version INTEGER NOT NULL DEFAULT 1 CHECK (version >= 1),
 		metadata_json TEXT NOT NULL DEFAULT '{}', created_at TEXT NOT NULL, updated_at TEXT NOT NULL
 	);
-	CREATE INDEX IF NOT EXISTS idx_sessions_project ON sessions(project_id, updated_at);
+	CREATE INDEX IF NOT EXISTS idx_sessions_project ON sessions(project_id, archived_at, updated_at);
 	CREATE TABLE IF NOT EXISTS runs (
 		id TEXT PRIMARY KEY,
 		session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
@@ -38,9 +38,10 @@ var coreMigrations = []string{
 		epoch INTEGER NOT NULL DEFAULT 0 CHECK (epoch >= 0),
 		stop_reason TEXT NOT NULL DEFAULT '', error_message TEXT NOT NULL DEFAULT '',
 		usage_total_json TEXT NOT NULL DEFAULT '{}', metadata_json TEXT NOT NULL DEFAULT '{}',
-		created_at TEXT NOT NULL, updated_at TEXT NOT NULL, finished_at TEXT
+		started_at TEXT, created_at TEXT NOT NULL, updated_at TEXT NOT NULL, finished_at TEXT
 	);
 	CREATE INDEX IF NOT EXISTS idx_runs_session_status ON runs(session_id, status, created_at);
+	CREATE UNIQUE INDEX IF NOT EXISTS idx_runs_one_running_per_session ON runs(session_id) WHERE status = 'running';
 	CREATE TRIGGER IF NOT EXISTS trg_runs_monotonic_epoch
 	BEFORE UPDATE ON runs WHEN NEW.epoch < OLD.epoch
 	BEGIN SELECT RAISE(ABORT, 'run epoch must be monotonic'); END;
@@ -78,7 +79,6 @@ var coreMigrations = []string{
 		UNIQUE (run_id, step_no, action_index),
 		UNIQUE (message_id, tool_use_id)
 	);
-	CREATE INDEX IF NOT EXISTS idx_actions_run_step ON actions(run_id, step_no, action_index);
 	CREATE TRIGGER IF NOT EXISTS trg_actions_immutable_snapshot
 	BEFORE UPDATE ON actions
 	WHEN NEW.run_id != OLD.run_id OR NEW.session_id != OLD.session_id OR NEW.message_id != OLD.message_id
@@ -87,11 +87,12 @@ var coreMigrations = []string{
 		OR NEW.args_json != OLD.args_json OR NEW.side_effect != OLD.side_effect
 	BEGIN SELECT RAISE(ABORT, 'action execution snapshot is immutable'); END;
 	CREATE TABLE IF NOT EXISTS event_inbox (
-		id TEXT PRIMARY KEY, event_id TEXT NOT NULL UNIQUE,
+		id TEXT PRIMARY KEY, idempotency_key TEXT NOT NULL UNIQUE,
 		session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
 		type TEXT NOT NULL, payload_json TEXT NOT NULL DEFAULT '{}',
 		run_id TEXT REFERENCES runs(id) ON DELETE SET NULL,
 		claimed_at TEXT, created_at TEXT NOT NULL
 	);
-	CREATE INDEX IF NOT EXISTS idx_event_inbox_pending ON event_inbox(session_id, claimed_at, created_at);`,
+	CREATE INDEX IF NOT EXISTS idx_event_inbox_pending ON event_inbox(session_id, claimed_at, created_at);
+	CREATE INDEX IF NOT EXISTS idx_event_inbox_unclaimed ON event_inbox(created_at) WHERE claimed_at IS NULL;`,
 }

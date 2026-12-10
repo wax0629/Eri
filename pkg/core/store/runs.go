@@ -6,13 +6,14 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"time"
 
 	"github.com/wax0629/eri/pkg/core/model"
 )
 
 const (
 	runCols = `id, session_id, parent_run_id, tool_profile, status, current_step, epoch,
-		stop_reason, error_message, usage_total_json, metadata_json, created_at, updated_at, finished_at`
+		stop_reason, error_message, usage_total_json, metadata_json, started_at, created_at, updated_at, finished_at`
 	messageCols = `id, session_id, seq, run_id, step_no, role, content_json, provider, wire_api,
 		model, thinking_level, stop_reason, error_message, usage_json, cost_usd, cost_status, metadata_json, created_at`
 	actionCols = `id, run_id, session_id, message_id, step_no, action_index, tool_use_id, tool_name,
@@ -37,7 +38,7 @@ func (s *Store) CreateRun(ctx context.Context, r Run) (Run, error) {
 	if r.Status == RunStatusRunning && r.Epoch == 0 {
 		r.Epoch = 1
 	}
-	id, err := resolveID(r.ID, "run")
+	id, err := resolveID(r.ID, IDPrefixRun)
 	if err != nil {
 		return Run{}, err
 	}
@@ -51,19 +52,25 @@ func (s *Store) CreateRun(ctx context.Context, r Run) (Run, error) {
 	}
 	now := nowUTC()
 	nowStr := formatTime(now)
+	var startedAt *time.Time
+	if r.Status == RunStatusRunning {
+		t := now
+		startedAt = &t
+	}
 	out := Run{
 		ID: id, SessionID: r.SessionID, ParentRunID: r.ParentRunID, ToolProfile: r.ToolProfile,
 		Status: r.Status, CurrentStep: r.CurrentStep, Epoch: r.Epoch,
-		UsageTotal: r.UsageTotal.Clone(), Metadata: json.RawMessage(meta), CreatedAt: now, UpdatedAt: now,
+		UsageTotal: r.UsageTotal.Clone(), Metadata: json.RawMessage(meta),
+		StartedAt: startedAt, CreatedAt: now, UpdatedAt: now,
 	}
 	if out.UsageTotal == (model.UsageSummary{}) {
 		out.UsageTotal = model.NewUsageSummary()
 	}
 	err = s.WithTx(ctx, func(tx *sql.Tx) error {
 		return execSQL(ctxOrBG(ctx), tx,
-			`INSERT INTO runs (`+runCols+`) VALUES (?, ?, ?, ?, ?, ?, ?, '', '', ?, ?, ?, ?, NULL)`,
+			`INSERT INTO runs (`+runCols+`) VALUES (?, ?, ?, ?, ?, ?, ?, '', '', ?, ?, ?, ?, ?, NULL)`,
 			id, r.SessionID, nullString(r.ParentRunID), r.ToolProfile, string(r.Status),
-			r.CurrentStep, r.Epoch, usageRaw, meta, nowStr, nowStr,
+			r.CurrentStep, r.Epoch, usageRaw, meta, nullTime(startedAt), nowStr, nowStr,
 		)
 	})
 	return out, err
@@ -92,9 +99,10 @@ func (s *Store) AcquireRunLease(ctx context.Context, runID string, expectedEpoch
 		if cur.Status.IsTerminal() {
 			return Run{}, fmt.Errorf("%w: cannot acquire lease on terminal run (%s)", ErrInvalidTransition, cur.Status)
 		}
+		nowStr := formatTime(nowUTC())
 		if err := execSQL(c, tx,
-			`UPDATE runs SET status = ?, epoch = epoch + 1, updated_at = ? WHERE id = ? AND epoch = ?`,
-			string(RunStatusRunning), formatTime(nowUTC()), runID, expectedEpoch,
+			`UPDATE runs SET status = ?, epoch = epoch + 1, started_at = COALESCE(started_at, ?), updated_at = ? WHERE id = ? AND epoch = ?`,
+			string(RunStatusRunning), nowStr, nowStr, runID, expectedEpoch,
 		); err != nil {
 			return Run{}, err
 		}
@@ -162,15 +170,19 @@ func (s *Store) TransitionRunStatus(ctx context.Context, p TransitionRunParams) 
 			return Run{}, err
 		}
 		nowStr := formatTime(nowUTC())
+		startedAt := nullTime(cur.StartedAt)
+		if p.ToStatus == RunStatusRunning && !startedAt.Valid {
+			startedAt = sql.NullString{String: nowStr, Valid: true}
+		}
 		var finished sql.NullString
 		if p.ToStatus.IsTerminal() {
 			finished = sql.NullString{String: nowStr, Valid: true}
 		}
 		if err := execSQL(c, tx,
 			`UPDATE runs SET status = ?, stop_reason = ?, error_message = ?, current_step = ?,
-			 usage_total_json = ?, updated_at = ?, finished_at = ? WHERE id = ? AND epoch = ?`,
+			 usage_total_json = ?, started_at = ?, updated_at = ?, finished_at = ? WHERE id = ? AND epoch = ?`,
 			string(p.ToStatus), string(p.StopReason), p.ErrorMessage, nextStep,
-			usageRaw, nowStr, finished, p.RunID, p.ExpectedEpoch,
+			usageRaw, startedAt, nowStr, finished, p.RunID, p.ExpectedEpoch,
 		); err != nil {
 			return Run{}, err
 		}
@@ -264,7 +276,7 @@ func (s *Store) CommitAssistantStepActions(ctx context.Context, p CommitStepActi
 			if item.ToolUseID == "" || item.ToolName == "" {
 				return stepOut{}, fmt.Errorf("%w: action[%d] missing tool_use_id or tool_name", ErrInvalidInput, idx)
 			}
-			actID, err := resolveID(item.ID, "act")
+			actID, err := resolveID(item.ID, IDPrefixAction)
 			if err != nil {
 				return stepOut{}, err
 			}
@@ -371,7 +383,7 @@ func appendMessageTx(ctx context.Context, tx *sql.Tx, m StoredMessage) (StoredMe
 	if !cost.IsValid() {
 		return StoredMessage{}, fmt.Errorf("%w: invalid cost invariant (status=%q)", ErrInvalidInput, cost.Status)
 	}
-	id, err := resolveID(m.ID, "msg")
+	id, err := resolveID(m.ID, IDPrefixMessage)
 	if err != nil {
 		return StoredMessage{}, err
 	}
@@ -457,11 +469,11 @@ func canTransitionAction(from, to ActionState, sideEffect bool) bool {
 
 func scanRun(s rowScanner) (Run, error) {
 	var r Run
-	var parentRunID, stopReason, finishedRaw sql.NullString
+	var parentRunID, stopReason, startedRaw, finishedRaw sql.NullString
 	var statusStr, usageRaw, meta, created, updt string
 	if err := s.Scan(
 		&r.ID, &r.SessionID, &parentRunID, &r.ToolProfile, &statusStr, &r.CurrentStep, &r.Epoch,
-		&stopReason, &r.ErrorMessage, &usageRaw, &meta, &created, &updt, &finishedRaw,
+		&stopReason, &r.ErrorMessage, &usageRaw, &meta, &startedRaw, &created, &updt, &finishedRaw,
 	); err != nil {
 		return Run{}, err
 	}
@@ -473,6 +485,9 @@ func scanRun(s rowScanner) (Run, error) {
 		return Run{}, err
 	}
 	var err error
+	if r.StartedAt, err = parseTimePtr(startedRaw); err != nil {
+		return Run{}, err
+	}
 	r.FinishedAt, err = parseTimePtr(finishedRaw)
 	return r, err
 }

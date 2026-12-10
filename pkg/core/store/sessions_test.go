@@ -7,6 +7,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/wax0629/eri/internal/testkit"
 	"github.com/wax0629/eri/pkg/core/model"
@@ -29,13 +30,14 @@ func TestProjectAndSessionCRUDAndForeignKeys(t *testing.T) {
 	_, err = st.GetProject(ctx, "missing")
 	assertErrIs(t, err, store.ErrNotFound)
 
+	fixedPrjID := store.NewProjectID()
 	prj, err := st.CreateProject(ctx, store.Project{
-		ID: "prj_fixed", Name: "Eri", RepoRef: "wax0629/Eri", Metadata: json.RawMessage(`{"lang":"go"}`),
+		ID: fixedPrjID, Name: "Eri", RepoRef: "wax0629/Eri", Metadata: json.RawMessage(`{"lang":"go"}`),
 	})
 	if err != nil {
 		t.Fatalf("CreateProject() failed: %v", err)
 	}
-	_, dupErr := st.CreateProject(ctx, store.Project{ID: "prj_fixed", Name: "Dup"})
+	_, dupErr := st.CreateProject(ctx, store.Project{ID: fixedPrjID, Name: "Dup"})
 	assertErrIs(t, dupErr, store.ErrConflict)
 
 	prj.Name = "Eri Updated"
@@ -45,7 +47,7 @@ func TestProjectAndSessionCRUDAndForeignKeys(t *testing.T) {
 	}
 	prjs, err := st.ListProjects(ctx)
 	if err != nil || len(prjs) != 1 || prjs[0].ID != prj.ID {
-		t.Fatalf("ListProjects() = (%+v, %v), want [prj_fixed]", prjs, err)
+		t.Fatalf("ListProjects() = (%+v, %v), want [%s]", prjs, err, fixedPrjID)
 	}
 	_, updMissingErr := st.UpdateProject(ctx, store.Project{ID: "missing", Name: "X"})
 	assertErrIs(t, updMissingErr, store.ErrNotFound)
@@ -53,23 +55,49 @@ func TestProjectAndSessionCRUDAndForeignKeys(t *testing.T) {
 
 	// Session with empty ProjectID stores SQL NULL cleanly; invalid ProjectID fails FK.
 	standalone, err := st.CreateSession(ctx, store.Session{Title: "Standalone"})
-	if err != nil || standalone.ProjectID != "" || standalone.Version != 1 {
+	if err != nil || standalone.ProjectID != "" || standalone.Version != 1 || standalone.ArchivedAt != nil {
 		t.Fatalf("CreateSession(standalone) = (%+v, %v)", standalone, err)
 	}
-	_, fkErr := st.CreateSession(ctx, store.Session{ProjectID: "nonexistent"})
+	_, fkErr := st.CreateSession(ctx, store.Session{ProjectID: store.NewProjectID()})
 	assertErrIs(t, fkErr, store.ErrInvalidInput)
 
 	linked, err := st.CreateSession(ctx, store.Session{ProjectID: prj.ID, Title: "Linked"})
 	if err != nil {
 		t.Fatalf("CreateSession(linked) failed: %v", err)
 	}
-	byPrj, err := st.ListSessions(ctx, prj.ID)
+	// ListSessions orders by updated_at DESC, id DESC (most recently updated first).
+	standalone.Title = "Standalone Touched"
+	standalone, err = st.UpdateSession(ctx, standalone)
+	if err != nil {
+		t.Fatal(err)
+	}
+	byPrj, err := st.ListSessions(ctx, store.ListSessionsFilter{ProjectID: prj.ID})
 	if err != nil || len(byPrj) != 1 || byPrj[0].ID != linked.ID {
 		t.Fatalf("ListSessions(prj) = (%+v, %v), want [%s]", byPrj, err, linked.ID)
 	}
-	allSess, err := st.ListSessions(ctx, "")
-	if err != nil || len(allSess) != 2 {
-		t.Fatalf("ListSessions(all) = (%+v, %v), want 2", allSess, err)
+	allSess, err := st.ListSessions(ctx, store.ListSessionsFilter{})
+	if err != nil || len(allSess) != 2 || allSess[0].ID != standalone.ID || allSess[1].ID != linked.ID {
+		t.Fatalf("ListSessions(active) = (%+v, %v), want [standalone, linked] by updated_at DESC", allSess, err)
+	}
+
+	// Archiving hides a session from default ListSessions but exposes it with IncludeArchived.
+	archTime := time.Now().UTC()
+	linked.ArchivedAt = &archTime
+	linked, err = st.UpdateSession(ctx, linked)
+	if err != nil || linked.ArchivedAt == nil {
+		t.Fatalf("UpdateSession(archive) = (%+v, %v)", linked, err)
+	}
+	activeByPrj, err := st.ListSessions(ctx, store.ListSessionsFilter{ProjectID: prj.ID})
+	if err != nil || len(activeByPrj) != 0 {
+		t.Fatalf("ListSessions(prj, active) = (%+v, %v), want empty", activeByPrj, err)
+	}
+	withArchByPrj, err := st.ListSessions(ctx, store.ListSessionsFilter{ProjectID: prj.ID, IncludeArchived: true})
+	if err != nil || len(withArchByPrj) != 1 || withArchByPrj[0].ID != linked.ID {
+		t.Fatalf("ListSessions(prj, includeArchived) = (%+v, %v), want [%s]", withArchByPrj, err, linked.ID)
+	}
+	allWithArch, err := st.ListSessions(ctx, store.ListSessionsFilter{IncludeArchived: true})
+	if err != nil || len(allWithArch) != 2 {
+		t.Fatalf("ListSessions(all, includeArchived) = (len=%d, %v), want 2", len(allWithArch), err)
 	}
 
 	// Deleting project clears ProjectID via ON DELETE SET NULL without deleting session.
@@ -79,6 +107,44 @@ func TestProjectAndSessionCRUDAndForeignKeys(t *testing.T) {
 	reloaded, err := st.GetSession(ctx, linked.ID)
 	if err != nil || reloaded.ProjectID != "" {
 		t.Fatalf("GetSession after project delete = (%+v, %v), want empty ProjectID", reloaded, err)
+	}
+
+	// DeleteSession cascades to child runs/messages/inbox while keeping forked child sessions.
+	run := seedActiveRun(t, st, standalone.ID)
+	if _, err := st.AppendMessage(ctx, store.StoredMessage{
+		SessionID: standalone.ID, RunID: run.ID, Role: model.RoleUser,
+		Content: []model.ContentBlock{testkit.TextBlock("hi")},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := st.EnqueueEvent(ctx, store.InboxEvent{
+		IdempotencyKey: "del-sess-ev", SessionID: standalone.ID, Type: "user_message",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	child, err := st.ForkSession(ctx, store.ForkSessionParams{SourceSessionID: standalone.ID, UpToSeq: 1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	assertErrIs(t, st.DeleteSession(ctx, ""), store.ErrInvalidInput)
+	assertErrIs(t, st.DeleteSession(ctx, store.NewSessionID()), store.ErrNotFound)
+	if err := st.DeleteSession(ctx, standalone.ID); err != nil {
+		t.Fatalf("DeleteSession() failed: %v", err)
+	}
+	_, err = st.GetSession(ctx, standalone.ID)
+	assertErrIs(t, err, store.ErrNotFound)
+	if n := rawCount(t, st.DB(), `SELECT COUNT(*) FROM runs WHERE session_id = ?`, standalone.ID); n != 0 {
+		t.Fatalf("runs count after DeleteSession = %d, want 0", n)
+	}
+	if n := rawCount(t, st.DB(), `SELECT COUNT(*) FROM messages WHERE session_id = ?`, standalone.ID); n != 0 {
+		t.Fatalf("messages count after DeleteSession = %d, want 0", n)
+	}
+	if n := rawCount(t, st.DB(), `SELECT COUNT(*) FROM event_inbox WHERE session_id = ?`, standalone.ID); n != 0 {
+		t.Fatalf("event_inbox count after DeleteSession = %d, want 0", n)
+	}
+	survivingChild, err := st.GetSession(ctx, child.ID)
+	if err != nil || survivingChild.ParentSessionID != "" {
+		t.Fatalf("forked child after parent delete = (%+v, %v), want surviving root session", survivingChild, err)
 	}
 }
 
@@ -154,10 +220,9 @@ func TestForkSessionByRunAndStepBoundary(t *testing.T) {
 	}
 
 	run1 := seedActiveRun(t, st, sess.ID)
-	run2 := seedActiveRun(t, st, sess.ID)
 	spec := testkit.Spec("anthropic", model.WireAPIAnthropicMessages, "claude-sonnet-4-5")
 
-	// Append Run 1 step 0, Run 1 step 1, and Run 2 step 0.
+	// Append Run 1 step 0 and Run 1 step 1, complete Run 1, then run Run 2 step 0.
 	m1, err := st.AppendMessage(ctx, store.StoredMessage{
 		SessionID: sess.ID, RunID: run1.ID, StepNo: 0,
 		Role: model.RoleUser, Content: []model.ContentBlock{testkit.TextBlock("step0 prompt")},
@@ -176,6 +241,12 @@ func TestForkSessionByRunAndStepBoundary(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	if _, err := st.TransitionRunStatus(ctx, store.TransitionRunParams{
+		RunID: run1.ID, ExpectedEpoch: run1.Epoch, ToStatus: store.RunStatusCompleted, StopReason: model.StopReasonStop,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	run2 := seedActiveRun(t, st, sess.ID)
 	_, err = st.AppendMessage(ctx, store.StoredMessage{
 		SessionID: sess.ID, RunID: run2.ID, StepNo: 0,
 		Role: model.RoleUser, Content: []model.ContentBlock{testkit.TextBlock("run2 later msg")},
@@ -194,7 +265,7 @@ func TestForkSessionByRunAndStepBoundary(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ForkSession() failed: %v", err)
 	}
-	if forked.ParentSessionID != sess.ID || forked.ForkedFromRunID != run1.ID || forked.ForkedUpToSeq != 2 || forked.Paused || forked.Version != 1 {
+	if forked.ParentSessionID != sess.ID || forked.ForkedUpToSeq != 2 || forked.Paused || forked.ArchivedAt != nil || forked.Version != 1 {
 		t.Fatalf("unexpected forked metadata: %+v", forked)
 	}
 

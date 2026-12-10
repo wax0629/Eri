@@ -3,7 +3,6 @@ package store
 import (
 	"bytes"
 	"context"
-	"crypto/rand"
 	"crypto/sha256"
 	"database/sql"
 	"encoding/hex"
@@ -25,7 +24,6 @@ const (
 	defaultBusyTimeout  = 5 * time.Second
 	defaultMaxOpenConns = 4
 	privateDirPerm      = 0o700
-	idRandomBytes       = 16
 )
 
 type openOptions struct {
@@ -399,20 +397,6 @@ func execAffected(ctx context.Context, db dbRunner, query string, args ...any) e
 func sha256Hex(s string) string {
 	sum := sha256.Sum256([]byte(s))
 	return hex.EncodeToString(sum[:])
-}
-
-func resolveID(id, prefix string) (string, error) {
-	if trimmed := strings.TrimSpace(id); trimmed != "" {
-		if trimmed != id {
-			return "", fmt.Errorf("%w: id contains surrounding whitespace", ErrInvalidInput)
-		}
-		return trimmed, nil
-	}
-	var buf [idRandomBytes]byte
-	if _, err := rand.Read(buf[:]); err != nil {
-		return "", fmt.Errorf("generate id: %w", err)
-	}
-	return prefix + "_" + hex.EncodeToString(buf[:]), nil
 }
 
 func nowUTC() time.Time             { return time.Now().UTC() }
