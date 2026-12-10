@@ -28,6 +28,12 @@ description: >-
 ### Step 1：拆分或确认执行子 Issue
 动代码前，确认本次改动已有对应的执行子 Issue（`Task` / `Bug` / 模块级 `Feat-Design`）；若尚未创建，先在对应父基线（`#5` / `#6` / `#7`）下建子 Issue：
 
+* **单 PR 粒度硬校准（对标实测 ~600–1,200 行舒适区）**：
+  * 在本仓测试与边界标准下，实际 PR 总行数通常达到粗略估算的 **`2x–2.5x`**（单组 `foo.go + foo_test.go` 普遍落盘 `400–900` 行）。
+  * 每个执行子 Issue 必须收敛到 **1 个核心机制、1–2 个生产 `.go` 文件**（预估生产代码控制在 **`~150–300` 行**，使最终含测总 Diff 稳在 **`~600–1,200` 行**、变更文件 `2–4` 个以内）；一旦草案出现 **3 个及以上新增生产 `.go` 文件**（如同时包含装配骨架 + 门面业务 + 独立组件），必须继续拆分。
+  * **纯扩展接口随首个真实消费方落地**：尚未被本 PR 调用的 `Hook` 接口不要提前单独塞进底座骨架 PR（既避免撑大骨架体积，也杜绝为纯数据结构/空接口单独堆砌测试）。
+* **并行波次防冲突设计**：同一波并行开发的多个子 Issue 必须在正文中明确**互不重叠的文件白名单**（禁止同波并行修改共享装配文件或 `internal/testkit/*`；~30 行的薄装配委托留到下游集成子任务统一接通）。
+
 ```sh
 # 1. 创建子 Issue 并挂入 Milestone
 gh issue create --repo wax0629/Eri \
@@ -52,6 +58,7 @@ git worktree add -b <type>/<slug> .worktrees/wip-<slug> main
 
 * 分支前缀建议：`feat/`、`fix/`、`chore/`、`refactor/`、`docs/`。
 * **多工作树隔离红线**：严禁查看、修改或清理其他并行进行中的 `.worktrees/*` 目录。
+* **多会话并行派发守则**：批量开启多个新会话并行领任务前，先在当前主目录统一执行一次 `git pull --ff-only origin main`，并告知各子会话直接基于当前 `main` 执行 `git worktree add`（避免多会话同时在主目录并发 `git pull` 争抢 `.git` 锁）；**严禁要求子会话在推送前自起本地 subagent 做代码审查**（代码审查统一交给仓内已配置的 PR Review Bot）。
 
 ### Step 3：开发与提交前本地门禁
 所有编码、测试与 Git 提交均在 `.worktrees/wip-<slug>` 目录内完成：
@@ -69,6 +76,7 @@ task test:e2e
 
 * 提交遵循 Conventional Commits（如 `feat(core): ...`、`fix(store): ...`、`chore(eng): ...`），重点写清“为什么”。
 * 清理临时产物（`bin/`、`coverage.out` 已在 `.gitignore` 中，确认 `git status` 无意外跟踪文件）。
+* 本地 `task check` 与 `git diff --check` 通过后**直接进入 Step 4 推送开 PR**，不要在本地额外拉起 subagent 做预审（仓库已配置 CodeRabbit 自动初筛与按需 PR-Agent 审查）。
 
 ### Step 4：推送、开 PR 并对齐目录名 `pr<N>-<slug>`
 1. 推送分支并创建 PR（**严格区分 `Refs` 与 `Closes`**）：
@@ -99,9 +107,10 @@ task test:e2e
    ```sh
    git worktree move .worktrees/wip-<slug> .worktrees/pr<N>-<slug>
    ```
-3. 观察远端 CI 状态，确认所有 PR Job 全绿：
+3. 观察远端 **GitHub Actions `CI` 工作流**状态，确认必跑门禁 Job（`Lint & Dep Check`、`Unit & Component Tests (-race)`、`Zero-CGO Build`）全绿（**不要使用 `gh pr checks --watch` 阻塞死等 `CodeRabbit` 等外部 Review Bot**）：
    ```sh
-   gh pr checks <N> --repo wax0629/Eri --watch
+   RUN_ID=$(gh run list --repo wax0629/Eri --workflow CI --branch <type>/<slug> --limit 1 --json databaseId --jq '.[0].databaseId')
+   gh run watch "$RUN_ID" --repo wax0629/Eri --exit-status
    ```
 4. 若需根据 Review 意见返工，继续在 `.worktrees/pr<N>-<slug>` 内修改、重跑 `task check` 并推送即可。
 
@@ -131,3 +140,4 @@ gh run list --repo wax0629/Eri --branch main --limit 2
 | 仓库里同时存在多个 `.worktrees/` | 只在自己本次任务的工作树内操作 | 顺手 `rm -rf .worktrees/` 或改动别人正在开发的 worktree |
 | PR CI 出现偶发红灯（Flaky） | 在 `.worktrees/pr<N>-<slug>` 用 `-race -count=20` 复现根治 | 狂点 Re-run 碰运气绿了就合并 |
 | 本地跑完小改动急着推 PR | 先跑完 `task check`（含 `checkdeps` 与分层覆盖率）再 push | 跳过本地检查，把 CI 当编译器反复试错 |
+| 开 PR 后盯守远端门禁或派发新会话 | 只 watch GitHub Actions `CI` workflow；`task check` 过完直接推 PR 交由仓内 Review Bot | 用 `gh pr checks --watch` 阻塞干等 `CodeRabbit`，或让新会话自起 subagent 重复 Review |
