@@ -1,0 +1,54 @@
+# PR-Agent 仓库级审查配置（按需手动触发，与 .coderabbit.yaml 互补）
+# 仅在 PR 评论区输入 /review、/improve、/describe 或 /ask 时由 .github/workflows/pr-agent.yml 触发。
+
+[config]
+response_language = "zh-CN"
+repo_context_files = ["AGENTS.md"]
+repo_context_from_default_branch = true
+reasoning_effort = "medium"
+ai_timeout = 300
+output_run_details = true
+output_run_cost = true
+publish_review_failure_comment = true
+publish_error_details = true
+
+[pr_reviewer]
+inline_key_issues = true
+persistent_comment = true
+persistent_finding_state = true
+show_previous_findings_summary = true
+enable_review_labels_security = true
+enable_review_labels_effort = true
+num_max_findings = 8
+extra_instructions = """
+请聚焦高信噪比的架构边界、业务不变量、并发/故障边界与测试有效性问题（忽略可由 gofmt / golangci-lint / oxlint 自动检查的纯风格细枝末节），重点核对：
+1. 零 CGO 与 5 层单向依赖：交付构建强制 CGO_ENABLED=0（严禁引入 "C" 或 mattn/go-sqlite3，仅用纯 Go modernc.org/sqlite）；pkg/core/model 零仓内依赖；pkg/core 禁引 pkg/ext/* 与 internal/*；pkg/ext/* 纯 Headless、彼此零交叉依赖、禁引 internal/*；生产代码禁引 internal/testkit。
+2. Issue #5 §3.2 业务不变量：stop_reason=="length" 残缺 tool_use 零执行且严禁标 completed；崩溃恢复遇到 running 状态 side_effect 工具（含未白名单 MCP）严禁自动重跑（须标 UNKNOWN）；专用目录/Worktree 未就绪严禁回退；同步数据绝不触发执行；Layer 1 前缀纯净且落盘历史不可变；未知费用 cost_usd 必须序列化为 JSON null 而非 0，无缓存拆分命中率为 null 而非 0%；终结边界 Steer 恰一次；并发写版本锁不静默覆盖；Pack 零跨包依赖、auth.json 0600 脱敏，且 UI Module 禁绕过 Core Shell 读明文凭据或劫持核心运行控制。
+3. 工程边界与下游 API 可用性：排查 nil 解引用、int64/float64 溢出与 NaN/Inf、深拷贝 Clone 漏字段、锁竞态/锁内 I/O、HTTP resp.Body 与文件/SQLite 句柄泄露、errors.Is/errors.As 错误链，以及崩溃重启后的 JSON 持久化恢复与历史只读汇总能力。
+4. 测试有效性（反假绿与变异击杀）：浮点断言需防护 NaN/Inf（勿仅用 math.Abs(a-b) > tol）；汇总/加权/多状态用例需覆盖不等权重与不同顺序；JSON 契约用结构化断言而非宽松子串匹配；严禁 sqlmock、外网真实付费请求、读写 ~/.eri/ 或 ./.runtime/，必须使用 t.TempDir() 与真实 goroutine (-race)。
+"""
+
+[pr_code_suggestions]
+committable_code_suggestions = true
+extra_instructions = """
+仅对确有实质缺陷、边界漏洞或不变量风险的改动提供可直接提交的最小修复补丁，严格遵守 Eri 零 CGO、5 层单向依赖、Issue #5 业务不变量与仓内 Go/TypeScript 规范。
+"""
+
+[pr_questions]
+extra_instructions = """
+结合 AGENTS.md、Eri 五层架构与 Issue #5 不变量，用中文简洁准确回答问题并引用具体文件路径与行号。
+"""
+
+[ignore]
+glob = [
+  "web/package-lock.json",
+  "web/public/brand/**",
+  "assets/**",
+  "eri-ui-prototype/**",
+  "internal/webui/dist/**",
+  "**/*_gen.go",
+  "**/*.pb.go",
+  "**/*.svg",
+  "**/*.png",
+  "**/*.ico",
+]
