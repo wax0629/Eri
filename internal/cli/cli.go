@@ -98,16 +98,18 @@ func runServe(ctx context.Context, args []string, stdout, stderr io.Writer) int 
 
 	select {
 	case <-ctx.Done():
-		shutdownCtx, cancel := context.WithTimeout(context.Background(), shutdownTimeout)
-		defer cancel()
-		httpErr := httpServer.Shutdown(shutdownCtx)
+		httpShutdownCtx, httpCancel := context.WithTimeout(context.Background(), shutdownTimeout)
+		defer httpCancel()
+		httpErr := httpServer.Shutdown(httpShutdownCtx)
 		if httpErr != nil {
 			_ = httpServer.Close()
 		}
 		if serveErr := <-errCh; httpErr == nil && serveErr != nil && !errors.Is(serveErr, http.ErrServerClosed) {
 			httpErr = serveErr
 		}
-		rtErr := rt.Shutdown(shutdownCtx)
+		rtShutdownCtx, rtCancel := context.WithTimeout(context.Background(), shutdownTimeout)
+		defer rtCancel()
+		rtErr := rt.Shutdown(rtShutdownCtx)
 		if httpErr != nil {
 			_, _ = fmt.Fprintf(stderr, "shutdown error: %v\n", httpErr)
 			return 1

@@ -204,6 +204,10 @@ func TestRuntimeForkSessionMultiRunAndWorkspaceUntouched(t *testing.T) {
 		wantErr error
 	}{
 		{name: "empty request", req: core.ForkRequest{}, wantErr: store.ErrInvalidInput},
+		{name: "negative up_to_seq", req: core.ForkRequest{SourceSessionID: sess.ID, UpToSeq: -1}, wantErr: store.ErrInvalidInput},
+		{name: "negative step_no with up_to_seq", req: core.ForkRequest{SourceSessionID: sess.ID, UpToSeq: 2, StepNo: -1}, wantErr: store.ErrInvalidInput},
+		{name: "negative up_to_seq with run_id", req: core.ForkRequest{SourceSessionID: sess.ID, RunID: run1.ID, StepNo: 1, UpToSeq: -1}, wantErr: store.ErrInvalidInput},
+		{name: "negative step_no with run_id", req: core.ForkRequest{SourceSessionID: sess.ID, RunID: run1.ID, StepNo: -1}, wantErr: store.ErrInvalidInput},
 		{name: "ambiguous up_to_seq and run_id", req: core.ForkRequest{SourceSessionID: sess.ID, RunID: run1.ID, UpToSeq: 1}, wantErr: store.ErrInvalidInput},
 		{name: "step_no without run_id", req: core.ForkRequest{SourceSessionID: sess.ID, StepNo: 1}, wantErr: store.ErrInvalidInput},
 		{name: "missing source session", req: core.ForkRequest{SourceSessionID: "missing", UpToSeq: 1}, wantErr: store.ErrNotFound},
@@ -224,6 +228,39 @@ func TestRuntimeForkSessionMultiRunAndWorkspaceUntouched(t *testing.T) {
 	}
 	if _, err := rt.ForkSession(ctx, core.ForkRequest{SourceSessionID: sess.ID, UpToSeq: 1}); !errors.Is(err, core.ErrRuntimeClosed) {
 		t.Fatalf("ForkSession(after Close) err = %v, want %v", err, core.ErrRuntimeClosed)
+	}
+}
+
+func TestRuntimeForkSessionClosedExternalEventBusReportsError(t *testing.T) {
+	t.Parallel()
+
+	extBus := core.NewEventBus()
+	rt := newTestRuntime(t, core.WithEventBus(extBus))
+	ctx := context.Background()
+
+	sess, err := rt.Store().CreateSession(ctx, store.Session{Title: "Source"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	appendSessionMsg(t, rt.Store(), store.StoredMessage{
+		SessionID: sess.ID, Role: model.RoleUser,
+		Content: []model.ContentBlock{testkit.TextBlock("hello")},
+	})
+
+	if err := extBus.Close(); err != nil {
+		t.Fatalf("extBus.Close() error: %v", err)
+	}
+
+	forked, err := rt.ForkSession(ctx, core.ForkRequest{SourceSessionID: sess.ID, UpToSeq: 1})
+	if !errors.Is(err, core.ErrEventBusClosed) {
+		t.Fatalf("ForkSession with closed external EventBus err = %v, want %v", err, core.ErrEventBusClosed)
+	}
+	if forked.ID == "" || forked.ParentSessionID != sess.ID || forked.ForkedUpToSeq != 1 {
+		t.Fatalf("expected committed forked session to be returned alongside publish error, got %+v", forked)
+	}
+	persisted, getErr := rt.Store().GetSession(ctx, forked.ID)
+	if getErr != nil || persisted.ID != forked.ID {
+		t.Fatalf("expected forked session to be persisted in store, got (%+v, %v)", persisted, getErr)
 	}
 }
 

@@ -3,7 +3,6 @@ package core
 import (
 	"context"
 	"encoding/json"
-	"errors"
 	"fmt"
 
 	"github.com/wax0629/eri/pkg/core/model"
@@ -116,11 +115,17 @@ func (r *Runtime) ForkSession(ctx context.Context, req ForkRequest) (store.Sessi
 	}
 	defer r.opWG.Done()
 
-	if req.UpToSeq > 0 && req.RunID != "" {
+	if req.UpToSeq < 0 || req.StepNo < 0 {
+		return store.Session{}, fmt.Errorf("%w: up_to_seq and step_no must be non-negative", store.ErrInvalidInput)
+	}
+	if req.UpToSeq != 0 && req.RunID != "" {
 		return store.Session{}, fmt.Errorf("%w: specify either up_to_seq or run_id, not both", store.ErrInvalidInput)
 	}
-	if req.RunID == "" && req.StepNo > 0 {
+	if req.RunID == "" && req.StepNo != 0 {
 		return store.Session{}, fmt.Errorf("%w: step_no requires run_id", store.ErrInvalidInput)
+	}
+	if r.beforeForkStore != nil {
+		r.beforeForkStore()
 	}
 
 	forked, err := r.store.ForkSession(ctx, store.ForkSessionParams{
@@ -152,15 +157,15 @@ func (r *Runtime) ForkSession(ctx context.Context, req ForkRequest) (store.Sessi
 	}
 	raw, err := json.Marshal(payload)
 	if err != nil {
-		return forked, fmt.Errorf("marshal session.updated payload: %w", err)
+		return forked, fmt.Errorf("session %s forked, marshal session.updated payload: %w", forked.ID, err)
 	}
 	if r.events != nil {
 		if _, err := r.events.Publish(Event{
 			Type:      EventSessionUpdated,
 			SessionID: forked.ID,
 			Data:      raw,
-		}); err != nil && !errors.Is(err, ErrEventBusClosed) {
-			return forked, fmt.Errorf("publish session.updated event: %w", err)
+		}); err != nil {
+			return forked, fmt.Errorf("session %s forked, publish session.updated event: %w", forked.ID, err)
 		}
 	}
 	return forked, nil

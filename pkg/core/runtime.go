@@ -69,7 +69,12 @@ type Runtime struct {
 	closeMu   sync.Mutex
 	closed    atomic.Bool
 	closeDone chan struct{}
+	closeErr  error
 	opWG      sync.WaitGroup
+
+	// Test-only synchronization hook (nil in production) used by internal concurrency tests
+	// to deterministically pause an in-flight ForkSession after beginOp.
+	beforeForkStore func()
 }
 
 // New constructs a core Runtime with the provided functional options.
@@ -203,7 +208,7 @@ func (r *Runtime) HomeDir() string {
 }
 
 func (r *Runtime) beginOp() error {
-	if r == nil {
+	if r == nil || r.store == nil {
 		return ErrRuntimeClosed
 	}
 	r.closeMu.Lock()
@@ -229,7 +234,13 @@ func (r *Runtime) Close() error {
 // operations to complete, invokes registered capability closers in registration order,
 // closes any runtime-owned EventBus, and finally closes any runtime-owned Store.
 // Externally injected resources (WithStore, WithEventBus) are never closed.
-func (r *Runtime) Shutdown(ctx context.Context) (retErr error) {
+//
+// Both the first caller and concurrent callers respect ctx's deadline/cancellation.
+// If ctx expires while in-flight operations or capability closers are still running,
+// Shutdown returns ctx.Err() without closing in-use resources; the single background
+// shutdown worker retains ownership of cleanup and closes owned EventBus/Store once
+// in-flight operations finish. Callers may invoke Shutdown again to wait for completion.
+func (r *Runtime) Shutdown(ctx context.Context) error {
 	if r == nil {
 		return nil
 	}
@@ -242,45 +253,64 @@ func (r *Runtime) Shutdown(ctx context.Context) (retErr error) {
 		r.closeDone = make(chan struct{})
 	}
 	done := r.closeDone
-	if r.closed.Swap(true) {
-		r.closeMu.Unlock()
-		select {
-		case <-done:
-			return nil
-		default:
-		}
-		select {
-		case <-done:
-			return nil
-		case <-ctx.Done():
-			return ctx.Err()
-		}
+	isFirst := !r.closed.Swap(true)
+	if isFirst {
+		go r.runShutdown(ctx, done)
 	}
 	r.closeMu.Unlock()
 
+	select {
+	case <-done:
+		if isFirst {
+			return r.closeErr
+		}
+		return nil
+	default:
+	}
+
+	select {
+	case <-done:
+		if isFirst {
+			return r.closeErr
+		}
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+func (r *Runtime) runShutdown(ctx context.Context, done chan struct{}) {
 	defer close(done)
 
 	r.opWG.Wait()
 
 	var errs []error
-	defer func() {
-		if r.ownedEventBus && r.events != nil {
-			if err := r.events.Close(); err != nil {
-				errs = append(errs, fmt.Errorf("close event bus: %w", err))
-			}
-		}
-		if r.ownedStore && r.store != nil {
-			if err := r.store.Close(); err != nil {
-				errs = append(errs, fmt.Errorf("close store: %w", err))
-			}
-		}
-		retErr = errors.Join(errs...)
-	}()
-
 	for _, c := range r.closers {
-		if err := c.closeFn(ctx); err != nil {
-			errs = append(errs, fmt.Errorf("close capability %s: %w", c.label, err))
+		if err := invokeCapabilityCloser(ctx, c); err != nil {
+			errs = append(errs, err)
 		}
+	}
+	if r.ownedEventBus && r.events != nil {
+		if err := r.events.Close(); err != nil {
+			errs = append(errs, fmt.Errorf("close event bus: %w", err))
+		}
+	}
+	if r.ownedStore && r.store != nil {
+		if err := r.store.Close(); err != nil {
+			errs = append(errs, fmt.Errorf("close store: %w", err))
+		}
+	}
+	r.closeErr = errors.Join(errs...)
+}
+
+func invokeCapabilityCloser(ctx context.Context, c capabilityCloser) (retErr error) {
+	defer func() {
+		if rec := recover(); rec != nil {
+			retErr = fmt.Errorf("close capability %s panicked: %v", c.label, rec)
+		}
+	}()
+	if err := c.closeFn(ctx); err != nil {
+		return fmt.Errorf("close capability %s: %w", c.label, err)
 	}
 	return nil
 }

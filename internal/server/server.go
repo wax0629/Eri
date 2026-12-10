@@ -36,6 +36,15 @@ func New(rt *core.Runtime) (*Server, error) {
 		return nil, err
 	}
 	webFS, embedded := webui.DistFS()
+	caps := rt.Capabilities()
+	modules := caps.Modules
+	if len(modules) == 0 {
+		modules = []string{"core"}
+	}
+	packs := caps.Packs
+	if packs == nil {
+		packs = []string{}
+	}
 	return &Server{
 		runtime:    rt,
 		webFS:      webFS,
@@ -44,8 +53,8 @@ func New(rt *core.Runtime) (*Server, error) {
 		capabilities: Capabilities{
 			Version:    "0.0.0-dev",
 			WebUIEmbed: embedded,
-			Modules:    []string{"core"},
-			Packs:      []string{},
+			Modules:    modules,
+			Packs:      packs,
 		},
 	}, nil
 }

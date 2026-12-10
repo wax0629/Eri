@@ -8,6 +8,8 @@ import (
 	"path/filepath"
 	"reflect"
 	"runtime"
+	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -362,27 +364,89 @@ func TestRuntimeShutdownEdgeCases(t *testing.T) {
 		}
 	})
 
-	t.Run("panicking capability closer still closes owned EventBus and Store", func(t *testing.T) {
+	t.Run("first Shutdown respects deadline when closer blocks and completes cleanup after unblock", func(t *testing.T) {
+		t.Parallel()
+		started := make(chan struct{})
+		release := make(chan struct{})
+
+		rt, err := core.New(
+			core.WithHome(t.TempDir()),
+			core.WithCapability(core.CapabilityRegistration{
+				Module: "blocking",
+				Close: func(context.Context) error {
+					close(started)
+					<-release
+					return nil
+				},
+			}),
+		)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() {
+			select {
+			case <-release:
+			default:
+				close(release)
+			}
+			_ = rt.Close()
+		})
+
+		shortCtx, cancel := context.WithTimeout(context.Background(), 30*time.Millisecond)
+		defer cancel()
+		if err := rt.Shutdown(shortCtx); !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("first Shutdown(shortCtx) = %v, want %v", err, context.DeadlineExceeded)
+		}
+		<-started
+
+		// Owned resources must stay open until the blocking closer exits.
+		if _, err := rt.Events().Publish(core.Event{Type: core.EventSessionUpdated, SessionID: "still-open"}); err != nil {
+			t.Fatalf("owned EventBus closed before closer finished: %v", err)
+		}
+		if _, err := rt.Store().CreateSession(context.Background(), store.Session{Title: "StillOpen"}); err != nil {
+			t.Fatalf("owned Store closed before closer finished: %v", err)
+		}
+
+		close(release)
+		if err := rt.Shutdown(context.Background()); err != nil {
+			t.Fatalf("follow-up Shutdown() = %v, want nil", err)
+		}
+		if _, err := rt.Events().Publish(core.Event{Type: core.EventSessionUpdated, SessionID: "closed"}); !errors.Is(err, core.ErrEventBusClosed) {
+			t.Fatalf("owned EventBus not closed after unblock: %v", err)
+		}
+		if _, err := rt.Store().CreateSession(context.Background(), store.Session{Title: "Closed"}); !errors.Is(err, store.ErrClosed) {
+			t.Fatalf("owned Store not closed after unblock: %v", err)
+		}
+	})
+
+	t.Run("panicking capability closer is recovered into error and closes remaining resources", func(t *testing.T) {
 		t.Parallel()
 		home := filepath.Join(t.TempDir(), "panic-close-home")
+		var secondCloserRan atomic.Bool
 		rt, err := core.New(
 			core.WithHome(home),
 			core.WithCapability(core.CapabilityRegistration{
 				Module: "panicky",
 				Close:  func(context.Context) error { panic("closer panic") },
 			}),
+			core.WithCapability(core.CapabilityRegistration{
+				Module: "survivor",
+				Close: func(context.Context) error {
+					secondCloserRan.Store(true)
+					return nil
+				},
+			}),
 		)
 		if err != nil {
 			t.Fatal(err)
 		}
 
-		var panicked any
-		func() {
-			defer func() { panicked = recover() }()
-			_ = rt.Close()
-		}()
-		if panicked == nil {
-			t.Fatal("expected panic from capability closer")
+		err = rt.Close()
+		if err == nil || !strings.Contains(err.Error(), "closer panic") {
+			t.Fatalf("rt.Close() err = %v, want recovered panic error", err)
+		}
+		if !secondCloserRan.Load() {
+			t.Fatal("subsequent capability closer did not run after earlier closer panic")
 		}
 		if _, err := rt.Events().Publish(core.Event{Type: core.EventSessionUpdated, SessionID: "s1"}); !errors.Is(err, core.ErrEventBusClosed) {
 			t.Fatalf("EventBus not closed after closer panic: %v", err)
@@ -412,6 +476,9 @@ func TestRuntimeShutdownEdgeCases(t *testing.T) {
 		}
 
 		var zeroRT core.Runtime
+		if _, err := zeroRT.ForkSession(context.Background(), core.ForkRequest{SourceSessionID: "s1", UpToSeq: 1}); !errors.Is(err, core.ErrRuntimeClosed) {
+			t.Fatalf("zero Runtime.ForkSession() = %v, want %v", err, core.ErrRuntimeClosed)
+		}
 		if err := zeroRT.Close(); err != nil {
 			t.Fatalf("zero Runtime.Close() = %v", err)
 		}

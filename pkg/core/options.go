@@ -115,6 +115,9 @@ func WithModelRegistry(reg *model.ModelRegistry) Option {
 }
 
 // WithAuthStore injects a caller-managed *model.AuthStore instead of opening <HomeDir>/auth.json.
+// A runtime home directory assumes a single writer for auth.json at a time; multiple Runtime
+// instances in the same process targeting the same HomeDir must share one *model.AuthStore via
+// WithAuthStore to avoid stale-snapshot overwrites.
 func WithAuthStore(auth *model.AuthStore) Option {
 	return func(c *Config) error {
 		if auth == nil {
