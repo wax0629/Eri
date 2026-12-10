@@ -1,5 +1,5 @@
 // Package cli implements the command-line interface for cmd/eri
-// (serve, version, and future run / ls / timer subcommands).
+// (serve, ls, version, and future run / timer subcommands).
 package cli
 
 import (
@@ -38,6 +38,8 @@ func Run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 		return 0
 	case "serve":
 		return runServe(ctx, args[1:], stdout, stderr)
+	case "ls":
+		return runLS(ctx, args[1:], stdout, stderr)
 	case "-h", "--help", "help":
 		printUsage(stdout)
 		return 0
@@ -136,5 +138,6 @@ func printUsage(w io.Writer) {
 	_, _ = fmt.Fprintln(w, "Usage: eri <command> [flags]")
 	_, _ = fmt.Fprintln(w, "Commands:")
 	_, _ = fmt.Fprintln(w, "  serve    Start the local Eri HTTP/SSE runtime server")
+	_, _ = fmt.Fprintln(w, "  ls       List projects, sessions, and latest run status")
 	_, _ = fmt.Fprintln(w, "  version  Print Eri version")
 }

@@ -32,7 +32,7 @@ func TestRunBasicCommands(t *testing.T) {
 			name:     "help",
 			args:     []string{"help"},
 			wantCode: 0,
-			wantOut:  "Usage:",
+			wantOut:  "  ls       ",
 		},
 		{
 			name:     "version",
