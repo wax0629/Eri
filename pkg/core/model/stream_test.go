@@ -383,6 +383,22 @@ func TestOpenSSEStreamTimeoutsCancelBodyCloseAndRedirects(t *testing.T) {
 			model.HTTPStreamRequest{URL: "http://relay.example.com/v1", Headers: map[string]string{"Authorization": "Bearer raw"}}); !errors.Is(err, model.ErrProviderInvalidInput) {
 			t.Fatalf("non-loopback plaintext header auth err=%v, want ErrProviderInvalidInput", err)
 		}
+		if _, err := model.OpenSSEStream(context.Background(), model.StreamClientConfig{HTTPClient: &http.Client{Transport: okRT}},
+			model.HTTPStreamRequest{URL: "http://relay.example.com/v1", Headers: map[string]string{"Cookie": "session=secret"}}); !errors.Is(err, model.ErrProviderInvalidInput) {
+			t.Fatalf("non-loopback plaintext cookie err=%v, want ErrProviderInvalidInput", err)
+		}
+		if s, err := model.OpenSSEStream(context.Background(), model.StreamClientConfig{HTTPClient: &http.Client{Transport: okRT}, AllowInsecureHTTP: true},
+			model.HTTPStreamRequest{URL: "http://relay.example.com/v1", Headers: map[string]string{"Cookie": "session=secret"}}); err != nil {
+			t.Fatalf("AllowInsecureHTTP cookie override failed: %v", err)
+		} else {
+			_ = s.Close()
+		}
+		if s, err := model.OpenSSEStream(context.Background(), model.StreamClientConfig{HTTPClient: &http.Client{Transport: okRT}},
+			model.HTTPStreamRequest{URL: "http://relay.example.com/v1", Headers: map[string]string{"Cookie": "   "}}); err != nil {
+			t.Fatalf("blank cookie on plaintext http should be allowed: %v", err)
+		} else {
+			_ = s.Close()
+		}
 		if s, err := model.OpenSSEStream(context.Background(), model.StreamClientConfig{HTTPClient: &http.Client{Transport: okRT}, AllowInsecureHTTP: true},
 			model.HTTPStreamRequest{URL: "http://relay.example.com/v1", Auth: model.NewBearerAuthProvider("sk-test")}); err != nil {
 			t.Fatalf("AllowInsecureHTTP override failed: %v", err)

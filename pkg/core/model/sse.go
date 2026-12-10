@@ -371,7 +371,7 @@ func hasRequestCredentials(req HTTPStreamRequest) bool {
 			continue
 		}
 		switch strings.ToLower(strings.TrimSpace(k)) {
-		case "authorization", "proxy-authorization", "x-api-key", "x-goog-api-key", "api-key":
+		case "authorization", "proxy-authorization", "x-api-key", "x-goog-api-key", "api-key", "cookie":
 			return true
 		}
 	}
