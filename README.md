@@ -10,7 +10,9 @@
 
 <p align="center">
   可裁剪、可嵌入 Go Agent 微内核（SDK + Runtime）与可扩展本地工作台<br />
-  <a href="https://github.com/wax0629/Eri/issues/5">架构基线 · Issue #5</a>
+  <a href="https://github.com/wax0629/Eri/issues/5">架构基线 · #5</a> ·
+  <a href="https://github.com/wax0629/Eri/issues/6">工程规范 · #6</a> ·
+  <a href="https://github.com/wax0629/Eri/issues/7">交互视觉 · #7</a>
 </p>
 
 **Eri** 是一个从零使用 **Go（零 CGO 单二进制）** 构建的**可裁剪、可嵌入通用 Agent 微内核（SDK + Runtime）**，并附带一套开箱即用的**可扩展本地 Web 工作台与 CLI（`cmd/eri`）**。
@@ -22,7 +24,7 @@ Eri 采用 **Core（极简底座）/ Module（前后端解耦实现层）/ Pack�
 ## 核心能力
 
 1. **微内核与前后端解耦模块（`Core` + `Modules`）**
-   * **后端微内核（`pkg/core`）**：内置三大线协议模型适配（OpenAI-Compatible / Anthropic Messages / Google Gemini）、跨厂商消息清洗、5 桶互斥计费、`$0` 离线录制回放、SQLite WAL 状态存储、单主循环与生命周期钩子、统一 `Tool` 接口及本地 HTTP + 单连接 SSE 事件总线与 `GET /api/capabilities` 能力声明。
+   * **后端微内核（`pkg/core`）**：内置四大线协议流式模型适配（OpenAI Chat Completions / OpenAI Responses / Anthropic Messages / Google Gemini）、跨厂商消息清洗、5 桶互斥计费、`$0` 离线录制回放、纯 Go SQLite WAL 状态存储、单主循环与生命周期钩子、统一 `Tool` 接口及本地 HTTP + 单连接 SSE 事件总线与 `GET /api/capabilities` 能力声明。
    * **纯 Headless 后端模块（`pkg/ext/*`）**：通过 Go Functional Options 按需挂载上下文两级压缩（`ext/context`）、`SKILL.md` 与白盒 Markdown 记忆（`ext/knowledge`）、自研 Go MCP Host（`ext/mcp`）、逐 Action 崩溃恢复与熔断（`ext/reliability`）、文件/命令工具与 Worktree 隔离（`ext/coding`）、定时触发与外部 IM 通道（`ext/automation`）及 Span 追踪与外部基准关联（`ext/telemetry`），零前端假设。
    * **前端极简底座（`Core Shell`）**：与 `pkg/core` 1:1 对应，仅内置跨设备 `Project`/会话树、主对话与运行控制流（切模型、`Steer`、`Abort`、`Fork`）、模型设置以及 6 大标准 UI 扩展点（`sidebar` / `workspace` / `session-header` & `composer` / `message-renderer` / `settings` / `theme`）。
 2. **自包含扩展包与视图个性化（`Pack` + `View`）**

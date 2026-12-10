@@ -44,7 +44,6 @@ glob = [
   "web/package-lock.json",
   "web/public/brand/**",
   "assets/**",
-  "eri-ui-prototype/**",
   "internal/webui/dist/**",
   "**/*_gen.go",
   "**/*.pb.go",
