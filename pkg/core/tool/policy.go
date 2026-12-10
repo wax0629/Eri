@@ -144,6 +144,9 @@ func (c *PolicyChain) Evaluate(ctx context.Context, req PolicyRequest) (PolicyDe
 		if err != nil {
 			return PolicyDecision{}, fmt.Errorf("policy hook[%d]: %w", i, err)
 		}
+		if err := ctx.Err(); err != nil {
+			return PolicyDecision{}, err
+		}
 		if !dec.Verdict.IsValid() {
 			return PolicyDecision{}, fmt.Errorf("%w: hook[%d] returned %q", ErrInvalidPolicy, i, dec.Verdict)
 		}

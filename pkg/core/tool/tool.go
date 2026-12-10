@@ -9,6 +9,7 @@ import (
 	"maps"
 	"reflect"
 	"strings"
+	"unicode/utf8"
 
 	"github.com/wax0629/eri/pkg/core/model"
 )
@@ -229,6 +230,9 @@ func normalizeSchema(raw json.RawMessage) (json.RawMessage, error) {
 	if trimmed[0] != '{' {
 		return nil, fmt.Errorf("%w: schema must be a JSON object", ErrInvalidSchema)
 	}
+	if !utf8.Valid(trimmed) {
+		return nil, fmt.Errorf("%w: schema must be valid UTF-8", ErrInvalidSchema)
+	}
 	var buf bytes.Buffer
 	buf.Grow(len(trimmed))
 	if err := json.Compact(&buf, trimmed); err != nil {
@@ -243,7 +247,7 @@ func isNilValue(x any) bool {
 	}
 	v := reflect.ValueOf(x)
 	switch v.Kind() {
-	case reflect.Ptr, reflect.Interface, reflect.Func, reflect.Map, reflect.Slice:
+	case reflect.Chan, reflect.Ptr, reflect.Interface, reflect.Func, reflect.Map, reflect.Slice:
 		return v.IsNil()
 	default:
 		return false

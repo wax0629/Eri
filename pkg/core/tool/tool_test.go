@@ -117,6 +117,14 @@ func TestCallResultAndDefinitionImmutability(t *testing.T) {
 	if err := (tool.Definition{Name: "bad name", SideEffect: tool.SideEffectReadOnly}).Validate(); !errors.Is(err, tool.ErrInvalidTool) {
 		t.Fatalf("invalid Definition.Validate err = %v, want ErrInvalidTool", err)
 	}
+	var nilChanTool chanToolAndHook
+	if _, err := tool.DefinitionOf(nilChanTool); !errors.Is(err, tool.ErrInvalidTool) {
+		t.Fatalf("DefinitionOf(nil chan) err = %v, want ErrInvalidTool", err)
+	}
+	nonNilChanTool := make(chanToolAndHook)
+	if got, err := tool.DefinitionOf(nonNilChanTool); err != nil || got.Name != "chan_tool" {
+		t.Fatalf("DefinitionOf(non-nil chan) = (%+v, %v), want chan_tool", got, err)
+	}
 }
 
 func TestResolveCallMetadata(t *testing.T) {
@@ -125,6 +133,10 @@ func TestResolveCallMetadata(t *testing.T) {
 
 	if meta, err := tool.ResolveCallMetadata(ctx, nil, tool.Call{}); !errors.Is(err, tool.ErrInvalidTool) || meta.SideEffect != tool.SideEffectUnknown {
 		t.Fatalf("ResolveCallMetadata(nil) = (%+v, %v), want (unknown, ErrInvalidTool)", meta, err)
+	}
+	var nilChanTool chanToolAndHook
+	if meta, err := tool.ResolveCallMetadata(ctx, nilChanTool, tool.Call{}); !errors.Is(err, tool.ErrInvalidTool) || meta.SideEffect != tool.SideEffectUnknown {
+		t.Fatalf("ResolveCallMetadata(nil chan) = (%+v, %v), want (unknown, ErrInvalidTool)", meta, err)
 	}
 
 	staticMeta, err := tool.ResolveCallMetadata(ctx, newStubTool("read", tool.SideEffectReadOnly, pathSchema), tool.Call{ToolName: "read"})
@@ -143,7 +155,7 @@ func TestResolveCallMetadata(t *testing.T) {
 			case `{"server":"docs","tool":"invalid_se"}`:
 				return tool.CallMetadata{ResolvedTarget: "mcp:docs/invalid_se", SideEffect: tool.SideEffect("bogus")}, nil
 			case `{"server":"bad"}`:
-				return tool.CallMetadata{ResolvedTarget: "mcp:bad"}, classifyErr
+				return tool.CallMetadata{ResolvedTarget: "mcp:bad", SideEffect: tool.SideEffectReadOnly}, classifyErr
 			default:
 				return tool.CallMetadata{ResolvedTarget: "mcp:other", SideEffect: tool.SideEffectUnknown}, nil
 			}

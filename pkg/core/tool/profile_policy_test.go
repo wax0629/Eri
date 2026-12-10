@@ -1,6 +1,7 @@
 package tool_test
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -104,7 +105,27 @@ func TestToolProfileFilteringAndConservativeUnknownHandling(t *testing.T) {
 			if len(mdefs) != len(tc.wantNames) {
 				t.Fatalf("len(FilterModelDefinitions) = %d, want %d", len(mdefs), len(tc.wantNames))
 			}
+			if got := modelDefNames(mdefs); !slices.Equal(got, tc.wantNames) {
+				t.Fatalf("FilterModelDefinitions names = %v, want %v", got, tc.wantNames)
+			}
 		})
+	}
+
+	// Mutating caller slices after constructing FilterOptions must not alter option behavior.
+	allowBuf := []string{"read", "call_mcp_tool"}
+	denyBuf := []string{"grep"}
+	unknownBuf := []string{"call_mcp_tool"}
+	allowOpt := tool.WithAllowTools(allowBuf...)
+	denyOpt := tool.WithDenyTools(denyBuf...)
+	unknownOpt := tool.WithAllowReadOnlyUnknown(unknownBuf...)
+	allowBuf[0], denyBuf[0], unknownBuf[0] = "bash", "read", "bash"
+
+	defs, err := reg.Filter(tool.ToolProfileReadOnly, allowOpt, denyOpt, unknownOpt)
+	if err != nil {
+		t.Fatalf("Filter with reused options err = %v", err)
+	}
+	if got := defNames(defs); !slices.Equal(got, []string{"call_mcp_tool", "read"}) {
+		t.Fatalf("Filter with mutated caller slices = %v, want [call_mcp_tool read]", got)
 	}
 
 	// Unvalidated direct Definition with invalid SideEffect is conservatively rejected by all profiles.
@@ -144,7 +165,8 @@ func TestPolicyChainShortCircuitAndFailClosed(t *testing.T) {
 	t.Run("empty_and_nil_hooks_allow", func(t *testing.T) {
 		t.Parallel()
 		var typedNilHook tool.PolicyHookFunc
-		chain := tool.NewPolicyChain(nil, typedNilHook)
+		var nilChanHook chanToolAndHook
+		chain := tool.NewPolicyChain(nil, typedNilHook, nilChanHook)
 		if chain.Len() != 0 {
 			t.Fatalf("Len() = %d, want 0", chain.Len())
 		}
@@ -152,17 +174,25 @@ func TestPolicyChainShortCircuitAndFailClosed(t *testing.T) {
 		if err != nil || !dec.IsAllowed() || dec.IsDenied() {
 			t.Fatalf("Evaluate empty chain = (%+v, %v), want allow", dec, err)
 		}
+		if withChan := chain.Append(make(chanToolAndHook)); withChan.Len() != 1 {
+			t.Fatalf("Append(non-nil chan).Len() = %d, want 1", withChan.Len())
+		}
 	})
 
 	t.Run("deny_short_circuits_and_preserves_reason", func(t *testing.T) {
 		t.Parallel()
 		var secondCalled atomic.Bool
+		var secondSawMutated atomic.Bool
 		chain := tool.NewPolicyChain(
 			tool.PolicyHookFunc(func(_ context.Context, req tool.PolicyRequest) (tool.PolicyDecision, error) {
-				req.Call.Input[0] = 'X' // Must not leak into subsequent evaluation or caller.
+				req.Call.Input[0] = 'X' // Must not leak into subsequent hooks or caller.
+				req.Definition.Parameters[0] = 'Y'
 				return tool.PolicyDecision{Verdict: tool.PolicyAllow, Hook: "audit", Reason: "ok", Metadata: map[string]string{"step": "1"}}, nil
 			}),
-			tool.PolicyHookFunc(func(_ context.Context, _ tool.PolicyRequest) (tool.PolicyDecision, error) {
+			tool.PolicyHookFunc(func(_ context.Context, req tool.PolicyRequest) (tool.PolicyDecision, error) {
+				if !bytes.Equal(req.Call.Input, []byte(`{"cmd":"ls"}`)) || !bytes.Equal(req.Definition.Parameters, []byte(`{"type":"object"}`)) {
+					secondSawMutated.Store(true)
+				}
 				return tool.PolicyDecision{Verdict: tool.PolicyDeny, Hook: "guard"}, nil
 			}),
 			tool.PolicyHookFunc(func(_ context.Context, _ tool.PolicyRequest) (tool.PolicyDecision, error) {
@@ -180,8 +210,11 @@ func TestPolicyChainShortCircuitAndFailClosed(t *testing.T) {
 		if secondCalled.Load() {
 			t.Fatal("hook after deny was executed, expected short-circuit")
 		}
-		if sampleReq.Call.Input[0] != '{' {
-			t.Fatal("hook mutated caller PolicyRequest.Call.Input")
+		if secondSawMutated.Load() {
+			t.Fatal("subsequent hook received request mutated by earlier hook")
+		}
+		if sampleReq.Call.Input[0] != '{' || sampleReq.Definition.Parameters[0] != '{' {
+			t.Fatal("hook mutated caller PolicyRequest")
 		}
 	})
 
@@ -230,6 +263,18 @@ func TestPolicyChainShortCircuitAndFailClosed(t *testing.T) {
 		cancel()
 		if _, err := base.Evaluate(canceledCtx, sampleReq); !errors.Is(err, context.Canceled) {
 			t.Fatalf("canceled err = %v, want context.Canceled", err)
+		}
+
+		// Cancellation occurring inside the final hook must still short-circuit an Allow decision.
+		lateCtx, lateCancel := context.WithCancel(context.Background())
+		lateCancelChain := tool.NewPolicyChain(
+			tool.PolicyHookFunc(func(_ context.Context, _ tool.PolicyRequest) (tool.PolicyDecision, error) {
+				lateCancel()
+				return tool.AllowDecision(), nil
+			}),
+		)
+		if dec, err := lateCancelChain.Evaluate(lateCtx, sampleReq); !errors.Is(err, context.Canceled) || dec.IsAllowed() {
+			t.Fatalf("last-hook cancel Evaluate = (%+v, %v), want (non-allow, context.Canceled)", dec, err)
 		}
 	})
 }

@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"testing"
 
+	"github.com/wax0629/eri/pkg/core/model"
 	"github.com/wax0629/eri/pkg/core/tool"
 )
 
@@ -82,4 +83,26 @@ func defNames(defs []tool.Definition) []string {
 		names[i] = defs[i].Name
 	}
 	return names
+}
+
+func modelDefNames(defs []model.ToolDefinition) []string {
+	names := make([]string, len(defs))
+	for i := range defs {
+		names[i] = defs[i].Name
+	}
+	return names
+}
+
+// chanToolAndHook verifies reflect.Chan nil detection for both Tool and PolicyHook.
+type chanToolAndHook chan struct{}
+
+func (chanToolAndHook) Name() string                { return "chan_tool" }
+func (chanToolAndHook) Description() string         { return "channel tool" }
+func (chanToolAndHook) Schema() json.RawMessage     { return json.RawMessage(`{"type":"object"}`) }
+func (chanToolAndHook) SideEffect() tool.SideEffect { return tool.SideEffectReadOnly }
+func (chanToolAndHook) Execute(_ context.Context, _ tool.Call) (tool.Result, error) {
+	return tool.Result{Output: "ok"}, nil
+}
+func (chanToolAndHook) Evaluate(_ context.Context, _ tool.PolicyRequest) (tool.PolicyDecision, error) {
+	return tool.AllowDecision(), nil
 }

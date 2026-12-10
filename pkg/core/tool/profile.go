@@ -2,6 +2,7 @@ package tool
 
 import (
 	"fmt"
+	"slices"
 	"strings"
 )
 
@@ -13,7 +14,9 @@ type ToolProfile string
 const (
 	// ToolProfileFull exposes all registered tools without profile restrictions.
 	ToolProfileFull ToolProfile = "full"
-	// ToolProfileDream exposes local read-only tools plus memory_* and load_skill.
+	// ToolProfileDream exposes SideEffectReadOnly tools plus mutating memory_* tools
+	// (external MCP tools remain excluded by default via SideEffectUnknown; callers
+	// can further restrict exposed tools with WithDenyTools or WithFilterPredicate).
 	ToolProfileDream ToolProfile = "dream"
 	// ToolProfileReadOnly exposes strictly read-only tools (plus any explicitly allowlisted
 	// read-only unknown-side-effect dispatch tools enforced per call by PolicyHook).
@@ -41,22 +44,25 @@ type FilterOption func(*filterConfig)
 
 // WithAllowTools restricts filtered results to tools whose names are in names.
 func WithAllowTools(names ...string) FilterOption {
+	copied := slices.Clone(names)
 	return func(cfg *filterConfig) {
 		cfg.hasAllow = true
-		addToSet(&cfg.allow, names)
+		addToSet(&cfg.allow, copied)
 	}
 }
 
 // WithDenyTools excludes the named tools across all profiles (including ToolProfileFull).
 func WithDenyTools(names ...string) FilterOption {
-	return func(cfg *filterConfig) { addToSet(&cfg.deny, names) }
+	copied := slices.Clone(names)
+	return func(cfg *filterConfig) { addToSet(&cfg.deny, copied) }
 }
 
 // WithAllowReadOnlyUnknown explicitly permits named tools with SideEffectUnknown
 // (e.g. call_mcp_tool when local read-only MCP targets are allowlisted) under
 // ToolProfileReadOnly and ToolProfileDream. It never permits SideEffectMutating under readonly.
 func WithAllowReadOnlyUnknown(names ...string) FilterOption {
-	return func(cfg *filterConfig) { addToSet(&cfg.readOnlyUnknown, names) }
+	copied := slices.Clone(names)
+	return func(cfg *filterConfig) { addToSet(&cfg.readOnlyUnknown, copied) }
 }
 
 // WithFilterPredicate applies an additional custom filter predicate.

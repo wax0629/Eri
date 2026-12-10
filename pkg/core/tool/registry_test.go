@@ -18,6 +18,7 @@ func TestRegistryValidationAndAtomicBatch(t *testing.T) {
 	t.Parallel()
 
 	var typedNil *stubTool
+	var nilChan chanToolAndHook
 	cases := []struct {
 		name    string
 		tool    tool.Tool
@@ -25,6 +26,7 @@ func TestRegistryValidationAndAtomicBatch(t *testing.T) {
 	}{
 		{"nil_interface", nil, tool.ErrInvalidTool},
 		{"typed_nil_pointer", typedNil, tool.ErrInvalidTool},
+		{"typed_nil_channel", nilChan, tool.ErrInvalidTool},
 		{"empty_name", newStubTool("", tool.SideEffectReadOnly, ""), tool.ErrInvalidTool},
 		{"leading_space", newStubTool(" read", tool.SideEffectReadOnly, ""), tool.ErrInvalidTool},
 		{"relative_dot", newStubTool(".", tool.SideEffectReadOnly, ""), tool.ErrInvalidTool},
@@ -37,6 +39,7 @@ func TestRegistryValidationAndAtomicBatch(t *testing.T) {
 		{"non_object_schema", newStubTool("read", tool.SideEffectReadOnly, `[1,2]`), tool.ErrInvalidSchema},
 		{"malformed_json_schema", newStubTool("read", tool.SideEffectReadOnly, `{"type":`), tool.ErrInvalidSchema},
 		{"trailing_garbage_schema", newStubTool("read", tool.SideEffectReadOnly, `{"type":"object"} extra`), tool.ErrInvalidSchema},
+		{"invalid_utf8_schema", newStubTool("read", tool.SideEffectReadOnly, string([]byte{'{', '"', 'd', '"', ':', '"', 0xff, '"', '}'})), tool.ErrInvalidSchema},
 	}
 
 	for _, tc := range cases {
@@ -64,7 +67,7 @@ func TestRegistryValidationAndAtomicBatch(t *testing.T) {
 		t.Fatalf("Len() = %d after failed atomic batch, want 0", reg.Len())
 	}
 
-	if err := reg.Register(newStubTool("alpha", tool.SideEffectReadOnly, "")); err != nil {
+	if err := reg.Register(newStubTool("alpha", tool.SideEffectReadOnly, `{"description":"café"}`)); err != nil {
 		t.Fatalf("Register(alpha) error = %v", err)
 	}
 	if err := reg.Register(newStubTool("beta", tool.SideEffectReadOnly, ""), newStubTool("alpha", tool.SideEffectMutating, "")); !errors.Is(err, tool.ErrDuplicateTool) {
@@ -72,6 +75,12 @@ func TestRegistryValidationAndAtomicBatch(t *testing.T) {
 	}
 	if !slices.Equal(reg.Names(), []string{"alpha"}) {
 		t.Fatalf("Names() = %v after failed second batch, want [alpha]", reg.Names())
+	}
+	if _, ok := reg.Get("beta"); ok {
+		t.Fatal("Get(beta) = true after rejected batch, want false")
+	}
+	if alphaDef, ok := reg.Definition("alpha"); !ok || alphaDef.SideEffect != tool.SideEffectReadOnly {
+		t.Fatalf("alpha Definition after rejected batch = (%+v, %v), want unchanged read_only", alphaDef, ok)
 	}
 }
 
@@ -116,6 +125,9 @@ func TestRegistryLexicographicOrderAndByteStability(t *testing.T) {
 		}
 
 		modelDefs := reg.ModelDefinitions()
+		if got := modelDefNames(modelDefs); !slices.Equal(got, wantOrder) {
+			t.Fatalf("order %d ModelDefinitions names = %v, want %v", i, got, wantOrder)
+		}
 		raw, err := json.Marshal(modelDefs)
 		if err != nil {
 			t.Fatalf("json.Marshal(ModelDefinitions) error = %v", err)
