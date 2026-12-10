@@ -8,13 +8,12 @@ import (
 	"fmt"
 	"maps"
 	"reflect"
-	"strings"
 	"unicode/utf8"
 
 	"github.com/wax0629/eri/pkg/core/model"
 )
 
-const maxToolNameLength = 128
+const maxToolNameLength = 64
 
 var (
 	// ErrInvalidTool indicates a nil tool, invalid tool name, or invalid SideEffect declaration.
@@ -62,6 +61,24 @@ func (s SideEffect) Effective() SideEffect {
 	return SideEffectUnknown
 }
 
+// mergeSideEffect conservatively combines a tool's static SideEffect with a
+// per-call classification: invalid static declarations fail closed to
+// SideEffectUnknown, empty callSE inherits staticSE, and statically mutating
+// tools can never be downgraded to SideEffectReadOnly.
+func mergeSideEffect(staticSE, callSE SideEffect) SideEffect {
+	if !staticSE.IsValid() {
+		return SideEffectUnknown
+	}
+	if callSE == "" {
+		return staticSE
+	}
+	eff := callSE.Effective()
+	if staticSE == SideEffectMutating && eff == SideEffectReadOnly {
+		return SideEffectMutating
+	}
+	return eff
+}
+
 // Call carries a single stateless tool invocation request from the runtime loop.
 type Call struct {
 	ToolUseID string          `json:"tool_use_id"`
@@ -69,6 +86,7 @@ type Call struct {
 	Input     json.RawMessage `json:"input,omitempty"`
 	SessionID string          `json:"session_id,omitempty"`
 	RunID     string          `json:"run_id,omitempty"`
+	ActionID  string          `json:"action_id,omitempty"`
 	StepNo    int             `json:"step_no,omitempty"`
 }
 
@@ -131,15 +149,16 @@ func ResolveCallMetadata(ctx context.Context, t Tool, call Call) (CallMetadata, 
 	if isNilValue(t) {
 		return CallMetadata{SideEffect: SideEffectUnknown}, fmt.Errorf("%w: nil tool", ErrInvalidTool)
 	}
+	staticSE := t.SideEffect()
 	if classifier, ok := t.(CallClassifier); ok {
 		meta, err := classifier.ClassifyCall(ctx, call.Clone())
 		if err != nil {
 			return CallMetadata{ResolvedTarget: meta.ResolvedTarget, SideEffect: SideEffectUnknown}, err
 		}
-		meta.SideEffect = meta.SideEffect.Effective()
+		meta.SideEffect = mergeSideEffect(staticSE, meta.SideEffect)
 		return meta, nil
 	}
-	return CallMetadata{SideEffect: t.SideEffect().Effective()}, nil
+	return CallMetadata{SideEffect: staticSE.Effective()}, nil
 }
 
 // Definition captures a tool's validated metadata and compacted JSON Schema.
@@ -200,19 +219,17 @@ func buildDefinition(name, desc string, rawSchema json.RawMessage, se SideEffect
 }
 
 func validateToolName(name string) error {
-	if name == "" || len(name) > maxToolNameLength || strings.TrimSpace(name) != name {
-		return fmt.Errorf("%w: name %q must be 1..%d non-whitespace characters", ErrInvalidTool, name, maxToolNameLength)
-	}
-	if name == "." || name == ".." {
-		return fmt.Errorf("%w: invalid relative name %q", ErrInvalidTool, name)
+	if name == "" || len(name) > maxToolNameLength {
+		return fmt.Errorf("%w: name %q must be 1..%d characters", ErrInvalidTool, name, maxToolNameLength)
 	}
 	for i := 0; i < len(name); i++ {
 		b := name[i]
-		isAlphaNum := (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9')
-		if i == 0 && !isAlphaNum && b != '_' {
-			return fmt.Errorf("%w: name %q must start with [A-Za-z0-9_]", ErrInvalidTool, name)
+		isLetter := (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z')
+		isDigit := b >= '0' && b <= '9'
+		if i == 0 && !isLetter && b != '_' {
+			return fmt.Errorf("%w: name %q must start with [A-Za-z_]", ErrInvalidTool, name)
 		}
-		if i > 0 && !isAlphaNum && b != '_' && b != '-' && b != '.' {
+		if i > 0 && !isLetter && !isDigit && b != '_' && b != '-' {
 			return fmt.Errorf("%w: name %q contains disallowed character %q", ErrInvalidTool, name, b)
 		}
 	}

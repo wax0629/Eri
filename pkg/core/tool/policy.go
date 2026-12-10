@@ -71,12 +71,10 @@ func (req PolicyRequest) Clone() PolicyRequest {
 	return cp
 }
 
-// ResolvedSideEffect returns the conservative effective SideEffect for this call.
+// ResolvedSideEffect returns the conservative effective SideEffect for this call,
+// ensuring statically mutating tools cannot be downgraded to read-only.
 func (req PolicyRequest) ResolvedSideEffect() SideEffect {
-	if req.EffectiveSideEffect != "" {
-		return req.EffectiveSideEffect.Effective()
-	}
-	return req.Definition.SideEffect.Effective()
+	return mergeSideEffect(req.Definition.SideEffect, req.EffectiveSideEffect)
 }
 
 // PolicyHook evaluates whether a tool invocation is allowed before execution.

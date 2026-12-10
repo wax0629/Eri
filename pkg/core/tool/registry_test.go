@@ -32,8 +32,10 @@ func TestRegistryValidationAndAtomicBatch(t *testing.T) {
 		{"relative_dot", newStubTool(".", tool.SideEffectReadOnly, ""), tool.ErrInvalidTool},
 		{"relative_dotdot", newStubTool("..", tool.SideEffectReadOnly, ""), tool.ErrInvalidTool},
 		{"starts_with_dash", newStubTool("-read", tool.SideEffectReadOnly, ""), tool.ErrInvalidTool},
+		{"starts_with_digit", newStubTool("1tool", tool.SideEffectReadOnly, ""), tool.ErrInvalidTool},
+		{"disallowed_dot", newStubTool("alpha.tool", tool.SideEffectReadOnly, ""), tool.ErrInvalidTool},
 		{"disallowed_slash", newStubTool("fs/read", tool.SideEffectReadOnly, ""), tool.ErrInvalidTool},
-		{"too_long_name", newStubTool(strings.Repeat("a", 129), tool.SideEffectReadOnly, ""), tool.ErrInvalidTool},
+		{"too_long_name", newStubTool(strings.Repeat("a", 65), tool.SideEffectReadOnly, ""), tool.ErrInvalidTool},
 		{"invalid_side_effect", newStubTool("read", tool.SideEffect("bogus"), ""), tool.ErrInvalidTool},
 		{"whitespace_only_schema", newStubTool("read", tool.SideEffectReadOnly, "   "), tool.ErrInvalidSchema},
 		{"non_object_schema", newStubTool("read", tool.SideEffectReadOnly, `[1,2]`), tool.ErrInvalidSchema},
@@ -67,14 +69,18 @@ func TestRegistryValidationAndAtomicBatch(t *testing.T) {
 		t.Fatalf("Len() = %d after failed atomic batch, want 0", reg.Len())
 	}
 
+	maxLenName := "_" + strings.Repeat("a", 63)
+	if err := reg.Register(newStubTool(maxLenName, tool.SideEffectReadOnly, "")); err != nil {
+		t.Fatalf("Register(64-char name) error = %v", err)
+	}
 	if err := reg.Register(newStubTool("alpha", tool.SideEffectReadOnly, `{"description":"café"}`)); err != nil {
 		t.Fatalf("Register(alpha) error = %v", err)
 	}
 	if err := reg.Register(newStubTool("beta", tool.SideEffectReadOnly, ""), newStubTool("alpha", tool.SideEffectMutating, "")); !errors.Is(err, tool.ErrDuplicateTool) {
 		t.Fatalf("existing duplicate err = %v, want ErrDuplicateTool", err)
 	}
-	if !slices.Equal(reg.Names(), []string{"alpha"}) {
-		t.Fatalf("Names() = %v after failed second batch, want [alpha]", reg.Names())
+	if !slices.Equal(reg.Names(), []string{maxLenName, "alpha"}) {
+		t.Fatalf("Names() = %v after failed second batch, want [%s alpha]", reg.Names(), maxLenName)
 	}
 	if _, ok := reg.Get("beta"); ok {
 		t.Fatal("Get(beta) = true after rejected batch, want false")
@@ -103,13 +109,13 @@ func TestRegistryLexicographicOrderAndByteStability(t *testing.T) {
 	}
 
 	orders := [][]string{
-		{"write", "read", "bash", "grep", "alpha.tool"},
-		{"alpha.tool", "bash", "grep", "read", "write"},
-		{"grep", "alpha.tool", "write", "bash", "read"},
+		{"write", "read", "bash", "grep", "alpha-tool"},
+		{"alpha-tool", "bash", "grep", "read", "write"},
+		{"grep", "alpha-tool", "write", "bash", "read"},
 	}
 
 	var baselineBytes []byte
-	wantOrder := []string{"alpha.tool", "bash", "grep", "read", "write"}
+	wantOrder := []string{"alpha-tool", "bash", "grep", "read", "write"}
 
 	for i, ord := range orders {
 		reg := tool.NewRegistry()

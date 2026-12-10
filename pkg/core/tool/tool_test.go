@@ -64,6 +64,7 @@ func TestCallResultAndDefinitionImmutability(t *testing.T) {
 		Input:     json.RawMessage(`{"path":"a.go"}`),
 		SessionID: "sess_1",
 		RunID:     "run_1",
+		ActionID:  "act_1",
 		StepNo:    2,
 	}
 	testkit.AssertJSONRoundtrip(t, call)
@@ -104,6 +105,24 @@ func TestCallResultAndDefinitionImmutability(t *testing.T) {
 	block.Media.Data[1] = 88
 	if res.Media.Data[1] != 2 {
 		t.Fatalf("ToContentBlock shared Media buffer with Result: %v", res.Media.Data)
+	}
+
+	errRes := tool.Result{Output: "denied", IsError: true, Media: nil}
+	errResClone := errRes.Clone()
+	if !errResClone.IsError || errResClone.Media != nil || errResClone.Output != "denied" {
+		t.Fatalf("Result.Clone(IsError=true, Media=nil) = %+v", errResClone)
+	}
+	errBlock := errRes.ToContentBlock("u1", "bash")
+	wantErrBlock := model.ContentBlock{
+		Type:       model.BlockTypeToolResult,
+		ToolUseID:  "u1",
+		ToolName:   "bash",
+		ToolOutput: "denied",
+		IsError:    true,
+		Media:      nil,
+	}
+	if !reflect.DeepEqual(errBlock, wantErrBlock) {
+		t.Fatalf("ToContentBlock(IsError=true, Media=nil) mismatch:\n got: %#v\nwant: %#v", errBlock, wantErrBlock)
 	}
 
 	def, err := tool.DefinitionOf(newStubTool("read", tool.SideEffectReadOnly, "{\n  \"type\": \"object\"\n}"))
@@ -195,6 +214,107 @@ func TestResolveCallMetadata(t *testing.T) {
 			}
 			if got != tc.want {
 				t.Fatalf("meta = %+v, want %+v", got, tc.want)
+			}
+		})
+	}
+}
+
+func TestResolveCallMetadata_MonotonicSideEffectLattice(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+
+	cases := []struct {
+		name       string
+		toolName   string
+		staticSE   tool.SideEffect
+		classifySE tool.SideEffect
+		target     string
+		wantSE     tool.SideEffect
+		wantRerun  bool
+	}{
+		{
+			name:       "static_mutating_cannot_downgrade_to_readonly",
+			toolName:   "bash",
+			staticSE:   tool.SideEffectMutating,
+			classifySE: tool.SideEffectReadOnly,
+			target:     "ls",
+			wantSE:     tool.SideEffectMutating,
+			wantRerun:  false,
+		},
+		{
+			name:       "static_readonly_inherits_on_empty_classifier_side_effect",
+			toolName:   "read",
+			staticSE:   tool.SideEffectReadOnly,
+			classifySE: "",
+			target:     "/workspace/a.go",
+			wantSE:     tool.SideEffectReadOnly,
+			wantRerun:  true,
+		},
+		{
+			name:       "static_mutating_inherits_on_empty_classifier_side_effect",
+			toolName:   "memory_write",
+			staticSE:   tool.SideEffectMutating,
+			classifySE: "",
+			target:     "global/notes.md",
+			wantSE:     tool.SideEffectMutating,
+			wantRerun:  false,
+		},
+		{
+			name:       "static_unknown_stays_unknown_on_empty_classifier_side_effect",
+			toolName:   "call_mcp_tool",
+			staticSE:   tool.SideEffectUnknown,
+			classifySE: "",
+			target:     "mcp:s/t",
+			wantSE:     tool.SideEffectUnknown,
+			wantRerun:  false,
+		},
+		{
+			name:       "static_readonly_can_escalate_to_mutating",
+			toolName:   "read",
+			staticSE:   tool.SideEffectReadOnly,
+			classifySE: tool.SideEffectMutating,
+			target:     "/workspace/a.go",
+			wantSE:     tool.SideEffectMutating,
+			wantRerun:  false,
+		},
+		{
+			name:       "invalid_static_fails_closed_even_if_classifier_claims_readonly",
+			toolName:   "broken",
+			staticSE:   tool.SideEffect("bogus"),
+			classifySE: tool.SideEffectReadOnly,
+			target:     "x",
+			wantSE:     tool.SideEffectUnknown,
+			wantRerun:  false,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			clTool := &classifiedStubTool{
+				stubTool: newStubTool(tc.toolName, tc.staticSE, ""),
+				classifyFn: func(_ context.Context, _ tool.Call) (tool.CallMetadata, error) {
+					return tool.CallMetadata{ResolvedTarget: tc.target, SideEffect: tc.classifySE}, nil
+				},
+			}
+			got, err := tool.ResolveCallMetadata(ctx, clTool, tool.Call{ToolName: tc.toolName})
+			if err != nil {
+				t.Fatalf("ResolveCallMetadata err = %v", err)
+			}
+			want := tool.CallMetadata{ResolvedTarget: tc.target, SideEffect: tc.wantSE}
+			if got != want {
+				t.Fatalf("ResolveCallMetadata = %+v, want %+v", got, want)
+			}
+			if got.SideEffect.CanAutoRerun() != tc.wantRerun {
+				t.Fatalf("CanAutoRerun() = %v, want %v", got.SideEffect.CanAutoRerun(), tc.wantRerun)
+			}
+
+			req := tool.PolicyRequest{
+				Definition:          tool.Definition{Name: tc.toolName, SideEffect: tc.staticSE},
+				EffectiveSideEffect: tc.classifySE,
+			}
+			if reqSE := req.ResolvedSideEffect(); reqSE != tc.wantSE {
+				t.Fatalf("PolicyRequest.ResolvedSideEffect() = %q, want %q", reqSE, tc.wantSE)
 			}
 		})
 	}

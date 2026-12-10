@@ -1,10 +1,13 @@
 package tool
 
 import (
+	"context"
 	"fmt"
 	"slices"
 	"strings"
 )
+
+const profilePolicyHookName = "profile"
 
 // ToolProfile controls which registered tools are exposed to a Run.
 //
@@ -80,12 +83,7 @@ func FilterDefinitions(defs []Definition, profile ToolProfile, opts ...FilterOpt
 	if !profile.IsValid() {
 		return nil, fmt.Errorf("%w: %q", ErrInvalidProfile, profile)
 	}
-	var cfg filterConfig
-	for _, opt := range opts {
-		if opt != nil {
-			opt(&cfg)
-		}
-	}
+	cfg := buildFilterConfig(opts)
 	out := make([]Definition, 0, len(defs))
 	for i := range defs {
 		def := defs[i]
@@ -95,6 +93,55 @@ func FilterDefinitions(defs []Definition, profile ToolProfile, opts ...FilterOpt
 		out = append(out, def.Clone())
 	}
 	return out, nil
+}
+
+// NewProfilePolicyHook returns a concurrency-safe PolicyHook that enforces
+// req.Profile and opts per tool invocation using the same filter rules as
+// FilterDefinitions. Under ToolProfileReadOnly and ToolProfileDream, calls to
+// allowlisted SideEffectUnknown dispatch tools (and statically read-only tools)
+// must resolve to SideEffectReadOnly on the specific call.
+func NewProfilePolicyHook(opts ...FilterOption) PolicyHook {
+	cfg := buildFilterConfig(opts)
+	return PolicyHookFunc(func(ctx context.Context, req PolicyRequest) (PolicyDecision, error) {
+		if err := ctx.Err(); err != nil {
+			return PolicyDecision{}, err
+		}
+		if !req.Profile.IsValid() {
+			return PolicyDecision{}, fmt.Errorf("%w: %q", ErrInvalidProfile, req.Profile)
+		}
+		if err := validateToolName(req.Definition.Name); err != nil {
+			return PolicyDecision{}, err
+		}
+		if req.Call.ToolName != req.Definition.Name {
+			return PolicyDecision{}, fmt.Errorf("%w: call tool %q does not match definition %q", ErrInvalidTool, req.Call.ToolName, req.Definition.Name)
+		}
+		if !matchesFilter(&cfg, req.Profile, req.Definition) {
+			return PolicyDecision{
+				Verdict: PolicyDeny,
+				Hook:    profilePolicyHookName,
+				Reason:  fmt.Sprintf("tool %q is not allowed under profile %q", req.Definition.Name, req.Profile),
+			}, nil
+		}
+		resolved := req.ResolvedSideEffect()
+		if !profileAllowsResolvedSideEffect(req.Profile, req.Definition, resolved) {
+			return PolicyDecision{
+				Verdict: PolicyDeny,
+				Hook:    profilePolicyHookName,
+				Reason:  fmt.Sprintf("tool %q with resolved side_effect %q is not allowed under profile %q", req.Definition.Name, resolved, req.Profile),
+			}, nil
+		}
+		return PolicyDecision{Verdict: PolicyAllow, Hook: profilePolicyHookName}, nil
+	})
+}
+
+func buildFilterConfig(opts []FilterOption) filterConfig {
+	var cfg filterConfig
+	for _, opt := range opts {
+		if opt != nil {
+			opt(&cfg)
+		}
+	}
+	return cfg
 }
 
 func matchesFilter(cfg *filterConfig, profile ToolProfile, def Definition) bool {
@@ -122,7 +169,7 @@ func profileAllows(profile ToolProfile, def Definition, readOnlyUnknown map[stri
 	case ToolProfileFull:
 		return def.SideEffect.IsValid()
 	case ToolProfileDream:
-		if def.SideEffect == SideEffectMutating && len(def.Name) > len("memory_") && strings.HasPrefix(def.Name, "memory_") {
+		if def.SideEffect == SideEffectMutating && isMemoryToolName(def.Name) {
 			return true
 		}
 		return isReadOnlyOrAllowlisted(def, readOnlyUnknown)
@@ -131,6 +178,26 @@ func profileAllows(profile ToolProfile, def Definition, readOnlyUnknown map[stri
 	default:
 		return false
 	}
+}
+
+func profileAllowsResolvedSideEffect(profile ToolProfile, def Definition, resolved SideEffect) bool {
+	switch profile {
+	case ToolProfileFull:
+		return true
+	case ToolProfileDream:
+		if def.SideEffect == SideEffectMutating && isMemoryToolName(def.Name) {
+			return resolved == SideEffectMutating
+		}
+		return resolved.IsReadOnly()
+	case ToolProfileReadOnly:
+		return resolved.IsReadOnly()
+	default:
+		return false
+	}
+}
+
+func isMemoryToolName(name string) bool {
+	return len(name) > len("memory_") && strings.HasPrefix(name, "memory_")
 }
 
 func isReadOnlyOrAllowlisted(def Definition, readOnlyUnknown map[string]struct{}) bool {
