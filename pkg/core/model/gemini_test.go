@@ -9,6 +9,7 @@ import (
 	"net/http/httptest"
 	"reflect"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"testing/iotest"
@@ -127,7 +128,8 @@ func TestGeminiProviderContract(t *testing.T) {
 			},
 			CancelStream: func(t *testing.T) contract.CancelStreamSetup {
 				handlerDone := make(chan struct{})
-				var bodyClosed atomic.Bool
+				bodyClosed := make(chan struct{})
+				var closeBodyOnce sync.Once
 				srv := startGeminiSSE(t, func(w http.ResponseWriter, r *http.Request) {
 					defer close(handlerDone)
 					w.Header().Set("Content-Type", "text/event-stream")
@@ -147,7 +149,10 @@ func TestGeminiProviderContract(t *testing.T) {
 						resp.Body = struct {
 							io.Reader
 							io.Closer
-						}{orig, closeFunc(func() error { bodyClosed.Store(true); return orig.Close() })}
+						}{orig, closeFunc(func() error {
+							closeBodyOnce.Do(func() { close(bodyClosed) })
+							return orig.Close()
+						})}
 					}
 					return resp, err
 				})
@@ -156,12 +161,16 @@ func TestGeminiProviderContract(t *testing.T) {
 					Request:        newGeminiReq(geminiSpec(srv), testkit.UserText("stream")),
 					WaitFirstEvent: true,
 					WaitIdle: func(t *testing.T) {
+						timer := time.NewTimer(time.Second)
+						defer timer.Stop()
 						select {
 						case <-handlerDone:
-						case <-time.After(time.Second):
+						case <-timer.C:
 							t.Fatal("server handler leaked after cancel")
 						}
-						if !bodyClosed.Load() {
+						select {
+						case <-bodyClosed:
+						case <-timer.C:
 							t.Fatal("response body was not closed after cancel")
 						}
 					},
@@ -181,15 +190,14 @@ func TestGeminiRequestEncodingAndThinkingMapping(t *testing.T) {
 		t.Parallel()
 
 		var gotPath, gotQuery, gotAuth, gotCustom, gotRelay string
-		var gotBody map[string]any
+		var gotRawBody []byte
 		srv := startGeminiSSE(t, func(w http.ResponseWriter, r *http.Request) {
 			gotPath = r.URL.Path
 			gotQuery = r.URL.RawQuery
 			gotAuth = r.Header.Get("Authorization")
 			gotCustom = r.Header.Get("X-Default")
 			gotRelay = r.Header.Get("X-Relay")
-			raw, _ := io.ReadAll(r.Body)
-			_ = json.Unmarshal(raw, &gotBody)
+			gotRawBody, _ = io.ReadAll(r.Body)
 			writeGeminiSSEFrames(w, geminiTextChunk("done", "STOP", `{"promptTokenCount":10,"candidatesTokenCount":2}`))
 		})
 
@@ -202,7 +210,8 @@ func TestGeminiRequestEncodingAndThinkingMapping(t *testing.T) {
 			model.ThinkingLevelMedium: "medium",
 			model.ThinkingLevelHigh:   "high",
 		})
-		spec.Compat = &model.CompatConfig{Headers: map[string]string{"X-Default": "override", "X-Relay": "r1"}}
+		// Different header casing ("x-default" vs default "X-Default") must deterministically override.
+		spec.Compat = &model.CompatConfig{Headers: map[string]string{"x-default": "override", "X-Relay": "r1"}}
 
 		otherSpec := testkit.Spec("anthropic", model.WireAPIAnthropicMessages, "claude-sonnet-4-5")
 		longToolID := strings.Repeat("x", 70)
@@ -231,6 +240,7 @@ func TestGeminiRequestEncodingAndThinkingMapping(t *testing.T) {
 					testkit.GeminiThinkingBlock("gemini thought", "gem_think_sig"),
 					testkit.GeminiThinkingBlock("", "gem_redacted_sig"),
 					testkit.WithSignatures(testkit.TextBlock("calling tool"), "", "gem_text_sig"),
+					testkit.WithSignatures(testkit.TextBlock(""), "", "gem_empty_text_sig"),
 					testkit.WithSignatures(testkit.ToolUseBlock("fc_1", "read", `{"path":"go.mod"}`), "", "gem_tool_sig"),
 					testkit.WithSignatures(testkit.ToolUseBlock("fc_orphan", "read", ""), "", "gem_orphan_sig"),
 				),
@@ -267,48 +277,14 @@ func TestGeminiRequestEncodingAndThinkingMapping(t *testing.T) {
 				gotPath, gotQuery, gotAuth, gotCustom, gotRelay)
 		}
 
-		// Verify systemInstruction, tools, generationConfig, and coalesced contents with thoughtSignature isolation.
-		rawJSON, _ := json.Marshal(gotBody)
-		bodyStr := string(rawJSON)
-		for _, wantSub := range []string{
-			`"systemInstruction":{"parts":[{"text":"System rule"}]}`,
-			`"maxOutputTokens":2048,"stopSequences":["END"],"temperature":0`,
-			`"thinkingConfig":{"includeThoughts":true,"thinkingBudget":24576}`,
-			`"functionDeclarations":[{"description":"Read file","name":"read","parameters":{"properties":{"path":{"type":"string"}},"type":"object"}}]`,
-			`"thought":true,"thoughtSignature":"gem_think_sig"`,
-			`"thought":true,"thoughtSignature":"gem_redacted_sig"`,
-			`"text":"calling tool","thoughtSignature":"gem_text_sig"`,
-			`"functionCall":{"args":{"path":"go.mod"},"id":"fc_1","name":"read"},"thoughtSignature":"gem_tool_sig"`,
-			`"functionCall":{"args":{},"id":"fc_orphan","name":"read"},"thoughtSignature":"gem_orphan_sig"`,
-			`"functionResponse":{"id":"fc_1","name":"read","response":{"error":"permission denied"}}`,
-			`"functionResponse":{"id":"fc_orphan","name":"read","response":{"error":"No result provided"}}`,
-			`"inlineData":{"data":"AQID","mimeType":"image/png"}`,
-			`"fileData":{"fileUri":"gs://bucket/a.jpg","mimeType":"image/jpeg"}`,
-			`"args":{"value":["arr"]}`,
-		} {
-			if !strings.Contains(bodyStr, wantSub) {
-				t.Fatalf("request body missing %s\ngot: %s", wantSub, bodyStr)
-			}
-		}
-		for _, forbidden := range []string{"sig_claude", "aborted partial"} {
-			if strings.Contains(bodyStr, forbidden) {
-				t.Fatalf("request body leaked %q: %s", forbidden, bodyStr)
-			}
-		}
-
-		contents := gotBody["contents"].([]any)
-		// Expected alternating sequence: user -> model (claude) -> user (tool_result) -> model (gemini) -> user (tool_results + user follow-up coalesced).
-		if len(contents) != 5 {
-			t.Fatalf("coalesced contents len = %d, want 5 (%s)", len(contents), bodyStr)
-		}
-		lastTurn := contents[4].(map[string]any)
-		if lastTurn["role"] != "user" || len(lastTurn["parts"].([]any)) != 4 {
-			t.Fatalf("final user turn not coalesced properly: %#v", lastTurn)
-		}
+		assertGeminiStructuredRequest(t, gotRawBody)
 	})
 
 	t.Run("thinking_config_and_url_variants", func(t *testing.T) {
 		t.Parallel()
+
+		inferred3Pro := model.InferModelConfig(model.WireAPIGoogleGemini, model.MetadataHint{ID: "gemini-3-pro-preview"})
+		inferred31Pro := model.InferModelConfig(model.WireAPIGoogleGemini, model.MetadataHint{ID: "gemini-3.1-pro-preview"})
 
 		cases := []struct {
 			name            string
@@ -316,6 +292,7 @@ func TestGeminiRequestEncodingAndThinkingMapping(t *testing.T) {
 			baseURL         string
 			modelID         string
 			reasoning       bool
+			defaultThinking model.ThinkingLevel
 			levelMap        map[model.ThinkingLevel]*string
 			desired         model.ThinkingLevel
 			wantURL         string
@@ -353,6 +330,28 @@ func TestGeminiRequestEncodingAndThinkingMapping(t *testing.T) {
 				wantThinkingCfg: "",
 			},
 			{
+				name:            "gemini_3_pro_preview_inferred_default_clamps_medium_to_LOW",
+				baseURL:         "https://relay.example.com/v1beta",
+				modelID:         "gemini-3-pro-preview",
+				reasoning:       *inferred3Pro.Reasoning,
+				defaultThinking: inferred3Pro.DefaultThinking,
+				levelMap:        inferred3Pro.ThinkingLevelMap,
+				desired:         "",
+				wantURL:         "https://relay.example.com/v1beta/models/gemini-3-pro-preview:streamGenerateContent?alt=sse",
+				wantThinkingCfg: `{"includeThoughts":true,"thinkingLevel":"LOW"}`,
+			},
+			{
+				name:            "gemini_3_pro_preview_explicit_low_stays_LOW",
+				baseURL:         "https://relay.example.com/v1beta",
+				modelID:         "gemini-3-pro-preview",
+				reasoning:       *inferred3Pro.Reasoning,
+				defaultThinking: inferred3Pro.DefaultThinking,
+				levelMap:        inferred3Pro.ThinkingLevelMap,
+				desired:         model.ThinkingLevelLow,
+				wantURL:         "https://relay.example.com/v1beta/models/gemini-3-pro-preview:streamGenerateContent?alt=sse",
+				wantThinkingCfg: `{"includeThoughts":true,"thinkingLevel":"LOW"}`,
+			},
+			{
 				name:            "gemini_3_pro_ultra_maps_to_HIGH",
 				baseURL:         "https://relay.example.com/v1beta/models",
 				modelID:         "gemini-3-pro",
@@ -361,6 +360,27 @@ func TestGeminiRequestEncodingAndThinkingMapping(t *testing.T) {
 				desired:         model.ThinkingLevelUltra,
 				wantURL:         "https://relay.example.com/v1beta/models/gemini-3-pro:streamGenerateContent?alt=sse",
 				wantThinkingCfg: `{"includeThoughts":true,"thinkingLevel":"HIGH"}`,
+			},
+			{
+				name:            "gemini_3_1_pro_preview_keeps_MEDIUM",
+				baseURL:         "https://relay.example.com/v1beta",
+				modelID:         "gemini-3.1-pro-preview",
+				reasoning:       *inferred31Pro.Reasoning,
+				defaultThinking: inferred31Pro.DefaultThinking,
+				levelMap:        inferred31Pro.ThinkingLevelMap,
+				desired:         model.ThinkingLevelMedium,
+				wantURL:         "https://relay.example.com/v1beta/models/gemini-3.1-pro-preview:streamGenerateContent?alt=sse",
+				wantThinkingCfg: `{"includeThoughts":true,"thinkingLevel":"MEDIUM"}`,
+			},
+			{
+				name:            "gemini_3_1_pro_preview_clamps_minimal_to_LOW",
+				baseURL:         "https://relay.example.com/v1beta",
+				modelID:         "gemini-3.1-pro-preview",
+				reasoning:       true,
+				levelMap:        testkit.ThinkingMap(map[model.ThinkingLevel]string{model.ThinkingLevelLow: "minimal"}),
+				desired:         model.ThinkingLevelLow,
+				wantURL:         "https://relay.example.com/v1beta/models/gemini-3.1-pro-preview:streamGenerateContent?alt=sse",
+				wantThinkingCfg: `{"includeThoughts":true,"thinkingLevel":"LOW"}`,
 			},
 			{
 				name:            "gemini_3_flash_off_maps_to_MINIMAL",
@@ -373,14 +393,22 @@ func TestGeminiRequestEncodingAndThinkingMapping(t *testing.T) {
 				wantThinkingCfg: `{"includeThoughts":false,"thinkingLevel":"MINIMAL"}`,
 			},
 			{
-				name:            "gemini_4_xhigh_and_full_action_url",
-				baseURL:         "https://relay.example.com/custom:streamGenerateContent",
+				name:            "gemini_4_xhigh_and_full_action_url_preserves_escaped_prefix",
+				baseURL:         "https://relay.example.com/tenant%2Fteam/custom:streamGenerateContent",
 				modelID:         "gemini-4-pro",
 				reasoning:       true,
 				levelMap:        testkit.ThinkingMap(map[model.ThinkingLevel]string{model.ThinkingLevelXHigh: "xhigh"}),
 				desired:         model.ThinkingLevelXHigh,
-				wantURL:         "https://relay.example.com/custom:streamGenerateContent?alt=sse",
+				wantURL:         "https://relay.example.com/tenant%2Fteam/custom:streamGenerateContent?alt=sse",
 				wantThinkingCfg: `{"includeThoughts":true,"thinkingLevel":"XHIGH"}`,
+			},
+			{
+				name:            "escaped_gateway_prefix_and_model_with_space_single_escaped",
+				baseURL:         "https://relay.example.com/tenant%2Fteam/v1beta/",
+				modelID:         "relay model",
+				reasoning:       false,
+				wantURL:         "https://relay.example.com/tenant%2Fteam/v1beta/models/relay%20model:streamGenerateContent?alt=sse",
+				wantThinkingCfg: "",
 			},
 			{
 				name:            "custom_integer_budget_string",
@@ -424,6 +452,7 @@ func TestGeminiRequestEncodingAndThinkingMapping(t *testing.T) {
 				spec := testkit.Spec("google", model.WireAPIGoogleGemini, tc.modelID)
 				spec.BaseURL = tc.baseURL
 				spec.Reasoning = tc.reasoning
+				spec.DefaultThinking = tc.defaultThinking
 				spec.ThinkingLevelMap = tc.levelMap
 
 				p := model.NewGeminiProvider(
@@ -460,9 +489,9 @@ func TestGeminiSSEResponseParsingUsageAndFinishReasons(t *testing.T) {
 
 		rawSSE := strings.Join([]string{
 			`: keepalive`,
-			`data: {"candidates":[{"content":{"parts":[{"thought":true,"text":"plan 1","thoughtSignature":"sig_th_1"}]}}]}`,
+			`data: {"candidates":[{"content":{"parts":[{"thought":true,"text":"plan 1","thoughtSignature":"sig_th_1"},{"thought":true,"thoughtSignature":"sig_th_empty"}]}}]}`,
 			``,
-			`data: {"candidates":[{"content":{"parts":[{"text":"hi","thoughtSignature":"sig_txt_1"}]}}]}`,
+			`data: {"candidates":[{"content":{"parts":[{"text":"hi","thoughtSignature":"sig_txt_1"},{"text":"bye"},{"text":"","thoughtSignature":"sig_txt_empty"}]}}]}`,
 			``,
 			`data: {"candidates":[{"content":{"parts":[{"functionCall":{"name":"bash","args":{"cmd":"ls"}}},{"functionCall":{"id":"dup","name":"read","args":null}},{"functionCall":{"id":"dup","name":"grep"}}]},"finishReason":"STOP"}]}`,
 			``,
@@ -484,50 +513,61 @@ func TestGeminiSSEResponseParsingUsageAndFinishReasons(t *testing.T) {
 			model.WithGeminiBaseURL("https://generativelanguage.googleapis.com/v1beta"),
 			model.WithGeminiHTTPClient(&http.Client{Transport: rt}),
 		)
-		events, err := contract.CollectStream(context.Background(), p,
+		ch, err := p.Stream(context.Background(),
 			newGeminiReq(testkit.Spec("google", model.WireAPIGoogleGemini, "gemini-2.5-pro"), testkit.UserText("go")))
 		if err != nil {
-			t.Fatalf("CollectStream failed: %v", err)
+			t.Fatalf("Stream failed: %v", err)
 		}
 
 		wantUsage := testkit.UsageWithCache(6000, 4000, 0, 500, 1500)
+		type partEvent struct {
+			typ   model.StreamEventType
+			delta string
+			sig   string
+		}
 		var (
-			gotThinking, gotText string
-			gotThoughtSigs       []string
-			startedIDs           []string
-			endedInputs          = map[string]string{}
-			gotUsage             *model.Usage
+			events          []model.StreamEvent
+			partEvents      []partEvent
+			startedIDs      []string
+			endedInputs     = map[string]string{}
+			gotUsageInitial *model.Usage
 		)
-		for _, ev := range events {
+		for ev := range ch {
+			events = append(events, ev)
 			switch ev.Type {
-			case model.StreamEventThinkingDelta:
-				gotThinking += ev.Delta
-			case model.StreamEventTextDelta:
-				gotText += ev.Delta
-			case model.StreamEventThinkingSignature:
-				gotThoughtSigs = append(gotThoughtSigs, ev.ThoughtSignature)
+			case model.StreamEventThinkingDelta, model.StreamEventTextDelta, model.StreamEventThinkingSignature:
+				partEvents = append(partEvents, partEvent{typ: ev.Type, delta: ev.Delta, sig: ev.ThoughtSignature})
 			case model.StreamEventToolUseStart:
 				startedIDs = append(startedIDs, ev.ToolUseID)
 			case model.StreamEventToolUseEnd:
 				endedInputs[ev.ToolUseID] = string(ev.ToolInput)
 			case model.StreamEventUsage:
-				gotUsage = ev.Usage
+				gotUsageInitial = ev.Usage.Clone()
+				// Mutate delivered snapshot in place to verify no aliasing or race with internal st.lastUsage.
+				ev.Usage.UncachedInputTokens = 999999
+				ev.Usage.OutputTokens = 888888
 			}
 		}
 
-		if gotThinking != "plan 1" || gotText != "hi" ||
-			!reflect.DeepEqual(gotThoughtSigs, []string{"sig_th_1", "sig_txt_1"}) ||
+		wantPartEvents := []partEvent{
+			{typ: model.StreamEventThinkingDelta, delta: "plan 1", sig: "sig_th_1"},
+			{typ: model.StreamEventThinkingSignature, delta: "", sig: "sig_th_empty"},
+			{typ: model.StreamEventTextDelta, delta: "hi", sig: "sig_txt_1"},
+			{typ: model.StreamEventTextDelta, delta: "bye", sig: ""},
+			{typ: model.StreamEventTextDelta, delta: "", sig: "sig_txt_empty"},
+		}
+		if !reflect.DeepEqual(partEvents, wantPartEvents) ||
 			!reflect.DeepEqual(startedIDs, []string{"call_1", "dup", "call_2"}) ||
 			endedInputs["call_1"] != `{"cmd":"ls"}` || endedInputs["dup"] != `{}` || endedInputs["call_2"] != `{}` {
-			t.Fatalf("parsed parts mismatch: thinking=%q text=%q sigs=%v ids=%v inputs=%v",
-				gotThinking, gotText, gotThoughtSigs, startedIDs, endedInputs)
+			t.Fatalf("parsed parts mismatch:\ngot parts=%+v\nwant parts=%+v\nids=%v inputs=%v",
+				partEvents, wantPartEvents, startedIDs, endedInputs)
 		}
-		if !reflect.DeepEqual(gotUsage, wantUsage) {
-			t.Fatalf("Usage = %#v, want %#v", gotUsage, wantUsage)
+		if !reflect.DeepEqual(gotUsageInitial, wantUsage) {
+			t.Fatalf("Usage = %#v, want %#v", gotUsageInitial, wantUsage)
 		}
 		last := events[len(events)-1]
 		if last.Type != model.StreamEventDone || last.StopReason != model.StopReasonToolUse || !reflect.DeepEqual(last.Usage, wantUsage) {
-			t.Fatalf("final event = %+v, want done/toolUse with usage", last)
+			t.Fatalf("final event = %+v, want done/toolUse with intact usage %#v", last, wantUsage)
 		}
 	})
 
@@ -757,7 +797,8 @@ func TestGeminiErrorsRetryAndTimeouts(t *testing.T) {
 		}
 
 		// Idle stall closes resp.Body and yields ErrStreamIdleTimeout.
-		var bodyClosed atomic.Bool
+		bodyClosed := make(chan struct{})
+		var closeBodyOnce sync.Once
 		stallSrv := startGeminiSSE(t, func(w http.ResponseWriter, r *http.Request) {
 			w.Header().Set("Content-Type", "text/event-stream")
 			w.(http.Flusher).Flush()
@@ -770,7 +811,10 @@ func TestGeminiErrorsRetryAndTimeouts(t *testing.T) {
 				resp.Body = struct {
 					io.Reader
 					io.Closer
-				}{orig, closeFunc(func() error { bodyClosed.Store(true); return orig.Close() })}
+				}{orig, closeFunc(func() error {
+					closeBodyOnce.Do(func() { close(bodyClosed) })
+					return orig.Close()
+				})}
 			}
 			return resp, err
 		})
@@ -778,9 +822,187 @@ func TestGeminiErrorsRetryAndTimeouts(t *testing.T) {
 		stallGP := model.NewGeminiProvider(model.WithGeminiStreamClient(model.StreamClientConfig{
 			HTTPClient: &http.Client{Transport: rt}, IdleTimeout: 25 * time.Millisecond,
 		}))
-		stallEvents, err := contract.CollectStream(context.Background(), stallGP, newGeminiReq(spec, testkit.UserText("stall")))
-		if err != nil || len(stallEvents) != 1 || !errors.Is(stallEvents[0].Err, model.ErrStreamIdleTimeout) || !bodyClosed.Load() {
-			t.Fatalf("stall stream err=%v events=%+v bodyClosed=%v", err, stallEvents, bodyClosed.Load())
+		stallCtx, stallCancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer stallCancel()
+		stallEvents, err := contract.CollectStream(stallCtx, stallGP, newGeminiReq(spec, testkit.UserText("stall")))
+		if stallCtx.Err() != nil {
+			t.Fatalf("idle timeout test hit test deadline instead of ErrStreamIdleTimeout: ctxErr=%v events=%+v", stallCtx.Err(), stallEvents)
+		}
+		if err != nil || len(stallEvents) != 1 || !errors.Is(stallEvents[0].Err, model.ErrStreamIdleTimeout) {
+			t.Fatalf("stall stream err=%v events=%+v", err, stallEvents)
+		}
+		select {
+		case <-bodyClosed:
+		case <-time.After(time.Second):
+			t.Fatal("stall response body was not closed after idle timeout")
 		}
 	})
+}
+
+type geminiDecodedRequest struct {
+	SystemInstruction *struct {
+		Parts []geminiDecodedPart `json:"parts"`
+	} `json:"systemInstruction"`
+	Contents []struct {
+		Role  string              `json:"role"`
+		Parts []geminiDecodedPart `json:"parts"`
+	} `json:"contents"`
+	Tools []struct {
+		FunctionDeclarations []struct {
+			Name        string         `json:"name"`
+			Description string         `json:"description"`
+			Parameters  map[string]any `json:"parameters"`
+		} `json:"functionDeclarations"`
+	} `json:"tools"`
+	GenerationConfig *struct {
+		MaxOutputTokens *int     `json:"maxOutputTokens"`
+		Temperature     *float64 `json:"temperature"`
+		StopSequences   []string `json:"stopSequences"`
+		ThinkingConfig  *struct {
+			IncludeThoughts *bool  `json:"includeThoughts"`
+			ThinkingBudget  *int   `json:"thinkingBudget"`
+			ThinkingLevel   string `json:"thinkingLevel"`
+		} `json:"thinkingConfig"`
+	} `json:"generationConfig"`
+}
+
+type geminiDecodedPart struct {
+	Text             *string `json:"text"`
+	Thought          bool    `json:"thought"`
+	ThoughtSignature string  `json:"thoughtSignature"`
+	FunctionCall     *struct {
+		ID   string         `json:"id"`
+		Name string         `json:"name"`
+		Args map[string]any `json:"args"`
+	} `json:"functionCall"`
+	FunctionResponse *struct {
+		ID       string            `json:"id"`
+		Name     string            `json:"name"`
+		Response map[string]string `json:"response"`
+	} `json:"functionResponse"`
+	InlineData *struct {
+		MIMEType string `json:"mimeType"`
+		Data     string `json:"data"`
+	} `json:"inlineData"`
+	FileData *struct {
+		MIMEType string `json:"mimeType"`
+		FileURI  string `json:"fileUri"`
+	} `json:"fileData"`
+}
+
+func assertGeminiStructuredRequest(t *testing.T, raw []byte) {
+	t.Helper()
+
+	var doc geminiDecodedRequest
+	if err := json.Unmarshal(raw, &doc); err != nil {
+		t.Fatalf("unmarshal request body: %v\nraw: %s", err, string(raw))
+	}
+	for _, forbidden := range []string{"sig_claude", "aborted partial"} {
+		if strings.Contains(string(raw), forbidden) {
+			t.Fatalf("request body leaked %q: %s", forbidden, string(raw))
+		}
+	}
+
+	if doc.SystemInstruction == nil || len(doc.SystemInstruction.Parts) != 1 ||
+		doc.SystemInstruction.Parts[0].Text == nil || *doc.SystemInstruction.Parts[0].Text != "System rule" {
+		t.Fatalf("systemInstruction mismatch: %+v", doc.SystemInstruction)
+	}
+	if doc.GenerationConfig == nil ||
+		doc.GenerationConfig.MaxOutputTokens == nil || *doc.GenerationConfig.MaxOutputTokens != 2048 ||
+		doc.GenerationConfig.Temperature == nil || *doc.GenerationConfig.Temperature != 0 ||
+		!reflect.DeepEqual(doc.GenerationConfig.StopSequences, []string{"END"}) ||
+		doc.GenerationConfig.ThinkingConfig == nil ||
+		doc.GenerationConfig.ThinkingConfig.IncludeThoughts == nil || !*doc.GenerationConfig.ThinkingConfig.IncludeThoughts ||
+		doc.GenerationConfig.ThinkingConfig.ThinkingBudget == nil || *doc.GenerationConfig.ThinkingConfig.ThinkingBudget != 24576 {
+		t.Fatalf("generationConfig mismatch: %+v", doc.GenerationConfig)
+	}
+	wantParams := map[string]any{
+		"type":       "object",
+		"properties": map[string]any{"path": map[string]any{"type": "string"}},
+	}
+	if len(doc.Tools) != 1 || len(doc.Tools[0].FunctionDeclarations) != 1 ||
+		doc.Tools[0].FunctionDeclarations[0].Name != "read" ||
+		doc.Tools[0].FunctionDeclarations[0].Description != "Read file" ||
+		!reflect.DeepEqual(doc.Tools[0].FunctionDeclarations[0].Parameters, wantParams) {
+		t.Fatalf("tools[0].functionDeclarations mismatch: %+v", doc.Tools)
+	}
+
+	// Expected alternating sequence: user -> model (claude) -> user (tool_result) -> model (gemini) -> user (tool_results + user follow-up coalesced).
+	if len(doc.Contents) != 5 {
+		t.Fatalf("coalesced contents len = %d, want 5 (%s)", len(doc.Contents), string(raw))
+	}
+	assertGeminiTurn0To2(t, doc)
+	assertGeminiTurn3And4(t, doc)
+}
+
+func assertGeminiTurn0To2(t *testing.T, doc geminiDecodedRequest) {
+	t.Helper()
+
+	t0 := doc.Contents[0]
+	if t0.Role != "user" || len(t0.Parts) != 2 ||
+		t0.Parts[0].Text == nil || *t0.Parts[0].Text != "turn 1" ||
+		t0.Parts[1].InlineData == nil || t0.Parts[1].InlineData.MIMEType != "image/png" || t0.Parts[1].InlineData.Data != "AQID" {
+		t.Fatalf("contents[0] mismatch: %+v", t0)
+	}
+
+	t1 := doc.Contents[1]
+	wantWrappedArgs := map[string]any{"value": []any{"arr"}}
+	if t1.Role != "model" || len(t1.Parts) != 2 ||
+		t1.Parts[0].Thought || t1.Parts[0].ThoughtSignature != "" || t1.Parts[0].Text == nil || *t1.Parts[0].Text != "claude thought" ||
+		t1.Parts[1].FunctionCall == nil || t1.Parts[1].ThoughtSignature != "" ||
+		t1.Parts[1].FunctionCall.Name != "read" || t1.Parts[1].FunctionCall.ID == "" ||
+		!reflect.DeepEqual(t1.Parts[1].FunctionCall.Args, wantWrappedArgs) {
+		t.Fatalf("contents[1] mismatch: %+v", t1)
+	}
+
+	t2 := doc.Contents[2]
+	if t2.Role != "user" || len(t2.Parts) != 1 || t2.Parts[0].FunctionResponse == nil ||
+		t2.Parts[0].FunctionResponse.ID != t1.Parts[1].FunctionCall.ID ||
+		t2.Parts[0].FunctionResponse.Name != "read" ||
+		!reflect.DeepEqual(t2.Parts[0].FunctionResponse.Response, map[string]string{"output": "ok-from-claude"}) {
+		t.Fatalf("contents[2] mismatch: %+v", t2)
+	}
+}
+
+func assertGeminiTurn3And4(t *testing.T, doc geminiDecodedRequest) {
+	t.Helper()
+
+	t3 := doc.Contents[3]
+	if t3.Role != "model" || len(t3.Parts) != 6 {
+		t.Fatalf("contents[3] mismatch: %+v", t3)
+	}
+	if !t3.Parts[0].Thought || t3.Parts[0].Text == nil || *t3.Parts[0].Text != "gemini thought" || t3.Parts[0].ThoughtSignature != "gem_think_sig" {
+		t.Fatalf("contents[3].parts[0] mismatch: %+v", t3.Parts[0])
+	}
+	if !t3.Parts[1].Thought || t3.Parts[1].Text != nil || t3.Parts[1].ThoughtSignature != "gem_redacted_sig" {
+		t.Fatalf("contents[3].parts[1] mismatch: %+v", t3.Parts[1])
+	}
+	if t3.Parts[2].Thought || t3.Parts[2].Text == nil || *t3.Parts[2].Text != "calling tool" || t3.Parts[2].ThoughtSignature != "gem_text_sig" {
+		t.Fatalf("contents[3].parts[2] mismatch: %+v", t3.Parts[2])
+	}
+	// Explicit empty text Part carrying thoughtSignature must preserve non-nil empty "text": "".
+	if t3.Parts[3].Thought || t3.Parts[3].Text == nil || *t3.Parts[3].Text != "" || t3.Parts[3].ThoughtSignature != "gem_empty_text_sig" {
+		t.Fatalf("contents[3].parts[3] mismatch: %+v", t3.Parts[3])
+	}
+	if t3.Parts[4].FunctionCall == nil || t3.Parts[4].FunctionCall.ID != "fc_1" || t3.Parts[4].FunctionCall.Name != "read" ||
+		!reflect.DeepEqual(t3.Parts[4].FunctionCall.Args, map[string]any{"path": "go.mod"}) || t3.Parts[4].ThoughtSignature != "gem_tool_sig" {
+		t.Fatalf("contents[3].parts[4] mismatch: %+v", t3.Parts[4])
+	}
+	if t3.Parts[5].FunctionCall == nil || t3.Parts[5].FunctionCall.ID != "fc_orphan" || t3.Parts[5].FunctionCall.Name != "read" ||
+		!reflect.DeepEqual(t3.Parts[5].FunctionCall.Args, map[string]any{}) || t3.Parts[5].ThoughtSignature != "gem_orphan_sig" {
+		t.Fatalf("contents[3].parts[5] mismatch: %+v", t3.Parts[5])
+	}
+
+	t4 := doc.Contents[4]
+	if t4.Role != "user" || len(t4.Parts) != 4 ||
+		t4.Parts[0].FunctionResponse == nil || t4.Parts[0].FunctionResponse.ID != "fc_1" ||
+		t4.Parts[0].FunctionResponse.Name != "read" ||
+		!reflect.DeepEqual(t4.Parts[0].FunctionResponse.Response, map[string]string{"error": "permission denied"}) ||
+		t4.Parts[1].FunctionResponse == nil || t4.Parts[1].FunctionResponse.ID != "fc_orphan" ||
+		t4.Parts[1].FunctionResponse.Name != "read" ||
+		!reflect.DeepEqual(t4.Parts[1].FunctionResponse.Response, map[string]string{"error": "No result provided"}) ||
+		t4.Parts[2].Text == nil || *t4.Parts[2].Text != "continue" ||
+		t4.Parts[3].FileData == nil || t4.Parts[3].FileData.MIMEType != "image/jpeg" || t4.Parts[3].FileData.FileURI != "gs://bucket/a.jpg" {
+		t.Fatalf("contents[4] mismatch: %+v", t4)
+	}
 }

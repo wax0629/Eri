@@ -167,10 +167,10 @@ func mergeGeminiHeaders(defaults map[string]string, compat *CompatConfig) map[st
 	}
 	out := make(map[string]string, len(defaults)+len(compatHeaders))
 	for k, v := range defaults {
-		out[k] = v
+		out[http.CanonicalHeaderKey(k)] = v
 	}
 	for k, v := range compatHeaders {
-		out[k] = v
+		out[http.CanonicalHeaderKey(k)] = v
 	}
 	return out
 }
@@ -185,17 +185,27 @@ func buildGeminiStreamURL(providerName, baseURL, rawModelID string) (string, err
 		return "", geminiInvalidErr(providerName, WireAPIGoogleGemini, "expected valid http(s) base_url without userinfo", nil)
 	}
 
-	cleanPath := strings.TrimRight(u.Path, "/")
+	rawEscaped := u.EscapedPath()
+	cleanRawPath := strings.TrimRight(rawEscaped, "/")
+	trimmedSlashes := len(rawEscaped) - len(cleanRawPath)
+	cleanPath := u.Path[:len(u.Path)-trimmedSlashes]
 	escapedModel := url.PathEscape(modelID)
 	switch {
-	case strings.HasSuffix(cleanPath, geminiStreamAction):
+	case strings.HasSuffix(cleanRawPath, geminiStreamAction):
 		u.Path = cleanPath
-	case strings.HasSuffix(cleanPath, "/models"):
-		u.Path = cleanPath + "/" + escapedModel + geminiStreamAction
-	case cleanPath == "" && strings.EqualFold(u.Hostname(), geminiHostOfficial):
-		u.Path = "/v1beta/models/" + escapedModel + geminiStreamAction
+		u.RawPath = cleanRawPath
+	case strings.HasSuffix(cleanRawPath, "/models"):
+		u.Path = cleanPath + "/" + modelID + geminiStreamAction
+		u.RawPath = cleanRawPath + "/" + escapedModel + geminiStreamAction
+	case cleanRawPath == "" && strings.EqualFold(u.Hostname(), geminiHostOfficial):
+		u.Path = "/v1beta/models/" + modelID + geminiStreamAction
+		u.RawPath = "/v1beta/models/" + escapedModel + geminiStreamAction
 	default:
-		u.Path = cleanPath + "/models/" + escapedModel + geminiStreamAction
+		u.Path = cleanPath + "/models/" + modelID + geminiStreamAction
+		u.RawPath = cleanRawPath + "/models/" + escapedModel + geminiStreamAction
+	}
+	if u.RawPath == u.Path {
+		u.RawPath = ""
 	}
 
 	q := u.Query()
@@ -347,7 +357,14 @@ func encodeGeminiContents(providerName string, msgs []Message) ([]geminiContent,
 
 func encodeGeminiPart(providerName string, b ContentBlock) (geminiPart, bool, error) {
 	switch b.Type {
-	case BlockTypeText, BlockTypeThinking:
+	case BlockTypeText:
+		if b.Text == "" && b.ThoughtSignature == "" {
+			return geminiPart{}, false, nil
+		}
+		txt := b.Text
+		return geminiPart{Text: &txt, ThoughtSignature: b.ThoughtSignature}, true, nil
+
+	case BlockTypeThinking:
 		if b.Text == "" && b.ThoughtSignature == "" {
 			return geminiPart{}, false, nil
 		}
@@ -356,7 +373,7 @@ func encodeGeminiPart(providerName string, b ContentBlock) (geminiPart, bool, er
 			txt := b.Text
 			textPtr = &txt
 		}
-		return geminiPart{Text: textPtr, Thought: b.Type == BlockTypeThinking, ThoughtSignature: b.ThoughtSignature}, true, nil
+		return geminiPart{Text: textPtr, Thought: true, ThoughtSignature: b.ThoughtSignature}, true, nil
 
 	case BlockTypeToolUse:
 		if strings.TrimSpace(b.ToolName) == "" {
@@ -513,18 +530,38 @@ var (
 	}
 )
 
+func isGemini30Pro(norm string) bool {
+	return strings.Contains(norm, "gemini-3-pro") ||
+		strings.Contains(norm, "gemini-3.0-pro") ||
+		strings.Contains(norm, "gemini-3-0-pro")
+}
+
 func mapGeminiThinkingLevelEnum(norm, param string) string {
 	key := strings.ToLower(strings.TrimSpace(param))
-	if key == "xhigh" {
+	var level string
+	switch key {
+	case "xhigh":
 		if strings.Contains(norm, "gemini-4") {
-			return "XHIGH"
+			level = "XHIGH"
+		} else {
+			level = "HIGH"
 		}
-		return "HIGH"
+	default:
+		if mapped, ok := geminiThinkingEnumTable[key]; ok {
+			level = mapped
+		} else {
+			level = strings.ToUpper(strings.TrimSpace(param))
+		}
 	}
-	if mapped, ok := geminiThinkingEnumTable[key]; ok {
-		return mapped
+	// gemini-3-pro (3.0) supports only LOW and HIGH; clamp MEDIUM/MINIMAL downward to LOW.
+	// Newer Gemini 3 Pro models (e.g. gemini-3.1-pro) support LOW/MEDIUM/HIGH but not MINIMAL.
+	if isGemini30Pro(norm) && (level == "MEDIUM" || level == "MINIMAL") {
+		return "LOW"
 	}
-	return strings.ToUpper(strings.TrimSpace(param))
+	if strings.Contains(norm, "pro") && level == "MINIMAL" {
+		return "LOW"
+	}
+	return level
 }
 
 func mapGeminiThinkingBudget(param string) int {
@@ -612,7 +649,7 @@ func processGeminiChunk(ctx context.Context, ch chan<- StreamEvent, st *geminiSt
 		u := normalizeGeminiUsage(chunk.UsageMetadata)
 		st.lastUsage = u
 		st.emittedAny = true
-		if !emitStreamEvent(ctx, ch, StreamEvent{Type: StreamEventUsage, Usage: u}) {
+		if !emitStreamEvent(ctx, ch, StreamEvent{Type: StreamEventUsage, Usage: u.Clone()}) {
 			return false
 		}
 	}
@@ -623,21 +660,38 @@ func emitGeminiPart(ctx context.Context, ch chan<- StreamEvent, st *geminiStream
 	if part.FunctionCall != nil {
 		return emitGeminiFunctionCall(ctx, ch, st, part.FunctionCall, part.ThoughtSignature)
 	}
-	if part.Text != nil && *part.Text != "" {
+	if part.Thought {
+		if part.Text != nil && *part.Text != "" {
+			st.emittedAny = true
+			return emitStreamEvent(ctx, ch, StreamEvent{
+				Type:             StreamEventThinkingDelta,
+				Delta:            *part.Text,
+				ThoughtSignature: part.ThoughtSignature,
+			})
+		}
+		if part.ThoughtSignature != "" {
+			st.emittedAny = true
+			return emitStreamEvent(ctx, ch, StreamEvent{
+				Type:             StreamEventThinkingSignature,
+				ThoughtSignature: part.ThoughtSignature,
+			})
+		}
+		return true
+	}
+	if part.Text != nil && (*part.Text != "" || part.ThoughtSignature != "") {
 		st.emittedAny = true
-		evType := StreamEventTextDelta
-		if part.Thought {
-			evType = StreamEventThinkingDelta
-		}
-		if !emitStreamEvent(ctx, ch, StreamEvent{Type: evType, Delta: *part.Text}) {
-			return false
-		}
+		return emitStreamEvent(ctx, ch, StreamEvent{
+			Type:             StreamEventTextDelta,
+			Delta:            *part.Text,
+			ThoughtSignature: part.ThoughtSignature,
+		})
 	}
 	if part.ThoughtSignature != "" {
 		st.emittedAny = true
-		if !emitStreamEvent(ctx, ch, StreamEvent{Type: StreamEventThinkingSignature, ThoughtSignature: part.ThoughtSignature}) {
-			return false
-		}
+		return emitStreamEvent(ctx, ch, StreamEvent{
+			Type:             StreamEventThinkingSignature,
+			ThoughtSignature: part.ThoughtSignature,
+		})
 	}
 	return true
 }
