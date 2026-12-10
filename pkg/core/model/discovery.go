@@ -370,19 +370,7 @@ func wrapDiscoveryClient(base *http.Client) *http.Client {
 	} else {
 		client = http.Client{Timeout: defaultDiscoveryTimeout}
 	}
-	origCheck := client.CheckRedirect
-	client.CheckRedirect = func(nextReq *http.Request, via []*http.Request) error {
-		if len(via) >= maxDiscoveryRedirects {
-			return errors.New("stopped after too many redirects")
-		}
-		if len(via) > 0 && !sameOrigin(via[0].URL, nextReq.URL) {
-			return fmt.Errorf("cross-origin redirect blocked from %s to %s", urlOrigin(via[0].URL), urlOrigin(nextReq.URL))
-		}
-		if origCheck != nil {
-			return origCheck(nextReq, via)
-		}
-		return nil
-	}
+	installSameOriginRedirectGuard(&client, maxDiscoveryRedirects)
 	return &client
 }
 
