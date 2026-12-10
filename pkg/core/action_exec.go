@@ -1,0 +1,497 @@
+package core
+
+import (
+	"bytes"
+	"cmp"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"slices"
+	"strings"
+	"sync"
+	"unicode/utf8"
+
+	"github.com/wax0629/eri/pkg/core/model"
+	"github.com/wax0629/eri/pkg/core/store"
+	"github.com/wax0629/eri/pkg/core/tool"
+)
+
+const (
+	invalidArgsSentinelKey = "__eri_invalid_args__"
+	maxInvalidArgsRawBytes = 4096
+	maxResultSummaryBytes  = 512
+)
+
+var (
+	// ErrInvalidActionConfig indicates an invalid ActionExecutorConfig (such as a nil Store).
+	ErrInvalidActionConfig = errors.New("invalid action executor config")
+	// ErrInvalidActionInput indicates malformed inputs passed to PrepareStepActions or ExecuteStepActions.
+	ErrInvalidActionInput = errors.New("invalid action input")
+)
+
+// ActionEventData is the JSON payload emitted in EventActionUpdated events.
+type ActionEventData struct {
+	ActionID       string            `json:"action_id"`
+	ActionIndex    int               `json:"action_index"`
+	ToolUseID      string            `json:"tool_use_id"`
+	ToolName       string            `json:"tool_name"`
+	ResolvedTarget string            `json:"resolved_target,omitempty"`
+	SideEffect     bool              `json:"side_effect"`
+	State          store.ActionState `json:"state"`
+	ResultSummary  string            `json:"result_summary,omitempty"`
+	ErrorMessage   string            `json:"error_message,omitempty"`
+	EditDiffRef    string            `json:"edit_diff_ref,omitempty"`
+}
+
+// ActionExecutorConfig configures an ActionExecutor.
+type ActionExecutorConfig struct {
+	// Store is required and persists per-action state transitions under run epoch fencing.
+	Store *store.Store
+	// Tools is optional; when nil, all tool calls are treated as unregistered and blocked.
+	Tools *tool.Registry
+	// Policies is an optional custom PolicyChain evaluated after the built-in profile guard.
+	Policies *tool.PolicyChain
+	// Events is optional; when non-nil, EventActionUpdated is emitted best-effort after each
+	// persisted TransitionActionState call (ErrEventBusClosed is ignored).
+	Events *EventBus
+	// FilterOpts optionally configures the built-in tool.NewProfilePolicyHook guard.
+	FilterOpts []tool.FilterOption
+}
+
+// ActionExecutor prepares step actions, enforces pre-execution policy/profile/argument guards,
+// and schedules read-only concurrency versus conservative serial execution for side-effecting steps.
+type ActionExecutor struct {
+	store    *store.Store
+	tools    *tool.Registry
+	policies *tool.PolicyChain
+	events   *EventBus
+}
+
+// NewActionExecutor validates cfg and constructs a concurrency-safe ActionExecutor.
+func NewActionExecutor(cfg ActionExecutorConfig) (*ActionExecutor, error) {
+	if cfg.Store == nil {
+		return nil, fmt.Errorf("%w: store is required", ErrInvalidActionConfig)
+	}
+	policies := tool.NewPolicyChain(tool.NewProfilePolicyHook(cfg.FilterOpts...))
+	if cfg.Policies != nil && cfg.Policies.Len() > 0 {
+		policies = policies.Append(cfg.Policies)
+	}
+	return &ActionExecutor{store: cfg.Store, tools: cfg.Tools, policies: policies, events: cfg.Events}, nil
+}
+
+// PrepareStepActions resolves conservative per-action metadata and normalizes arguments
+// into valid JSON objects suitable for store.CommitAssistantStepActions.
+//
+// Invariant #5 §3.2 #2: Action.SideEffect is false only when the tool is registered,
+// arguments are a valid JSON object, ResolveCallMetadata succeeds, and meta.SideEffect.IsReadOnly().
+func (e *ActionExecutor) PrepareStepActions(ctx context.Context, run store.Run, stepNo int, toolUses []model.ContentBlock) ([]store.Action, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if stepNo < 0 {
+		return nil, fmt.Errorf("%w: negative step_no %d", ErrInvalidActionInput, stepNo)
+	}
+	actions := make([]store.Action, 0, len(toolUses))
+	for i, blk := range toolUses {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		if blk.Type != model.BlockTypeToolUse {
+			return nil, fmt.Errorf("%w: block[%d] type %q is not %q", ErrInvalidActionInput, i, blk.Type, model.BlockTypeToolUse)
+		}
+		if blk.ToolUseID == "" || blk.ToolName == "" {
+			return nil, fmt.Errorf("%w: block[%d] missing tool_use_id or tool_name", ErrInvalidActionInput, i)
+		}
+
+		argsJSON, invalidReason, argsOK := parseActionArgs(blk.ToolInput, false)
+		if !argsOK {
+			argsJSON = wrapInvalidArgs(blk.ToolInput, invalidReason)
+		}
+
+		resolvedTarget, sideEffect := "", true // Conservative default until proven read-only.
+		if argsOK && e.tools != nil {
+			if t, ok := e.tools.Get(blk.ToolName); ok {
+				call := tool.Call{
+					ToolUseID: blk.ToolUseID, ToolName: blk.ToolName, Input: bytes.Clone(argsJSON),
+					SessionID: run.SessionID, RunID: run.ID, StepNo: stepNo,
+				}
+				meta, err := tool.ResolveCallMetadata(ctx, t, call)
+				if ctxErr := ctx.Err(); ctxErr != nil {
+					return nil, ctxErr
+				}
+				resolvedTarget = meta.ResolvedTarget
+				if err == nil && meta.SideEffect.IsReadOnly() {
+					sideEffect = false
+				}
+			}
+		}
+
+		actions = append(actions, store.Action{
+			RunID: run.ID, SessionID: run.SessionID, StepNo: stepNo, ActionIndex: i,
+			ToolUseID: blk.ToolUseID, ToolName: blk.ToolName, ResolvedTarget: resolvedTarget,
+			ArgsJSON: argsJSON, SideEffect: sideEffect, State: store.ActionStatePending,
+		})
+	}
+	return actions, nil
+}
+
+type plannedAction struct {
+	slot       int
+	action     store.Action
+	tool       tool.Tool
+	call       tool.Call
+	sideEffect bool
+}
+
+// ExecuteStepActions evaluates pre-execution guards for every pending action in the step,
+// marks blocked actions as BLOCKED without calling Tool.Execute, and runs all allowed
+// actions concurrently only when every allowed action is strictly read-only.
+//
+// Callers must pass only ActionStatePending actions; interrupted running actions must be
+// reconciled by crash recovery rather than re-submitted here. In-flight cancellation of
+// blocking Tool.Execute calls is driven by ctx (the caller's run context), while run.Epoch
+// acts as the durable write fence rejecting stale state transitions and canceling concurrent
+// sibling goroutines once observed.
+//
+// Returned tool_result ContentBlocks match len(actions) and are strictly ordered by ActionIndex.
+func (e *ActionExecutor) ExecuteStepActions(ctx context.Context, run store.Run, actions []store.Action) ([]model.ContentBlock, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if len(actions) == 0 {
+		return []model.ContentBlock{}, nil
+	}
+	ordered, err := orderAndValidateActions(run, actions)
+	if err != nil {
+		return nil, err
+	}
+
+	results := make([]model.ContentBlock, len(ordered))
+	planned := make([]plannedAction, 0, len(ordered))
+	anySideEffect := false
+
+	// Stage A: Per-action pre-execution validation and PolicyChain evaluation.
+	for slot, act := range ordered {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		item, blockReason, evalErr := e.evaluateAction(ctx, run, slot, act)
+		if evalErr != nil {
+			return nil, evalErr
+		}
+		if blockReason != "" {
+			blk, err := e.blockAction(ctx, run, act, blockReason)
+			if err != nil {
+				return nil, err
+			}
+			results[slot] = blk
+			continue
+		}
+		if item.sideEffect {
+			anySideEffect = true
+		}
+		planned = append(planned, item)
+	}
+	if len(planned) == 0 {
+		return results, nil
+	}
+
+	// Stage B: Strictly read-only multi-action steps run concurrently; any side-effect serializes.
+	if !anySideEffect && len(planned) > 1 {
+		if err := e.executeConcurrent(ctx, run, planned, results); err != nil {
+			return nil, err
+		}
+		return results, nil
+	}
+	for _, item := range planned {
+		blk, err := e.executeOne(ctx, run, item)
+		if err != nil {
+			return nil, err
+		}
+		results[item.slot] = blk
+	}
+	return results, nil
+}
+
+func orderAndValidateActions(run store.Run, actions []store.Action) ([]store.Action, error) {
+	if run.ID == "" || run.Epoch <= 0 {
+		return nil, fmt.Errorf("%w: run must have non-empty id and positive epoch", ErrInvalidActionInput)
+	}
+	ordered := slices.Clone(actions)
+	slices.SortFunc(ordered, func(a, b store.Action) int { return cmp.Compare(a.ActionIndex, b.ActionIndex) })
+	seenIDs := make(map[string]struct{}, len(ordered))
+	stepNo := ordered[0].StepNo
+	for i, act := range ordered {
+		if act.ID == "" || act.ToolUseID == "" || act.ToolName == "" || act.ActionIndex < 0 || act.StepNo < 0 {
+			return nil, fmt.Errorf("%w: action[%d] has invalid id, index, step, or tool identity", ErrInvalidActionInput, i)
+		}
+		if act.RunID != run.ID {
+			return nil, fmt.Errorf("%w: action %s belongs to run %q, expected %q", ErrInvalidActionInput, act.ID, act.RunID, run.ID)
+		}
+		if act.StepNo != stepNo {
+			return nil, fmt.Errorf("%w: action %s step_no %d differs from step_no %d", ErrInvalidActionInput, act.ID, act.StepNo, stepNo)
+		}
+		if act.State != store.ActionStatePending {
+			return nil, fmt.Errorf("%w: action %s state %q is not %q", ErrInvalidActionInput, act.ID, act.State, store.ActionStatePending)
+		}
+		if _, dup := seenIDs[act.ID]; dup {
+			return nil, fmt.Errorf("%w: duplicate action id %q", ErrInvalidActionInput, act.ID)
+		}
+		seenIDs[act.ID] = struct{}{}
+		if i > 0 && ordered[i-1].ActionIndex == act.ActionIndex {
+			return nil, fmt.Errorf("%w: duplicate action_index %d", ErrInvalidActionInput, act.ActionIndex)
+		}
+	}
+	return ordered, nil
+}
+
+func (e *ActionExecutor) evaluateAction(ctx context.Context, run store.Run, slot int, act store.Action) (plannedAction, string, error) {
+	compactedArgs, invalidReason, argsOK := parseActionArgs(act.ArgsJSON, true)
+	if !argsOK {
+		return plannedAction{}, invalidReason, nil
+	}
+	if e.tools == nil {
+		return plannedAction{}, fmt.Sprintf("tool %q is not registered", act.ToolName), nil
+	}
+	t, ok := e.tools.Get(act.ToolName)
+	def, defOK := e.tools.Definition(act.ToolName)
+	if !ok || !defOK {
+		return plannedAction{}, fmt.Sprintf("tool %q is not registered", act.ToolName), nil
+	}
+
+	call := tool.Call{
+		ToolUseID: act.ToolUseID, ToolName: act.ToolName, Input: bytes.Clone(compactedArgs),
+		SessionID: cmp.Or(act.SessionID, run.SessionID), RunID: run.ID, ActionID: act.ID, StepNo: act.StepNo,
+	}
+	meta, err := tool.ResolveCallMetadata(ctx, t, call)
+	if ctxErr := ctx.Err(); ctxErr != nil {
+		return plannedAction{}, "", ctxErr
+	}
+	if err != nil {
+		return plannedAction{}, fmt.Sprintf("tool %q metadata classification failed: %v", act.ToolName, err), nil
+	}
+
+	policyReq := tool.PolicyRequest{
+		Call:                call,
+		Definition:          def,
+		Profile:             tool.ToolProfile(run.ToolProfile),
+		ResolvedTarget:      cmp.Or(meta.ResolvedTarget, act.ResolvedTarget),
+		EffectiveSideEffect: meta.SideEffect.Effective(),
+	}
+	decision, err := e.policies.Evaluate(ctx, policyReq)
+	if ctxErr := ctx.Err(); ctxErr != nil {
+		return plannedAction{}, "", ctxErr
+	}
+	if err != nil {
+		return plannedAction{}, fmt.Sprintf("policy evaluation failed: %v", err), nil
+	}
+	if !decision.IsAllowed() {
+		return plannedAction{}, cmp.Or(strings.TrimSpace(decision.Reason), "denied by policy"), nil
+	}
+
+	// Fail closed if live classification escalated above the immutable read-only DB snapshot;
+	// executing a mutating/unknown call under SideEffect=false would violate #5 §3.2 #2 on crash recovery.
+	resolvedSE := policyReq.ResolvedSideEffect()
+	if !act.SideEffect && !resolvedSE.IsReadOnly() {
+		return plannedAction{}, fmt.Sprintf("tool %q side_effect escalated from read_only to %q after commit", act.ToolName, resolvedSE), nil
+	}
+
+	return plannedAction{
+		slot: slot, action: act, tool: t, call: call,
+		sideEffect: act.SideEffect,
+	}, "", nil
+}
+
+func (e *ActionExecutor) blockAction(ctx context.Context, run store.Run, act store.Action, reason string) (model.ContentBlock, error) {
+	errMsg := cmp.Or(summarizeOutput(reason), "denied by policy")
+	updated, err := e.store.TransitionActionState(ctx, store.TransitionActionParams{
+		ActionID: act.ID, ExpectedEpoch: run.Epoch, ToState: store.ActionStateBlocked, ErrorMessage: errMsg,
+	})
+	if err != nil {
+		return model.ContentBlock{}, err
+	}
+	e.publishActionUpdated(updated)
+	return tool.Result{Output: cmp.Or(reason, errMsg), IsError: true}.ToContentBlock(act.ToolUseID, act.ToolName), nil
+}
+
+func (e *ActionExecutor) executeConcurrent(ctx context.Context, run store.Run, planned []plannedAction, results []model.ContentBlock) error {
+	execCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+
+	var (
+		wg       sync.WaitGroup
+		errMu    sync.Mutex
+		firstErr error
+	)
+	recordErr := func(err error) {
+		errMu.Lock()
+		// Prefer a non-cancellation fatal error (e.g. ErrStaleEpoch) over sibling cancel cascades.
+		if firstErr == nil || (ctx.Err() == nil && isContextErr(firstErr) && !isContextErr(err)) {
+			firstErr = err
+		}
+		errMu.Unlock()
+		cancel()
+	}
+
+	for _, item := range planned {
+		wg.Add(1)
+		go func(it plannedAction) {
+			defer wg.Done()
+			blk, err := e.executeOne(execCtx, run, it)
+			if err != nil {
+				recordErr(err)
+				return
+			}
+			results[it.slot] = blk
+		}(item)
+	}
+	wg.Wait()
+	return firstErr
+}
+
+// executeOne implements Stage C: pending -> running, Tool.Execute, running -> ACCEPTED.
+func (e *ActionExecutor) executeOne(ctx context.Context, run store.Run, item plannedAction) (model.ContentBlock, error) {
+	if err := ctx.Err(); err != nil {
+		return model.ContentBlock{}, err
+	}
+	runningAct, err := e.store.TransitionActionState(ctx, store.TransitionActionParams{
+		ActionID: item.action.ID, ExpectedEpoch: run.Epoch, ToState: store.ActionStateRunning,
+	})
+	if err != nil {
+		return model.ContentBlock{}, err
+	}
+	e.publishActionUpdated(runningAct)
+
+	res, execErr := item.tool.Execute(ctx, item.call.Clone())
+	if ctxErr := ctx.Err(); ctxErr != nil {
+		return model.ContentBlock{}, ctxErr
+	}
+	if execErr != nil {
+		res = tool.Result{Output: execErr.Error(), IsError: true}
+	}
+
+	params := store.TransitionActionParams{
+		ActionID: item.action.ID, ExpectedEpoch: run.Epoch, ToState: store.ActionStateAccepted, EditDiffRef: res.EditDiffRef,
+	}
+	if res.IsError {
+		params.ErrorMessage = cmp.Or(summarizeOutput(res.Output), "tool returned error")
+	} else {
+		params.ResultSummary = summarizeOutput(res.Output)
+	}
+	acceptedAct, err := e.store.TransitionActionState(ctx, params)
+	if err != nil {
+		return model.ContentBlock{}, err
+	}
+	e.publishActionUpdated(acceptedAct)
+	return res.ToContentBlock(item.action.ToolUseID, item.action.ToolName), nil
+}
+
+func (e *ActionExecutor) publishActionUpdated(act store.Action) {
+	if e.events == nil {
+		return
+	}
+	data, err := json.Marshal(ActionEventData{
+		ActionID: act.ID, ActionIndex: act.ActionIndex, ToolUseID: act.ToolUseID, ToolName: act.ToolName,
+		ResolvedTarget: act.ResolvedTarget, SideEffect: act.SideEffect, State: act.State,
+		ResultSummary: act.ResultSummary, ErrorMessage: act.ErrorMessage, EditDiffRef: act.EditDiffRef,
+	})
+	if err != nil {
+		return
+	}
+	// Best-effort notification after durable DB commit; ignore ErrEventBusClosed during shutdown.
+	_, _ = e.events.Publish(Event{
+		Type: EventActionUpdated, SessionID: act.SessionID, RunID: act.RunID, StepNo: act.StepNo, Data: data,
+	})
+}
+
+type invalidArgsEnvelope struct {
+	Invalid bool   `json:"__eri_invalid_args__"`
+	Reason  string `json:"reason,omitempty"`
+	Raw     string `json:"raw,omitempty"`
+}
+
+func parseActionArgs(raw json.RawMessage, trustEnvelopeReason bool) (json.RawMessage, string, bool) {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 {
+		return json.RawMessage("{}"), "", true
+	}
+	if !utf8.Valid(trimmed) {
+		return nil, "invalid tool arguments: invalid UTF-8", false
+	}
+	var buf bytes.Buffer
+	buf.Grow(len(trimmed))
+	if err := json.Compact(&buf, trimmed); err != nil {
+		return nil, "invalid tool arguments: malformed JSON", false
+	}
+	compacted := json.RawMessage(buf.Bytes())
+	if compacted[0] != '{' {
+		return nil, "invalid tool arguments: expected JSON object", false
+	}
+	if reason, bad := extractInvalidArgsReason(compacted, trustEnvelopeReason); bad {
+		return nil, reason, false
+	}
+	return compacted, "", true
+}
+
+func wrapInvalidArgs(raw []byte, reason string) json.RawMessage {
+	encoded, err := json.Marshal(invalidArgsEnvelope{
+		Invalid: true, Reason: reason, Raw: truncateUTF8(string(raw), maxInvalidArgsRawBytes),
+	})
+	if err != nil {
+		return json.RawMessage(`{"__eri_invalid_args__":true,"reason":"invalid tool arguments"}`)
+	}
+	return json.RawMessage(encoded)
+}
+
+func extractInvalidArgsReason(raw []byte, trustReason bool) (string, bool) {
+	var obj map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &obj); err != nil {
+		return "", false
+	}
+	rawFlag, ok := obj[invalidArgsSentinelKey]
+	if !ok {
+		return "", false
+	}
+	var invalid bool
+	if err := json.Unmarshal(rawFlag, &invalid); err != nil || !invalid {
+		return "", false
+	}
+	if !trustReason {
+		return "invalid tool arguments: reserved sentinel key", true
+	}
+	var reason string
+	if rawReason, ok := obj["reason"]; ok {
+		_ = json.Unmarshal(rawReason, &reason)
+	}
+	return cmp.Or(strings.TrimSpace(reason), "invalid tool arguments"), true
+}
+
+func summarizeOutput(output string) string {
+	trimmed := strings.TrimSpace(output)
+	if len(trimmed) <= maxResultSummaryBytes {
+		return trimmed
+	}
+	return truncateUTF8(trimmed, maxResultSummaryBytes-3) + "..."
+}
+
+func truncateUTF8(s string, maxBytes int) string {
+	if len(s) <= maxBytes {
+		return s
+	}
+	n := maxBytes
+	for n > 0 && !utf8.RuneStart(s[n]) {
+		n--
+	}
+	return s[:n]
+}
+
+func isContextErr(err error) bool {
+	return errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded)
+}
