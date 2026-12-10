@@ -5,7 +5,6 @@ import (
 	"crypto/rand"
 	"errors"
 	"math/big"
-	"strings"
 	"time"
 )
 
@@ -53,12 +52,13 @@ func WithRetryJitterFactor(f float64) RetryOption {
 // RetryProvider wraps a Provider with pre-first-event exponential backoff retry.
 // Once any non-error StreamEvent has been emitted downstream, mid-stream failures are never retried.
 type RetryProvider struct {
-	inner        Provider
-	maxRetries   int
-	baseDelay    time.Duration
-	maxDelay     time.Duration
-	jitterFactor float64
-	randFloat    func() float64
+	inner          Provider
+	maxRetries     int
+	baseDelay      time.Duration
+	maxDelay       time.Duration
+	jitterFactor   float64
+	randFloat      func() float64
+	onBackoffStart func(attempt int, delay time.Duration)
 }
 
 // NewRetryProvider constructs a RetryProvider wrapping inner with defaults (MaxRetries=3, Base=1s, Max=60s, Jitter=0.25).
@@ -96,40 +96,51 @@ func (r *RetryProvider) Stream(ctx context.Context, req *GenerateRequest) (<-cha
 	if r == nil || r.inner == nil {
 		return nil, &ProviderError{Kind: ProviderErrorInvalidInput, Message: "retry provider inner provider is nil"}
 	}
-	inCh, attempt, err := r.openWithRetry(ctx, req, 0)
+	reqSnapshot := req.Clone()
+	inCh, cancelAttempt, attempt, err := r.openWithRetry(ctx, reqSnapshot, 0)
 	if err != nil {
 		return nil, err
 	}
 	outCh := make(chan StreamEvent, 16)
-	go r.forwardWithPreFirstRetry(ctx, req, outCh, inCh, attempt)
+	go r.forwardWithPreFirstRetry(ctx, reqSnapshot, outCh, inCh, cancelAttempt, attempt)
 	return outCh, nil
 }
 
-func (r *RetryProvider) openWithRetry(ctx context.Context, req *GenerateRequest, startAttempt int) (<-chan StreamEvent, int, error) {
+func (r *RetryProvider) openWithRetry(
+	ctx context.Context, req *GenerateRequest, startAttempt int,
+) (<-chan StreamEvent, context.CancelFunc, int, error) {
 	for attempt := startAttempt; ; attempt++ {
-		inCh, err := r.inner.Stream(ctx, req.Clone())
+		attemptCtx, attemptCancel := context.WithCancel(ctx)
+		inCh, err := r.inner.Stream(attemptCtx, req.Clone())
 		if err == nil {
-			return inCh, attempt, nil
+			return inCh, attemptCancel, attempt, nil
 		}
+		attemptCancel()
 		if ctxErr := ctx.Err(); ctxErr != nil {
 			if errors.Is(err, ctxErr) {
-				return nil, attempt, err
+				return nil, nil, attempt, err
 			}
-			return nil, attempt, classifyTransportError(r.Name(), wireAPIFromRequest(req), "stream canceled", ctxErr)
+			return nil, nil, attempt, classifyTransportError(r.Name(), wireAPIFromRequest(req), "stream canceled", ctxErr)
 		}
 		if !IsRetryableError(err) || attempt >= r.maxRetries {
-			return nil, attempt, err
+			return nil, nil, attempt, err
 		}
 		if waitErr := r.sleepBackoff(ctx, attempt, err); waitErr != nil {
-			return nil, attempt, waitErr
+			return nil, nil, attempt, waitErr
 		}
 	}
 }
 
 func (r *RetryProvider) forwardWithPreFirstRetry(
-	ctx context.Context, req *GenerateRequest, outCh chan<- StreamEvent, inCh <-chan StreamEvent, attempt int,
+	ctx context.Context, req *GenerateRequest, outCh chan<- StreamEvent, inCh <-chan StreamEvent,
+	cancelAttempt context.CancelFunc, attempt int,
 ) {
 	defer close(outCh)
+	defer func() {
+		if cancelAttempt != nil {
+			cancelAttempt()
+		}
+	}()
 	emittedFirst := false
 	for {
 		var ev StreamEvent
@@ -140,7 +151,7 @@ func (r *RetryProvider) forwardWithPreFirstRetry(
 		case ev, ok = <-inCh:
 		}
 		if !ok {
-			if emittedFirst || r.maxRetries == 0 {
+			if emittedFirst {
 				return
 			}
 			retryErr := &ProviderError{Kind: ProviderErrorNetwork, Provider: r.Name(), WireAPI: wireAPIFromRequest(req), Retryable: true, Message: "stream closed before first event"}
@@ -148,16 +159,23 @@ func (r *RetryProvider) forwardWithPreFirstRetry(
 				emitTerminalError(ctx, outCh, retryErr)
 				return
 			}
+			if cancelAttempt != nil {
+				cancelAttempt()
+				cancelAttempt = nil
+			}
 			var okRetry bool
-			if inCh, attempt, okRetry = r.retryOpen(ctx, req, outCh, attempt, retryErr); !okRetry {
+			if inCh, cancelAttempt, attempt, okRetry = r.retryOpen(ctx, req, outCh, attempt, retryErr); !okRetry {
 				return
 			}
 			continue
 		}
-		if !emittedFirst && ev.Type == StreamEventError && isRetryableStreamErrorText(ev.Error) && attempt < r.maxRetries {
-			retryErr := &ProviderError{Kind: ProviderErrorStream, Provider: r.Name(), WireAPI: wireAPIFromRequest(req), Retryable: true, Message: ev.Error}
+		if !emittedFirst && ev.Type == StreamEventError && ev.Err != nil && IsRetryableError(ev.Err) && attempt < r.maxRetries {
+			if cancelAttempt != nil {
+				cancelAttempt()
+				cancelAttempt = nil
+			}
 			var okRetry bool
-			if inCh, attempt, okRetry = r.retryOpen(ctx, req, outCh, attempt, retryErr); !okRetry {
+			if inCh, cancelAttempt, attempt, okRetry = r.retryOpen(ctx, req, outCh, attempt, ev.Err); !okRetry {
 				return
 			}
 			continue
@@ -173,23 +191,23 @@ func (r *RetryProvider) forwardWithPreFirstRetry(
 
 func (r *RetryProvider) retryOpen(
 	ctx context.Context, req *GenerateRequest, outCh chan<- StreamEvent, attempt int, retryErr error,
-) (<-chan StreamEvent, int, bool) {
+) (<-chan StreamEvent, context.CancelFunc, int, bool) {
 	if r.sleepBackoff(ctx, attempt, retryErr) != nil {
-		return nil, attempt, false
+		return nil, nil, attempt, false
 	}
-	nextCh, nextAttempt, err := r.openWithRetry(ctx, req, attempt+1)
+	nextCh, nextCancel, nextAttempt, err := r.openWithRetry(ctx, req, attempt+1)
 	if err != nil {
 		if ctx.Err() == nil {
 			emitTerminalError(ctx, outCh, err)
 		}
-		return nil, nextAttempt, false
+		return nil, nil, nextAttempt, false
 	}
-	return nextCh, nextAttempt, true
+	return nextCh, nextCancel, nextAttempt, true
 }
 
 func emitTerminalError(ctx context.Context, outCh chan<- StreamEvent, err error) {
 	select {
-	case outCh <- StreamEvent{Type: StreamEventError, Error: err.Error()}:
+	case outCh <- StreamEvent{Type: StreamEventError, Error: err.Error(), Err: err}:
 	case <-ctx.Done():
 	}
 }
@@ -201,6 +219,9 @@ func (r *RetryProvider) sleepBackoff(ctx context.Context, attempt int, err error
 	}
 	timer := time.NewTimer(delay)
 	defer timer.Stop()
+	if r.onBackoffStart != nil {
+		r.onBackoffStart(attempt, delay)
+	}
 	select {
 	case <-ctx.Done():
 		return ctx.Err()
@@ -247,18 +268,6 @@ func wireAPIFromRequest(req *GenerateRequest) WireAPI {
 		return ""
 	}
 	return req.Model.WireAPI
-}
-
-func isRetryableStreamErrorText(msg string) bool {
-	if strings.Contains(msg, ErrStreamIdleTimeout.Error()) {
-		return true
-	}
-	for _, kind := range []ProviderErrorKind{ProviderErrorRateLimited, ProviderErrorUpstream, ProviderErrorTimeout, ProviderErrorNetwork} {
-		if strings.Contains(msg, "("+string(kind)+")") {
-			return true
-		}
-	}
-	return false
 }
 
 func cryptoRandFloat64() float64 {

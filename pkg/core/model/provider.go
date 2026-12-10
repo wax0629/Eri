@@ -148,6 +148,8 @@ func (r *GenerateRequest) Clone() *GenerateRequest {
 }
 
 // StreamEvent represents a single incremental or terminal event emitted by Provider.Stream.
+// For StreamEventError, Err may carry a structured in-process error (e.g. *ProviderError)
+// for retry and classification decisions without being serialized to JSON.
 type StreamEvent struct {
 	Type             StreamEventType `json:"type"`
 	Delta            string          `json:"delta,omitempty"`
@@ -159,6 +161,7 @@ type StreamEvent struct {
 	Usage            *Usage          `json:"usage,omitempty"`
 	StopReason       StopReason      `json:"stop_reason,omitempty"`
 	Error            string          `json:"error,omitempty"`
+	Err              error           `json:"-"`
 }
 
 // Clone returns a deep copy of e with independent ToolInput and Usage data.

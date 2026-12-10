@@ -33,6 +33,7 @@ type ProviderContract struct {
 	TextStream          ProviderScenario
 	ExpectedText        string
 	ToolUseStream       ProviderScenario
+	ExpectedToolInputs  map[string]json.RawMessage
 	PreFirstError       ProviderScenario
 	ExpectPreFirstError func(t *testing.T, err error)
 	CancelStream        ProviderCancelScenario
@@ -64,22 +65,27 @@ func RunProviderContract(t *testing.T, c ProviderContract) {
 	if c.TextStream == nil || c.ToolUseStream == nil || c.PreFirstError == nil || c.CancelStream == nil {
 		t.Fatal("ProviderContract scenarios must all be non-nil")
 	}
-	t.Run("text_stream", func(t *testing.T) { runTextOrToolContract(t, c.TextStream, c.ExpectedText, false) })
-	t.Run("tool_use_stream", func(t *testing.T) { runTextOrToolContract(t, c.ToolUseStream, "", true) })
+	t.Run("text_stream", func(t *testing.T) { runTextOrToolContract(t, c.TextStream, c.ExpectedText, false, nil) })
+	t.Run("tool_use_stream", func(t *testing.T) { runTextOrToolContract(t, c.ToolUseStream, "", true, c.ExpectedToolInputs) })
 	t.Run("pre_first_error", func(t *testing.T) { runPreFirstErrorContract(t, c.PreFirstError, c.ExpectPreFirstError) })
 	t.Run("cancel_stream", func(t *testing.T) { runCancelContract(t, c.CancelStream) })
 }
 
-func runTextOrToolContract(t *testing.T, setup ProviderScenario, wantText string, expectTools bool) {
+const (
+	toolStateUnstarted = iota
+	toolStateInProgress
+	toolStateEnded
+)
+
+func runTextOrToolContract(
+	t *testing.T, setup ProviderScenario, wantText string, expectTools bool, wantToolInputs map[string]json.RawMessage,
+) {
 	t.Helper()
 	p, req := setup(t)
 	if strings.TrimSpace(p.Name()) == "" {
 		t.Fatal("Provider.Name() must be non-empty")
 	}
-	var orig []model.Message
-	if req != nil {
-		orig = model.CloneMessages(req.Messages)
-	}
+	orig := req.Clone()
 	ctx, cancel := context.WithTimeout(context.Background(), contractTimeout)
 	defer cancel()
 
@@ -87,12 +93,15 @@ func runTextOrToolContract(t *testing.T, setup ProviderScenario, wantText string
 	if err != nil {
 		t.Fatalf("CollectStream failed: %v", err)
 	}
-	if req != nil && !reflect.DeepEqual(req.Messages, orig) {
-		t.Fatal("Provider.Stream mutated req.Messages")
+	if !reflect.DeepEqual(req, orig) {
+		t.Fatal("Provider.Stream mutated GenerateRequest")
 	}
 
 	var text strings.Builder
-	started, ended, hasUsage := map[string]bool{}, map[string]bool{}, false
+	toolStates := map[string]int{}
+	toolNames := map[string]string{}
+	toolInputs := map[string]json.RawMessage{}
+	hasUsage := false
 	for i, ev := range events {
 		if !ev.Type.IsValid() || ev.Type == model.StreamEventError {
 			t.Fatalf("event[%d] invalid or error: %+v", i, ev)
@@ -104,16 +113,21 @@ func runTextOrToolContract(t *testing.T, setup ProviderScenario, wantText string
 			if ev.ToolUseID == "" || ev.ToolName == "" {
 				t.Fatalf("event[%d] tool_use_start missing id/name: %+v", i, ev)
 			}
-			started[ev.ToolUseID] = true
+			if toolStates[ev.ToolUseID] != toolStateUnstarted {
+				t.Fatalf("event[%d] duplicate or out-of-order tool_use_start for %q (state=%d)", i, ev.ToolUseID, toolStates[ev.ToolUseID])
+			}
+			toolStates[ev.ToolUseID] = toolStateInProgress
+			toolNames[ev.ToolUseID] = ev.ToolName
 		case model.StreamEventToolUseDelta:
-			if !started[ev.ToolUseID] {
-				t.Fatalf("event[%d] tool_use_delta for unstarted tool %q", i, ev.ToolUseID)
+			if toolStates[ev.ToolUseID] != toolStateInProgress {
+				t.Fatalf("event[%d] tool_use_delta for non-active tool %q (state=%d)", i, ev.ToolUseID, toolStates[ev.ToolUseID])
 			}
 		case model.StreamEventToolUseEnd:
-			if !started[ev.ToolUseID] || ev.ToolName == "" || !json.Valid(ev.ToolInput) {
-				t.Fatalf("event[%d] invalid tool_use_end: %+v", i, ev)
+			if toolStates[ev.ToolUseID] != toolStateInProgress || ev.ToolName == "" || ev.ToolName != toolNames[ev.ToolUseID] || !json.Valid(ev.ToolInput) {
+				t.Fatalf("event[%d] invalid tool_use_end: %+v (state=%d, start_name=%q)", i, ev, toolStates[ev.ToolUseID], toolNames[ev.ToolUseID])
 			}
-			ended[ev.ToolUseID] = true
+			toolStates[ev.ToolUseID] = toolStateEnded
+			toolInputs[ev.ToolUseID] = ev.ToolInput
 		case model.StreamEventUsage:
 			if !ev.Usage.IsValid() {
 				t.Fatalf("event[%d] invalid Usage: %+v", i, ev.Usage)
@@ -127,8 +141,16 @@ func runTextOrToolContract(t *testing.T, setup ProviderScenario, wantText string
 	wantReason := model.StopReasonStop
 	if expectTools {
 		wantReason = model.StopReasonToolUse
-		if len(started) == 0 || len(ended) != len(started) {
-			t.Fatalf("ToolUseStream started=%d ended=%d, want matched tool calls", len(started), len(ended))
+		if len(toolStates) == 0 {
+			t.Fatal("ToolUseStream emitted zero tool calls")
+		}
+		for id, st := range toolStates {
+			if st != toolStateEnded {
+				t.Fatalf("ToolUseStream tool %q ended in state %d, want ended", id, st)
+			}
+		}
+		if len(wantToolInputs) > 0 {
+			assertToolInputsMatch(t, toolInputs, wantToolInputs)
 		}
 	} else if text.Len() == 0 || (wantText != "" && text.String() != wantText) {
 		t.Fatalf("TextStream text=%q (want %q)", text.String(), wantText)
@@ -138,23 +160,43 @@ func runTextOrToolContract(t *testing.T, setup ProviderScenario, wantText string
 	}
 }
 
+func assertToolInputsMatch(t *testing.T, got, want map[string]json.RawMessage) {
+	t.Helper()
+	if len(got) != len(want) {
+		t.Fatalf("tool call count=%d, want %d (got=%v)", len(got), len(want), got)
+	}
+	for id, wantRaw := range want {
+		gotRaw, ok := got[id]
+		if !ok {
+			t.Fatalf("missing tool call %q in emitted tool_use_end events", id)
+		}
+		var gotVal, wantVal any
+		if err := json.Unmarshal(gotRaw, &gotVal); err != nil {
+			t.Fatalf("decode got tool_input for %q: %v", id, err)
+		}
+		if err := json.Unmarshal(wantRaw, &wantVal); err != nil {
+			t.Fatalf("decode want tool_input for %q: %v", id, err)
+		}
+		if !reflect.DeepEqual(gotVal, wantVal) {
+			t.Fatalf("tool %q input=%s, want %s", id, string(gotRaw), string(wantRaw))
+		}
+	}
+}
+
 func runPreFirstErrorContract(t *testing.T, setup ProviderScenario, checkErr func(*testing.T, error)) {
 	t.Helper()
 	p, req := setup(t)
-	var orig []model.Message
-	if req != nil {
-		orig = model.CloneMessages(req.Messages)
-	}
+	orig := req.Clone()
 	ctx, cancel := context.WithTimeout(context.Background(), contractTimeout)
 	defer cancel()
 
 	ch, err := p.Stream(ctx, req)
-	if req != nil && !reflect.DeepEqual(req.Messages, orig) {
-		t.Fatal("Provider.Stream mutated req.Messages")
-	}
 	if err != nil {
 		if ch != nil {
 			t.Fatal("Stream returned non-nil channel with non-nil error")
+		}
+		if !reflect.DeepEqual(req, orig) {
+			t.Fatal("Provider.Stream mutated GenerateRequest")
 		}
 		if checkErr != nil {
 			checkErr(t, err)
@@ -171,10 +213,19 @@ func runPreFirstErrorContract(t *testing.T, setup ProviderScenario, checkErr fun
 				if count == 0 {
 					t.Fatal("PreFirstError closed with zero events")
 				}
+				if !reflect.DeepEqual(req, orig) {
+					t.Fatal("Provider.Stream mutated GenerateRequest")
+				}
 				return
 			}
 			if ev.Type != model.StreamEventError || strings.TrimSpace(ev.Error) == "" {
 				t.Fatalf("PreFirstError emitted non-error event: %+v", ev)
+			}
+			if checkErr != nil {
+				if ev.Err == nil {
+					t.Fatalf("PreFirstError channel event missing structured Err for ExpectPreFirstError check: %+v", ev)
+				}
+				checkErr(t, ev.Err)
 			}
 			count++
 		}

@@ -10,15 +10,26 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"regexp"
 	"strconv"
 	"strings"
 	"time"
 	"unicode"
+	"unicode/utf8"
 )
 
 const (
 	maxProviderErrorTextBytes = 256
+	maxProviderErrorScanBytes = 4096
 	maxParsedRetryAfter       = 24 * time.Hour
+)
+
+var (
+	reBearerSecret   = regexp.MustCompile(`(?i)\b(bearer\s+)[^\s"',;}{\])]+`)
+	reKeyValueSecret = regexp.MustCompile(`(?i)\b((?:api[_-]?key|access[_-]?token|refresh[_-]?token|auth[_-]?token|secret|password|authorization)\s*[:=]\s*["']?)[^\s"',;}{\])]+`)
+	reQuerySecret    = regexp.MustCompile(`(?i)([?&](?:api[_-]?key|key|token|secret)=)[^&\s"'<>]+`)
+	rePrefixedSecret = regexp.MustCompile(`\b(?:sk-[A-Za-z0-9_-]{8,}|AIza[A-Za-z0-9_-]{8,}|ghp_[A-Za-z0-9]{8,}|xox[baprs]-[A-Za-z0-9-]{8,})`)
+	reInlineURL      = regexp.MustCompile(`https?://[^\s"'<>]+`)
 )
 
 // ProviderErrorKind categorizes failures returned by streaming LLM providers.
@@ -62,8 +73,9 @@ var providerErrorSentinels = map[ProviderErrorKind]error{
 // IsValid reports whether k is a supported ProviderErrorKind.
 func (k ProviderErrorKind) IsValid() bool { _, ok := providerErrorSentinels[k]; return ok }
 
-// ProviderError describes a categorized failure during request setup, HTTP transport, or SSE reading,
-// without exposing credential headers or URL secrets.
+// ProviderError describes a categorized failure during request setup, HTTP transport, or SSE reading.
+// Request credential headers and URL secrets are stripped; upstream error text is bounded and scrubbed
+// for common secret patterns before being surfaced.
 type ProviderError struct {
 	Kind              ProviderErrorKind
 	Provider, Message string
@@ -74,7 +86,7 @@ type ProviderError struct {
 	Err               error
 }
 
-// Error returns a concise diagnostic summary free of credentials and raw query secrets.
+// Error returns a concise diagnostic summary with URL secrets and common credential patterns redacted.
 func (e *ProviderError) Error() string {
 	head := fmt.Sprintf("provider error (%s)", e.Kind)
 	if e.Provider != "" {
@@ -159,17 +171,69 @@ func ClassifyHTTPStatusError(provider string, wireAPI WireAPI, statusCode int, h
 	return pe
 }
 
+type redactedCauseError struct {
+	msg   string
+	cause error
+}
+
+func (e *redactedCauseError) Error() string { return e.msg }
+func (e *redactedCauseError) Unwrap() error { return e.cause }
+
+func sanitizeURLString(raw string) (string, bool) {
+	u, err := url.Parse(raw)
+	if err != nil {
+		return "<redacted-url>", true
+	}
+	if u.User == nil && u.RawQuery == "" && u.Fragment == "" {
+		return raw, false
+	}
+	u.User, u.RawQuery, u.Fragment = nil, "", ""
+	return u.String(), true
+}
+
+func sanitizeTransportCauseText(msg string) (string, bool) {
+	if strings.Contains(msg, "failed to parse Location header") {
+		return "failed to parse Location header: <redacted>", true
+	}
+	changed := false
+	out := reInlineURL.ReplaceAllStringFunc(msg, func(match string) string {
+		clean, mod := sanitizeURLString(match)
+		if mod {
+			changed = true
+		}
+		return clean
+	})
+	redacted := redactErrorSecrets(out)
+	if redacted != out {
+		changed = true
+		out = redacted
+	}
+	return out, changed
+}
+
+func redactErrorSecrets(s string) string {
+	s = reBearerSecret.ReplaceAllString(s, "${1}<redacted>")
+	s = reKeyValueSecret.ReplaceAllString(s, "${1}<redacted>")
+	s = reQuerySecret.ReplaceAllString(s, "${1}<redacted>")
+	s = rePrefixedSecret.ReplaceAllString(s, "<redacted>")
+	return s
+}
+
 func classifyTransportError(provider string, wireAPI WireAPI, msg string, err error) *ProviderError {
 	var urlErr *url.Error
 	if errors.As(err, &urlErr) {
 		cp := *urlErr
-		if u, parseErr := url.Parse(urlErr.URL); parseErr == nil {
-			u.User, u.RawQuery, u.Fragment = nil, "", ""
-			cp.URL = u.String()
-		} else {
-			cp.URL = "<redacted-url>"
+		cp.URL, _ = sanitizeURLString(urlErr.URL)
+		if cp.Err != nil {
+			if sanitized, changed := sanitizeTransportCauseText(cp.Err.Error()); changed {
+				cp.Err = &redactedCauseError{msg: sanitized, cause: cp.Err}
+			}
 		}
 		err = &cp
+	} else if err != nil {
+		if sanitized, changed := sanitizeTransportCauseText(err.Error()); changed {
+			err = &redactedCauseError{msg: sanitized, cause: err}
+		}
 	}
 	pe := &ProviderError{Provider: provider, WireAPI: wireAPI, Message: msg, Err: err}
 	var ne net.Error
@@ -184,29 +248,59 @@ func classifyTransportError(provider string, wireAPI WireAPI, msg string, err er
 	return pe
 }
 
+func truncateUTF8Bytes(s string, maxBytes int) string {
+	if len(s) <= maxBytes {
+		return s
+	}
+	cut := maxBytes
+	for cut > 0 && !utf8.RuneStart(s[cut]) {
+		cut--
+	}
+	return s[:cut]
+}
+
 func summarizeProviderErrorBody(statusCode int, body []byte) string {
 	raw := extractErrorMessage(body)
 	if raw == "" {
 		trimmed := bytes.TrimSpace(body)
 		lower := bytes.ToLower(trimmed[:min(len(trimmed), 32)])
 		if len(trimmed) > 0 && !bytes.HasPrefix(lower, []byte("<!doctype")) && !bytes.HasPrefix(lower, []byte("<html")) {
-			raw = string(trimmed)
+			raw = string(trimmed[:min(len(trimmed), maxProviderErrorScanBytes)])
 		}
 	}
-	cleaned := strings.TrimSpace(strings.Map(func(r rune) rune {
-		if r == '\r' || r == '\n' || r == '\t' {
-			return ' '
+	if raw != "" {
+		raw = redactErrorSecrets(truncateUTF8Bytes(raw, maxProviderErrorScanBytes))
+	}
+	var b strings.Builder
+	b.Grow(min(len(raw), maxProviderErrorTextBytes))
+	prevSpace := true
+	for _, r := range raw {
+		if r == '\r' || r == '\n' || r == '\t' || unicode.IsSpace(r) {
+			if prevSpace {
+				continue
+			}
+			if b.Len()+1 > maxProviderErrorTextBytes {
+				break
+			}
+			b.WriteByte(' ')
+			prevSpace = true
+			continue
 		}
 		if unicode.IsControl(r) {
-			return -1
+			continue
 		}
-		return r
-	}, raw))
-	for len(cleaned) > maxProviderErrorTextBytes {
-		runes := []rune(cleaned)
-		cleaned = strings.TrimSpace(string(runes[:len(runes)-1]))
+		n := utf8.RuneLen(r)
+		if n < 0 {
+			r = utf8.RuneError
+			n = utf8.RuneLen(r)
+		}
+		if b.Len()+n > maxProviderErrorTextBytes {
+			break
+		}
+		b.WriteRune(r)
+		prevSpace = false
 	}
-	if cleaned != "" {
+	if cleaned := strings.TrimRight(b.String(), " "); cleaned != "" {
 		return cleaned
 	}
 	return http.StatusText(statusCode)

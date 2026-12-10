@@ -12,6 +12,7 @@ import (
 	"testing"
 	"testing/iotest"
 	"time"
+	"unicode/utf8"
 
 	"github.com/wax0629/eri/pkg/core/model"
 )
@@ -105,6 +106,21 @@ func TestProviderErrorClassificationAndRetryAfter(t *testing.T) {
 			t.Errorf("IsRetryableError(%v) = false", err)
 		}
 	}
+
+	// Large multi-byte error body truncates linearly on valid UTF-8 boundaries and scrubs echoed secrets.
+	largeBody := strings.Repeat("错", 40000)
+	largeErr := model.ClassifyHTTPStatusError("openai", model.WireAPIOpenAICompletions, 500, nil, []byte(largeBody))
+	if len(largeErr.Message) == 0 || len(largeErr.Message) > 256 || !utf8.ValidString(largeErr.Message) {
+		t.Fatalf("large summary invalid: len=%d valid=%v", len(largeErr.Message), utf8.ValidString(largeErr.Message))
+	}
+	echoErr := model.ClassifyHTTPStatusError("openai", model.WireAPIOpenAICompletions, 401, nil,
+		[]byte(`{"error":{"message":"invalid model key sk-live1234567890 and Bearer topsecret999 api_key=mysecret"}}`))
+	if !strings.Contains(echoErr.Message, "invalid model") ||
+		strings.Contains(echoErr.Message, "sk-live1234567890") ||
+		strings.Contains(echoErr.Message, "topsecret999") ||
+		strings.Contains(echoErr.Message, "mysecret") {
+		t.Fatalf("expected diagnostics preserved and secrets redacted, got %q", echoErr.Message)
+	}
 }
 
 func TestSSEReaderSpecCasesAndLongLines(t *testing.T) {
@@ -155,6 +171,35 @@ func TestSSEReaderSpecCasesAndLongLines(t *testing.T) {
 	}
 	if _, err := model.NewSSEReader(strings.NewReader("data: 1234567890\n\n"), model.WithMaxSSELineBytes(8)).Next(); !errors.Is(err, model.ErrProviderStream) {
 		t.Fatalf("bounded line err = %v, want ErrProviderStream", err)
+	}
+	// Multi-line data exceeding aggregate frame limit is rejected even when each line fits maxLineBytes.
+	if _, err := model.NewSSEReader(strings.NewReader("data: 123456\ndata: 789012\n\n"),
+		model.WithMaxSSELineBytes(32), model.WithMaxSSEEventBytes(10)).Next(); !errors.Is(err, model.ErrProviderStream) {
+		t.Fatalf("bounded event err = %v, want ErrProviderStream", err)
+	}
+	// Standalone CR-terminated frame dispatches immediately without waiting for another byte on an open stream.
+	pr, pw := io.Pipe()
+	defer func() { _ = pr.Close(); _ = pw.Close() }()
+	go func() { _, _ = io.WriteString(pw, "data: ok\r\r") }()
+	gotCR := make(chan model.SSEEvent, 1)
+	errCR := make(chan error, 1)
+	go func() {
+		ev, err := model.NewSSEReader(pr).Next()
+		if err != nil {
+			errCR <- err
+			return
+		}
+		gotCR <- ev
+	}()
+	select {
+	case ev := <-gotCR:
+		if ev.Data != "ok" {
+			t.Fatalf("CR frame = %+v, want Data=ok", ev)
+		}
+	case err := <-errCR:
+		t.Fatalf("CR frame error: %v", err)
+	case <-time.After(time.Second):
+		t.Fatal("SSEReader blocked after standalone CR-terminated frame on open stream")
 	}
 }
 
@@ -222,11 +267,56 @@ func TestOpenSSEStreamTimeoutsCancelBodyCloseAndRedirects(t *testing.T) {
 			t.Fatal("server handler leaked after idle timeout")
 		}
 
-		// ResponseHeaderTimeout before headers arrive.
+		// ResponseHeaderTimeout before headers arrive (both *http.Transport and custom RoundTripper).
 		hdrSrv := startSSEServer(t, func(_ http.ResponseWriter, r *http.Request) { <-r.Context().Done() })
 		if _, err := model.OpenSSEStream(context.Background(), model.StreamClientConfig{HTTPClient: hdrSrv.Client(), ResponseHeaderTimeout: 20 * time.Millisecond},
 			model.HTTPStreamRequest{URL: hdrSrv.URL}); !errors.Is(err, model.ErrProviderTimeout) || !model.IsRetryableError(err) {
 			t.Fatalf("header timeout err=%v", err)
+		}
+		customBlockRT := roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			<-r.Context().Done()
+			return nil, r.Context().Err()
+		})
+		if _, err := model.OpenSSEStream(context.Background(), model.StreamClientConfig{
+			HTTPClient: &http.Client{Transport: customBlockRT, Timeout: 5 * time.Second}, ResponseHeaderTimeout: 20 * time.Millisecond,
+		}, model.HTTPStreamRequest{URL: "https://api.example.com/v1/stream"}); !errors.Is(err, model.ErrProviderTimeout) || !model.IsRetryableError(err) {
+			t.Fatalf("custom RoundTripper header timeout err=%v", err)
+		}
+		// Custom RoundTripper long-lived stream survives past ResponseHeaderTimeout.
+		slowSrv := startSSEServer(t, func(w http.ResponseWriter, _ *http.Request) {
+			w.Header().Set("Content-Type", "text/event-stream")
+			_, _ = io.WriteString(w, "data: a\n\n")
+			w.(http.Flusher).Flush()
+			time.Sleep(150 * time.Millisecond)
+			_, _ = io.WriteString(w, "data: b\n\n")
+		})
+		wrapRT := roundTripFunc(func(r *http.Request) (*http.Response, error) { return slowSrv.Client().Transport.RoundTrip(r) })
+		longCustom, err := model.OpenSSEStream(context.Background(), model.StreamClientConfig{
+			HTTPClient: &http.Client{Transport: wrapRT}, ResponseHeaderTimeout: 100 * time.Millisecond, IdleTimeout: 2 * time.Second,
+		}, model.HTTPStreamRequest{URL: slowSrv.URL})
+		if err != nil {
+			t.Fatalf("custom RT open: %v", err)
+		}
+		evA, errA := longCustom.Next()
+		evB, errB := longCustom.Next()
+		_ = longCustom.Close()
+		if errA != nil || errB != nil || evA.Data != "a" || evB.Data != "b" {
+			t.Fatalf("custom RT stream interrupted: (%+v,%v) (%+v,%v)", evA, errA, evB, errB)
+		}
+
+		// Stalled non-2xx error body times out boundedly while preserving HTTP 429 and Retry-After.
+		stalledErrSrv := startSSEServer(t, func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Retry-After", "3")
+			w.WriteHeader(http.StatusTooManyRequests)
+			w.(http.Flusher).Flush()
+			<-r.Context().Done()
+		})
+		startErr := time.Now()
+		_, err = model.OpenSSEStream(context.Background(), model.StreamClientConfig{HTTPClient: stalledErrSrv.Client(), IdleTimeout: 30 * time.Millisecond},
+			model.HTTPStreamRequest{URL: stalledErrSrv.URL})
+		var pe429 *model.ProviderError
+		if !errors.As(err, &pe429) || !errors.Is(err, model.ErrProviderRateLimited) || pe429.RetryAfter != 3*time.Second || time.Since(startErr) > time.Second {
+			t.Fatalf("stalled 429 err=%v delay=%v took=%v", err, pe429, time.Since(startErr))
 		}
 
 		// Mid-stream ctx.Cancel unblocks Next immediately.
@@ -259,12 +349,57 @@ func TestOpenSSEStreamTimeoutsCancelBodyCloseAndRedirects(t *testing.T) {
 		}
 
 		target := startSSEServer(t, func(_ http.ResponseWriter, _ *http.Request) { t.Error("cross-origin redirect reached target") })
-		redir := startSSEServer(t, func(w http.ResponseWriter, r *http.Request) { http.Redirect(w, r, target.URL, http.StatusFound) })
+		redir := startSSEServer(t, func(w http.ResponseWriter, r *http.Request) {
+			http.Redirect(w, r, target.URL+"/next?key=TOP_SECRET", http.StatusFound)
+		})
 		_, err := model.OpenSSEStream(context.Background(), model.StreamClientConfig{HTTPClient: redir.Client()},
-			model.HTTPStreamRequest{URL: redir.URL + "?key=TOP_SECRET"})
+			model.HTTPStreamRequest{URL: redir.URL})
 		var urlErr *url.Error
 		if err == nil || strings.Contains(err.Error(), "TOP_SECRET") || !errors.As(err, &urlErr) {
 			t.Fatalf("redirect err=%v", err)
+		}
+
+		// Malformed Location header error must not leak raw Location secret while preserving url.Error chain.
+		badLocSrv := startSSEServer(t, func(w http.ResponseWriter, _ *http.Request) {
+			w.Header().Set("Location", "http://[::1:broken?key=LOC_SECRET")
+			w.WriteHeader(http.StatusFound)
+		})
+		_, err = model.OpenSSEStream(context.Background(), model.StreamClientConfig{HTTPClient: badLocSrv.Client()},
+			model.HTTPStreamRequest{URL: badLocSrv.URL})
+		var locURLErr *url.Error
+		if err == nil || strings.Contains(err.Error(), "LOC_SECRET") || !errors.As(err, &locURLErr) {
+			t.Fatalf("malformed Location err=%v", err)
+		}
+
+		// Plaintext http:// with credentials to non-loopback host is rejected unless AllowInsecureHTTP is enabled.
+		okRT := roundTripFunc(func(*http.Request) (*http.Response, error) {
+			return &http.Response{StatusCode: 200, Header: make(http.Header), Body: io.NopCloser(strings.NewReader("data: ok\n\n"))}, nil
+		})
+		if _, err := model.OpenSSEStream(context.Background(), model.StreamClientConfig{HTTPClient: &http.Client{Transport: okRT}},
+			model.HTTPStreamRequest{URL: "http://relay.example.com/v1", Auth: model.NewBearerAuthProvider("sk-test")}); !errors.Is(err, model.ErrProviderInvalidInput) {
+			t.Fatalf("non-loopback plaintext auth err=%v, want ErrProviderInvalidInput", err)
+		}
+		if _, err := model.OpenSSEStream(context.Background(), model.StreamClientConfig{HTTPClient: &http.Client{Transport: okRT}},
+			model.HTTPStreamRequest{URL: "http://relay.example.com/v1", Headers: map[string]string{"Authorization": "Bearer raw"}}); !errors.Is(err, model.ErrProviderInvalidInput) {
+			t.Fatalf("non-loopback plaintext header auth err=%v, want ErrProviderInvalidInput", err)
+		}
+		if s, err := model.OpenSSEStream(context.Background(), model.StreamClientConfig{HTTPClient: &http.Client{Transport: okRT}, AllowInsecureHTTP: true},
+			model.HTTPStreamRequest{URL: "http://relay.example.com/v1", Auth: model.NewBearerAuthProvider("sk-test")}); err != nil {
+			t.Fatalf("AllowInsecureHTTP override failed: %v", err)
+		} else {
+			_ = s.Close()
+		}
+		if s, err := model.OpenSSEStream(context.Background(), model.StreamClientConfig{HTTPClient: &http.Client{Transport: okRT}},
+			model.HTTPStreamRequest{URL: "http://relay.example.com/v1"}); err != nil {
+			t.Fatalf("unauthenticated plaintext http should be allowed: %v", err)
+		} else {
+			_ = s.Close()
+		}
+		if s, err := model.OpenSSEStream(context.Background(), model.StreamClientConfig{HTTPClient: &http.Client{Transport: okRT}},
+			model.HTTPStreamRequest{URL: "http://localhost:11434/v1", Auth: model.NewBearerAuthProvider("sk-local")}); err != nil {
+			t.Fatalf("loopback plaintext http with auth should be allowed: %v", err)
+		} else {
+			_ = s.Close()
 		}
 
 		for _, req := range []model.HTTPStreamRequest{
