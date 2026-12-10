@@ -21,9 +21,17 @@ reviews:
         2. 业务不变量：未知费用 cost_usd 必须序列化为 JSON null 而非 0；无缓存拆分命中率为 null 而非 0%；截断(length)绝不执行工具；未知 side_effect 绝不重跑；持久化历史不可变。
         3. 边界与并发安全：nil 解引用、int64/float64 溢出与 NaN/Inf、Clone 深拷贝、RWMutex 竞态、HTTP resp.Body 与文件句柄关闭。
         4. 下游 API 可用性：检查导出类型与函数是否支持崩溃重启后的 JSON 持久化恢复、增量累加/合并以及历史只读记录汇总（避免强迫下游拿可变配置重算历史账单）。
+        5. 业务合理性与简洁度（反过度设计/防御）：审视设计是否贴合当前需求且克制（YAGNI），指出无真实消费方的提前抽象、重复造轮子或冗余导出 API；区分对外公共入口/持久化边界（须严防）与内部可信路径（禁冗余 nil/状态检查与静默兜底），避免针对不可达状态催生过度防御代码。
     - path: "pkg/ext/**/*.go"
       instructions: |
-        重点审查：纯 Headless（零 UI 假设）、各 pkg/ext/* 之间零交叉依赖、禁引 internal/*、并发写版本锁冲突保护及错误链使用 errors.Is/errors.As。
+        重点审查：
+        1. 纯 Headless（零 UI 假设）、各 pkg/ext/* 之间零交叉依赖、禁引 internal/*、并发写版本锁冲突保护及错误链使用 errors.Is/errors.As。
+        2. 业务合理性与简洁度（反过度设计/防御）：排查脱离当前需求的冗余抽象、重复造轮子及内部可信路径上的过度防御/静默兜底代码。
+    - path: "internal/**/*.go"
+      instructions: |
+        重点审查：
+        1. 薄装配与职责边界：确保 CLI/Server/Builtin 仅做入口装配与协议适配，不反向侵入核心领域逻辑，严禁生产代码引用 internal/testkit。
+        2. 业务合理性与简洁度（反过度设计/防御）：指出偏离当前需求的过度封装、重复逻辑及内部可信路径上的冗余防御/静默兜底代码。
     - path: "**/*_test.go"
       instructions: |
         按仓库 testing-workflow 规范审查测试有效性，重点抓假绿测试与逃逸变异：
@@ -33,7 +41,7 @@ reviews:
         4. 禁止 sqlmock、禁止外网真实付费请求、禁止读写 ~/.eri/ 或 ./.runtime/；临时文件/SQLite 必须用 t.TempDir()，并发测必用真实 goroutine；避免大段重复裸结构体，优先复用 internal/testkit。
     - path: "web/**"
       instructions: |
-        检查 Core Shell 与 UI Module 6 大扩展点解耦边界；禁止 UI Module 绕过 Core Shell 读取明文凭据或劫持核心运行控制。
+        检查 Core Shell 与 UI Module 6 大扩展点解耦边界；禁止 UI Module 绕过 Core Shell 读取明文凭据或劫持核心运行控制；同时审视组件与状态拆分是否过度设计或存在冗余防御逻辑。
   tools:
     golangci-lint:
       enabled: true
