@@ -10,7 +10,9 @@ import (
 	"net/http/httptest"
 	"path/filepath"
 	"reflect"
+	"strconv"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -26,17 +28,21 @@ func completedResponsesSSE(usageJSON string) string {
 		`data: {"type":"response.completed","response":{"status":"completed"` + usageJSON + `}}` + "\n\n"
 }
 
-func startCaptureServer(t *testing.T, status int, sseBody string) (*httptest.Server, *http.Header, *[]byte, *string) {
+type capturedHTTPReq struct {
+	headers http.Header
+	body    []byte
+	path    string
+}
+
+func startCaptureServer(t *testing.T, status int, sseBody string) (*httptest.Server, <-chan capturedHTTPReq) {
 	t.Helper()
-	var (
-		gotHeaders http.Header
-		gotBody    []byte
-		gotPath    string
-	)
+	captured := make(chan capturedHTTPReq, 1)
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		gotHeaders = r.Header.Clone()
-		gotPath = r.URL.RequestURI()
-		gotBody, _ = io.ReadAll(r.Body)
+		body, _ := io.ReadAll(r.Body)
+		select {
+		case captured <- capturedHTTPReq{headers: r.Header.Clone(), body: body, path: r.URL.RequestURI()}:
+		default:
+		}
 		if status != http.StatusOK {
 			http.Error(w, sseBody, status)
 			return
@@ -45,7 +51,7 @@ func startCaptureServer(t *testing.T, status int, sseBody string) (*httptest.Ser
 		_, _ = io.WriteString(w, sseBody)
 	}))
 	t.Cleanup(srv.Close)
-	return srv, &gotHeaders, &gotBody, &gotPath
+	return srv, captured
 }
 
 func TestOpenAIResponsesRequestMappingAndAuth(t *testing.T) {
@@ -56,7 +62,7 @@ func TestOpenAIResponsesRequestMappingAndAuth(t *testing.T) {
 
 	t.Run("transform_input_tools_store_headers_and_auth", func(t *testing.T) {
 		t.Parallel()
-		srv, gotHdr, gotRaw, gotPath := startCaptureServer(t, http.StatusOK, completedResponsesSSE(""))
+		srv, captured := startCaptureServer(t, http.StatusOK, completedResponsesSSE(""))
 
 		// Configure AuthStore with ${ENV_VAR} expansion so we verify end-to-end AuthProvider.Apply.
 		authStore, err := model.OpenAuthStore(
@@ -141,12 +147,13 @@ func TestOpenAIResponsesRequestMappingAndAuth(t *testing.T) {
 		if len(events) != 2 || events[0].Delta != "ok" || events[1].StopReason != model.StopReasonStop {
 			t.Fatalf("unexpected events: %+v", events)
 		}
-		if *gotPath != "/v1/responses" {
-			t.Fatalf("request path = %q, want /v1/responses", *gotPath)
+		got := <-captured
+		if got.path != "/v1/responses" {
+			t.Fatalf("request path = %q, want /v1/responses", got.path)
 		}
-		if gotHdr.Get("Authorization") != "Bearer sk-test-env-secret" || gotHdr.Get("X-Base") != "b1" ||
-			gotHdr.Get("X-Env") != "model-override" || gotHdr.Get("X-Model") != "m1" {
-			t.Fatalf("headers = %#v", *gotHdr)
+		if got.headers.Get("Authorization") != "Bearer sk-test-env-secret" || got.headers.Get("X-Base") != "b1" ||
+			got.headers.Get("X-Env") != "model-override" || got.headers.Get("X-Model") != "m1" {
+			t.Fatalf("headers = %#v", got.headers)
 		}
 		var body struct {
 			Model           string            `json:"model"`
@@ -160,8 +167,8 @@ func TestOpenAIResponsesRequestMappingAndAuth(t *testing.T) {
 			Tools           []map[string]any  `json:"tools"`
 			Input           []map[string]any  `json:"input"`
 		}
-		if err := json.Unmarshal(*gotRaw, &body); err != nil {
-			t.Fatalf("unmarshal request body: %v (raw=%s)", err, string(*gotRaw))
+		if err := json.Unmarshal(got.body, &body); err != nil {
+			t.Fatalf("unmarshal request body: %v (raw=%s)", err, string(got.body))
 		}
 		if body.Model != "gpt-5" || body.Instructions != "You are Eri." || !body.Stream ||
 			body.Store == nil || *body.Store || body.MaxOutputTokens != 2048 ||
@@ -180,6 +187,71 @@ func TestOpenAIResponsesRequestMappingAndAuth(t *testing.T) {
 		}
 		if outVal, hasOut := body.Input[5]["output"]; !hasOut || outVal != "" || body.Input[8]["output"] != "Tool execution failed" {
 			t.Fatalf("function_call_output mismatch: [5]=%#v [8]=%#v", body.Input[5], body.Input[8])
+		}
+	})
+
+	t.Run("two_turn_reasoning_id_and_encrypted_content_roundtrip", func(t *testing.T) {
+		t.Parallel()
+		turn1SSE := strings.Join([]string{
+			`event: response.output_item.added` + "\n" + `data: {"type":"response.output_item.added","output_index":0,"item":{"id":"rs_turn1","type":"reasoning","summary":[]}}` + "\n\n",
+			`event: response.reasoning_summary_text.delta` + "\n" + `data: {"type":"response.reasoning_summary_text.delta","item_id":"rs_turn1","output_index":0,"summary_index":0,"delta":"plan A"}` + "\n\n",
+			`event: response.output_item.done` + "\n" + `data: {"type":"response.output_item.done","output_index":0,"item":{"id":"rs_turn1","type":"reasoning","encrypted_content":"enc_turn1","summary":[{"type":"summary_text","text":"plan A"}]}}` + "\n\n",
+			`event: response.completed` + "\n" + `data: {"type":"response.completed","response":{"status":"completed"}}` + "\n\n",
+		}, "")
+		var turn atomic.Int32
+		turn2Body := make(chan []byte, 1)
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			raw, _ := io.ReadAll(r.Body)
+			w.Header().Set("Content-Type", "text/event-stream")
+			if turn.Add(1) == 1 {
+				_, _ = io.WriteString(w, turn1SSE)
+				return
+			}
+			turn2Body <- raw
+			_, _ = io.WriteString(w, completedResponsesSSE(""))
+		}))
+		t.Cleanup(srv.Close)
+
+		p := model.NewOpenAIResponsesProvider(model.WithOpenAIResponsesBaseURL(srv.URL), model.WithOpenAIResponsesHTTPClient(srv.Client()))
+		ev1, err := contract.CollectStream(context.Background(), p, &model.GenerateRequest{
+			Model: sameSpec, Messages: []model.Message{testkit.UserText("step 1")},
+		})
+		if err != nil {
+			t.Fatalf("turn 1 CollectStream: %v", err)
+		}
+		var thinkText, sig string
+		for _, ev := range ev1 {
+			switch ev.Type {
+			case model.StreamEventThinkingDelta:
+				thinkText += ev.Delta
+			case model.StreamEventThinkingSignature:
+				sig = ev.Signature
+			}
+		}
+		if thinkText != "plan A" || sig == "" {
+			t.Fatalf("turn 1 thinking=%q sig=%q", thinkText, sig)
+		}
+
+		_, err = contract.CollectStream(context.Background(), p, &model.GenerateRequest{
+			Model: sameSpec,
+			Messages: []model.Message{
+				testkit.UserText("step 1"),
+				testkit.AssistantMsg(sameSpec, model.StopReasonStop, testkit.ThinkingBlock(thinkText, sig)),
+				testkit.UserText("step 2"),
+			},
+		})
+		if err != nil {
+			t.Fatalf("turn 2 CollectStream: %v", err)
+		}
+		var req2 struct {
+			Input []map[string]any `json:"input"`
+		}
+		if err := json.Unmarshal(<-turn2Body, &req2); err != nil {
+			t.Fatalf("unmarshal turn 2 body: %v", err)
+		}
+		if len(req2.Input) != 3 || req2.Input[1]["type"] != "reasoning" ||
+			req2.Input[1]["id"] != "rs_turn1" || req2.Input[1]["encrypted_content"] != "enc_turn1" {
+			t.Fatalf("turn 2 reasoning replay mismatch: %#v", req2.Input)
 		}
 	})
 
@@ -217,7 +289,7 @@ func TestOpenAIResponsesRequestMappingAndAuth(t *testing.T) {
 		} {
 			t.Run(tc.name, func(t *testing.T) {
 				t.Parallel()
-				srv, _, gotRaw, _ := startCaptureServer(t, http.StatusOK, completedResponsesSSE(""))
+				srv, captured := startCaptureServer(t, http.StatusOK, completedResponsesSSE(""))
 				spec := sameSpec.Clone()
 				spec.Reasoning = tc.reasoning
 				spec.ThinkingLevelMap = tc.thinkingMap
@@ -230,7 +302,7 @@ func TestOpenAIResponsesRequestMappingAndAuth(t *testing.T) {
 					t.Fatalf("CollectStream: %v", err)
 				}
 				var decoded map[string]any
-				if err := json.Unmarshal(*gotRaw, &decoded); err != nil {
+				if err := json.Unmarshal((<-captured).body, &decoded); err != nil {
 					t.Fatal(err)
 				}
 				_, hasStore := decoded["store"]
@@ -261,7 +333,12 @@ func TestOpenAIResponsesValidationAndURLResolution(t *testing.T) {
 		t.Fatalf("default Name = %q", nilProv.Name())
 	}
 
-	p := model.NewOpenAIResponsesProvider()
+	var rtCalls atomic.Int32
+	noNetClient := &http.Client{Transport: roundTripFunc(func(*http.Request) (*http.Response, error) {
+		rtCalls.Add(1)
+		return nil, errors.New("unexpected network transport call during request validation")
+	})}
+	p := model.NewOpenAIResponsesProvider(model.WithOpenAIResponsesHTTPClient(noNetClient))
 	validSpec := testkit.Spec("openai", model.WireAPIOpenAIResponses, "gpt-5")
 	badReqs := []struct {
 		name string
@@ -280,6 +357,9 @@ func TestOpenAIResponsesValidationAndURLResolution(t *testing.T) {
 		if _, err := p.Stream(context.Background(), tc.req); !errors.Is(err, model.ErrProviderInvalidInput) {
 			t.Errorf("%s err = %v, want ErrProviderInvalidInput", tc.name, err)
 		}
+	}
+	if rtCalls.Load() != 0 {
+		t.Fatalf("validation failures triggered %d HTTP request(s), want 0", rtCalls.Load())
 	}
 
 	// Preserves explicit /responses suffix and query string without duplicating /responses.
@@ -338,7 +418,7 @@ func TestOpenAIResponsesUsageAndTerminalEvents(t *testing.T) {
 		} {
 			t.Run(tc.name, func(t *testing.T) {
 				t.Parallel()
-				srv, _, _, _ := startCaptureServer(t, http.StatusOK, completedResponsesSSE(tc.usageJSON))
+				srv, _ := startCaptureServer(t, http.StatusOK, completedResponsesSSE(tc.usageJSON))
 				p := model.NewOpenAIResponsesProvider(model.WithOpenAIResponsesBaseURL(srv.URL), model.WithOpenAIResponsesHTTPClient(srv.Client()))
 				events, err := contract.CollectStream(context.Background(), p, &model.GenerateRequest{
 					Model:    testkit.Spec("openai", model.WireAPIOpenAIResponses, "gpt-5"),
@@ -367,6 +447,8 @@ func TestOpenAIResponsesUsageAndTerminalEvents(t *testing.T) {
 			sse         string
 			wantStop    model.StopReason
 			wantErrSent error
+			wantUsage   *model.Usage
+			wantNoUsage bool
 			wantRetry   bool
 			wantRedact  string
 			wantNoTools bool
@@ -383,9 +465,17 @@ func TestOpenAIResponsesUsageAndTerminalEvents(t *testing.T) {
 				wantNoTools: true,
 			},
 			{
-				name:        "incomplete_content_filter_emits_error",
+				name:        "incomplete_content_filter_without_usage_emits_only_error",
 				sse:         "event: response.incomplete\ndata: {\"type\":\"response.incomplete\",\"response\":{\"status\":\"incomplete\",\"incomplete_details\":{\"reason\":\"content_filter\"}}}\n\n",
 				wantErrSent: model.ErrProviderUpstream,
+				wantNoUsage: true,
+			},
+			{
+				name: "incomplete_content_filter_preserves_reported_usage_before_error",
+				sse: "event: response.incomplete\n" +
+					`data: {"type":"response.incomplete","response":{"status":"incomplete","incomplete_details":{"reason":"content_filter"},"usage":{"input_tokens":100,"input_tokens_details":{"cached_tokens":20},"output_tokens":30}}}` + "\n\n",
+				wantErrSent: model.ErrProviderUpstream,
+				wantUsage:   testkit.UsageWithCache(80, 20, 0, 30, 0),
 			},
 			{
 				name:        "response_failed_rate_limit_retryable",
@@ -430,7 +520,7 @@ func TestOpenAIResponsesUsageAndTerminalEvents(t *testing.T) {
 		} {
 			t.Run(tc.name, func(t *testing.T) {
 				t.Parallel()
-				srv, _, _, _ := startCaptureServer(t, http.StatusOK, tc.sse)
+				srv, _ := startCaptureServer(t, http.StatusOK, tc.sse)
 				p := model.NewOpenAIResponsesProvider(model.WithOpenAIResponsesBaseURL(srv.URL), model.WithOpenAIResponsesHTTPClient(srv.Client()))
 				events, err := contract.CollectStream(context.Background(), p, &model.GenerateRequest{
 					Model:    testkit.Spec("openai", model.WireAPIOpenAIResponses, "gpt-5"),
@@ -439,14 +529,22 @@ func TestOpenAIResponsesUsageAndTerminalEvents(t *testing.T) {
 				if err != nil || len(events) == 0 {
 					t.Fatalf("CollectStream err=%v events=%+v", err, events)
 				}
-				last := events[len(events)-1]
-				if tc.wantNoTools {
-					for _, ev := range events {
-						if ev.Type == model.StreamEventToolUseEnd {
-							t.Fatalf("unexpected ToolUseEnd on truncated response: %+v", ev)
-						}
+				var gotUsage *model.Usage
+				for _, ev := range events {
+					if ev.Type == model.StreamEventUsage {
+						gotUsage = ev.Usage
+					}
+					if tc.wantNoTools && ev.Type == model.StreamEventToolUseEnd {
+						t.Fatalf("unexpected ToolUseEnd on truncated response: %+v", ev)
 					}
 				}
+				if tc.wantNoUsage && gotUsage != nil {
+					t.Fatalf("unexpected Usage event %+v when upstream omitted usage", gotUsage)
+				}
+				if tc.wantUsage != nil && !reflect.DeepEqual(gotUsage, tc.wantUsage) {
+					t.Fatalf("Usage = %#v, want %#v", gotUsage, tc.wantUsage)
+				}
+				last := events[len(events)-1]
 				if tc.wantStop != "" {
 					if last.Type != model.StreamEventDone || last.StopReason != tc.wantStop {
 						t.Fatalf("last = %+v, want done/%q", last, tc.wantStop)
@@ -460,6 +558,41 @@ func TestOpenAIResponsesUsageAndTerminalEvents(t *testing.T) {
 					t.Fatalf("secret leaked in error message: %q", last.Error)
 				}
 			})
+		}
+	})
+
+	t.Run("stream_resource_caps", func(t *testing.T) {
+		t.Parallel()
+		// Cumulative tool argument bytes exceed stream cap across individually small SSE frames.
+		chunk := strings.Repeat("a", 120)
+		bigArgsSSE := "event: response.output_item.added\n" +
+			`data: {"type":"response.output_item.added","output_index":0,"item":{"id":"fc_1","type":"function_call","call_id":"call_1","name":"write"}}` + "\n\n" +
+			strings.Repeat(`data: {"type":"response.function_call_arguments.delta","item_id":"fc_1","output_index":0,"delta":"`+chunk+`"}`+"\n\n", 4)
+		srvArgs, _ := startCaptureServer(t, http.StatusOK, bigArgsSSE)
+		pArgs := model.NewOpenAIResponsesProvider(
+			model.WithOpenAIResponsesBaseURL(srvArgs.URL),
+			model.WithOpenAIResponsesStreamConfig(model.StreamClientConfig{HTTPClient: srvArgs.Client(), MaxSSEEventBytes: 300}),
+		)
+		evArgs, err := contract.CollectStream(context.Background(), pArgs, &model.GenerateRequest{
+			Model: testkit.Spec("openai", model.WireAPIOpenAIResponses, "gpt-5"), Messages: []model.Message{testkit.UserText("hi")},
+		})
+		if err != nil || len(evArgs) == 0 || !errors.Is(evArgs[len(evArgs)-1].Err, model.ErrProviderStream) || model.IsRetryableError(evArgs[len(evArgs)-1].Err) {
+			t.Fatalf("tool arg cap events=%+v err=%v", evArgs, err)
+		}
+
+		// Exceeding maximum tracked output items aborts the stream with ErrProviderStream.
+		var manyItems strings.Builder
+		for i := range 257 {
+			id := strconv.Itoa(i)
+			manyItems.WriteString(`data: {"type":"response.output_item.added","output_index":` + id + `,"item":{"id":"fc_` + id + `","type":"message"}}` + "\n\n")
+		}
+		srvItems, _ := startCaptureServer(t, http.StatusOK, manyItems.String())
+		pItems := model.NewOpenAIResponsesProvider(model.WithOpenAIResponsesBaseURL(srvItems.URL), model.WithOpenAIResponsesHTTPClient(srvItems.Client()))
+		evItems, err := contract.CollectStream(context.Background(), pItems, &model.GenerateRequest{
+			Model: testkit.Spec("openai", model.WireAPIOpenAIResponses, "gpt-5"), Messages: []model.Message{testkit.UserText("hi")},
+		})
+		if err != nil || len(evItems) != 1 || !errors.Is(evItems[0].Err, model.ErrProviderStream) || model.IsRetryableError(evItems[0].Err) {
+			t.Fatalf("item count cap events=%+v err=%v", evItems, err)
 		}
 	})
 

@@ -177,7 +177,8 @@ func TestOpenAIResponsesFragmentedStreamReasoningAndMultiTool(t *testing.T) {
 		"event: response.function_call_arguments.delta\ndata: {\"type\":\"response.function_call_arguments.delta\",\"item_id\":\"fc_a\",\"output_index\":1,\"delta\":\"{\\\"path\\\":\"}\n\n",
 		"event: response.function_call_arguments.delta\ndata: {\"type\":\"response.function_call_arguments.delta\",\"item_id\":\"fc_b\",\"output_index\":2,\"delta\":\"\"}\n\n",
 		"event: response.function_call_arguments.delta\ndata: {\"type\":\"response.function_call_arguments.delta\",\"item_id\":\"fc_a\",\"output_index\":1,\"delta\":\"\\\"go.mod\\\"}\"}\n\n",
-		"event: response.function_call_arguments.done\ndata: {\"type\":\"response.function_call_arguments.done\",\"item_id\":\"fc_a\",\"output_index\":1,\"arguments\":\"{\\\"path\\\":\\\"go.mod\\\"}\"}\n\n",
+		// Omit final arguments on fc_a so ToolUseEnd must be assembled strictly from deltas.
+		"event: response.function_call_arguments.done\ndata: {\"type\":\"response.function_call_arguments.done\",\"item_id\":\"fc_a\",\"output_index\":1}\n\n",
 		"event: response.output_item.done\ndata: {\"type\":\"response.output_item.done\",\"output_index\":2,\"item\":{\"id\":\"fc_b\",\"type\":\"function_call\",\"call_id\":\"call_b\",\"name\":\"pwd\",\"arguments\":\"\"}}\n\n",
 		"event: response.completed\ndata: {\"type\":\"response.completed\",\"response\":{\"status\":\"completed\",\"usage\":{\"input_tokens\":500,\"input_tokens_details\":{\"cached_tokens\":300},\"output_tokens\":80,\"output_tokens_details\":{\"reasoning_tokens\":50}}}}\n\n",
 	}, "")
@@ -202,6 +203,7 @@ func TestOpenAIResponsesFragmentedStreamReasoningAndMultiTool(t *testing.T) {
 
 	var thinking strings.Builder
 	var sig string
+	toolDeltas := map[string][]string{}
 	toolEnds := map[string]string{}
 	var gotUsage *model.Usage
 	for _, ev := range events {
@@ -210,14 +212,19 @@ func TestOpenAIResponsesFragmentedStreamReasoningAndMultiTool(t *testing.T) {
 			thinking.WriteString(ev.Delta)
 		case model.StreamEventThinkingSignature:
 			sig = ev.Signature
+		case model.StreamEventToolUseDelta:
+			toolDeltas[ev.ToolUseID] = append(toolDeltas[ev.ToolUseID], ev.Delta)
 		case model.StreamEventToolUseEnd:
 			toolEnds[ev.ToolUseID] = string(ev.ToolInput)
 		case model.StreamEventUsage:
 			gotUsage = ev.Usage
 		}
 	}
-	if thinking.String() != "step 1\n\nstep 2" || sig != "enc_rs_1" {
+	if thinking.String() != "step 1\n\nstep 2" || sig != `{"id":"rs_1","encrypted_content":"enc_rs_1"}` {
 		t.Fatalf("thinking=%q sig=%q", thinking.String(), sig)
+	}
+	if !reflect.DeepEqual(toolDeltas["call_a"], []string{`{"path":`, `"go.mod"}`}) || len(toolDeltas["call_b"]) != 0 {
+		t.Fatalf("toolDeltas = %#v", toolDeltas)
 	}
 	if toolEnds["call_a"] != `{"path":"go.mod"}` || toolEnds["call_b"] != `{}` {
 		t.Fatalf("toolEnds = %#v", toolEnds)
@@ -262,9 +269,43 @@ func TestOpenAIResponsesDoneFallbackAndRetryIntegration(t *testing.T) {
 				toolArgs = string(ev.ToolInput)
 			}
 		}
-		if think.String() != "thinksummary" || sig != "enc_fallback" || text.String() != "hello refused worldfinal answer" ||
+		if think.String() != "thinksummary" || sig != `{"id":"rs_1","encrypted_content":"enc_fallback"}` || text.String() != "hello refused worldfinal answer" ||
 			toolArgs != `{"dir":"."}` || events[len(events)-1].StopReason != model.StopReasonToolUse {
 			t.Fatalf("unexpected done-fallback result: think=%q sig=%q text=%q tool=%q events=%+v", think.String(), sig, text.String(), toolArgs, events)
+		}
+	})
+
+	t.Run("per_part_content_index_deduplication", func(t *testing.T) {
+		t.Parallel()
+		sse := strings.Join([]string{
+			`data: {"type":"response.output_item.added","output_index":0,"item":{"id":"rs_m","type":"reasoning"}}` + "\n\n",
+			`data: {"type":"response.reasoning_summary_text.delta","item_id":"rs_m","output_index":0,"summary_index":0,"delta":"sum0"}` + "\n\n",
+			`data: {"type":"response.reasoning_text.done","item_id":"rs_m","output_index":0,"content_index":0,"text":"|raw0"}` + "\n\n",
+			`data: {"type":"response.output_item.done","output_index":0,"item":{"id":"rs_m","type":"reasoning","summary":[{"type":"summary_text","text":"sum0"},{"type":"summary_text","text":"sum1"}],"content":[{"type":"reasoning_text","text":"|raw0"}]}}` + "\n\n",
+			`data: {"type":"response.output_item.added","output_index":1,"item":{"id":"msg_m","type":"message"}}` + "\n\n",
+			`data: {"type":"response.output_text.delta","item_id":"msg_m","output_index":1,"content_index":0,"delta":"part0 "}` + "\n\n",
+			`data: {"type":"response.output_text.done","item_id":"msg_m","output_index":1,"content_index":0,"text":"part0 "}` + "\n\n",
+			`data: {"type":"response.output_text.done","item_id":"msg_m","output_index":1,"content_index":1,"text":"part1 "}` + "\n\n",
+			`data: {"type":"response.output_item.done","output_index":1,"item":{"id":"msg_m","type":"message","content":[{"type":"output_text","text":"part0 "},{"type":"output_text","text":"part1 "},{"type":"output_text","text":"part2"}]}}` + "\n\n",
+			`data: {"type":"response.completed","response":{"status":"completed","output":[{"id":"rs_m","type":"reasoning","summary":[{"type":"summary_text","text":"sum0"},{"type":"summary_text","text":"sum1"}],"content":[{"type":"reasoning_text","text":"|raw0"}]},{"id":"msg_m","type":"message","content":[{"type":"output_text","text":"part0 "},{"type":"output_text","text":"part1 "},{"type":"output_text","text":"part2"}]}]}}` + "\n\n",
+		}, "")
+		srv := startResponsesSSEServer(t, sse)
+		p := model.NewOpenAIResponsesProvider(model.WithOpenAIResponsesBaseURL(srv.URL), model.WithOpenAIResponsesHTTPClient(srv.Client()))
+		events, err := contract.CollectStream(context.Background(), p, newResponsesContractReq())
+		if err != nil {
+			t.Fatalf("CollectStream: %v", err)
+		}
+		var think, text strings.Builder
+		for _, ev := range events {
+			switch ev.Type {
+			case model.StreamEventThinkingDelta:
+				think.WriteString(ev.Delta)
+			case model.StreamEventTextDelta:
+				text.WriteString(ev.Delta)
+			}
+		}
+		if text.String() != "part0 part1 part2" || think.String() != "sum0|raw0\n\nsum1" {
+			t.Fatalf("per-part dedup mismatch: text=%q think=%q", text.String(), think.String())
 		}
 	})
 
