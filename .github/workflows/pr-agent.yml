@@ -1,0 +1,48 @@
+name: PR-Agent (Gemini 4 Carbon)
+
+# 仅通过 PR 评论区手动触发（/review、/improve、/describe、/ask），绝不在 push / pull_request 上自动跑
+on:
+  issue_comment:
+    types: [created]
+
+concurrency:
+  group: pr-agent-${{ github.event.issue.number }}
+  cancel-in-progress: false
+  queue: max
+
+jobs:
+  pr_agent:
+    name: On-Demand Carbon Review
+    if: >-
+      github.event.issue.pull_request &&
+      github.event.sender.type != 'Bot' &&
+      contains(fromJSON('["OWNER","MEMBER","COLLABORATOR"]'), github.event.comment.author_association) &&
+      (
+        startsWith(github.event.comment.body, '/review') ||
+        startsWith(github.event.comment.body, '/improve') ||
+        startsWith(github.event.comment.body, '/describe') ||
+        startsWith(github.event.comment.body, '/ask')
+      )
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      issues: write
+      pull-requests: write
+    steps:
+      - name: Run PR-Agent (Gemini 4 Carbon)
+        id: pragent
+        uses: The-PR-Agent/pr-agent@e34269a5faca6de7c5ef29b0a8eee417ee3019d0 # v0.51.0
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GOOGLE_AI_STUDIO.GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          config.model: "gemini/gemini-4-carbon"
+          config.fallback_models: '[]'
+          config.reasoning_effort: "high"
+          config.additional_reasoning_effort_models: '["gemini/gemini-4-carbon"]'
+          config.num_retries: "3"
+          config.ai_timeout: "300"
+          PR_REVIEWER.PUBLISH_ERROR_DETAILS: "true"
+          github_action_config.auto_review: "false"
+          github_action_config.auto_describe: "false"
+          github_action_config.auto_improve: "false"
