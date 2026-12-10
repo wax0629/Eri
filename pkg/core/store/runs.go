@@ -1,0 +1,551 @@
+package store
+
+import (
+	"context"
+	"database/sql"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"time"
+
+	"github.com/wax0629/eri/pkg/core/model"
+)
+
+const (
+	runCols = `id, session_id, parent_run_id, tool_profile, status, current_step, epoch,
+		stop_reason, error_message, usage_total_json, metadata_json, started_at, created_at, updated_at, finished_at`
+	messageCols = `id, session_id, seq, run_id, step_no, role, content_json, provider, wire_api,
+		model, thinking_level, stop_reason, error_message, usage_json, cost_usd, cost_status, metadata_json, created_at`
+	actionCols = `id, run_id, session_id, message_id, step_no, action_index, tool_use_id, tool_name,
+		resolved_target, args_json, side_effect, state, result_summary, error_message, blob_path, edit_diff_ref,
+		started_at, finished_at, created_at, updated_at`
+)
+
+// CreateRun inserts a new Run in queued or running state with monotonic lease epoch initialized.
+func (s *Store) CreateRun(ctx context.Context, r Run) (Run, error) {
+	if r.SessionID == "" || r.CurrentStep < 0 || r.Epoch < 0 {
+		return Run{}, fmt.Errorf("%w: invalid run fields", ErrInvalidInput)
+	}
+	if r.Status == "" {
+		r.Status = RunStatusQueued
+	}
+	if r.Status != RunStatusQueued && r.Status != RunStatusRunning {
+		return Run{}, fmt.Errorf("%w: initial run status must be queued or running, got %q", ErrInvalidInput, r.Status)
+	}
+	if r.ToolProfile == "" {
+		r.ToolProfile = "full"
+	}
+	if r.Status == RunStatusRunning && r.Epoch == 0 {
+		r.Epoch = 1
+	}
+	id, err := resolveID(r.ID, IDPrefixRun)
+	if err != nil {
+		return Run{}, err
+	}
+	usageRaw, err := marshalJSONField("usage_total", r.UsageTotal)
+	if err != nil {
+		return Run{}, err
+	}
+	meta, err := normalizeJSON(r.Metadata, "{}", true)
+	if err != nil {
+		return Run{}, err
+	}
+	now := nowUTC()
+	nowStr := formatTime(now)
+	var startedAt *time.Time
+	if r.Status == RunStatusRunning {
+		t := now
+		startedAt = &t
+	}
+	out := Run{
+		ID: id, SessionID: r.SessionID, ParentRunID: r.ParentRunID, ToolProfile: r.ToolProfile,
+		Status: r.Status, CurrentStep: r.CurrentStep, Epoch: r.Epoch,
+		UsageTotal: r.UsageTotal.Clone(), Metadata: json.RawMessage(meta),
+		StartedAt: startedAt, CreatedAt: now, UpdatedAt: now,
+	}
+	if out.UsageTotal == (model.UsageSummary{}) {
+		out.UsageTotal = model.NewUsageSummary()
+	}
+	err = s.WithTx(ctx, func(tx *sql.Tx) error {
+		return execSQL(ctxOrBG(ctx), tx,
+			`INSERT INTO runs (`+runCols+`) VALUES (?, ?, ?, ?, ?, ?, ?, '', '', ?, ?, ?, ?, ?, NULL)`,
+			id, r.SessionID, nullString(r.ParentRunID), r.ToolProfile, string(r.Status),
+			r.CurrentStep, r.Epoch, usageRaw, meta, nullTime(startedAt), nowStr, nowStr,
+		)
+	})
+	return out, err
+}
+
+// GetRun loads a Run by ID, returning ErrNotFound when absent.
+func (s *Store) GetRun(ctx context.Context, id string) (Run, error) {
+	return readOne(ctx, s, `SELECT `+runCols+` FROM runs WHERE id = ?`, scanRun, id)
+}
+
+// ListRuns returns all runs for a session ordered by creation sequence.
+func (s *Store) ListRuns(ctx context.Context, sessionID string) ([]Run, error) {
+	return readList(ctx, s, `SELECT `+runCols+` FROM runs WHERE session_id = ? ORDER BY created_at ASC, id ASC`, scanRun, sessionID)
+}
+
+// AcquireRunLease transitions a non-terminal Run to running and increments its monotonic lease epoch.
+func (s *Store) AcquireRunLease(ctx context.Context, runID string, expectedEpoch int64) (Run, error) {
+	if runID == "" || expectedEpoch < 0 {
+		return Run{}, fmt.Errorf("%w: invalid run_id or epoch", ErrInvalidInput)
+	}
+	return withTxVal(ctx, s, func(c context.Context, tx *sql.Tx) (Run, error) {
+		cur, err := requireRunEpochTx(c, tx, runID, expectedEpoch)
+		if err != nil {
+			return Run{}, err
+		}
+		if cur.Status.IsTerminal() {
+			return Run{}, fmt.Errorf("%w: cannot acquire lease on terminal run (%s)", ErrInvalidTransition, cur.Status)
+		}
+		nowStr := formatTime(nowUTC())
+		if err := execSQL(c, tx,
+			`UPDATE runs SET status = ?, epoch = epoch + 1, started_at = COALESCE(started_at, ?), updated_at = ? WHERE id = ? AND epoch = ?`,
+			string(RunStatusRunning), nowStr, nowStr, runID, expectedEpoch,
+		); err != nil {
+			return Run{}, err
+		}
+		return queryOne(c, tx, `SELECT `+runCols+` FROM runs WHERE id = ?`, scanRun, runID)
+	})
+}
+
+// UpdateRunProgress updates current_step and aggregated usage on an active running Run under epoch fencing.
+func (s *Store) UpdateRunProgress(ctx context.Context, runID string, expectedEpoch int64, stepNo int, usage model.UsageSummary) (Run, error) {
+	if runID == "" || expectedEpoch < 0 || stepNo < 0 {
+		return Run{}, fmt.Errorf("%w: invalid run progress input", ErrInvalidInput)
+	}
+	usageRaw, err := marshalJSONField("usage_total", usage)
+	if err != nil {
+		return Run{}, err
+	}
+	return withTxVal(ctx, s, func(c context.Context, tx *sql.Tx) (Run, error) {
+		cur, err := requireRunEpochTx(c, tx, runID, expectedEpoch)
+		if err != nil {
+			return Run{}, err
+		}
+		if cur.Status != RunStatusRunning {
+			return Run{}, fmt.Errorf("%w: run %s status %q is not running", ErrInvalidTransition, cur.ID, cur.Status)
+		}
+		if stepNo < cur.CurrentStep {
+			return Run{}, fmt.Errorf("%w: step %d < current %d", ErrInvalidInput, stepNo, cur.CurrentStep)
+		}
+		if err := execSQL(c, tx,
+			`UPDATE runs SET current_step = ?, usage_total_json = ?, updated_at = ? WHERE id = ? AND epoch = ?`,
+			stepNo, usageRaw, formatTime(nowUTC()), runID, expectedEpoch,
+		); err != nil {
+			return Run{}, err
+		}
+		return queryOne(c, tx, `SELECT `+runCols+` FROM runs WHERE id = ?`, scanRun, runID)
+	})
+}
+
+// TransitionRunStatus validates and applies a 5-state RunStatus transition fenced by ExpectedEpoch.
+func (s *Store) TransitionRunStatus(ctx context.Context, p TransitionRunParams) (Run, error) {
+	if p.RunID == "" || p.ExpectedEpoch < 0 || !p.ToStatus.IsValid() ||
+		(p.StopReason != "" && !p.StopReason.IsValid()) || (p.CurrentStep != nil && *p.CurrentStep < 0) {
+		return Run{}, fmt.Errorf("%w: invalid run transition arguments", ErrInvalidInput)
+	}
+	return withTxVal(ctx, s, func(c context.Context, tx *sql.Tx) (Run, error) {
+		cur, err := requireRunEpochTx(c, tx, p.RunID, p.ExpectedEpoch)
+		if err != nil {
+			return Run{}, err
+		}
+		if !canTransitionRun(cur.Status, p.ToStatus) {
+			return Run{}, fmt.Errorf("%w: run %s -> %s", ErrInvalidTransition, cur.Status, p.ToStatus)
+		}
+		nextStep := cur.CurrentStep
+		if p.CurrentStep != nil {
+			if *p.CurrentStep < cur.CurrentStep {
+				return Run{}, fmt.Errorf("%w: step %d < current %d", ErrInvalidInput, *p.CurrentStep, cur.CurrentStep)
+			}
+			nextStep = *p.CurrentStep
+		}
+		usage := cur.UsageTotal
+		if p.UsageTotal != nil {
+			usage = *p.UsageTotal
+		}
+		usageRaw, err := marshalJSONField("usage_total", usage)
+		if err != nil {
+			return Run{}, err
+		}
+		nowStr := formatTime(nowUTC())
+		startedAt := nullTime(cur.StartedAt)
+		if p.ToStatus == RunStatusRunning && !startedAt.Valid {
+			startedAt = sql.NullString{String: nowStr, Valid: true}
+		}
+		var finished sql.NullString
+		if p.ToStatus.IsTerminal() {
+			finished = sql.NullString{String: nowStr, Valid: true}
+		}
+		if err := execSQL(c, tx,
+			`UPDATE runs SET status = ?, stop_reason = ?, error_message = ?, current_step = ?,
+			 usage_total_json = ?, started_at = ?, updated_at = ?, finished_at = ? WHERE id = ? AND epoch = ?`,
+			string(p.ToStatus), string(p.StopReason), p.ErrorMessage, nextStep,
+			usageRaw, startedAt, nowStr, finished, p.RunID, p.ExpectedEpoch,
+		); err != nil {
+			return Run{}, err
+		}
+		return queryOne(c, tx, `SELECT `+runCols+` FROM runs WHERE id = ?`, scanRun, p.RunID)
+	})
+}
+
+// AppendMessage appends an immutable message with linear session-scoped seq ordering.
+func (s *Store) AppendMessage(ctx context.Context, m StoredMessage) (StoredMessage, error) {
+	return withTxVal(ctx, s, func(c context.Context, tx *sql.Tx) (StoredMessage, error) {
+		return appendMessageTx(c, tx, m)
+	})
+}
+
+// GetMessage loads a persisted message by ID, returning ErrNotFound when absent.
+func (s *Store) GetMessage(ctx context.Context, id string) (StoredMessage, error) {
+	return readOne(ctx, s, `SELECT `+messageCols+` FROM messages WHERE id = ?`, scanMessage, id)
+}
+
+// ListMessages returns all messages in a session ordered by linear seq ASC.
+func (s *Store) ListMessages(ctx context.Context, sessionID string) ([]StoredMessage, error) {
+	return readList(ctx, s, `SELECT `+messageCols+` FROM messages WHERE session_id = ? ORDER BY seq ASC`, scanMessage, sessionID)
+}
+
+// ResolveForkSeq resolves (runID, stepNo) to the inclusive message sequence boundary up_to_seq.
+func (s *Store) ResolveForkSeq(ctx context.Context, sessionID, runID string, stepNo int) (int64, error) {
+	if s == nil || s.closed.Load() {
+		return 0, ErrClosed
+	}
+	return resolveForkSeqTx(ctxOrBG(ctx), s.db, sessionID, runID, stepNo)
+}
+
+func resolveForkSeqTx(ctx context.Context, db dbRunner, sessionID, runID string, stepNo int) (int64, error) {
+	if sessionID == "" || runID == "" || stepNo < 0 {
+		return 0, fmt.Errorf("%w: invalid fork lookup parameters", ErrInvalidInput)
+	}
+	var runSessID string
+	if err := db.QueryRowContext(ctx, `SELECT session_id FROM runs WHERE id = ?`, runID).Scan(&runSessID); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return 0, ErrNotFound
+		}
+		return 0, err
+	}
+	if runSessID != sessionID {
+		return 0, fmt.Errorf("%w: run %s does not belong to session %s", ErrNotFound, runID, sessionID)
+	}
+	var maxSeq sql.NullInt64
+	if err := db.QueryRowContext(ctx,
+		`SELECT MAX(seq) FROM messages WHERE session_id = ? AND run_id = ? AND step_no <= ?`,
+		sessionID, runID, stepNo,
+	).Scan(&maxSeq); err != nil {
+		return 0, err
+	}
+	if !maxSeq.Valid {
+		return 0, fmt.Errorf("%w: no messages for run %s up to step %d", ErrNotFound, runID, stepNo)
+	}
+	return maxSeq.Int64, nil
+}
+
+// CommitAssistantStepActions atomically persists an assistant message and its step actions
+// as StatePending inside a single write transaction fenced by ExpectedEpoch.
+func (s *Store) CommitAssistantStepActions(ctx context.Context, p CommitStepActionsParams) (StoredMessage, []Action, error) {
+	if p.RunID == "" || p.ExpectedEpoch < 0 || p.StepNo < 0 || p.Message.Role != model.RoleAssistant || len(p.Actions) == 0 {
+		return StoredMessage{}, nil, fmt.Errorf("%w: invalid commit step actions parameters", ErrInvalidInput)
+	}
+	type stepOut struct {
+		msg     StoredMessage
+		actions []Action
+	}
+	res, err := withTxVal(ctx, s, func(c context.Context, tx *sql.Tx) (stepOut, error) {
+		run, err := requireRunEpochTx(c, tx, p.RunID, p.ExpectedEpoch)
+		if err != nil {
+			return stepOut{}, err
+		}
+		if run.Status != RunStatusRunning {
+			return stepOut{}, fmt.Errorf("%w: run %s status %q is not running", ErrInvalidTransition, run.ID, run.Status)
+		}
+		if p.StepNo < run.CurrentStep {
+			return stepOut{}, fmt.Errorf("%w: step %d < current %d", ErrInvalidInput, p.StepNo, run.CurrentStep)
+		}
+		m := p.Message
+		m.SessionID, m.RunID, m.StepNo = run.SessionID, run.ID, p.StepNo
+		msg, err := appendMessageTx(c, tx, m)
+		if err != nil {
+			return stepOut{}, err
+		}
+		now := nowUTC()
+		nowStr := formatTime(now)
+		actions := make([]Action, 0, len(p.Actions))
+		for idx, item := range p.Actions {
+			if item.ToolUseID == "" || item.ToolName == "" {
+				return stepOut{}, fmt.Errorf("%w: action[%d] missing tool_use_id or tool_name", ErrInvalidInput, idx)
+			}
+			actID, err := resolveID(item.ID, IDPrefixAction)
+			if err != nil {
+				return stepOut{}, err
+			}
+			argsRaw, err := normalizeJSON(item.ArgsJSON, "{}", true)
+			if err != nil {
+				return stepOut{}, err
+			}
+			if err := execSQL(c, tx,
+				`INSERT INTO actions (`+actionCols+`) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '', '', '', '', NULL, NULL, ?, ?)`,
+				actID, run.ID, run.SessionID, msg.ID, p.StepNo, idx, item.ToolUseID, item.ToolName,
+				item.ResolvedTarget, argsRaw, boolToInt(item.SideEffect), string(ActionStatePending), nowStr, nowStr,
+			); err != nil {
+				return stepOut{}, err
+			}
+			actions = append(actions, Action{
+				ID: actID, RunID: run.ID, SessionID: run.SessionID, MessageID: msg.ID,
+				StepNo: p.StepNo, ActionIndex: idx, ToolUseID: item.ToolUseID, ToolName: item.ToolName,
+				ResolvedTarget: item.ResolvedTarget, ArgsJSON: json.RawMessage(argsRaw),
+				SideEffect: item.SideEffect, State: ActionStatePending, CreatedAt: now, UpdatedAt: now,
+			})
+		}
+		usage := run.UsageTotal
+		if p.UsageTotal != nil {
+			usage = *p.UsageTotal
+		}
+		usageRaw, err := marshalJSONField("usage_total", usage)
+		if err != nil {
+			return stepOut{}, err
+		}
+		if err := execSQL(c, tx,
+			`UPDATE runs SET current_step = ?, usage_total_json = ?, updated_at = ? WHERE id = ? AND epoch = ?`,
+			p.StepNo, usageRaw, nowStr, run.ID, p.ExpectedEpoch,
+		); err != nil {
+			return stepOut{}, err
+		}
+		return stepOut{msg: msg, actions: actions}, nil
+	})
+	return res.msg, res.actions, err
+}
+
+// GetAction loads an Action by ID, returning ErrNotFound when absent.
+func (s *Store) GetAction(ctx context.Context, id string) (Action, error) {
+	return readOne(ctx, s, `SELECT `+actionCols+` FROM actions WHERE id = ?`, scanAction, id)
+}
+
+// ListActionsByRun returns all actions for a run ordered by step_no and action_index.
+func (s *Store) ListActionsByRun(ctx context.Context, runID string) ([]Action, error) {
+	return readList(ctx, s, `SELECT `+actionCols+` FROM actions WHERE run_id = ? ORDER BY step_no ASC, action_index ASC`, scanAction, runID)
+}
+
+// TransitionActionState applies a validated 5-state ActionState transition while preserving
+// immutable snapshot columns and blocking side-effect re-execution.
+func (s *Store) TransitionActionState(ctx context.Context, p TransitionActionParams) (Action, error) {
+	if p.ActionID == "" || !p.ToState.IsValid() || p.ExpectedEpoch < 0 {
+		return Action{}, fmt.Errorf("%w: invalid action transition arguments", ErrInvalidInput)
+	}
+	return withTxVal(ctx, s, func(c context.Context, tx *sql.Tx) (Action, error) {
+		cur, err := queryOne(c, tx, `SELECT `+actionCols+` FROM actions WHERE id = ?`, scanAction, p.ActionID)
+		if err != nil {
+			return Action{}, err
+		}
+		if p.ExpectedEpoch > 0 {
+			if _, err := requireRunEpochTx(c, tx, cur.RunID, p.ExpectedEpoch); err != nil {
+				return Action{}, err
+			}
+		}
+		if !canTransitionAction(cur.State, p.ToState, cur.SideEffect) {
+			return Action{}, fmt.Errorf("%w: action %s -> %s (side_effect=%v)", ErrInvalidTransition, cur.State, p.ToState, cur.SideEffect)
+		}
+		now := nowUTC()
+		startedAt, finishedAt := cur.StartedAt, cur.FinishedAt
+		if p.ToState == ActionStateRunning {
+			startedAt = &now
+		}
+		if p.ToState.IsTerminal() || p.ToState == ActionStateUnknown {
+			finishedAt = &now
+		}
+		if err := execSQL(c, tx,
+			`UPDATE actions SET state = ?, result_summary = ?, error_message = ?, blob_path = ?,
+			 edit_diff_ref = ?, started_at = ?, finished_at = ?, updated_at = ? WHERE id = ?`,
+			string(p.ToState), p.ResultSummary, p.ErrorMessage, p.BlobPath, p.EditDiffRef,
+			nullTime(startedAt), nullTime(finishedAt), formatTime(now), cur.ID,
+		); err != nil {
+			return Action{}, err
+		}
+		return queryOne(c, tx, `SELECT `+actionCols+` FROM actions WHERE id = ?`, scanAction, cur.ID)
+	})
+}
+
+func appendMessageTx(ctx context.Context, tx *sql.Tx, m StoredMessage) (StoredMessage, error) {
+	if m.SessionID == "" || !m.Role.IsValid() || m.StepNo < 0 ||
+		(m.WireAPI != "" && !m.WireAPI.IsValid()) ||
+		(m.ThinkingLevel != "" && !m.ThinkingLevel.IsValid()) ||
+		(m.StopReason != "" && !m.StopReason.IsValid()) {
+		return StoredMessage{}, fmt.Errorf("%w: invalid message metadata fields", ErrInvalidInput)
+	}
+	if m.Usage != nil && !m.Usage.IsValid() {
+		return StoredMessage{}, fmt.Errorf("%w: invalid usage buckets", ErrInvalidInput)
+	}
+	cost := m.Cost.Clone()
+	if cost.Status == "" && cost.CostUSD == nil {
+		cost.Status = model.CostStatusUnknown
+	}
+	if !cost.IsValid() {
+		return StoredMessage{}, fmt.Errorf("%w: invalid cost invariant (status=%q)", ErrInvalidInput, cost.Status)
+	}
+	id, err := resolveID(m.ID, IDPrefixMessage)
+	if err != nil {
+		return StoredMessage{}, err
+	}
+	blocks := m.Content
+	if blocks == nil {
+		blocks = []model.ContentBlock{}
+	}
+	contentRaw, err := marshalJSONField("content", blocks)
+	if err != nil {
+		return StoredMessage{}, err
+	}
+	var usageNS sql.NullString
+	if m.Usage != nil {
+		uRaw, err := marshalJSONField("usage", m.Usage)
+		if err != nil {
+			return StoredMessage{}, err
+		}
+		usageNS = sql.NullString{String: uRaw, Valid: true}
+	}
+	var costNF sql.NullFloat64
+	if cost.Status != model.CostStatusUnknown && cost.CostUSD != nil {
+		costNF = sql.NullFloat64{Float64: *cost.CostUSD, Valid: true}
+	}
+	meta, err := normalizeJSON(m.Metadata, "{}", true)
+	if err != nil {
+		return StoredMessage{}, err
+	}
+	var nextSeq int64
+	if err := tx.QueryRowContext(ctx, `SELECT COALESCE(MAX(seq), 0) + 1 FROM messages WHERE session_id = ?`, m.SessionID).Scan(&nextSeq); err != nil {
+		return StoredMessage{}, err
+	}
+	now := nowUTC()
+	if err := execSQL(ctx, tx,
+		`INSERT INTO messages (`+messageCols+`) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		id, m.SessionID, nextSeq, nullString(m.RunID), m.StepNo, string(m.Role), contentRaw,
+		m.Provider, string(m.WireAPI), m.Model, string(m.ThinkingLevel), string(m.StopReason),
+		m.ErrorMessage, usageNS, costNF, string(cost.Status), meta, formatTime(now),
+	); err != nil {
+		return StoredMessage{}, err
+	}
+	out := m
+	out.ID, out.Seq, out.Content, out.Usage, out.Cost, out.Metadata, out.CreatedAt = id, nextSeq, blocks, m.Usage.Clone(), cost, json.RawMessage(meta), now
+	return out, nil
+}
+
+func requireRunEpochTx(ctx context.Context, tx *sql.Tx, runID string, expectedEpoch int64) (Run, error) {
+	cur, err := queryOne(ctx, tx, `SELECT `+runCols+` FROM runs WHERE id = ?`, scanRun, runID)
+	if err != nil {
+		return Run{}, err
+	}
+	if cur.Epoch != expectedEpoch {
+		return Run{}, fmt.Errorf("%w: got %d, current %d", ErrStaleEpoch, expectedEpoch, cur.Epoch)
+	}
+	return cur, nil
+}
+
+func canTransitionRun(from, to RunStatus) bool {
+	switch from {
+	case RunStatusQueued:
+		return to == RunStatusRunning || to == RunStatusAborted || to == RunStatusFailed
+	case RunStatusRunning:
+		return to == RunStatusCompleted || to == RunStatusAborted || to == RunStatusFailed
+	default:
+		return false
+	}
+}
+
+func canTransitionAction(from, to ActionState, sideEffect bool) bool {
+	switch from {
+	case ActionStatePending:
+		return to == ActionStateRunning || to == ActionStateBlocked
+	case ActionStateRunning:
+		if to == ActionStateRunning {
+			return !sideEffect
+		}
+		return to == ActionStateAccepted || to == ActionStateBlocked || to == ActionStateUnknown
+	case ActionStateUnknown:
+		return to == ActionStateAccepted || to == ActionStateBlocked
+	default:
+		return false
+	}
+}
+
+func scanRun(s rowScanner) (Run, error) {
+	var r Run
+	var parentRunID, stopReason, startedRaw, finishedRaw sql.NullString
+	var statusStr, usageRaw, meta, created, updt string
+	if err := s.Scan(
+		&r.ID, &r.SessionID, &parentRunID, &r.ToolProfile, &statusStr, &r.CurrentStep, &r.Epoch,
+		&stopReason, &r.ErrorMessage, &usageRaw, &meta, &startedRaw, &created, &updt, &finishedRaw,
+	); err != nil {
+		return Run{}, err
+	}
+	r.ParentRunID, r.Status, r.StopReason, r.Metadata = parentRunID.String, RunStatus(statusStr), model.StopReason(stopReason.String), json.RawMessage(meta)
+	if err := json.Unmarshal([]byte(usageRaw), &r.UsageTotal); err != nil {
+		return Run{}, fmt.Errorf("unmarshal usage_total: %w", err)
+	}
+	if err := parseCreatedUpdated(created, updt, &r.CreatedAt, &r.UpdatedAt); err != nil {
+		return Run{}, err
+	}
+	var err error
+	if r.StartedAt, err = parseTimePtr(startedRaw); err != nil {
+		return Run{}, err
+	}
+	r.FinishedAt, err = parseTimePtr(finishedRaw)
+	return r, err
+}
+
+func scanMessage(s rowScanner) (StoredMessage, error) {
+	var m StoredMessage
+	var runID, usageNS sql.NullString
+	var costNF sql.NullFloat64
+	var roleStr, contentRaw, wireStr, thinkStr, stopStr, costStatusStr, meta, created string
+	if err := s.Scan(
+		&m.ID, &m.SessionID, &m.Seq, &runID, &m.StepNo, &roleStr, &contentRaw, &m.Provider,
+		&wireStr, &m.Model, &thinkStr, &stopStr, &m.ErrorMessage, &usageNS, &costNF,
+		&costStatusStr, &meta, &created,
+	); err != nil {
+		return StoredMessage{}, err
+	}
+	m.RunID, m.Role, m.WireAPI = runID.String, model.Role(roleStr), model.WireAPI(wireStr)
+	m.ThinkingLevel, m.StopReason, m.Metadata = model.ThinkingLevel(thinkStr), model.StopReason(stopStr), json.RawMessage(meta)
+	if err := json.Unmarshal([]byte(contentRaw), &m.Content); err != nil {
+		return StoredMessage{}, fmt.Errorf("unmarshal message content: %w", err)
+	}
+	if usageNS.Valid && usageNS.String != "" {
+		var u model.Usage
+		if err := json.Unmarshal([]byte(usageNS.String), &u); err != nil {
+			return StoredMessage{}, fmt.Errorf("unmarshal message usage: %w", err)
+		}
+		m.Usage = &u
+	}
+	m.Cost.Status = model.CostStatus(costStatusStr)
+	if costNF.Valid {
+		v := costNF.Float64
+		m.Cost.CostUSD = &v
+	}
+	var err error
+	m.CreatedAt, err = parseTime(created)
+	return m, err
+}
+
+func scanAction(s rowScanner) (Action, error) {
+	var a Action
+	var sideEffectInt int
+	var argsRaw, stateStr, created, updated string
+	var startedRaw, finishedRaw sql.NullString
+	if err := s.Scan(
+		&a.ID, &a.RunID, &a.SessionID, &a.MessageID, &a.StepNo, &a.ActionIndex,
+		&a.ToolUseID, &a.ToolName, &a.ResolvedTarget, &argsRaw, &sideEffectInt,
+		&stateStr, &a.ResultSummary, &a.ErrorMessage, &a.BlobPath, &a.EditDiffRef,
+		&startedRaw, &finishedRaw, &created, &updated,
+	); err != nil {
+		return Action{}, err
+	}
+	a.ArgsJSON, a.SideEffect, a.State = json.RawMessage(argsRaw), sideEffectInt == 1, ActionState(stateStr)
+	var err error
+	if a.StartedAt, err = parseTimePtr(startedRaw); err != nil {
+		return Action{}, err
+	}
+	if a.FinishedAt, err = parseTimePtr(finishedRaw); err != nil {
+		return Action{}, err
+	}
+	return a, parseCreatedUpdated(created, updated, &a.CreatedAt, &a.UpdatedAt)
+}
