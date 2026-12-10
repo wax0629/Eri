@@ -1,0 +1,485 @@
+package model_test
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"io"
+	"math"
+	"net/http"
+	"net/http/httptest"
+	"path/filepath"
+	"reflect"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/wax0629/eri/internal/testkit"
+	"github.com/wax0629/eri/internal/testkit/contract"
+	"github.com/wax0629/eri/pkg/core/model"
+)
+
+func completedResponsesSSE(usageJSON string) string {
+	return "event: response.output_text.delta\n" +
+		`data: {"type":"response.output_text.delta","item_id":"msg_1","output_index":0,"delta":"ok"}` + "\n\n" +
+		"event: response.completed\n" +
+		`data: {"type":"response.completed","response":{"status":"completed"` + usageJSON + `}}` + "\n\n"
+}
+
+func startCaptureServer(t *testing.T, status int, sseBody string) (*httptest.Server, *http.Header, *[]byte, *string) {
+	t.Helper()
+	var (
+		gotHeaders http.Header
+		gotBody    []byte
+		gotPath    string
+	)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotHeaders = r.Header.Clone()
+		gotPath = r.URL.RequestURI()
+		gotBody, _ = io.ReadAll(r.Body)
+		if status != http.StatusOK {
+			http.Error(w, sseBody, status)
+			return
+		}
+		w.Header().Set("Content-Type", "text/event-stream")
+		_, _ = io.WriteString(w, sseBody)
+	}))
+	t.Cleanup(srv.Close)
+	return srv, &gotHeaders, &gotBody, &gotPath
+}
+
+func TestOpenAIResponsesRequestMappingAndAuth(t *testing.T) {
+	t.Parallel()
+
+	sameSpec := testkit.Spec("openai", model.WireAPIOpenAIResponses, "gpt-5")
+	otherSpec := testkit.Spec("anthropic", model.WireAPIAnthropicMessages, "claude-sonnet-4-5")
+
+	t.Run("transform_input_tools_store_headers_and_auth", func(t *testing.T) {
+		t.Parallel()
+		srv, gotHdr, gotRaw, gotPath := startCaptureServer(t, http.StatusOK, completedResponsesSSE(""))
+
+		// Configure AuthStore with ${ENV_VAR} expansion so we verify end-to-end AuthProvider.Apply.
+		authStore, err := model.OpenAuthStore(
+			filepath.Join(t.TempDir(), "auth.json"),
+			model.WithEnvLookup(testkit.EnvLookup(map[string]string{"OPENAI_TEST_KEY": "sk-test-env-secret"})),
+		)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := authStore.SetCredential("openai", model.AuthCredential{Type: model.AuthTypeBearer, Token: "${OPENAI_TEST_KEY}"}); err != nil {
+			t.Fatal(err)
+		}
+		authProv, err := authStore.AuthProvider("openai", model.WireAPIOpenAIResponses)
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		reqSpec := sameSpec.Clone()
+		reqSpec.BaseURL = srv.URL + "/v1"
+		reqSpec.Reasoning = true
+		reqSpec.ThinkingLevelMap = testkit.ThinkingMap(map[model.ThinkingLevel]string{
+			model.ThinkingLevelOff:    "none",
+			model.ThinkingLevelLow:    "low",
+			model.ThinkingLevelMedium: "medium",
+			model.ThinkingLevelHigh:   "high",
+		}, model.ThinkingLevelXHigh)
+		reqSpec.Compat = &model.CompatConfig{
+			Headers: map[string]string{"X-Env": "model-override", "X-Model": "m1"},
+		}
+
+		req := &model.GenerateRequest{
+			Model:         reqSpec,
+			System:        "You are Eri.",
+			ThinkingLevel: model.ThinkingLevelXHigh, // Must clamp down to "high".
+			MaxTokens:     2048,
+			Temperature:   testkit.Ptr(0.25),
+			Messages: []model.Message{
+				testkit.UserMsg(
+					testkit.TextBlock("inspect"),
+					testkit.MediaBlock("image/png", "https://example.invalid/a.png", nil),
+					testkit.MediaBlock("image/png", "", []byte{0x89, 0x50}),
+					testkit.MediaBlock("application/pdf", "", []byte("ignored")),
+				),
+				testkit.AssistantMsg(sameSpec, model.StopReasonToolUse,
+					testkit.ThinkingBlock("same-model plan", "enc_sig_1"),
+					testkit.ThinkingBlock("unsigned thought", ""),
+					testkit.ToolUseBlock("call|bad/1", "read", `{"path":"ir.go"}`),
+					testkit.ToolUseBlock("call_orphan", "ls", ""),
+				),
+				testkit.ToolResultMsg(testkit.ToolResultBlock("call|bad/1", "read", "")),
+				testkit.AssistantMsg(sameSpec, model.StopReasonAborted, testkit.TextBlock("aborted partial")),
+				testkit.AssistantMsg(otherSpec, model.StopReasonStop,
+					testkit.ThinkingBlock("foreign thought", "anthropic_sig"),
+					testkit.TextBlock("foreign text"),
+				),
+				testkit.ToolResultMsg(testkit.ToolErrorBlock("call_err", "bash", "")),
+			},
+			Tools: []model.ToolDefinition{
+				{Name: "read", Description: "Read file", Parameters: json.RawMessage(`{"type":"object"}`)},
+				{Name: "ping"},
+			},
+		}
+		origReq := req.Clone()
+
+		p := model.NewOpenAIResponsesProvider(
+			model.WithOpenAIResponsesName("openai-custom"),
+			model.WithOpenAIResponsesAuth(authProv),
+			model.WithOpenAIResponsesHeaders(map[string]string{"X-Env": "base", "X-Base": "b1"}),
+			model.WithOpenAIResponsesHTTPClient(srv.Client()),
+		)
+		if p.Name() != "openai-custom" {
+			t.Fatalf("Name = %q", p.Name())
+		}
+
+		events, err := contract.CollectStream(context.Background(), p, req)
+		if err != nil {
+			t.Fatalf("CollectStream failed: %v", err)
+		}
+		if !reflect.DeepEqual(req, origReq) {
+			t.Fatal("Provider.Stream mutated input GenerateRequest")
+		}
+		if len(events) != 2 || events[0].Delta != "ok" || events[1].StopReason != model.StopReasonStop {
+			t.Fatalf("unexpected events: %+v", events)
+		}
+		if *gotPath != "/v1/responses" {
+			t.Fatalf("request path = %q, want /v1/responses", *gotPath)
+		}
+		if gotHdr.Get("Authorization") != "Bearer sk-test-env-secret" || gotHdr.Get("X-Base") != "b1" ||
+			gotHdr.Get("X-Env") != "model-override" || gotHdr.Get("X-Model") != "m1" {
+			t.Fatalf("headers = %#v", *gotHdr)
+		}
+		var body struct {
+			Model           string            `json:"model"`
+			Instructions    string            `json:"instructions"`
+			Stream          bool              `json:"stream"`
+			Store           *bool             `json:"store"`
+			MaxOutputTokens int               `json:"max_output_tokens"`
+			Temperature     *float64          `json:"temperature"`
+			Include         []string          `json:"include"`
+			Reasoning       map[string]string `json:"reasoning"`
+			Tools           []map[string]any  `json:"tools"`
+			Input           []map[string]any  `json:"input"`
+		}
+		if err := json.Unmarshal(*gotRaw, &body); err != nil {
+			t.Fatalf("unmarshal request body: %v (raw=%s)", err, string(*gotRaw))
+		}
+		if body.Model != "gpt-5" || body.Instructions != "You are Eri." || !body.Stream ||
+			body.Store == nil || *body.Store || body.MaxOutputTokens != 2048 ||
+			body.Temperature == nil || *body.Temperature != 0.25 || body.Reasoning["effort"] != "high" ||
+			!reflect.DeepEqual(body.Include, []string{"reasoning.encrypted_content"}) ||
+			len(body.Tools) != 2 || body.Tools[0]["type"] != "function" || body.Tools[0]["strict"] != false {
+			t.Fatalf("unexpected request envelope/tools: %+v", body)
+		}
+		// 0:user(text+url+data) 1:reasoning 2:downgraded-text 3:fn_call 4:fn_orphan 5:fn_out 6:synth_orphan 7:foreign 8:fn_err
+		if len(body.Input) != 9 || body.Input[1]["type"] != "reasoning" || body.Input[1]["encrypted_content"] != "enc_sig_1" ||
+			body.Input[3]["call_id"] != "call_bad_1" || body.Input[6]["call_id"] != "call_orphan" {
+			t.Fatalf("input mismatch: %#v", body.Input)
+		}
+		if userContent, _ := body.Input[0]["content"].([]any); len(userContent) != 3 {
+			t.Fatalf("user content parts = %d, want 3 (non-image media skipped)", len(userContent))
+		}
+		if outVal, hasOut := body.Input[5]["output"]; !hasOut || outVal != "" || body.Input[8]["output"] != "Tool execution failed" {
+			t.Fatalf("function_call_output mismatch: [5]=%#v [8]=%#v", body.Input[5], body.Input[8])
+		}
+	})
+
+	t.Run("supports_store_and_thinking_clamp_variants", func(t *testing.T) {
+		t.Parallel()
+		for _, tc := range []struct {
+			name        string
+			reasoning   bool
+			thinkingMap map[model.ThinkingLevel]*string
+			desired     model.ThinkingLevel
+			compat      *model.CompatConfig
+			wantEffort  string
+			wantInclude bool
+			wantStore   *bool
+		}{
+			{
+				"supports_store_false_omits_store_and_include", true,
+				testkit.ThinkingMap(map[model.ThinkingLevel]string{model.ThinkingLevelLow: "low"}),
+				model.ThinkingLevelHigh, &model.CompatConfig{SupportsStore: testkit.Ptr(false)}, "low", false, nil,
+			},
+			{
+				"thinking_off_maps_to_none_without_include", true,
+				testkit.ThinkingMap(map[model.ThinkingLevel]string{model.ThinkingLevelOff: "none", model.ThinkingLevelMedium: "medium"}),
+				model.ThinkingLevelOff, nil, "none", false, testkit.Ptr(false),
+			},
+			{
+				"supports_reasoning_effort_false_omits_reasoning", true,
+				testkit.ThinkingMap(map[model.ThinkingLevel]string{model.ThinkingLevelHigh: "high"}),
+				model.ThinkingLevelHigh, &model.CompatConfig{SupportsReasoningEffort: testkit.Ptr(false)}, "", false, testkit.Ptr(false),
+			},
+			{
+				"non_reasoning_model_omits_reasoning", false, nil,
+				model.ThinkingLevelHigh, nil, "", false, testkit.Ptr(false),
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				t.Parallel()
+				srv, _, gotRaw, _ := startCaptureServer(t, http.StatusOK, completedResponsesSSE(""))
+				spec := sameSpec.Clone()
+				spec.Reasoning = tc.reasoning
+				spec.ThinkingLevelMap = tc.thinkingMap
+				spec.Compat = tc.compat
+				p := model.NewOpenAIResponsesProvider(model.WithOpenAIResponsesBaseURL(srv.URL), model.WithOpenAIResponsesHTTPClient(srv.Client()))
+				_, err := contract.CollectStream(context.Background(), p, &model.GenerateRequest{
+					Model: spec, Messages: []model.Message{testkit.UserText("hi")}, ThinkingLevel: tc.desired,
+				})
+				if err != nil {
+					t.Fatalf("CollectStream: %v", err)
+				}
+				var decoded map[string]any
+				if err := json.Unmarshal(*gotRaw, &decoded); err != nil {
+					t.Fatal(err)
+				}
+				_, hasStore := decoded["store"]
+				if (tc.wantStore == nil && hasStore) || (tc.wantStore != nil && (!hasStore || decoded["store"] != *tc.wantStore)) {
+					t.Fatalf("store = %v (has=%v), want %v", decoded["store"], hasStore, tc.wantStore)
+				}
+				_, hasInclude := decoded["include"]
+				if hasInclude != tc.wantInclude {
+					t.Fatalf("hasInclude = %v, want %v", hasInclude, tc.wantInclude)
+				}
+				reasoningObj, hasReasoning := decoded["reasoning"].(map[string]any)
+				if (tc.wantEffort == "" && hasReasoning) || (tc.wantEffort != "" && (!hasReasoning || reasoningObj["effort"] != tc.wantEffort)) {
+					t.Fatalf("reasoning = %v, want effort=%q", decoded["reasoning"], tc.wantEffort)
+				}
+			})
+		}
+	})
+}
+
+func TestOpenAIResponsesValidationAndURLResolution(t *testing.T) {
+	t.Parallel()
+
+	var nilProv *model.OpenAIResponsesProvider
+	if _, err := nilProv.Stream(context.Background(), &model.GenerateRequest{}); !errors.Is(err, model.ErrProviderInvalidInput) {
+		t.Fatalf("nil provider err = %v", err)
+	}
+	if nilProv.Name() != string(model.WireAPIOpenAIResponses) {
+		t.Fatalf("default Name = %q", nilProv.Name())
+	}
+
+	p := model.NewOpenAIResponsesProvider()
+	validSpec := testkit.Spec("openai", model.WireAPIOpenAIResponses, "gpt-5")
+	badReqs := []struct {
+		name string
+		req  *model.GenerateRequest
+	}{
+		{"nil_req", nil},
+		{"empty_model", &model.GenerateRequest{Model: testkit.Spec("openai", model.WireAPIOpenAIResponses, "  ")}},
+		{"wrong_wire_api", &model.GenerateRequest{Model: testkit.Spec("openai", model.WireAPIOpenAICompletions, "gpt-5")}},
+		{"neg_max_tokens", &model.GenerateRequest{Model: validSpec, MaxTokens: -1}},
+		{"nan_temp", &model.GenerateRequest{Model: validSpec, Temperature: testkit.Ptr(math.NaN())}},
+		{"bad_base_url", &model.GenerateRequest{Model: model.ModelSpec{Provider: "openai", WireAPI: model.WireAPIOpenAIResponses, Model: "gpt-5", BaseURL: "https://user:pw@example.com"}}},
+		{"empty_tool_name", &model.GenerateRequest{Model: validSpec, Tools: []model.ToolDefinition{{Name: ""}}}},
+		{"invalid_tool_json", &model.GenerateRequest{Model: validSpec, Tools: []model.ToolDefinition{{Name: "read", Parameters: json.RawMessage(`{bad`)}}}},
+	}
+	for _, tc := range badReqs {
+		if _, err := p.Stream(context.Background(), tc.req); !errors.Is(err, model.ErrProviderInvalidInput) {
+			t.Errorf("%s err = %v, want ErrProviderInvalidInput", tc.name, err)
+		}
+	}
+
+	// Preserves explicit /responses suffix and query string without duplicating /responses.
+	var capturedURL string
+	rtClient := &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		capturedURL = r.URL.String()
+		return &http.Response{
+			StatusCode: http.StatusOK,
+			Header:     http.Header{"Content-Type": {"text/event-stream"}},
+			Body:       io.NopCloser(strings.NewReader(completedResponsesSSE(""))),
+		}, nil
+	})}
+	pRT := model.NewOpenAIResponsesProvider(model.WithOpenAIResponsesHTTPClient(rtClient))
+	specWithSuffix := validSpec.Clone()
+	specWithSuffix.BaseURL = "https://proxy.example.com/openai/responses?api-version=2025-04-01"
+	if _, err := contract.CollectStream(context.Background(), pRT, &model.GenerateRequest{
+		Model: specWithSuffix, Messages: []model.Message{testkit.UserText("hi")},
+	}); err != nil {
+		t.Fatalf("CollectStream failed: %v", err)
+	}
+	if capturedURL != "https://proxy.example.com/openai/responses?api-version=2025-04-01" {
+		t.Fatalf("capturedURL = %q", capturedURL)
+	}
+}
+
+func TestOpenAIResponsesUsageAndTerminalEvents(t *testing.T) {
+	t.Parallel()
+
+	t.Run("five_bucket_usage_conversion", func(t *testing.T) {
+		t.Parallel()
+		for _, tc := range []struct {
+			name      string
+			usageJSON string
+			want      *model.Usage
+		}{
+			{
+				name:      "with_cache_and_reasoning",
+				usageJSON: `,"usage":{"input_tokens":1200,"input_tokens_details":{"cached_tokens":800},"output_tokens":350,"output_tokens_details":{"reasoning_tokens":150}}`,
+				want:      testkit.UsageWithCache(400, 800, 0, 200, 150),
+			},
+			{
+				name:      "without_input_details_has_cache_breakdown_false",
+				usageJSON: `,"usage":{"input_tokens":500,"output_tokens":120}`,
+				want:      testkit.UsageNoCache(500, 120, 0),
+			},
+			{
+				name:      "explicit_zero_cached_tokens_sets_breakdown_true",
+				usageJSON: `,"usage":{"input_tokens":300,"input_tokens_details":{"cached_tokens":0},"output_tokens":90,"output_tokens_details":{"reasoning_tokens":40}}`,
+				want:      testkit.UsageWithCache(300, 0, 0, 50, 40),
+			},
+			{
+				name:      "missing_usage_emits_no_usage_event",
+				usageJSON: "",
+				want:      nil,
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				t.Parallel()
+				srv, _, _, _ := startCaptureServer(t, http.StatusOK, completedResponsesSSE(tc.usageJSON))
+				p := model.NewOpenAIResponsesProvider(model.WithOpenAIResponsesBaseURL(srv.URL), model.WithOpenAIResponsesHTTPClient(srv.Client()))
+				events, err := contract.CollectStream(context.Background(), p, &model.GenerateRequest{
+					Model:    testkit.Spec("openai", model.WireAPIOpenAIResponses, "gpt-5"),
+					Messages: []model.Message{testkit.UserText("hi")},
+				})
+				if err != nil {
+					t.Fatalf("CollectStream: %v", err)
+				}
+				var gotUsage *model.Usage
+				for _, ev := range events {
+					if ev.Type == model.StreamEventUsage {
+						gotUsage = ev.Usage
+					}
+				}
+				if !reflect.DeepEqual(gotUsage, tc.want) {
+					t.Fatalf("Usage = %#v, want %#v", gotUsage, tc.want)
+				}
+			})
+		}
+	})
+
+	t.Run("incomplete_failed_error_and_eof_cases", func(t *testing.T) {
+		t.Parallel()
+		for _, tc := range []struct {
+			name        string
+			sse         string
+			wantStop    model.StopReason
+			wantErrSent error
+			wantRetry   bool
+			wantRedact  string
+			wantNoTools bool
+		}{
+			{
+				name: "incomplete_max_output_tokens_suppresses_truncated_tool_end",
+				sse: "event: response.output_item.added\n" +
+					`data: {"type":"response.output_item.added","output_index":0,"item":{"id":"fc_1","type":"function_call","call_id":"call_1","name":"bash"}}` + "\n\n" +
+					"event: response.function_call_arguments.delta\n" +
+					`data: {"type":"response.function_call_arguments.delta","item_id":"fc_1","output_index":0,"delta":"{\"cmd\":"}` + "\n\n" +
+					"event: response.incomplete\n" +
+					`data: {"type":"response.incomplete","response":{"status":"incomplete","incomplete_details":{"reason":"max_output_tokens"},"usage":{"input_tokens":10,"output_tokens":50}}}` + "\n\n",
+				wantStop:    model.StopReasonLength,
+				wantNoTools: true,
+			},
+			{
+				name:        "incomplete_content_filter_emits_error",
+				sse:         "event: response.incomplete\ndata: {\"type\":\"response.incomplete\",\"response\":{\"status\":\"incomplete\",\"incomplete_details\":{\"reason\":\"content_filter\"}}}\n\n",
+				wantErrSent: model.ErrProviderUpstream,
+			},
+			{
+				name:        "response_failed_rate_limit_retryable",
+				sse:         "event: response.failed\ndata: {\"type\":\"response.failed\",\"response\":{\"status\":\"failed\",\"error\":{\"code\":\"rate_limit_exceeded\",\"message\":\"slow down\"}}}\n\n",
+				wantErrSent: model.ErrProviderRateLimited,
+				wantRetry:   true,
+			},
+			{
+				name:        "sse_error_event_auth_scrubs_secrets",
+				sse:         "event: error\ndata: {\"type\":\"error\",\"error\":{\"code\":\"invalid_api_key\",\"message\":\"bad key sk-secret1234567890\"}}\n\n",
+				wantErrSent: model.ErrProviderAuth,
+				wantRedact:  "sk-secret1234567890",
+			},
+			{
+				name:        "unexpected_eof_before_terminal_event",
+				sse:         "event: response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"item_id\":\"msg_1\",\"delta\":\"partial\"}\n\n",
+				wantErrSent: model.ErrProviderNetwork,
+				wantRetry:   true,
+			},
+			{
+				name:        "premature_done_before_terminal_event",
+				sse:         "data: [DONE]\n\n",
+				wantErrSent: model.ErrProviderStream,
+				wantRetry:   true,
+			},
+			{
+				name:        "malformed_json_payload",
+				sse:         "event: response.output_text.delta\ndata: {broken\n\n",
+				wantErrSent: model.ErrProviderStream,
+			},
+			{
+				name: "invalid_tool_arguments_json",
+				sse: "event: response.output_item.added\ndata: {\"type\":\"response.output_item.added\",\"output_index\":0,\"item\":{\"id\":\"fc_1\",\"type\":\"function_call\",\"call_id\":\"call_1\",\"name\":\"read\"}}\n\n" +
+					"event: response.function_call_arguments.done\ndata: {\"type\":\"response.function_call_arguments.done\",\"item_id\":\"fc_1\",\"output_index\":0,\"arguments\":\"{broken\"}\n\n",
+				wantErrSent: model.ErrProviderStream,
+			},
+			{
+				name:        "tool_item_missing_call_id_and_name",
+				sse:         "event: response.output_item.done\ndata: {\"type\":\"response.output_item.done\",\"output_index\":0,\"item\":{\"type\":\"function_call\"}}\n\n",
+				wantErrSent: model.ErrProviderStream,
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				t.Parallel()
+				srv, _, _, _ := startCaptureServer(t, http.StatusOK, tc.sse)
+				p := model.NewOpenAIResponsesProvider(model.WithOpenAIResponsesBaseURL(srv.URL), model.WithOpenAIResponsesHTTPClient(srv.Client()))
+				events, err := contract.CollectStream(context.Background(), p, &model.GenerateRequest{
+					Model:    testkit.Spec("openai", model.WireAPIOpenAIResponses, "gpt-5"),
+					Messages: []model.Message{testkit.UserText("hi")},
+				})
+				if err != nil || len(events) == 0 {
+					t.Fatalf("CollectStream err=%v events=%+v", err, events)
+				}
+				last := events[len(events)-1]
+				if tc.wantNoTools {
+					for _, ev := range events {
+						if ev.Type == model.StreamEventToolUseEnd {
+							t.Fatalf("unexpected ToolUseEnd on truncated response: %+v", ev)
+						}
+					}
+				}
+				if tc.wantStop != "" {
+					if last.Type != model.StreamEventDone || last.StopReason != tc.wantStop {
+						t.Fatalf("last = %+v, want done/%q", last, tc.wantStop)
+					}
+					return
+				}
+				if last.Type != model.StreamEventError || !errors.Is(last.Err, tc.wantErrSent) || model.IsRetryableError(last.Err) != tc.wantRetry {
+					t.Fatalf("last = %+v, want Err=%v retryable=%v", last, tc.wantErrSent, tc.wantRetry)
+				}
+				if tc.wantRedact != "" && strings.Contains(last.Error, tc.wantRedact) {
+					t.Fatalf("secret leaked in error message: %q", last.Error)
+				}
+			})
+		}
+	})
+
+	// Idle timeout works cleanly on stalled stream even when caller passed nonzero Client.Timeout.
+	stallSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		w.(http.Flusher).Flush()
+		<-r.Context().Done()
+	}))
+	t.Cleanup(stallSrv.Close)
+	badClient := stallSrv.Client()
+	badClient.Timeout = 2 * time.Millisecond
+	pIdle := model.NewOpenAIResponsesProvider(
+		model.WithOpenAIResponsesBaseURL(stallSrv.URL),
+		model.WithOpenAIResponsesStreamConfig(model.StreamClientConfig{HTTPClient: badClient, IdleTimeout: 25 * time.Millisecond}),
+	)
+	events, err := contract.CollectStream(context.Background(), pIdle, &model.GenerateRequest{
+		Model: testkit.Spec("openai", model.WireAPIOpenAIResponses, "gpt-5"), Messages: []model.Message{testkit.UserText("hi")},
+	})
+	if err != nil || len(events) != 1 || !errors.Is(events[0].Err, model.ErrStreamIdleTimeout) {
+		t.Fatalf("idle events=%+v err=%v", events, err)
+	}
+}
