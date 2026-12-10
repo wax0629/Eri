@@ -649,7 +649,7 @@ func processGeminiChunk(ctx context.Context, ch chan<- StreamEvent, st *geminiSt
 		u := normalizeGeminiUsage(chunk.UsageMetadata)
 		st.lastUsage = u
 		st.emittedAny = true
-		if !emitStreamEvent(ctx, ch, StreamEvent{Type: StreamEventUsage, Usage: u.Clone()}) {
+		if !emitGeminiStreamEvent(ctx, ch, StreamEvent{Type: StreamEventUsage, Usage: u.Clone()}) {
 			return false
 		}
 	}
@@ -663,7 +663,7 @@ func emitGeminiPart(ctx context.Context, ch chan<- StreamEvent, st *geminiStream
 	if part.Thought {
 		if part.Text != nil && *part.Text != "" {
 			st.emittedAny = true
-			return emitStreamEvent(ctx, ch, StreamEvent{
+			return emitGeminiStreamEvent(ctx, ch, StreamEvent{
 				Type:             StreamEventThinkingDelta,
 				Delta:            *part.Text,
 				ThoughtSignature: part.ThoughtSignature,
@@ -671,7 +671,7 @@ func emitGeminiPart(ctx context.Context, ch chan<- StreamEvent, st *geminiStream
 		}
 		if part.ThoughtSignature != "" {
 			st.emittedAny = true
-			return emitStreamEvent(ctx, ch, StreamEvent{
+			return emitGeminiStreamEvent(ctx, ch, StreamEvent{
 				Type:             StreamEventThinkingSignature,
 				ThoughtSignature: part.ThoughtSignature,
 			})
@@ -680,7 +680,7 @@ func emitGeminiPart(ctx context.Context, ch chan<- StreamEvent, st *geminiStream
 	}
 	if part.Text != nil && (*part.Text != "" || part.ThoughtSignature != "") {
 		st.emittedAny = true
-		return emitStreamEvent(ctx, ch, StreamEvent{
+		return emitGeminiStreamEvent(ctx, ch, StreamEvent{
 			Type:             StreamEventTextDelta,
 			Delta:            *part.Text,
 			ThoughtSignature: part.ThoughtSignature,
@@ -688,7 +688,7 @@ func emitGeminiPart(ctx context.Context, ch chan<- StreamEvent, st *geminiStream
 	}
 	if part.ThoughtSignature != "" {
 		st.emittedAny = true
-		return emitStreamEvent(ctx, ch, StreamEvent{
+		return emitGeminiStreamEvent(ctx, ch, StreamEvent{
 			Type:             StreamEventThinkingSignature,
 			ThoughtSignature: part.ThoughtSignature,
 		})
@@ -715,17 +715,17 @@ func emitGeminiFunctionCall(ctx context.Context, ch chan<- StreamEvent, st *gemi
 	st.hasToolCalls = true
 	st.emittedAny = true
 
-	if !emitStreamEvent(ctx, ch, StreamEvent{
+	if !emitGeminiStreamEvent(ctx, ch, StreamEvent{
 		Type: StreamEventToolUseStart, ToolUseID: callID, ToolName: name, ThoughtSignature: thoughtSig,
 	}) {
 		return false
 	}
-	if !emitStreamEvent(ctx, ch, StreamEvent{
+	if !emitGeminiStreamEvent(ctx, ch, StreamEvent{
 		Type: StreamEventToolUseDelta, ToolUseID: callID, Delta: string(args),
 	}) {
 		return false
 	}
-	return emitStreamEvent(ctx, ch, StreamEvent{
+	return emitGeminiStreamEvent(ctx, ch, StreamEvent{
 		Type: StreamEventToolUseEnd, ToolUseID: callID, ToolName: name, ToolInput: cloneBytes(args), ThoughtSignature: thoughtSig,
 	})
 }
@@ -774,7 +774,7 @@ func finalizeGeminiStream(ctx context.Context, ch chan<- StreamEvent, st *gemini
 	}
 	if st.pendingFinishReason != "" || st.blockedReason != "" {
 		stopReason, errMsg := mapGeminiFinishReason(st.pendingFinishReason, st.pendingFinishMessage, st.blockedReason, st.hasToolCalls)
-		_ = emitStreamEvent(ctx, ch, StreamEvent{
+		_ = emitGeminiStreamEvent(ctx, ch, StreamEvent{
 			Type: StreamEventDone, StopReason: stopReason, Error: errMsg, Usage: st.lastUsage.Clone(),
 		})
 		return
@@ -814,10 +814,10 @@ func mapGeminiFinishReason(finishReason, finishMessage, blockedReason string, ha
 }
 
 func emitGeminiStreamErr(ctx context.Context, ch chan<- StreamEvent, err error) bool {
-	return emitStreamEvent(ctx, ch, StreamEvent{Type: StreamEventError, Error: err.Error(), Err: err})
+	return emitGeminiStreamEvent(ctx, ch, StreamEvent{Type: StreamEventError, Error: err.Error(), Err: err})
 }
 
-func emitStreamEvent(ctx context.Context, ch chan<- StreamEvent, ev StreamEvent) bool {
+func emitGeminiStreamEvent(ctx context.Context, ch chan<- StreamEvent, ev StreamEvent) bool {
 	if ctx.Err() != nil {
 		return false
 	}
