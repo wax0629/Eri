@@ -27,6 +27,8 @@ const (
 	defaultReasoningEffortField = "reasoning_effort"
 	openAIChatCompletionsPath   = "/chat/completions"
 	openAIStreamChannelBuffer   = 16
+	maxOpenAIStreamToolCalls    = 256
+	maxOpenAIStreamToolArgBytes = DefaultMaxSSEEventBytes
 )
 
 var (
@@ -58,10 +60,13 @@ type OpenAICompletionsConfig struct {
 // SupportsReasoningEffort=true, MaxTokensField="max_tokens", ReasoningEffortField="reasoning_effort",
 // ThinkingFormat="openai" (also supports "openrouter", "anthropic", "zai", "qwen", "none"/"disabled").
 type OpenAICompletionsProvider struct {
-	name, baseURL string
-	auth          AuthProvider
-	compat        *CompatConfig
-	streamCfg     StreamClientConfig
+	name, baseURL   string
+	auth            AuthProvider
+	compat          *CompatConfig
+	streamCfg       StreamClientConfig
+	maxToolCalls    int
+	maxToolArgBytes int
+	onStreamExit    func()
 }
 
 // NewOpenAICompletionsProvider constructs a streaming OpenAICompletionsProvider.
@@ -99,7 +104,7 @@ func (p *OpenAICompletionsProvider) Stream(ctx context.Context, req *GenerateReq
 		return nil, invalidOpenAIInput(name, "generate request is nil")
 	case strings.TrimSpace(req.Model.Model) == "":
 		return nil, invalidOpenAIInput(name, "model id is required")
-	case req.Model.WireAPI != "" && req.Model.WireAPI != WireAPIOpenAICompletions:
+	case req.Model.WireAPI != WireAPIOpenAICompletions:
 		return nil, &ProviderError{Kind: ProviderErrorInvalidInput, Provider: name, WireAPI: req.Model.WireAPI,
 			Message: fmt.Sprintf("unsupported wire_api %q for openai-completions adapter", req.Model.WireAPI)}
 	case req.MaxTokens < 0:
@@ -109,15 +114,8 @@ func (p *OpenAICompletionsProvider) Stream(ctx context.Context, req *GenerateReq
 	}
 
 	spec := req.Model.Clone()
-	if spec.WireAPI == "" {
-		spec.WireAPI = WireAPIOpenAICompletions
-	}
 	compat := mergeCompatConfig(p.compat, spec.Compat)
 	endpointURL, err := buildOpenAICompletionsURL(name, spec.BaseURL, p.baseURL)
-	if err != nil {
-		return nil, err
-	}
-	body, err := buildOpenAICompletionsBody(name, req, spec, TransformMessages(req.Messages, spec), compat)
 	if err != nil {
 		return nil, err
 	}
@@ -125,17 +123,39 @@ func (p *OpenAICompletionsProvider) Stream(ctx context.Context, req *GenerateReq
 	if compat != nil {
 		headers = compat.Headers
 	}
-	stream, err := OpenSSEStream(ctx, p.streamCfg, HTTPStreamRequest{
-		Provider: name, Method: http.MethodPost, URL: endpointURL, WireAPI: WireAPIOpenAICompletions,
-		Headers: headers, Body: body, Auth: p.auth,
-	})
+	if endpointURL.Scheme == "http" && !p.streamCfg.AllowInsecureHTTP && !isLoopbackHost(endpointURL.Hostname()) && hasSensitiveHeaders(headers) {
+		return nil, invalidOpenAIInput(name, "refusing to send sensitive headers over plaintext http to non-loopback host (set AllowInsecureHTTP to override)")
+	}
+	body, err := buildOpenAICompletionsBody(name, req, spec, TransformMessages(req.Messages, spec), compat)
 	if err != nil {
 		return nil, err
 	}
+	stream, err := OpenSSEStream(ctx, p.streamCfg, HTTPStreamRequest{
+		Provider: name, Method: http.MethodPost, URL: endpointURL.String(), WireAPI: WireAPIOpenAICompletions,
+		Headers: headers, Body: body, Auth: p.auth,
+	})
+	if err != nil {
+		if ctxErr := ctx.Err(); ctxErr != nil && !errors.Is(err, ctxErr) {
+			return nil, classifyTransportError(name, WireAPIOpenAICompletions, "stream request canceled", ctxErr)
+		}
+		return nil, err
+	}
 	ch := make(chan StreamEvent, openAIStreamChannelBuffer)
+	maxCalls := cmp.Or(p.maxToolCalls, maxOpenAIStreamToolCalls)
+	maxArgBytes := cmp.Or(p.maxToolArgBytes, maxOpenAIStreamToolArgBytes)
+	onExit := p.onStreamExit
 	go func() {
-		defer func() { _ = stream.Close(); close(ch) }()
-		(&openAIStreamState{ctx: ctx, ch: ch, provider: name, tools: map[int]*openAIToolCallState{}, lastToolIdx: -1}).run(stream)
+		defer func() {
+			_ = stream.Close()
+			close(ch)
+			if onExit != nil {
+				onExit()
+			}
+		}()
+		(&openAIStreamState{
+			ctx: ctx, ch: ch, provider: name, tools: map[int]*openAIToolCallState{},
+			lastToolIdx: -1, maxToolCalls: maxCalls, maxToolArgBytes: maxArgBytes,
+		}).run(stream)
 	}()
 	return ch, nil
 }
@@ -144,17 +164,35 @@ func invalidOpenAIInput(provider, msg string) *ProviderError {
 	return &ProviderError{Kind: ProviderErrorInvalidInput, Provider: provider, WireAPI: WireAPIOpenAICompletions, Message: msg}
 }
 
-func buildOpenAICompletionsURL(provider, specBaseURL, defaultBaseURL string) (string, error) {
+func hasSensitiveHeaders(headers map[string]string) bool {
+	for k, v := range headers {
+		if strings.TrimSpace(v) == "" {
+			continue
+		}
+		if isSensitiveHeaderKey(k) || looksLikeSecretValue(v, nil) {
+			return true
+		}
+	}
+	return false
+}
+
+func buildOpenAICompletionsURL(provider, specBaseURL, defaultBaseURL string) (*url.URL, error) {
 	raw := cmp.Or(strings.TrimSpace(specBaseURL), strings.TrimSpace(defaultBaseURL), DefaultOpenAIBaseURL)
 	u, err := url.Parse(raw)
 	if err != nil || u.User != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
-		return "", invalidOpenAIInput(provider, "expected valid http(s) base_url without userinfo")
+		return nil, invalidOpenAIInput(provider, "expected valid http(s) base_url without userinfo")
 	}
 	u.Path = strings.TrimRight(u.Path, "/")
-	if !strings.HasSuffix(u.Path, openAIChatCompletionsPath) {
-		u.Path += openAIChatCompletionsPath
+	if u.RawPath != "" {
+		u.RawPath = strings.TrimRight(u.RawPath, "/")
 	}
-	return u.String(), nil
+	if !strings.HasSuffix(u.EscapedPath(), openAIChatCompletionsPath) {
+		u.Path += openAIChatCompletionsPath
+		if u.RawPath != "" {
+			u.RawPath += openAIChatCompletionsPath
+		}
+	}
+	return u, nil
 }
 
 func buildOpenAICompletionsBody(provider string, req *GenerateRequest, spec ModelSpec, msgs []Message, compat *CompatConfig) ([]byte, error) {
@@ -221,7 +259,7 @@ func applyOpenAIThinking(provider string, payload map[string]any, spec ModelSpec
 	clamped, mappedParam, hasParam := ResolveThinkingParam(spec, desired)
 	param := strings.TrimSpace(mappedParam)
 	active := spec.Reasoning && clamped != ThinkingLevelOff && hasParam && param != ""
-	explicitOff := spec.Reasoning && clamped == ThinkingLevelOff && effective == ThinkingLevelOff
+	explicitOff := spec.Reasoning && clamped == ThinkingLevelOff && effective.IsValid()
 	offParam := explicitOff && hasParam && param != "" && !strings.EqualFold(param, "off")
 
 	switch format {
@@ -373,20 +411,26 @@ func encodeOpenAIAssistantMessage(blocks []ContentBlock) (map[string]any, bool) 
 	return msg, true
 }
 
+type openAIStreamChoice struct {
+	Index        int    `json:"index"`
+	FinishReason string `json:"finish_reason"`
+	Delta        struct {
+		Content          string                 `json:"content"`
+		ReasoningContent string                 `json:"reasoning_content"`
+		Reasoning        string                 `json:"reasoning"`
+		ReasoningText    string                 `json:"reasoning_text"`
+		ToolCalls        []openAIStreamToolCall `json:"tool_calls"`
+		FunctionCall     *struct {
+			Name      string `json:"name"`
+			Arguments string `json:"arguments"`
+		} `json:"function_call"`
+	} `json:"delta"`
+}
+
 type openAIStreamChunk struct {
-	Choices []struct {
-		Index        int    `json:"index"`
-		FinishReason string `json:"finish_reason"`
-		Delta        struct {
-			Content          string                 `json:"content"`
-			ReasoningContent string                 `json:"reasoning_content"`
-			Reasoning        string                 `json:"reasoning"`
-			ReasoningText    string                 `json:"reasoning_text"`
-			ToolCalls        []openAIStreamToolCall `json:"tool_calls"`
-		} `json:"delta"`
-	} `json:"choices"`
-	Usage *openAIStreamUsage `json:"usage"`
-	Error json.RawMessage    `json:"error"`
+	Choices []openAIStreamChoice `json:"choices"`
+	Usage   *openAIStreamUsage   `json:"usage"`
+	Error   json.RawMessage      `json:"error"`
 }
 
 type openAIStreamToolCall struct {
@@ -421,7 +465,9 @@ type openAIStreamState struct {
 	ch                                   chan<- StreamEvent
 	provider, finishReason               string
 	tools                                map[int]*openAIToolCallState
-	lastToolIdx                          int
+	lastToolIdx, emittedTools            int
+	totalToolArgBytes                    int
+	maxToolCalls, maxToolArgBytes        int
 	toolsFinalized, sawAnyChunk, sawDone bool
 }
 
@@ -473,26 +519,31 @@ func (st *openAIStreamState) run(stream *SSEStream) {
 			return
 		}
 		st.sawAnyChunk = true
-		if len(chunk.Choices) > 0 {
-			c := chunk.Choices[0]
-			for i := range chunk.Choices {
-				if chunk.Choices[i].Index == 0 {
-					c = chunk.Choices[i]
-					break
-				}
-			}
+		if c, ok := selectOpenAIPrimaryChoice(chunk.Choices); ok {
 			if r := cmp.Or(c.Delta.ReasoningContent, c.Delta.Reasoning, c.Delta.ReasoningText); r != "" && !st.emit(StreamEvent{Type: StreamEventThinkingDelta, Delta: r}) {
 				return
 			}
 			if c.Delta.Content != "" && !st.emit(StreamEvent{Type: StreamEventTextDelta, Delta: c.Delta.Content}) {
 				return
 			}
-			if !st.processToolCalls(c.Delta.ToolCalls) {
+			toolDeltas := c.Delta.ToolCalls
+			if len(toolDeltas) == 0 && c.Delta.FunctionCall != nil {
+				zero := 0
+				tc := openAIStreamToolCall{Index: &zero}
+				tc.Function.Name = c.Delta.FunctionCall.Name
+				tc.Function.Arguments = c.Delta.FunctionCall.Arguments
+				toolDeltas = []openAIStreamToolCall{tc}
+			}
+			if !st.processToolCalls(toolDeltas) {
 				return
 			}
-			if c.FinishReason != "" {
-				st.finishReason = c.FinishReason
-				if !st.flushTools(mapOpenAIFinishReason(st.finishReason, len(st.tools) > 0) == StopReasonLength) {
+			if normReason := strings.ToLower(strings.TrimSpace(c.FinishReason)); normReason != "" {
+				if st.finishReason != "" && st.finishReason != normReason {
+					st.fail(ProviderErrorStream, fmt.Sprintf("conflicting finish_reason %q after %q", normReason, st.finishReason), nil, false)
+					return
+				}
+				st.finishReason = normReason
+				if !st.flushTools(allowIncompleteToolCall(mapOpenAIFinishReason(st.finishReason, len(st.tools) > 0))) {
 					return
 				}
 			}
@@ -513,10 +564,27 @@ func (st *openAIStreamState) run(stream *SSEStream) {
 		return
 	}
 	stopReason := mapOpenAIFinishReason(st.finishReason, len(st.tools) > 0)
-	if !st.flushTools(stopReason == StopReasonLength) {
+	if !st.flushTools(allowIncompleteToolCall(stopReason)) {
+		return
+	}
+	if stopReason == StopReasonToolUse && st.emittedTools == 0 {
+		st.fail(ProviderErrorStream, fmt.Sprintf("finish_reason %q without any tool call", st.finishReason), nil, false)
 		return
 	}
 	st.emit(StreamEvent{Type: StreamEventDone, StopReason: stopReason})
+}
+
+func selectOpenAIPrimaryChoice(choices []openAIStreamChoice) (openAIStreamChoice, bool) {
+	for i := range choices {
+		if choices[i].Index == 0 {
+			return choices[i], true
+		}
+	}
+	return openAIStreamChoice{}, false
+}
+
+func allowIncompleteToolCall(reason StopReason) bool {
+	return reason == StopReasonLength || reason == StopReasonAborted || reason == StopReasonError
 }
 
 func (st *openAIStreamState) startToolCall(call *openAIToolCallState) bool {
@@ -528,10 +596,21 @@ func (st *openAIStreamState) startToolCall(call *openAIToolCallState) bool {
 }
 
 func (st *openAIStreamState) processToolCalls(deltas []openAIStreamToolCall) bool {
+	if len(deltas) == 0 {
+		return true
+	}
+	if st.toolsFinalized {
+		st.fail(ProviderErrorStream, "unexpected tool call delta after stream finish", nil, false)
+		return false
+	}
 	for _, tc := range deltas {
 		idx := st.lastToolIdx
 		switch {
 		case tc.Index != nil:
+			if *tc.Index < 0 {
+				st.fail(ProviderErrorStream, fmt.Sprintf("negative tool call index %d", *tc.Index), nil, false)
+				return false
+			}
 			idx = *tc.Index
 		case idx < 0:
 			idx = 0
@@ -541,6 +620,10 @@ func (st *openAIStreamState) processToolCalls(deltas []openAIStreamToolCall) boo
 		st.lastToolIdx = idx
 		call := st.tools[idx]
 		if call == nil {
+			if len(st.tools) >= st.maxToolCalls {
+				st.fail(ProviderErrorStream, fmt.Sprintf("tool call count exceeded limit %d", st.maxToolCalls), nil, false)
+				return false
+			}
 			call = &openAIToolCallState{}
 			st.tools[idx] = call
 		}
@@ -549,6 +632,11 @@ func (st *openAIStreamState) processToolCalls(deltas []openAIStreamToolCall) boo
 			return false
 		}
 		if tc.Function.Arguments != "" {
+			if st.totalToolArgBytes+len(tc.Function.Arguments) > st.maxToolArgBytes {
+				st.fail(ProviderErrorStream, fmt.Sprintf("tool call arguments exceeded limit %d bytes", st.maxToolArgBytes), nil, false)
+				return false
+			}
+			st.totalToolArgBytes += len(tc.Function.Arguments)
 			call.args.WriteString(tc.Function.Arguments)
 			if call.started && !st.emit(StreamEvent{Type: StreamEventToolUseDelta, ToolUseID: call.id, Delta: tc.Function.Arguments}) {
 				return false
@@ -558,22 +646,33 @@ func (st *openAIStreamState) processToolCalls(deltas []openAIStreamToolCall) boo
 	return true
 }
 
-func (st *openAIStreamState) flushTools(truncated bool) bool {
-	if st.toolsFinalized || len(st.tools) == 0 {
+func (st *openAIStreamState) flushTools(allowIncomplete bool) bool {
+	if st.toolsFinalized {
 		return true
 	}
 	st.toolsFinalized = true
+	if len(st.tools) == 0 {
+		return true
+	}
+	usedIDs := make(map[string]struct{}, len(st.tools))
+	for _, call := range st.tools {
+		if call.id != "" {
+			usedIDs[call.id] = struct{}{}
+		}
+	}
 	for _, idx := range slices.Sorted(maps.Keys(st.tools)) {
 		call := st.tools[idx]
 		if !call.started {
 			if call.name == "" {
-				if truncated {
+				if allowIncomplete {
 					continue
 				}
 				st.fail(ProviderErrorStream, fmt.Sprintf("tool call at index %d missing function name", idx), nil, false)
 				return false
 			}
-			call.id = cmp.Or(call.id, fmt.Sprintf("call_%d", idx))
+			if call.id == "" {
+				call.id = allocateOpenAIFallbackToolID(idx, usedIDs)
+			}
 			if !st.startToolCall(call) {
 				return false
 			}
@@ -581,8 +680,8 @@ func (st *openAIStreamState) flushTools(truncated bool) bool {
 		rawArgs := strings.TrimSpace(call.args.String())
 		input := json.RawMessage("{}")
 		switch {
-		case rawArgs == "", truncated && !json.Valid([]byte(rawArgs)):
-			// Preserve valid JSON and StopReasonLength so M2 enforces zero execution (Issue #5 §3.2 #1).
+		case rawArgs == "", allowIncomplete && !json.Valid([]byte(rawArgs)):
+			// Preserve valid JSON and upstream terminal StopReason (e.g. StopReasonLength zero-execution, Issue #5 §3.2 #1).
 		case json.Valid([]byte(rawArgs)):
 			input = json.RawMessage(rawArgs)
 		default:
@@ -592,8 +691,24 @@ func (st *openAIStreamState) flushTools(truncated bool) bool {
 		if !st.emit(StreamEvent{Type: StreamEventToolUseEnd, ToolUseID: call.id, ToolName: call.name, ToolInput: input}) {
 			return false
 		}
+		st.emittedTools++
 	}
 	return true
+}
+
+func allocateOpenAIFallbackToolID(idx int, used map[string]struct{}) string {
+	candidate := fmt.Sprintf("call_%d", idx)
+	if _, exists := used[candidate]; !exists {
+		used[candidate] = struct{}{}
+		return candidate
+	}
+	for suffix := 1; ; suffix++ {
+		candidate = fmt.Sprintf("call_%d_%d", idx, suffix)
+		if _, exists := used[candidate]; !exists {
+			used[candidate] = struct{}{}
+			return candidate
+		}
+	}
 }
 
 func normalizeOpenAIUsage(u *openAIStreamUsage) *Usage {

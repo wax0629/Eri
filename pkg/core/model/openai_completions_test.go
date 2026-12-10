@@ -22,9 +22,9 @@ import (
 )
 
 type capturedHTTPReq struct {
-	Path, Query string
-	Header      http.Header
-	Body        map[string]any
+	Path, RequestURI, Query string
+	Header                  http.Header
+	Body                    map[string]any
 }
 
 func captureRequest(t *testing.T, cfg model.OpenAICompletionsConfig, req *model.GenerateRequest) capturedHTTPReq {
@@ -36,7 +36,7 @@ func captureRequest(t *testing.T, cfg model.OpenAICompletionsConfig, req *model.
 		var decoded map[string]any
 		_ = json.Unmarshal(raw, &decoded)
 		mu.Lock()
-		got = capturedHTTPReq{Path: r.URL.Path, Query: r.URL.RawQuery, Header: r.Header.Clone(), Body: decoded}
+		got = capturedHTTPReq{Path: r.URL.Path, RequestURI: r.RequestURI, Query: r.URL.RawQuery, Header: r.Header.Clone(), Body: decoded}
 		mu.Unlock()
 		w.Header().Set("Content-Type", "text/event-stream")
 		_, _ = io.WriteString(w, "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"ok\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n")
@@ -106,7 +106,7 @@ func TestOpenAICompletionsCompatThinkingAndTransform(t *testing.T) {
 
 		reqOverride := newBaseOpenAIReq()
 		reqOverride.MaxTokens = 2048
-		reqOverride.Model.BaseURL = "MOCK/openai/deployments/d1/chat/completions?api-version=2024-10-21"
+		reqOverride.Model.BaseURL = "MOCK/openai/deployments/tenant%2Fd1?api-version=2024-10-21"
 		reqOverride.Model.Compat = &model.CompatConfig{
 			SupportsStore:            testkit.Ptr(true),
 			SupportsDeveloperRole:    testkit.Ptr(true),
@@ -121,8 +121,8 @@ func TestOpenAICompletionsCompatThinkingAndTransform(t *testing.T) {
 				Headers:       map[string]string{"X-Base": "p1", "X-Relay": "base-v1"},
 			},
 		}, reqOverride)
-		if got2.Path != "/openai/deployments/d1/chat/completions" || got2.Query != "api-version=2024-10-21" {
-			t.Fatalf("endpoint path=%q query=%q", got2.Path, got2.Query)
+		if got2.RequestURI != "/openai/deployments/tenant%2Fd1/chat/completions?api-version=2024-10-21" || got2.Query != "api-version=2024-10-21" {
+			t.Fatalf("endpoint requestURI=%q path=%q query=%q", got2.RequestURI, got2.Path, got2.Query)
 		}
 		if got2.Header.Get("api-key") != "azure-secret" || got2.Header.Get("X-Base") != "p1" || got2.Header.Get("X-Relay") != "model-v2" {
 			t.Fatalf("headers = %v", got2.Header)
@@ -180,6 +180,21 @@ func TestOpenAICompletionsCompatThinkingAndTransform(t *testing.T) {
 		})
 		if !reflect.DeepEqual(gotNum.Body["thinking"], map[string]any{"type": "enabled", "budget_tokens": float64(12000)}) {
 			t.Fatalf("numeric anthropic thinking = %#v", gotNum.Body["thinking"])
+		}
+
+		// When a requested level clamps down to off (model supports only off and high), emit explicit disable.
+		clampedOffSpec := testkit.Spec("qwen", model.WireAPIOpenAICompletions, "qwen3-max")
+		clampedOffSpec.Reasoning = true
+		clampedOffSpec.ThinkingLevelMap = testkit.ThinkingMap(map[model.ThinkingLevel]string{
+			model.ThinkingLevelOff:  "off",
+			model.ThinkingLevelHigh: "high",
+		}, model.ThinkingLevelLow, model.ThinkingLevelMedium, model.ThinkingLevelXHigh, model.ThinkingLevelMax, model.ThinkingLevelUltra)
+		clampedOffSpec.Compat = &model.CompatConfig{ThinkingFormat: "qwen"}
+		gotClamped := captureRequest(t, model.OpenAICompletionsConfig{}, &model.GenerateRequest{
+			Model: clampedOffSpec, ThinkingLevel: model.ThinkingLevelLow, Messages: []model.Message{testkit.UserText("hi")},
+		})
+		if gotClamped.Body["enable_thinking"] != false {
+			t.Fatalf("clamped-to-off enable_thinking = %#v, want false", gotClamped.Body["enable_thinking"])
 		}
 	})
 
@@ -246,6 +261,7 @@ func TestOpenAICompletionsStreamingUsageToolsAndStopReasons(t *testing.T) {
 		frames := []string{
 			": keep-alive\r\n\r\n",
 			"data: {\"choices\":[{\"index\":0,\"delta\":{\"reasoning_content\":\"思考中...\"}}]}\r\n\r\n",
+			"data: {\"choices\":[{\"index\":1,\"delta\":{\"content\":\"IGNORED_CHOICE_1\"},\"finish_reason\":\"length\"}]}\r\n\r\n",
 			"data: {\"choices\":[{\"index\":0,\"delta\":{\"reasoning\":\" step2\"}}]}\r\n\r\n",
 			"data: {\"choices\":[{\"index\":0,\"delta\":{\"reasoning_text\":\" step3\",\"content\":\"准备调用\"}}]}\r\n\r\n",
 			"data: {\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_a\",\"function\":{\"arguments\":\"{\\\"path\\\":\"}}]}}]}\r\n\r\n",
@@ -263,6 +279,8 @@ func TestOpenAICompletionsStreamingUsageToolsAndStopReasons(t *testing.T) {
 		}
 		var thinking, text strings.Builder
 		ended := map[string]string{}
+		toolSeq := map[string][]model.StreamEventType{}
+		toolDeltas := map[string]string{}
 		var endedOrder []string
 		var gotUsage *model.Usage
 		for _, ev := range events {
@@ -271,7 +289,13 @@ func TestOpenAICompletionsStreamingUsageToolsAndStopReasons(t *testing.T) {
 				thinking.WriteString(ev.Delta)
 			case model.StreamEventTextDelta:
 				text.WriteString(ev.Delta)
+			case model.StreamEventToolUseStart:
+				toolSeq[ev.ToolUseID] = append(toolSeq[ev.ToolUseID], ev.Type)
+			case model.StreamEventToolUseDelta:
+				toolSeq[ev.ToolUseID] = append(toolSeq[ev.ToolUseID], ev.Type)
+				toolDeltas[ev.ToolUseID] += ev.Delta
 			case model.StreamEventToolUseEnd:
+				toolSeq[ev.ToolUseID] = append(toolSeq[ev.ToolUseID], ev.Type)
 				ended[ev.ToolUseID] = fmt.Sprintf("%s:%s", ev.ToolName, string(ev.ToolInput))
 				endedOrder = append(endedOrder, ev.ToolUseID)
 			case model.StreamEventUsage:
@@ -284,6 +308,12 @@ func TestOpenAICompletionsStreamingUsageToolsAndStopReasons(t *testing.T) {
 		if !reflect.DeepEqual(endedOrder, []string{"call_a", "call_b", "call_2"}) ||
 			ended["call_a"] != `read:{"path":"a.go"}` || ended["call_b"] != `grep:{"q":"hi"}` || ended["call_2"] != `pwd:{}` {
 			t.Fatalf("tools endedOrder=%v ended=%v", endedOrder, ended)
+		}
+		wantStartDeltaEnd := []model.StreamEventType{model.StreamEventToolUseStart, model.StreamEventToolUseDelta, model.StreamEventToolUseDelta, model.StreamEventToolUseEnd}
+		if !reflect.DeepEqual(toolSeq["call_a"], wantStartDeltaEnd) || toolDeltas["call_a"] != `{"path":"a.go"}` ||
+			!reflect.DeepEqual(toolSeq["call_b"], wantStartDeltaEnd) || toolDeltas["call_b"] != `{"q":"hi"}` ||
+			!reflect.DeepEqual(toolSeq["call_2"], []model.StreamEventType{model.StreamEventToolUseStart, model.StreamEventToolUseEnd}) {
+			t.Fatalf("tool sequences=%v deltas=%v", toolSeq, toolDeltas)
 		}
 		if want := testkit.UsageWithCache(200, 800, 0, 100, 200); !reflect.DeepEqual(gotUsage, want) {
 			t.Fatalf("usage = %+v, want %+v", gotUsage, want)
@@ -332,22 +362,69 @@ func TestOpenAICompletionsStreamingUsageToolsAndStopReasons(t *testing.T) {
 			name   string
 			frames []string
 			want   model.StopReason
+			check  func(t *testing.T, events []model.StreamEvent)
 		}{
-			{"stop_without_done_on_eof", []string{"data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"hi\"},\"finish_reason\":\"stop\"}]}\n\n"}, model.StopReasonStop},
-			{"length_text_truncation", []string{"data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"cut\"},\"finish_reason\":\"length\"}]}\n\n", "data: [DONE]\n\n"}, model.StopReasonLength},
+			{"stop_without_done_on_eof", []string{"data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"hi\"},\"finish_reason\":\"stop\"}]}\n\n"}, model.StopReasonStop, nil},
+			{"length_text_truncation", []string{"data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"cut\"},\"finish_reason\":\"length\"}]}\n\n", "data: [DONE]\n\n"}, model.StopReasonLength, nil},
 			// Issue #5 §3.2 Invariant #1: truncated tool_use preserves StopReasonLength and valid JSON events.
 			{"length_truncated_tool_use", []string{
 				"data: {\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_trunc\",\"function\":{\"name\":\"write\",\"arguments\":\"{\\\"content\\\":\\\"unterminated\"}}]}}]}\n\n",
 				"data: {\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":1,\"id\":\"call_partial\"}]},\"finish_reason\":\"length\"}]}\n\n",
 				"data: [DONE]\n\n",
-			}, model.StopReasonLength},
-			{"content_filter_maps_to_error", []string{"data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"blocked\"},\"finish_reason\":\"content_filter\"}]}\n\n", "data: [DONE]\n\n"}, model.StopReasonError},
-			{"aborted_maps_to_aborted", []string{"data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"aborted\"}]}\n\n", "data: [DONE]\n\n"}, model.StopReasonAborted},
+			}, model.StopReasonLength, func(t *testing.T, events []model.StreamEvent) {
+				var ends []model.StreamEvent
+				for _, ev := range events {
+					if ev.Type == model.StreamEventToolUseEnd {
+						ends = append(ends, ev)
+					}
+				}
+				if len(ends) != 1 || ends[0].ToolUseID != "call_trunc" || string(ends[0].ToolInput) != "{}" {
+					t.Fatalf("truncated tool ends = %+v, want single call_trunc with {}", ends)
+				}
+			}},
+			{"aborted_incomplete_tool_use", []string{
+				"data: {\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_ab\",\"function\":{\"name\":\"write\",\"arguments\":\"{\\\"k\\\":\\\"cut\"}}]},\"finish_reason\":\"aborted\"}]}\n\n",
+				"data: [DONE]\n\n",
+			}, model.StopReasonAborted, nil},
+			{"content_filter_incomplete_tool_use", []string{
+				"data: {\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_cf\",\"function\":{\"name\":\"write\",\"arguments\":\"{\\\"k\\\":\\\"cut\"}}]},\"finish_reason\":\"content_filter\"}]}\n\n",
+				"data: [DONE]\n\n",
+			}, model.StopReasonError, nil},
+			{"legacy_function_call", []string{
+				"data: {\"choices\":[{\"index\":0,\"delta\":{\"function_call\":{\"name\":\"lookup\",\"arguments\":\"{\\\"k\\\":\"}}}]}\n\n",
+				"data: {\"choices\":[{\"index\":0,\"delta\":{\"function_call\":{\"arguments\":\"1}\"}},\"finish_reason\":\"function_call\"}]}\n\n",
+				"data: [DONE]\n\n",
+			}, model.StopReasonToolUse, func(t *testing.T, events []model.StreamEvent) {
+				var end *model.StreamEvent
+				for i := range events {
+					if events[i].Type == model.StreamEventToolUseEnd {
+						end = &events[i]
+					}
+				}
+				if end == nil || end.ToolUseID != "call_0" || end.ToolName != "lookup" || string(end.ToolInput) != `{"k":1}` {
+					t.Fatalf("legacy function_call end = %+v", end)
+				}
+			}},
+			{"fallback_tool_id_avoids_collision", []string{
+				"data: {\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_1\",\"function\":{\"name\":\"a\",\"arguments\":\"{}\"}}]}}]}\n\n",
+				"data: {\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":1,\"function\":{\"name\":\"b\",\"arguments\":\"{}\"}}]},\"finish_reason\":\"tool_calls\"}]}\n\n",
+				"data: [DONE]\n\n",
+			}, model.StopReasonToolUse, func(t *testing.T, events []model.StreamEvent) {
+				var ids []string
+				for _, ev := range events {
+					if ev.Type == model.StreamEventToolUseEnd {
+						ids = append(ids, ev.ToolUseID)
+					}
+				}
+				if !reflect.DeepEqual(ids, []string{"call_1", "call_1_1"}) {
+					t.Fatalf("tool end ids = %v, want [call_1 call_1_1]", ids)
+				}
+			}},
 			{"omitted_index_sequential_tools", []string{
 				"data: {\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"id\":\"c1\",\"function\":{\"name\":\"a\",\"arguments\":\"{}\"}}]}}]}\n\n",
 				"data: {\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"id\":\"c2\",\"function\":{\"name\":\"b\",\"arguments\":\"{}\"}}]},\"finish_reason\":\"stop\"}]}\n\n",
 				"data: [DONE]\n\n",
-			}, model.StopReasonToolUse},
+			}, model.StopReasonToolUse, nil},
 		} {
 			t.Run(tc.name, func(t *testing.T) {
 				srv := openAISSEServer(t, tc.frames, 0)
@@ -362,6 +439,9 @@ func TestOpenAICompletionsStreamingUsageToolsAndStopReasons(t *testing.T) {
 				}
 				if last := events[len(events)-1]; last.Type != model.StreamEventDone || last.StopReason != tc.want {
 					t.Fatalf("final event = %+v, want done/%q", last, tc.want)
+				}
+				if tc.check != nil {
+					tc.check(t, events)
 				}
 			})
 		}
@@ -387,13 +467,15 @@ func TestOpenAICompletionsValidationErrorsAndRetry(t *testing.T) {
 		}{
 			{"nil_req", nil},
 			{"empty_model", &model.GenerateRequest{Model: testkit.Spec("openai", model.WireAPIOpenAICompletions, "")}},
+			{"empty_wire_api", &model.GenerateRequest{Model: model.ModelSpec{Model: "gpt-5"}}},
 			{"wrong_wire_api", &model.GenerateRequest{Model: testkit.Spec("anthropic", model.WireAPIAnthropicMessages, "claude")}},
 			{"negative_max_tokens", &model.GenerateRequest{Model: testkit.Spec("openai", model.WireAPIOpenAICompletions, "gpt-5"), MaxTokens: -1}},
 			{"nan_temperature", &model.GenerateRequest{Model: testkit.Spec("openai", model.WireAPIOpenAICompletions, "gpt-5"), Temperature: testkit.Ptr(math.NaN())}},
-			{"bad_base_url", &model.GenerateRequest{Model: model.ModelSpec{Model: "gpt-5", BaseURL: "ftp://bad"}}},
-			{"bad_max_tokens_field", &model.GenerateRequest{Model: model.ModelSpec{Model: "gpt-5", Compat: &model.CompatConfig{MaxTokensField: "bad_field"}}}},
-			{"bad_thinking_format", &model.GenerateRequest{Model: model.ModelSpec{Model: "gpt-5", Compat: &model.CompatConfig{ThinkingFormat: "unknown"}}}},
-			{"reserved_effort_field", &model.GenerateRequest{Model: model.ModelSpec{Model: "gpt-5", Compat: &model.CompatConfig{ReasoningEffortField: "messages"}}}},
+			{"bad_base_url", &model.GenerateRequest{Model: model.ModelSpec{WireAPI: model.WireAPIOpenAICompletions, Model: "gpt-5", BaseURL: "ftp://bad"}}},
+			{"plaintext_http_sensitive_compat_header", &model.GenerateRequest{Model: model.ModelSpec{WireAPI: model.WireAPIOpenAICompletions, Model: "gpt-5", BaseURL: "http://api.example.com/v1", Compat: &model.CompatConfig{Headers: map[string]string{"X-Custom-Token": "tok-123"}}}}},
+			{"bad_max_tokens_field", &model.GenerateRequest{Model: model.ModelSpec{WireAPI: model.WireAPIOpenAICompletions, Model: "gpt-5", Compat: &model.CompatConfig{MaxTokensField: "bad_field"}}}},
+			{"bad_thinking_format", &model.GenerateRequest{Model: model.ModelSpec{WireAPI: model.WireAPIOpenAICompletions, Model: "gpt-5", Compat: &model.CompatConfig{ThinkingFormat: "unknown"}}}},
+			{"reserved_effort_field", &model.GenerateRequest{Model: model.ModelSpec{WireAPI: model.WireAPIOpenAICompletions, Model: "gpt-5", Compat: &model.CompatConfig{ReasoningEffortField: "messages"}}}},
 			{"empty_tool_name", &model.GenerateRequest{Model: testkit.Spec("openai", model.WireAPIOpenAICompletions, "gpt-5"), Tools: []model.ToolDefinition{{Name: ""}}}},
 			{"invalid_tool_schema", &model.GenerateRequest{Model: testkit.Spec("openai", model.WireAPIOpenAICompletions, "gpt-5"), Tools: []model.ToolDefinition{{Name: "t", Parameters: json.RawMessage("{bad")}}}},
 		} {
@@ -405,26 +487,64 @@ func TestOpenAICompletionsValidationErrorsAndRetry(t *testing.T) {
 		if _, err := authProv.Stream(context.Background(), newBaseOpenAIReq()); !errors.Is(err, model.ErrProviderAuth) {
 			t.Fatalf("empty bearer auth err = %v, want ErrProviderAuth", err)
 		}
+
+		// Canceling ctx while OpenSSEStream reads a 5xx error body must classify as cancellation.
+		headersSent := make(chan struct{})
+		errSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.WriteHeader(http.StatusInternalServerError)
+			w.(http.Flusher).Flush()
+			close(headersSent)
+			<-r.Context().Done()
+		}))
+		t.Cleanup(errSrv.Close)
+		cancelCtx, cancel := context.WithCancel(context.Background())
+		go func() {
+			<-headersSent
+			cancel()
+		}()
+		if _, err := newOpenAIProvider(errSrv, model.OpenAICompletionsConfig{}).Stream(cancelCtx, newBaseOpenAIReq()); !errors.Is(err, model.ErrProviderCanceled) || !errors.Is(err, context.Canceled) {
+			t.Fatalf("cancel during error body err = %v, want ErrProviderCanceled + context.Canceled", err)
+		}
 	})
 
 	t.Run("stream_errors_and_inline_secret_redaction", func(t *testing.T) {
 		t.Parallel()
 		for _, tc := range []struct {
-			name     string
-			frames   []string
-			wantSent error
-			redact   string
+			name        string
+			frames      []string
+			wantSent    error
+			redact      string
+			maxCalls    int
+			maxArgBytes int
 		}{
-			{"malformed_json", []string{"data: {not-json}\n\n"}, model.ErrProviderStream, ""},
-			{"inline_401_redacts_secret", []string{`data: {"error":{"message":"bad key sk-secret99999999","type":"authentication_error"}}` + "\n\n"}, model.ErrProviderAuth, "sk-secret99999999"},
-			{"inline_400_bad_request", []string{`data: {"error":{"message":"bad param","code":400}}` + "\n\n"}, model.ErrProviderBadRequest, ""},
-			{"corrupt_tool_args", []string{`data: {"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"c1","function":{"name":"read","arguments":"{broken"}}]},"finish_reason":"tool_calls"}]}` + "\n\n", "data: [DONE]\n\n"}, model.ErrProviderStream, ""},
-			{"missing_tool_name", []string{`data: {"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"c1","function":{"arguments":"{}"}}]},"finish_reason":"tool_calls"}]}` + "\n\n", "data: [DONE]\n\n"}, model.ErrProviderStream, ""},
-			{"unexpected_midstream_eof", []string{`data: {"choices":[{"index":0,"delta":{"content":"partial"}}]}` + "\n\n"}, model.ErrProviderStream, ""},
+			{"malformed_json", []string{"data: {not-json}\n\n"}, model.ErrProviderStream, "", 0, 0},
+			{"inline_401_redacts_secret", []string{`data: {"error":{"message":"bad key sk-secret99999999","type":"authentication_error"}}` + "\n\n"}, model.ErrProviderAuth, "sk-secret99999999", 0, 0},
+			{"inline_400_bad_request", []string{`data: {"error":{"message":"bad param","code":400}}` + "\n\n"}, model.ErrProviderBadRequest, "", 0, 0},
+			{"corrupt_tool_args", []string{`data: {"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"c1","function":{"name":"read","arguments":"{broken"}}]},"finish_reason":"tool_calls"}]}` + "\n\n", "data: [DONE]\n\n"}, model.ErrProviderStream, "", 0, 0},
+			{"missing_tool_name", []string{`data: {"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"c1","function":{"arguments":"{}"}}]},"finish_reason":"tool_calls"}]}` + "\n\n", "data: [DONE]\n\n"}, model.ErrProviderStream, "", 0, 0},
+			{"conflicting_finish_reason", []string{
+				`data: {"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"c1","function":{"name":"write","arguments":"{\"x\":\"cut"}}]},"finish_reason":"length"}]}` + "\n\n",
+				`data: {"choices":[{"index":0,"delta":{},"finish_reason":"tool_calls"}]}` + "\n\n",
+			}, model.ErrProviderStream, "", 0, 0},
+			{"tool_calls_finish_without_tools", []string{`data: {"choices":[{"index":0,"delta":{"content":"hi"},"finish_reason":"tool_calls"}]}` + "\n\n", "data: [DONE]\n\n"}, model.ErrProviderStream, "", 0, 0},
+			{"tool_delta_after_finish", []string{
+				`data: {"choices":[{"index":0,"delta":{"content":"hi"},"finish_reason":"stop"}]}` + "\n\n",
+				`data: {"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"c1","function":{"name":"a","arguments":"{}"}}]}}]}` + "\n\n",
+			}, model.ErrProviderStream, "", 0, 0},
+			{"negative_tool_index", []string{`data: {"choices":[{"index":0,"delta":{"tool_calls":[{"index":-1,"id":"c1","function":{"name":"a","arguments":"{}"}}]}}]}` + "\n\n"}, model.ErrProviderStream, "", 0, 0},
+			{"tool_call_count_limit", []string{
+				`data: {"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"c0","function":{"name":"a","arguments":"{}"}},{"index":1,"id":"c1","function":{"name":"b","arguments":"{}"}},{"index":2,"id":"c2","function":{"name":"c","arguments":"{}"}}]}}]}` + "\n\n",
+			}, model.ErrProviderStream, "", 2, 0},
+			{"tool_arg_bytes_limit", []string{
+				`data: {"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"c0","function":{"name":"a","arguments":"{\"payload\":\"1234567890\"}"}}]}}]}` + "\n\n",
+			}, model.ErrProviderStream, "", 0, 12},
+			{"unexpected_midstream_eof", []string{`data: {"choices":[{"index":0,"delta":{"content":"partial"}}]}` + "\n\n"}, model.ErrProviderStream, "", 0, 0},
 		} {
 			t.Run(tc.name, func(t *testing.T) {
 				srv := openAISSEServer(t, tc.frames, 0)
-				events, err := contract.CollectStream(context.Background(), newOpenAIProvider(srv, model.OpenAICompletionsConfig{}), newBaseOpenAIReq())
+				prov := newOpenAIProvider(srv, model.OpenAICompletionsConfig{})
+				model.ConfigureOpenAICompletionsForTest(prov, tc.maxCalls, tc.maxArgBytes, nil)
+				events, err := contract.CollectStream(context.Background(), prov, newBaseOpenAIReq())
 				if err != nil {
 					t.Fatalf("CollectStream err = %v", err)
 				}
@@ -471,19 +591,20 @@ func TestOpenAICompletionsValidationErrorsAndRetry(t *testing.T) {
 			t.Fatalf("retry recovery failed: err=%v attempts=%d events=%+v", err, attempts.Load(), events)
 		}
 
-		// Mid-stream disconnect after first token MUST NOT retry.
+		// Retryable inline server_error emitted AFTER the first token MUST NOT retry.
 		var midAttempts atomic.Int32
 		midSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 			midAttempts.Add(1)
 			w.Header().Set("Content-Type", "text/event-stream")
 			_, _ = io.WriteString(w, "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"partial\"}}]}\n\n")
+			_, _ = io.WriteString(w, `data: {"error":{"message":"overloaded","type":"server_error"}}`+"\n\n")
 		}))
 		t.Cleanup(midSrv.Close)
 
 		rpMid := model.NewRetryProvider(newOpenAIProvider(midSrv, model.OpenAICompletionsConfig{}), model.WithMaxRetries(3), model.WithRetryBaseDelay(time.Millisecond))
 		midEvents, err := contract.CollectStream(context.Background(), rpMid, newBaseOpenAIReq())
-		if err != nil || midAttempts.Load() != 1 || len(midEvents) != 2 || midEvents[1].Type != model.StreamEventError {
-			t.Fatalf("midstream must not retry: err=%v attempts=%d events=%+v", err, midAttempts.Load(), midEvents)
+		if err != nil || midAttempts.Load() != 1 || len(midEvents) != 2 || midEvents[1].Type != model.StreamEventError || !model.IsRetryableError(midEvents[1].Err) {
+			t.Fatalf("midstream must not retry retryable error: err=%v attempts=%d events=%+v", err, midAttempts.Load(), midEvents)
 		}
 	})
 }

@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -107,6 +108,8 @@ func TestOpenAICompletionsProviderContract(t *testing.T) {
 			},
 			CancelStream: func(t *testing.T) contract.CancelStreamSetup {
 				handlerDone := make(chan struct{})
+				producerDone := make(chan struct{})
+				var producerOnce sync.Once
 				srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 					defer close(handlerDone)
 					w.Header().Set("Content-Type", "text/event-stream")
@@ -120,13 +123,23 @@ func TestOpenAICompletionsProviderContract(t *testing.T) {
 					<-r.Context().Done()
 				}))
 				t.Cleanup(srv.Close)
+				rawProv := newOpenAIProvider(srv, model.OpenAICompletionsConfig{Name: "openai"})
+				model.ConfigureOpenAICompletionsForTest(rawProv, 0, 0, func() {
+					producerOnce.Do(func() { close(producerDone) })
+				})
+				var prov model.Provider = rawProv
+				if withRetry {
+					prov = model.NewRetryProvider(rawProv, model.WithRetryBaseDelay(time.Millisecond))
+				}
 				return contract.CancelStreamSetup{
-					Provider: wrap(srv), Request: newBaseOpenAIReq(), WaitFirstEvent: true,
+					Provider: prov, Request: newBaseOpenAIReq(), WaitFirstEvent: true,
 					WaitIdle: func(t *testing.T) {
-						select {
-						case <-handlerDone:
-						case <-time.After(time.Second):
-							t.Fatal("server handler leaked after cancel")
+						for name, done := range map[string]chan struct{}{"server handler": handlerDone, "stream producer": producerDone} {
+							select {
+							case <-done:
+							case <-time.After(time.Second):
+								t.Fatalf("%s leaked after cancel", name)
+							}
 						}
 					},
 				}
