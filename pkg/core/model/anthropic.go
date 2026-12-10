@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"net/http"
 	"net/url"
 	"strconv"
@@ -24,10 +25,15 @@ const (
 
 	defaultAnthropicProviderName = "anthropic"
 	minAnthropicThinkingBudget   = 1024
+	maxAnthropicActiveBlocks     = 256
 )
 
-var anthropicThinkingBudgets = map[string]int{
+var anthropicMessagesThinkingBudgets = map[string]int{
 	"low": 2048, "medium": 8192, "high": 16384, "xhigh": 24576, "max": 32768, "ultra": 32768,
+}
+
+var anthropicAdaptiveEfforts = map[string]string{
+	"low": "low", "medium": "medium", "high": "high", "xhigh": "xhigh", "max": "max", "ultra": "max",
 }
 
 // AnthropicOption configures an AnthropicMessagesProvider.
@@ -150,8 +156,12 @@ func (p *AnthropicMessagesProvider) Stream(ctx context.Context, req *GenerateReq
 	if err != nil {
 		return nil, err
 	}
+	maxBufBytes := p.streamCfg.MaxSSEEventBytes
+	if maxBufBytes <= 0 {
+		maxBufBytes = DefaultMaxSSEEventBytes
+	}
 	ch := make(chan StreamEvent, 16)
-	go consumeAnthropicStream(ctx, provName, stream, ch)
+	go consumeAnthropicStream(ctx, provName, stream, maxBufBytes, ch)
 	return ch, nil
 }
 
@@ -165,7 +175,7 @@ func (p *AnthropicMessagesProvider) providerLabel(req *GenerateRequest) string {
 func buildAnthropicMessagesURL(rawBaseURL string) (string, error) {
 	u, err := url.Parse(strings.TrimSpace(rawBaseURL))
 	if err != nil {
-		return "", err
+		return "", errors.New("malformed base_url")
 	}
 	if u.User != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
 		return "", errors.New("expected valid http(s) URL without userinfo")
@@ -205,6 +215,7 @@ type anthropicMessageRequest struct {
 	Messages      []anthropicWireMessage   `json:"messages"`
 	Tools         []anthropicWireTool      `json:"tools,omitempty"`
 	Thinking      *anthropicThinkingConfig `json:"thinking,omitempty"`
+	OutputConfig  *anthropicOutputConfig   `json:"output_config,omitempty"`
 	MaxTokens     int                      `json:"max_tokens"`
 	Temperature   *float64                 `json:"temperature,omitempty"`
 	StopSequences []string                 `json:"stop_sequences,omitempty"`
@@ -214,6 +225,10 @@ type anthropicMessageRequest struct {
 type anthropicThinkingConfig struct {
 	Type         string `json:"type"`
 	BudgetTokens int    `json:"budget_tokens,omitempty"`
+}
+
+type anthropicOutputConfig struct {
+	Effort string `json:"effort,omitempty"`
 }
 
 type anthropicWireMessage struct {
@@ -249,7 +264,11 @@ type anthropicWireTool struct {
 }
 
 func buildAnthropicRequestBody(req *GenerateRequest) ([]byte, error) {
-	wireMsgs, err := encodeAnthropicMessages(TransformMessages(req.Messages, req.Model))
+	targetModel := req.Model
+	if targetModel.WireAPI == "" {
+		targetModel.WireAPI = WireAPIAnthropicMessages
+	}
+	wireMsgs, err := encodeAnthropicMessages(TransformMessages(req.Messages, targetModel))
 	if err != nil {
 		return nil, err
 	}
@@ -261,8 +280,11 @@ func buildAnthropicRequestBody(req *GenerateRequest) ([]byte, error) {
 		return nil, err
 	}
 	maxTokens, hasLimit := resolveAnthropicMaxTokens(req)
-	clamped, param, hasParam := ResolveThinkingParam(req.Model, req.ThinkingLevel)
-	thinking, adjustedMaxTokens := resolveAnthropicThinking(clamped, param, hasParam, maxTokens, hasLimit)
+	clamped, param, hasParam := ResolveThinkingParam(targetModel, req.ThinkingLevel)
+	thinking, outputCfg, adjustedMaxTokens, err := resolveAnthropicThinking(targetModel.Model, clamped, param, hasParam, maxTokens, hasLimit)
+	if err != nil {
+		return nil, err
+	}
 
 	var temp *float64
 	if req.Temperature != nil && (thinking == nil || *req.Temperature == 1) {
@@ -270,8 +292,8 @@ func buildAnthropicRequestBody(req *GenerateRequest) ([]byte, error) {
 		temp = req.Temperature
 	}
 	return json.Marshal(anthropicMessageRequest{
-		Model: req.Model.Model, System: req.System, Messages: wireMsgs, Tools: tools,
-		Thinking: thinking, MaxTokens: adjustedMaxTokens, Temperature: temp,
+		Model: targetModel.Model, System: req.System, Messages: wireMsgs, Tools: tools,
+		Thinking: thinking, OutputConfig: outputCfg, MaxTokens: adjustedMaxTokens, Temperature: temp,
 		StopSequences: cloneSlice(req.StopSequences), Stream: true,
 	})
 }
@@ -286,36 +308,63 @@ func resolveAnthropicMaxTokens(req *GenerateRequest) (int, bool) {
 	return DefaultAnthropicMaxTokens, false
 }
 
-func resolveAnthropicThinking(clamped ThinkingLevel, param string, hasParam bool, maxTokens int, hasLimit bool) (*anthropicThinkingConfig, int) {
+func isAdaptiveOnlyAnthropicModel(modelID string) bool {
+	norm := normalizeModelMatchID(modelID)
+	if !strings.Contains(norm, "claude") {
+		return false
+	}
+	for _, marker := range []string{"opus-4-7", "opus-4.7", "4-7-opus", "4.7-opus"} {
+		if strings.Contains(norm, marker) {
+			return true
+		}
+	}
+	return false
+}
+
+func resolveAnthropicThinking(modelID string, clamped ThinkingLevel, param string, hasParam bool, maxTokens int, hasLimit bool) (*anthropicThinkingConfig, *anthropicOutputConfig, int, error) {
 	if clamped == ThinkingLevelOff || !hasParam {
-		return nil, maxTokens
+		return nil, nil, maxTokens, nil
 	}
 	norm := strings.ToLower(strings.TrimSpace(param))
 	switch norm {
 	case "", "off", "none", "disabled", "0":
-		return nil, maxTokens
+		return nil, nil, maxTokens, nil
 	case "adaptive":
-		return &anthropicThinkingConfig{Type: "adaptive"}, maxTokens
+		return &anthropicThinkingConfig{Type: "adaptive"}, nil, maxTokens, nil
+	}
+	if suffix, ok := strings.CutPrefix(norm, "adaptive:"); ok {
+		if effort, valid := anthropicAdaptiveEfforts[strings.TrimSpace(suffix)]; valid {
+			return &anthropicThinkingConfig{Type: "adaptive"}, &anthropicOutputConfig{Effort: effort}, maxTokens, nil
+		}
+		return &anthropicThinkingConfig{Type: "adaptive"}, nil, maxTokens, nil
+	}
+	if isAdaptiveOnlyAnthropicModel(modelID) {
+		if effort, ok := anthropicAdaptiveEfforts[norm]; ok {
+			return &anthropicThinkingConfig{Type: "adaptive"}, &anthropicOutputConfig{Effort: effort}, maxTokens, nil
+		}
 	}
 	var budget int
-	if mapped, ok := anthropicThinkingBudgets[norm]; ok {
+	if mapped, ok := anthropicMessagesThinkingBudgets[norm]; ok {
 		budget = mapped
 	} else if parsed, err := strconv.Atoi(norm); err == nil && parsed > 0 {
 		budget = max(parsed, minAnthropicThinkingBudget)
 	} else {
-		return nil, maxTokens
+		return nil, nil, maxTokens, nil
 	}
 	if budget >= maxTokens {
 		switch {
 		case !hasLimit:
+			if budget > math.MaxInt-DefaultAnthropicMaxTokens {
+				return nil, nil, 0, errors.New("thinking budget exceeds maximum representable max_tokens")
+			}
 			maxTokens = budget + DefaultAnthropicMaxTokens
 		case maxTokens > minAnthropicThinkingBudget:
 			budget = max(minAnthropicThinkingBudget, maxTokens-minAnthropicThinkingBudget)
 		default:
-			return nil, maxTokens
+			return nil, nil, maxTokens, nil
 		}
 	}
-	return &anthropicThinkingConfig{Type: "enabled", BudgetTokens: budget}, maxTokens
+	return &anthropicThinkingConfig{Type: "enabled", BudgetTokens: budget}, nil, maxTokens, nil
 }
 
 func encodeAnthropicMessages(msgs []Message) ([]anthropicWireMessage, error) {
@@ -403,13 +452,18 @@ func encodeAnthropicTools(tools []ToolDefinition) ([]anthropicWireTool, error) {
 	return out, nil
 }
 
+func isJSONObject(raw []byte) bool {
+	trimmed := bytes.TrimSpace(raw)
+	return len(trimmed) >= 2 && trimmed[0] == '{' && trimmed[len(trimmed)-1] == '}' && json.Valid(trimmed)
+}
+
 func normalizeJSONObjectOrDefault(raw json.RawMessage, fallback string) (json.RawMessage, error) {
 	trimmed := bytes.TrimSpace(raw)
 	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
 		return json.RawMessage(fallback), nil
 	}
-	if !json.Valid(trimmed) {
-		return nil, errors.New("invalid JSON payload")
+	if !isJSONObject(trimmed) {
+		return nil, errors.New("expected valid JSON object payload")
 	}
 	return cloneBytes(trimmed), nil
 }
@@ -501,18 +555,23 @@ type anthropicStreamState struct {
 	activeBlocks       map[int]*anthropicActiveBlock
 	usage              anthropicUsageAccumulator
 	stopReason         StopReason
+	maxBufBytes        int
+	bufferedBytes      int
 	hasInvalidToolJSON bool
 	sawMessageStop     bool
 }
 
-func consumeAnthropicStream(ctx context.Context, provider string, stream *SSEStream, ch chan<- StreamEvent) {
+func consumeAnthropicStream(ctx context.Context, provider string, stream *SSEStream, maxBufBytes int, ch chan<- StreamEvent) {
 	defer func() {
 		_ = stream.Close()
 		close(ch)
 	}()
+	if maxBufBytes <= 0 {
+		maxBufBytes = DefaultMaxSSEEventBytes
+	}
 	state := &anthropicStreamState{
 		ctx: ctx, provider: provider, ch: ch,
-		activeBlocks: make(map[int]*anthropicActiveBlock), stopReason: StopReasonStop,
+		activeBlocks: make(map[int]*anthropicActiveBlock), stopReason: StopReasonStop, maxBufBytes: maxBufBytes,
 	}
 	for {
 		sseEv, err := stream.Next()
@@ -552,6 +611,18 @@ func (s *anthropicStreamState) emitError(err error) {
 
 func (s *anthropicStreamState) streamError(msg string, cause error) *ProviderError {
 	return &ProviderError{Kind: ProviderErrorStream, Provider: s.provider, WireAPI: WireAPIAnthropicMessages, Message: msg, Err: cause}
+}
+
+func (s *anthropicStreamState) reserveBuffer(n int) bool {
+	if n <= 0 {
+		return true
+	}
+	if n > s.maxBufBytes-s.bufferedBytes {
+		s.emitError(s.streamError(fmt.Sprintf("stream buffered block payload exceeded %d bytes", s.maxBufBytes), nil))
+		return false
+	}
+	s.bufferedBytes += n
+	return true
 }
 
 func (s *anthropicStreamState) handleSSEEvent(sseEv SSEEvent) bool {
@@ -608,6 +679,10 @@ func (s *anthropicStreamState) handleContentBlockStart(env anthropicSSEEnvelope)
 		return true
 	}
 	idx, cb := *env.Index, env.ContentBlock
+	if _, exists := s.activeBlocks[idx]; !exists && len(s.activeBlocks) >= maxAnthropicActiveBlocks {
+		s.emitError(s.streamError(fmt.Sprintf("active content blocks exceeded limit %d", maxAnthropicActiveBlocks), nil))
+		return true
+	}
 	switch cb.Type {
 	case "text":
 		s.activeBlocks[idx] = &anthropicActiveBlock{kind: "text"}
@@ -615,6 +690,9 @@ func (s *anthropicStreamState) handleContentBlockStart(env anthropicSSEEnvelope)
 			return !s.emit(StreamEvent{Type: StreamEventTextDelta, Delta: cb.Text})
 		}
 	case "thinking":
+		if !s.reserveBuffer(len(cb.Signature)) {
+			return true
+		}
 		blk := &anthropicActiveBlock{kind: "thinking"}
 		blk.sigBuf.WriteString(cb.Signature)
 		s.activeBlocks[idx] = blk
@@ -628,6 +706,9 @@ func (s *anthropicStreamState) handleContentBlockStart(env anthropicSSEEnvelope)
 		}
 		blk := &anthropicActiveBlock{kind: "tool_use", toolUseID: cb.ID, toolName: cb.Name}
 		if trimmedIn := bytes.TrimSpace(cb.Input); len(trimmedIn) > 0 && !bytes.Equal(trimmedIn, []byte("{}")) && !bytes.Equal(trimmedIn, []byte("null")) {
+			if !s.reserveBuffer(len(trimmedIn)) {
+				return true
+			}
 			blk.initialInput = cloneBytes(trimmedIn)
 		}
 		s.activeBlocks[idx] = blk
@@ -658,9 +739,17 @@ func (s *anthropicStreamState) handleContentBlockDelta(env anthropicSSEEnvelope)
 			return !s.emit(StreamEvent{Type: StreamEventThinkingDelta, Delta: d.Thinking})
 		}
 	case "signature_delta":
-		blk.sigBuf.WriteString(d.Signature)
+		if blk.kind == "thinking" && d.Signature != "" {
+			if !s.reserveBuffer(len(d.Signature)) {
+				return true
+			}
+			blk.sigBuf.WriteString(d.Signature)
+		}
 	case "input_json_delta":
 		if blk.kind == "tool_use" && d.PartialJSON != "" {
+			if !s.reserveBuffer(len(d.PartialJSON)) {
+				return true
+			}
 			blk.inputBuf.WriteString(d.PartialJSON)
 			return !s.emit(StreamEvent{Type: StreamEventToolUseDelta, ToolUseID: blk.toolUseID, Delta: d.PartialJSON})
 		}
@@ -688,13 +777,17 @@ func (s *anthropicStreamState) handleContentBlockStop(env anthropicSSEEnvelope) 
 		var toolInput json.RawMessage
 		switch {
 		case raw != "":
-			if !json.Valid([]byte(raw)) {
-				// Defer rejection until stop_reason arrives so max_tokens truncation maps to StopReasonLength.
+			if !isJSONObject([]byte(raw)) {
+				// Defer rejection until stop_reason arrives so truncation maps to StopReasonLength.
 				s.hasInvalidToolJSON = true
 				return false
 			}
 			toolInput = json.RawMessage(raw)
-		case len(blk.initialInput) > 0 && json.Valid(blk.initialInput):
+		case len(blk.initialInput) > 0:
+			if !isJSONObject(blk.initialInput) {
+				s.hasInvalidToolJSON = true
+				return false
+			}
 			toolInput = blk.initialInput
 		default:
 			toolInput = json.RawMessage("{}")
@@ -727,7 +820,7 @@ func mapAnthropicStopReason(raw string) StopReason {
 	switch strings.TrimSpace(raw) {
 	case "tool_use":
 		return StopReasonToolUse
-	case "max_tokens":
+	case "max_tokens", "model_context_window_exceeded":
 		return StopReasonLength
 	default:
 		return StopReasonStop

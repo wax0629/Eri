@@ -4,10 +4,13 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
+	"math"
 	"net/http"
 	"net/http/httptest"
 	"reflect"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -19,10 +22,13 @@ import (
 	"github.com/wax0629/eri/pkg/core/model"
 )
 
+func claudeModelSpec(modelID, baseURL string) model.ModelSpec {
+	cfg := model.InferModelConfig(model.WireAPIAnthropicMessages, model.MetadataHint{ID: modelID})
+	return cfg.ToSpec("anthropic", testkit.ProviderCfg("anthropic", model.WireAPIAnthropicMessages, baseURL, cfg))
+}
+
 func claudeSonnetSpec(baseURL string) model.ModelSpec {
-	cfg := model.InferModelConfig(model.WireAPIAnthropicMessages, model.MetadataHint{ID: "claude-sonnet-4-5"})
-	spec := cfg.ToSpec("anthropic", testkit.ProviderCfg("anthropic", model.WireAPIAnthropicMessages, baseURL, cfg))
-	return spec
+	return claudeModelSpec("claude-sonnet-4-5", baseURL)
 }
 
 func writeAnthropicSSE(t *testing.T, w io.Writer, flusher http.Flusher, frames ...string) bool {
@@ -318,8 +324,11 @@ func TestAnthropicMessagesRequestEncodingAuthAndThinkingClamp(t *testing.T) {
 	t.Run("bearer_relay_non_reasoning_and_custom_budget", func(t *testing.T) {
 		t.Parallel()
 		srv, capture := newCaptureServer(t)
+		opus47Spec := claudeModelSpec("claude-opus-4-7", srv.URL)
 		for _, tc := range []struct {
 			name        string
+			spec        *model.ModelSpec
+			modelID     string
 			baseURL     string
 			reasoning   bool
 			thinkingMap map[model.ThinkingLevel]*string
@@ -329,35 +338,63 @@ func TestAnthropicMessagesRequestEncodingAuthAndThinkingClamp(t *testing.T) {
 			wantTemp    bool
 			wantThink   string
 			wantBudget  float64
+			wantEffort  string
 		}{
 			{
 				name:    "non_reasoning_bearer_custom_v1_url",
-				baseURL: srv.URL + "/proxy/v1", reasoning: false, desired: model.ThinkingLevelHigh, maxTokens: 512,
+				modelID: "claude-test", baseURL: srv.URL + "/proxy/v1", reasoning: false, desired: model.ThinkingLevelHigh, maxTokens: 512,
 				wantPath: "/proxy/v1/messages", wantTemp: true,
 			},
 			{
 				name:    "max_tokens_too_small_disables_thinking_budget",
-				baseURL: srv.URL, reasoning: true, maxTokens: 1024,
+				modelID: "claude-test", baseURL: srv.URL, reasoning: true, maxTokens: 1024,
 				thinkingMap: testkit.ThinkingMap(map[model.ThinkingLevel]string{model.ThinkingLevelLow: "low"}),
 				desired:     model.ThinkingLevelLow, wantPath: "/v1/messages", wantTemp: true,
 			},
 			{
 				name:    "explicit_numeric_budget_clamped_below_max_tokens",
-				baseURL: srv.URL + "/v1/messages", reasoning: true, maxTokens: 4096,
+				modelID: "claude-test", baseURL: srv.URL + "/v1/messages", reasoning: true, maxTokens: 4096,
 				thinkingMap: testkit.ThinkingMap(map[model.ThinkingLevel]string{model.ThinkingLevelHigh: "8192"}),
 				desired:     model.ThinkingLevelHigh, wantPath: "/v1/messages", wantThink: "enabled", wantBudget: 3072,
 			},
 			{
 				name:    "adaptive_thinking_mode",
-				baseURL: srv.URL, reasoning: true, maxTokens: 8192,
+				modelID: "claude-test", baseURL: srv.URL, reasoning: true, maxTokens: 8192,
 				thinkingMap: testkit.ThinkingMap(map[model.ThinkingLevel]string{model.ThinkingLevelMedium: "adaptive"}),
 				desired:     model.ThinkingLevelMedium, wantPath: "/v1/messages", wantThink: "adaptive",
 			},
+			{
+				name:    "adaptive_thinking_explicit_effort",
+				modelID: "claude-test", baseURL: srv.URL, reasoning: true, maxTokens: 8192,
+				thinkingMap: testkit.ThinkingMap(map[model.ThinkingLevel]string{model.ThinkingLevelHigh: "adaptive:high"}),
+				desired:     model.ThinkingLevelHigh, wantPath: "/v1/messages", wantThink: "adaptive", wantEffort: "high",
+			},
+			{
+				name: "opus_4_7_inferred_default_uses_adaptive_and_effort",
+				spec: &opus47Spec, desired: "", maxTokens: 16000,
+				wantPath: "/v1/messages", wantThink: "adaptive", wantEffort: "medium",
+			},
+			{
+				name: "opus_4_7_explicit_high_uses_adaptive_and_high_effort",
+				spec: &opus47Spec, desired: model.ThinkingLevelHigh, maxTokens: 16000,
+				wantPath: "/v1/messages", wantThink: "adaptive", wantEffort: "high",
+			},
+			{
+				name:    "opus_4_7_relay_explicit_numeric_budget_preserved",
+				modelID: "claude-opus-4-7", baseURL: srv.URL, reasoning: true, maxTokens: 16000,
+				thinkingMap: testkit.ThinkingMap(map[model.ThinkingLevel]string{model.ThinkingLevelHigh: "4096"}),
+				desired:     model.ThinkingLevelHigh, wantPath: "/v1/messages", wantThink: "enabled", wantBudget: 4096,
+			},
 		} {
-			spec := testkit.Spec("relay", model.WireAPIAnthropicMessages, "claude-test")
-			spec.BaseURL = tc.baseURL
-			spec.Reasoning = tc.reasoning
-			spec.ThinkingLevelMap = tc.thinkingMap
+			var spec model.ModelSpec
+			if tc.spec != nil {
+				spec = tc.spec.Clone()
+			} else {
+				spec = testkit.Spec("relay", model.WireAPIAnthropicMessages, tc.modelID)
+				spec.BaseURL = tc.baseURL
+				spec.Reasoning = tc.reasoning
+				spec.ThinkingLevelMap = tc.thinkingMap
+			}
 			p := model.NewAnthropicMessagesProvider(
 				model.WithAnthropicAuth(model.NewBearerAuthProvider("relay-bearer-tok")),
 				model.WithAnthropicHTTPClient(srv.Client()),
@@ -384,8 +421,18 @@ func TestAnthropicMessagesRequestEncodingAuthAndThinkingClamp(t *testing.T) {
 				continue
 			}
 			th := got.body["thinking"].(map[string]any)
-			if th["type"] != tc.wantThink || (tc.wantBudget > 0 && th["budget_tokens"] != tc.wantBudget) {
+			if th["type"] != tc.wantThink || (tc.wantBudget > 0 && th["budget_tokens"] != tc.wantBudget) || (tc.wantBudget == 0 && th["budget_tokens"] != nil) {
 				t.Fatalf("%s: thinking=%v", tc.name, th)
+			}
+			if tc.wantEffort == "" {
+				if _, hasOut := got.body["output_config"]; hasOut {
+					t.Fatalf("%s: unexpected output_config: %v", tc.name, got.body["output_config"])
+				}
+			} else {
+				outCfg, _ := got.body["output_config"].(map[string]any)
+				if outCfg["effort"] != tc.wantEffort {
+					t.Fatalf("%s: output_config=%v, want effort=%q", tc.name, outCfg, tc.wantEffort)
+				}
 			}
 		}
 	})
@@ -461,9 +508,11 @@ func TestAnthropicMessagesSSEParsingUsageAndStopReasons(t *testing.T) {
 			t.Fatalf("final event = %+v", events[len(events)-1])
 		}
 
-		// Round-trip signature back into next turn for the same model.
-		_, err = contract.CollectStream(context.Background(), p, &model.GenerateRequest{
-			Model: spec,
+		// Round-trip signature back into next turn for the same model, even when caller omits req.Model.WireAPI.
+		turn2Spec := spec.Clone()
+		turn2Spec.WireAPI = ""
+		turn2Req := &model.GenerateRequest{
+			Model: turn2Spec,
 			Messages: []model.Message{
 				testkit.UserText("solve"),
 				testkit.AssistantMsg(spec, model.StopReasonStop,
@@ -472,53 +521,79 @@ func TestAnthropicMessagesSSEParsingUsageAndStopReasons(t *testing.T) {
 				),
 				testkit.UserText("follow-up"),
 			},
-		})
+		}
+		_, err = contract.CollectStream(context.Background(), p, turn2Req)
 		if err != nil {
 			t.Fatalf("roundtrip CollectStream: %v", err)
 		}
+		if turn2Req.Model.WireAPI != "" {
+			t.Fatalf("Stream mutated req.Model.WireAPI to %q", turn2Req.Model.WireAPI)
+		}
 		mu.Lock()
-		defer mu.Unlock()
-		if !strings.Contains(secondReqBody, `"signature":"sig_part_a_sig_part_b"`) {
-			t.Fatalf("expected thinking signature echoed on turn 2, body=%s", secondReqBody)
+		rawTurn2 := secondReqBody
+		mu.Unlock()
+		var parsedTurn2 struct {
+			Messages []struct {
+				Role    string `json:"role"`
+				Content []struct {
+					Type      string `json:"type"`
+					Thinking  string `json:"thinking"`
+					Signature string `json:"signature"`
+					Text      string `json:"text"`
+				} `json:"content"`
+			} `json:"messages"`
+		}
+		if err := json.Unmarshal([]byte(rawTurn2), &parsedTurn2); err != nil {
+			t.Fatalf("unmarshal turn 2 request: %v", err)
+		}
+		if len(parsedTurn2.Messages) != 3 || parsedTurn2.Messages[1].Role != "assistant" || len(parsedTurn2.Messages[1].Content) != 2 {
+			t.Fatalf("unexpected turn 2 messages: %+v", parsedTurn2.Messages)
+		}
+		blk0, blk1 := parsedTurn2.Messages[1].Content[0], parsedTurn2.Messages[1].Content[1]
+		if blk0.Type != "thinking" || blk0.Thinking != "step 1 step 2" || blk0.Signature != "sig_part_a_sig_part_b" ||
+			blk1.Type != "text" || blk1.Text != "final answer" {
+			t.Fatalf("unexpected turn 2 assistant blocks: blk0=%+v blk1=%+v", blk0, blk1)
 		}
 	})
 
-	t.Run("stop_reason_max_tokens_and_usage_without_cache_fields", func(t *testing.T) {
+	t.Run("stop_reason_truncation_and_usage_without_cache_fields", func(t *testing.T) {
 		t.Parallel()
-		srv := newAnthropicSSEServer(t, func(w http.ResponseWriter, _ *http.Request) {
-			w.Header().Set("Content-Type", "text/event-stream")
-			fl, _ := w.(http.Flusher)
-			// Truncated tool_use JSON + omitted cache fields -> StopReasonLength & HasCacheBreakdown=false.
-			writeAnthropicSSE(t, w, fl,
-				sseFrame("message_start", `{"type":"message_start","message":{"usage":{"input_tokens":50,"output_tokens":1}}}`),
-				sseFrame("content_block_start", `{"type":"content_block_start","index":0,"content_block":{"type":"tool_use","id":"toolu_trunc","name":"write"}}`),
-				sseFrame("content_block_delta", `{"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"{\"path\":\"unclosed"}}`),
-				sseFrame("content_block_stop", `{"type":"content_block_stop","index":0}`),
-				sseFrame("message_delta", `{"type":"message_delta","delta":{"stop_reason":"max_tokens"},"usage":{"output_tokens":12}}`),
-				sseFrame("message_stop", `{"type":"message_stop"}`),
-			)
-		})
-		p := model.NewAnthropicMessagesProvider(model.WithAnthropicHTTPClient(srv.Client()))
-		events, err := contract.CollectStream(context.Background(), p, &model.GenerateRequest{
-			Model: claudeSonnetSpec(srv.URL), Messages: []model.Message{testkit.UserText("go")},
-		})
-		if err != nil {
-			t.Fatalf("CollectStream: %v", err)
-		}
-		var gotUsage *model.Usage
-		for _, ev := range events {
-			if ev.Type == model.StreamEventToolUseEnd || ev.Type == model.StreamEventError {
-				t.Fatalf("unexpected tool_use_end/error on truncated stream: %+v", ev)
+		for _, stopReason := range []string{"max_tokens", "model_context_window_exceeded"} {
+			srv := newAnthropicSSEServer(t, func(w http.ResponseWriter, _ *http.Request) {
+				w.Header().Set("Content-Type", "text/event-stream")
+				fl, _ := w.(http.Flusher)
+				// Truncated tool_use JSON + omitted cache fields -> StopReasonLength & HasCacheBreakdown=false.
+				writeAnthropicSSE(t, w, fl,
+					sseFrame("message_start", `{"type":"message_start","message":{"usage":{"input_tokens":50,"output_tokens":1}}}`),
+					sseFrame("content_block_start", `{"type":"content_block_start","index":0,"content_block":{"type":"tool_use","id":"toolu_trunc","name":"write"}}`),
+					sseFrame("content_block_delta", `{"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"{\"path\":\"unclosed"}}`),
+					sseFrame("content_block_stop", `{"type":"content_block_stop","index":0}`),
+					sseFrame("message_delta", fmt.Sprintf(`{"type":"message_delta","delta":{"stop_reason":%q},"usage":{"output_tokens":12}}`, stopReason)),
+					sseFrame("message_stop", `{"type":"message_stop"}`),
+				)
+			})
+			p := model.NewAnthropicMessagesProvider(model.WithAnthropicHTTPClient(srv.Client()))
+			events, err := contract.CollectStream(context.Background(), p, &model.GenerateRequest{
+				Model: claudeSonnetSpec(srv.URL), Messages: []model.Message{testkit.UserText("go")},
+			})
+			if err != nil {
+				t.Fatalf("%s CollectStream: %v", stopReason, err)
 			}
-			if ev.Type == model.StreamEventUsage {
-				gotUsage = ev.Usage
+			var gotUsage *model.Usage
+			for _, ev := range events {
+				if ev.Type == model.StreamEventToolUseEnd || ev.Type == model.StreamEventError {
+					t.Fatalf("%s: unexpected tool_use_end/error on truncated stream: %+v", stopReason, ev)
+				}
+				if ev.Type == model.StreamEventUsage {
+					gotUsage = ev.Usage
+				}
 			}
-		}
-		if gotUsage == nil || gotUsage.HasCacheBreakdown || gotUsage.UncachedInputTokens != 50 || gotUsage.OutputTokens != 12 {
-			t.Fatalf("Usage = %+v", gotUsage)
-		}
-		if events[len(events)-1].Type != model.StreamEventDone || events[len(events)-1].StopReason != model.StopReasonLength {
-			t.Fatalf("last event = %+v, want StopReasonLength", events[len(events)-1])
+			if gotUsage == nil || gotUsage.HasCacheBreakdown || gotUsage.UncachedInputTokens != 50 || gotUsage.OutputTokens != 12 {
+				t.Fatalf("%s: Usage = %+v", stopReason, gotUsage)
+			}
+			if events[len(events)-1].Type != model.StreamEventDone || events[len(events)-1].StopReason != model.StopReasonLength {
+				t.Fatalf("%s: last event = %+v, want StopReasonLength", stopReason, events[len(events)-1])
+			}
 		}
 	})
 
@@ -599,24 +674,72 @@ func TestAnthropicMessagesErrorsAndRetryIntegration(t *testing.T) {
 
 	t.Run("input_validation_errors", func(t *testing.T) {
 		t.Parallel()
-		p := model.NewAnthropicMessagesProvider()
+		var transportCalls atomic.Int32
+		offlineClient := &http.Client{
+			Transport: roundTripFunc(func(*http.Request) (*http.Response, error) {
+				transportCalls.Add(1)
+				return nil, errors.New("unexpected outbound HTTP call during validation test")
+			}),
+		}
+		p := model.NewAnthropicMessagesProvider(model.WithAnthropicHTTPClient(offlineClient))
 		validSpec := claudeSonnetSpec("https://api.anthropic.com")
 		badURLSpec := claudeSonnetSpec("https://api.anthropic.com")
 		badURLSpec.BaseURL = "ftp://invalid"
+		malformedURLSpec := claudeSonnetSpec("https://api.anthropic.com")
+		malformedURLSpec.BaseURL = "https://user:secretpass@relay.example.com/%zz?token=leaked_query"
+		overflowSpec := testkit.Spec("anthropic", model.WireAPIAnthropicMessages, "claude-sonnet-4-5")
+		overflowSpec.BaseURL = "https://api.anthropic.com"
+		overflowSpec.Reasoning = true
+		overflowSpec.MaxOutput = 0
+		overflowSpec.ThinkingLevelMap = testkit.ThinkingMap(map[model.ThinkingLevel]string{
+			model.ThinkingLevelHigh: strconv.Itoa(math.MaxInt),
+		})
 		for _, tc := range []struct {
-			name string
-			req  *model.GenerateRequest
+			name          string
+			req           *model.GenerateRequest
+			forbidSubstrs []string
 		}{
 			{name: "nil_req", req: nil},
 			{name: "wrong_wire_api", req: &model.GenerateRequest{Model: testkit.Spec("openai", model.WireAPIOpenAICompletions, "gpt-5"), Messages: []model.Message{testkit.UserText("hi")}}},
 			{name: "empty_model", req: &model.GenerateRequest{Model: testkit.Spec("anthropic", model.WireAPIAnthropicMessages, ""), Messages: []model.Message{testkit.UserText("hi")}}},
 			{name: "bad_base_url", req: &model.GenerateRequest{Model: badURLSpec, Messages: []model.Message{testkit.UserText("hi")}}},
+			{
+				name:          "malformed_base_url_redacts_url",
+				req:           &model.GenerateRequest{Model: malformedURLSpec, Messages: []model.Message{testkit.UserText("hi")}},
+				forbidSubstrs: []string{"secretpass", "leaked_query", "relay.example.com"},
+			},
 			{name: "empty_messages", req: &model.GenerateRequest{Model: validSpec}},
 			{name: "bad_tool_schema", req: &model.GenerateRequest{Model: validSpec, Messages: []model.Message{testkit.UserText("hi")}, Tools: []model.ToolDefinition{{Name: "t", Parameters: json.RawMessage("{")}}}},
+			{name: "non_object_tool_schema", req: &model.GenerateRequest{Model: validSpec, Messages: []model.Message{testkit.UserText("hi")}, Tools: []model.ToolDefinition{{Name: "t", Parameters: json.RawMessage("[]")}}}},
+			{
+				name: "non_object_history_tool_input",
+				req: &model.GenerateRequest{
+					Model: validSpec,
+					Messages: []model.Message{
+						testkit.UserText("hi"),
+						testkit.AssistantMsg(validSpec, model.StopReasonToolUse, testkit.ToolUseBlock("c1", "t", `[]`)),
+						testkit.ToolResultMsg(testkit.ToolResultBlock("c1", "t", "ok")),
+					},
+				},
+			},
+			{
+				name: "thinking_budget_overflow",
+				req:  &model.GenerateRequest{Model: overflowSpec, Messages: []model.Message{testkit.UserText("hi")}, ThinkingLevel: model.ThinkingLevelHigh},
+			},
 		} {
-			if _, err := p.Stream(context.Background(), tc.req); !errors.Is(err, model.ErrProviderInvalidInput) {
+			_, err := p.Stream(context.Background(), tc.req)
+			if !errors.Is(err, model.ErrProviderInvalidInput) {
 				t.Errorf("%s: err=%v, want ErrProviderInvalidInput", tc.name, err)
+				continue
 			}
+			for _, bad := range tc.forbidSubstrs {
+				if strings.Contains(err.Error(), bad) {
+					t.Errorf("%s: error message leaked %q: %q", tc.name, bad, err.Error())
+				}
+			}
+		}
+		if got := transportCalls.Load(); got != 0 {
+			t.Fatalf("expected 0 outbound HTTP calls for invalid inputs, got %d", got)
 		}
 	})
 
@@ -646,6 +769,19 @@ func TestAnthropicMessagesErrorsAndRetryIntegration(t *testing.T) {
 				sseFrame("message_delta", `{"type":"message_delta","delta":{"stop_reason":"tool_use"}}`),
 				sseFrame("message_stop", `{"type":"message_stop"}`),
 			}, model.ErrProviderStream, false},
+			{"non_object_tool_json_delta", []string{
+				sseFrame("content_block_start", `{"type":"content_block_start","index":0,"content_block":{"type":"tool_use","id":"t1","name":"read"}}`),
+				sseFrame("content_block_delta", `{"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"[]"}}`),
+				sseFrame("content_block_stop", `{"type":"content_block_stop","index":0}`),
+				sseFrame("message_delta", `{"type":"message_delta","delta":{"stop_reason":"tool_use"}}`),
+				sseFrame("message_stop", `{"type":"message_stop"}`),
+			}, model.ErrProviderStream, false},
+			{"non_object_tool_initial_input", []string{
+				sseFrame("content_block_start", `{"type":"content_block_start","index":0,"content_block":{"type":"tool_use","id":"t1","name":"read","input":[]}}`),
+				sseFrame("content_block_stop", `{"type":"content_block_stop","index":0}`),
+				sseFrame("message_delta", `{"type":"message_delta","delta":{"stop_reason":"tool_use"}}`),
+				sseFrame("message_stop", `{"type":"message_stop"}`),
+			}, model.ErrProviderStream, false},
 			{"premature_eof", []string{sseFrame("ping", `{"type":"ping"}`)}, model.ErrProviderNetwork, true},
 		} {
 			srv := newAnthropicSSEServer(t, func(w http.ResponseWriter, _ *http.Request) {
@@ -660,6 +796,11 @@ func TestAnthropicMessagesErrorsAndRetryIntegration(t *testing.T) {
 			if err != nil || len(events) == 0 {
 				t.Fatalf("%s: err=%v events=%+v", tc.name, err, events)
 			}
+			for _, ev := range events {
+				if ev.Type == model.StreamEventToolUseEnd {
+					t.Fatalf("%s: unexpected StreamEventToolUseEnd: %+v", tc.name, ev)
+				}
+			}
 			last := events[len(events)-1]
 			if last.Type != model.StreamEventError || !errors.Is(last.Err, tc.wantSent) || model.IsRetryableError(last.Err) != tc.wantRetry {
 				t.Fatalf("%s: last=%+v (err=%v retry=%v)", tc.name, last, last.Err, model.IsRetryableError(last.Err))
@@ -668,6 +809,54 @@ func TestAnthropicMessagesErrorsAndRetryIntegration(t *testing.T) {
 				t.Fatalf("%s: leaked secret in error text: %q", tc.name, last.Error)
 			}
 		}
+	})
+
+	t.Run("stream_buffer_and_active_block_bounds", func(t *testing.T) {
+		t.Parallel()
+		t.Run("cumulative_buffer_limit", func(t *testing.T) {
+			t.Parallel()
+			srv := newAnthropicSSEServer(t, func(w http.ResponseWriter, _ *http.Request) {
+				w.Header().Set("Content-Type", "text/event-stream")
+				fl, _ := w.(http.Flusher)
+				frames := []string{
+					sseFrame("content_block_start", `{"type":"content_block_start","index":0,"content_block":{"type":"tool_use","id":"t1","name":"write"}}`),
+				}
+				chunk := strings.Repeat("a", 40)
+				for range 6 {
+					frames = append(frames, sseFrame("content_block_delta", fmt.Sprintf(`{"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":%q}}`, chunk)))
+				}
+				writeAnthropicSSE(t, w, fl, frames...)
+			})
+			p := model.NewAnthropicMessagesProvider(model.WithAnthropicStreamConfig(model.StreamClientConfig{
+				HTTPClient: srv.Client(), MaxSSEEventBytes: 200,
+			}))
+			events, err := contract.CollectStream(context.Background(), p, &model.GenerateRequest{
+				Model: claudeSonnetSpec(srv.URL), Messages: []model.Message{testkit.UserText("hi")},
+			})
+			if err != nil || len(events) == 0 || events[len(events)-1].Type != model.StreamEventError || !errors.Is(events[len(events)-1].Err, model.ErrProviderStream) {
+				t.Fatalf("expected ErrProviderStream on cumulative buffer overflow, err=%v events=%+v", err, events)
+			}
+		})
+
+		t.Run("active_blocks_limit", func(t *testing.T) {
+			t.Parallel()
+			srv := newAnthropicSSEServer(t, func(w http.ResponseWriter, _ *http.Request) {
+				w.Header().Set("Content-Type", "text/event-stream")
+				fl, _ := w.(http.Flusher)
+				frames := make([]string, 0, 258)
+				for i := range 257 {
+					frames = append(frames, sseFrame("content_block_start", fmt.Sprintf(`{"type":"content_block_start","index":%d,"content_block":{"type":"text","text":""}}`, i)))
+				}
+				writeAnthropicSSE(t, w, fl, frames...)
+			})
+			p := model.NewAnthropicMessagesProvider(model.WithAnthropicHTTPClient(srv.Client()))
+			events, err := contract.CollectStream(context.Background(), p, &model.GenerateRequest{
+				Model: claudeSonnetSpec(srv.URL), Messages: []model.Message{testkit.UserText("hi")},
+			})
+			if err != nil || len(events) == 0 || events[len(events)-1].Type != model.StreamEventError || !errors.Is(events[len(events)-1].Err, model.ErrProviderStream) {
+				t.Fatalf("expected ErrProviderStream on active block overflow, err=%v events=%+v", err, events)
+			}
+		})
 	})
 
 	t.Run("retry_provider_retries_pre_first_overloaded_and_not_midstream", func(t *testing.T) {
