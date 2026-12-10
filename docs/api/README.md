@@ -1,0 +1,172 @@
+# Eri HTTP / SSE API 通用契约
+
+本目录维护随代码版本同步演进的 Eri 对外 HTTP / SSE 接口契约（架构基线见 Issue `#5 §2.3 M5 / §3.2`，工程规范见 Issue `#6 §2.1`）。本文定义全站通用 HTTP 约定、错误信封、游标分页、快照水位线头、单连接 SSE 总纲以及基础探针与能力接口；各资源路由细则将在本目录下按模块展开（如 `projects.md`、`sessions.md`、`runs.md`、`models.md`、`events.md`）。
+
+---
+
+## 1. 通用 HTTP 约定
+
+| 维度 | 契约约定 |
+| :--- | :--- |
+| **路径前缀** | 业务与运行时 API 统一挂载在 `/api/*`；进程存活探针位于 `/healthz`（不属于 `/api/*`）。 |
+| **编码与头** | 所有 JSON 响应均返回 `Content-Type: application/json; charset=utf-8`；客户端提交 JSON 请求体建议设置 `Content-Type: application/json`。 |
+| **时间格式** | 所有时间戳字段统一使用 **RFC 3339 UTC** 字符串（如 `2026-12-10T14:00:00Z`）。 |
+| **请求体上限** | JSON 请求体硬上限 **`1 MiB`（`1,048,576` 字节）**；超限统一返回 `413 request_too_large`。 |
+| **严格 JSON 解析** | 拒绝空请求体、畸形 JSON、未声明的未知字段（`DisallowUnknownFields`）以及单请求体内的尾随非空白 token，一律返回 `400 invalid_input`。 |
+| **`/api` 路由兜底** | 未匹配路由的 `/api` 与 `/api/*` 请求统一返回 JSON `404 not_found`（不返回纯文本 404）；路径匹配但方法不支持时返回 JSON `405 method_not_allowed` 并附带标准 `Allow` 响应头。 |
+
+---
+
+## 2. 统一错误信封与稳定错误码
+
+所有 `/api/*` 失败响应（含路由 404/405 与解码/校验失败）均返回如下 JSON 信封（`details` 为可选对象，无附加结构化字段时省略）：
+
+```json
+{
+  "error": {
+    "code": "not_found",
+    "message": "human-readable summary",
+    "details": {}
+  }
+}
+```
+
+### 2.1 稳定业务错误码映射表
+
+| 错误码 (`error.code`) | HTTP 状态 | 典型触发场景与域错误映射 |
+| :--- | :---: | :--- |
+| `invalid_input` | `400` | 查询/路径参数非法、空/畸形 JSON、未知字段、尾随 token、非法或过期分页 `marker`/`limit`；`store.ErrInvalidInput`、`model.ErrInvalidModelConfig`、`model.ErrInvalidCredential`、`model.ErrInvalidEnvPlaceholder`、`model.ErrDiscoveryInvalidInput`、`core.ErrInvalidConfig`、`core.ErrModelRequired`、`core.ErrUnsupportedWireAPI`、`core.ErrInvalidEventType`、`core.ErrInvalidEventPayload` |
+| `not_found` | `404` | `/api/*` 路径不存在，或实体不存在：`store.ErrNotFound`、`model.ErrProviderNotFound`、`model.ErrModelNotFound`、`model.ErrAuthNotFound`、`model.ErrDiscoveryNotFound` |
+| `method_not_allowed` | `405` | 路径存在但 HTTP Method 不受支持（同时返回 `Allow` 响应头） |
+| `conflict` | `409` | 唯一约束/乐观锁版本冲突、歧义模型名或发现期间配置变更：`store.ErrConflict`、`model.ErrAmbiguousModel`、`model.ErrProviderModified` |
+| `stale_epoch` | `409` | Run/Step 写入被单调租约 `epoch` 围栏拒绝：`store.ErrStaleEpoch`（**优先于 `store.ErrConflict` 匹配**） |
+| `invalid_transition` | `409` | 非法 Run 或 Action 状态转移：`store.ErrInvalidTransition` |
+| `request_too_large` | `413` | 请求体超过 `1 MiB` 限制（`details.max_bytes` 标明上限字节数） |
+| `auth_not_configured` | `422` | 本地 Provider 凭据为空或引用的 `${ENV_VAR}` 未设置：`model.ErrAuthNotConfigured`、`model.ErrMissingEnvVar` |
+| `rate_limited` | `429` | 上游模型供应商限流（HTTP 429）：`model.ErrDiscoveryRateLimited` |
+| `upstream_error` | `502` | 上游供应商鉴权失败、非 2xx 错误、网络故障或响应畸形：`model.ErrDiscoveryAuth`（不与本地 `401` 混淆）、`model.ErrDiscoveryUpstream`、`model.ErrDiscoveryNetwork`、`model.ErrDiscoveryInvalidResponse` |
+| `runtime_closed` | `503` | Runtime、EventBus 或 SQLite Store 已关闭/正在停机：`core.ErrRuntimeClosed`、`core.ErrEventBusClosed`、`store.ErrClosed` |
+| `internal_error` | `500` | 未分类内部错误，固定返回安全消息 `"internal server error"` |
+
+### 2.2 映射优先级与安全脱敏底线
+* **错误优先级**：`store.ErrStaleEpoch` 内部包装了 `store.ErrConflict`，服务端按 `stale_epoch` → `conflict` 顺序匹配；本地凭据错误（`ErrAuthNotConfigured` / `ErrMissingEnvVar` / `ErrInvalidCredential`）优先于上游 `ErrDiscoveryAuth` 匹配，避免将本地未配置误报为上游 502。
+* **零凭据与零内部细节泄露**：映射后的 `error.message` 均为受控安全文本，绝不回显明文 API Key / Token、原始 SQLite 约束文本、本机文件路径或堆栈帧。
+
+---
+
+## 3. 游标分页约定（`marker + limit`）
+
+所有分页列表接口采用统一的键游标协议：
+
+### 3.1 查询参数
+* `marker`（可选字符串）：上一页响应中 `next_marker` 返回的稳定游标（**独占语义**：返回严格位于该游标之后的记录）。不传或传空串表示从首页开始；重复传入同名 `marker` 参数返回 `400 invalid_input`。
+* `limit`（可选整数）：单页最大条数，默认 **`50`**，允许范围 **`1..200`**。非整数、`<= 0`、`> 200` 或重复传参一律返回 `400 invalid_input`。
+
+### 3.2 响应格式与边界规则
+
+```json
+{
+  "items": [],
+  "next_marker": "",
+  "has_more": false
+}
+```
+
+* `items` **永不为 `null`**，空结果集固定序列化为 `[]`。
+* 存在下一页时，`has_more` 为 `true`，`next_marker` 为本页最后一条记录的稳定游标；已到末页时，`has_more` 为 `false`，`next_marker` 为 `""`。
+* **不存在或过期的 `marker`**：若 `marker` 在当前列表快照中找不到（例如拼写非法或对应条目已被删除），服务端明确返回 **`400 invalid_input`**（`details.field = "marker"`），调用方应清空 `marker` 从首页重新拉取。
+
+---
+
+## 4. 快照水位线响应头 `X-Eri-Snapshot-Seq`
+
+所有 `/api/*` 响应（含正常响应、错误响应与 SSE 建连响应头）均附带无符号十进制整数字符串头：
+
+```http
+X-Eri-Snapshot-Seq: 42
+```
+
+* **前置采样不变量**：HTTP 中间件在进入具体业务 handler、读取 SQLite 或内存注册表**之前**调用 `Runtime.Events().SnapshotSeq()` 采样当前全局事件序号（尚无事件发布时为 `"0"`）。
+* **前端无损接续闭环**：
+  1. 客户端先请求 HTTP 快照接口（如会话列表、消息历史），记录响应头中的 `X-Eri-Snapshot-Seq`（记为 `S`）；
+  2. 客户端再携带 `after_seq=S` 连接 `GET /api/events?after_seq=S`；
+  3. 即使在快照读库期间有并发写入产生序号 `S+1`，该事件也会被 SSE 从 `S+1` 起完整补发，客户端按实体 ID / `seq` 幂等合并即可保证**严格不漏事件、不重卡片**。
+
+---
+
+## 5. 单连接全局 SSE 总纲（`GET /api/events`）
+
+Web 工作台每个页面仅维护 **1 条**全局 SSE 长连接（端点细节、心跳与示例见后续 `docs/api/events.md`）：
+
+* **续接与过滤参数**：
+  * `after_seq`（查询参数，无符号整数）或标准 `Last-Event-ID` 请求头：从指定全局序号之后继续补发（省略时仅接收建连后的实时新事件）。
+  * `session_id`（可选查询参数）：仅下发匹配该会话的领域事件；游标有效性（是否淘汰/重启）始终对照全局事件序列号判定。
+* **标准事件信封**（与 `pkg/core/events.go` `Event` 严格 1:1 对齐）：
+  ```json
+  {
+    "seq": 12,
+    "type": "message.appended",
+    "timestamp": "2026-12-10T14:00:00Z",
+    "session_id": "sess_01...",
+    "run_id": "run_01...",
+    "step_no": 1,
+    "data": {}
+  }
+  ```
+  * `seq`：领域事件从 `1` 起严格单调递增；带外控制帧 `resync_required` 固定为 `0`。
+  * `type`：支持 9 种类型：`session.updated`、`inbox.updated`、`run.started`、`run.step.started`、`run.stream`（携带 `stream`）、`message.appended`、`action.updated`、`run.finished`、`resync_required`（携带 `resync`）。
+  * 可选字段：`session_id`、`run_id`、`step_no`（1-based，非步骤事件省略）、`stream`、`resync`、`data`。
+* **`resync_required` 重同步协议**：当请求的 `after_seq` 已被内存环形缓冲挤出（`cursor_evicted`）、高于当前服务端 `latest_seq`（如服务重启 `server_restarted`），或订阅者消费过慢触发有界队列保护（`slow_consumer`）时，服务端下发 `seq: 0` 的 `resync_required` 帧并关闭该流：
+  ```json
+  {
+    "seq": 0,
+    "type": "resync_required",
+    "timestamp": "2026-12-10T14:00:05Z",
+    "resync": {
+      "reason": "cursor_evicted",
+      "requested_after_seq": 5,
+      "latest_seq": 5000,
+      "oldest_buffered_seq": 905
+    }
+  }
+  ```
+  客户端收到后必须重新执行「HTTP 快照 + 记录 `X-Eri-Snapshot-Seq` + 重新建立 SSE」。
+
+---
+
+## 6. 基础探针与运行时能力端点
+
+### 6.1 `GET /healthz`
+进程存活与运行目录探针（位于 `/api/*` 之外，**不附带** `X-Eri-Snapshot-Seq`；与 `web/src/api/client.ts` `RuntimeHealth` 1:1 对齐）。
+
+* **成功响应 (`200 OK`)**：
+  ```json
+  {
+    "status": "ok",
+    "home_dir": "/path/to/eri-home"
+  }
+  ```
+  * `status` (`string`)：服务健康时固定为 `"ok"`。
+  * `home_dir` (`string`)：当前 Runtime 解析生效的数据目录路径。
+
+### 6.2 `GET /api/capabilities`
+返回当前实例启用的后端 `Runtime Modules`、可用 `Pack` 清单及内置前端状态（附带 `X-Eri-Snapshot-Seq`；与 `web/src/api/client.ts` `RuntimeCapabilities` 1:1 对齐）。
+
+* **成功响应 (`200 OK`)**：
+  ```http
+  HTTP/1.1 200 OK
+  Content-Type: application/json; charset=utf-8
+  X-Eri-Snapshot-Seq: 0
+  ```
+  ```json
+  {
+    "version": "0.0.0-dev",
+    "webui_embedded": false,
+    "modules": ["core"],
+    "packs": []
+  }
+  ```
+  * `version` (`string`)：运行时版本号。
+  * `webui_embedded` (`boolean`)：是否以 `-tags embedweb` 打包内置 Web 工作台。
+  * `modules` (`string[]`)：当前已装配的后端模块名列表（至少包含 `"core"`）。
+  * `packs` (`string[]`)：当前已装配的扩展 Pack 列表（无扩展时为 `[]`，永不为 `null`）。

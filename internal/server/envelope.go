@@ -1,0 +1,379 @@
+package server
+
+import (
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"strconv"
+	"strings"
+
+	"github.com/wax0629/eri/pkg/core"
+	"github.com/wax0629/eri/pkg/core/model"
+	"github.com/wax0629/eri/pkg/core/store"
+)
+
+const (
+	// SnapshotSeqHeader carries the EventBus watermark sampled before executing an /api/* handler.
+	SnapshotSeqHeader = "X-Eri-Snapshot-Seq"
+	// MaxJSONBodyBytes limits JSON request bodies accepted by API endpoints (1 MiB).
+	MaxJSONBodyBytes int64 = 1 << 20
+	// DefaultPageLimit is the default page size when the limit query parameter is omitted.
+	DefaultPageLimit = 50
+	// MaxPageLimit is the maximum page size accepted by paginated list endpoints.
+	MaxPageLimit = 200
+
+	contentTypeJSON           = "application/json; charset=utf-8"
+	fallbackInternalErrorJSON = `{"error":{"code":"internal_error","message":"internal server error"}}`
+)
+
+// Stable machine-readable API error codes documented in docs/api/README.md.
+const (
+	ErrCodeInvalidInput      = "invalid_input"
+	ErrCodeNotFound          = "not_found"
+	ErrCodeMethodNotAllowed  = "method_not_allowed"
+	ErrCodeConflict          = "conflict"
+	ErrCodeStaleEpoch        = "stale_epoch"
+	ErrCodeInvalidTransition = "invalid_transition"
+	ErrCodeRequestTooLarge   = "request_too_large"
+	ErrCodeAuthNotConfigured = "auth_not_configured"
+	ErrCodeRateLimited       = "rate_limited"
+	ErrCodeUpstreamError     = "upstream_error"
+	ErrCodeRuntimeClosed     = "runtime_closed"
+	ErrCodeInternalError     = "internal_error"
+)
+
+// ErrorEnvelope is the canonical JSON error response returned by all /api/* endpoints.
+type ErrorEnvelope struct {
+	Error APIError `json:"error"`
+}
+
+// APIError describes a structured, client-safe API error payload.
+type APIError struct {
+	Status  int            `json:"-"`
+	Code    string         `json:"code"`
+	Message string         `json:"message"`
+	Details map[string]any `json:"details,omitempty"`
+}
+
+// Error implements the error interface.
+func (e *APIError) Error() string {
+	if e == nil {
+		return ""
+	}
+	return e.Message
+}
+
+func newAPIError(status int, code, message string, details map[string]any) *APIError {
+	return &APIError{Status: status, Code: code, Message: message, Details: details}
+}
+
+func requestTooLargeError(limit int64) *APIError {
+	return newAPIError(
+		http.StatusRequestEntityTooLarge,
+		ErrCodeRequestTooLarge,
+		"request body exceeds maximum allowed size",
+		map[string]any{"max_bytes": limit},
+	)
+}
+
+func invalidLimitError() *APIError {
+	return newAPIError(
+		http.StatusBadRequest,
+		ErrCodeInvalidInput,
+		fmt.Sprintf("limit must be an integer between 1 and %d", MaxPageLimit),
+		map[string]any{"field": "limit", "min": 1, "max": MaxPageLimit},
+	)
+}
+
+type domainErrorRule struct {
+	target  error
+	status  int
+	code    string
+	message string
+}
+
+// domainErrorRules maps domain sentinel errors to HTTP statuses and client-safe messages.
+// Ordering is significant: store.ErrStaleEpoch must precede store.ErrConflict, and local
+// credential errors must precede model.ErrDiscoveryAuth.
+var domainErrorRules = []domainErrorRule{
+	{store.ErrStaleEpoch, http.StatusConflict, ErrCodeStaleEpoch, "run lease epoch is stale"},
+	{store.ErrInvalidTransition, http.StatusConflict, ErrCodeInvalidTransition, "invalid state transition"},
+
+	{core.ErrRuntimeClosed, http.StatusServiceUnavailable, ErrCodeRuntimeClosed, "runtime is closed"},
+	{core.ErrEventBusClosed, http.StatusServiceUnavailable, ErrCodeRuntimeClosed, "runtime is closed"},
+	{store.ErrClosed, http.StatusServiceUnavailable, ErrCodeRuntimeClosed, "runtime is closed"},
+
+	{model.ErrAuthNotConfigured, http.StatusUnprocessableEntity, ErrCodeAuthNotConfigured, "authentication credential is not configured"},
+	{model.ErrMissingEnvVar, http.StatusUnprocessableEntity, ErrCodeAuthNotConfigured, "required environment variable is not set"},
+
+	{model.ErrInvalidCredential, http.StatusBadRequest, ErrCodeInvalidInput, "invalid authentication credential"},
+	{model.ErrInvalidEnvPlaceholder, http.StatusBadRequest, ErrCodeInvalidInput, "invalid environment variable placeholder"},
+
+	{store.ErrNotFound, http.StatusNotFound, ErrCodeNotFound, "resource not found"},
+	{model.ErrProviderNotFound, http.StatusNotFound, ErrCodeNotFound, "provider not found"},
+	{model.ErrModelNotFound, http.StatusNotFound, ErrCodeNotFound, "model not found"},
+	{model.ErrAuthNotFound, http.StatusNotFound, ErrCodeNotFound, "authentication credential not found"},
+	{model.ErrDiscoveryNotFound, http.StatusNotFound, ErrCodeNotFound, "upstream models endpoint not found"},
+
+	{model.ErrDiscoveryRateLimited, http.StatusTooManyRequests, ErrCodeRateLimited, "upstream provider rate limited"},
+	{model.ErrDiscoveryInvalidInput, http.StatusBadRequest, ErrCodeInvalidInput, "invalid model discovery input"},
+	{model.ErrDiscoveryAuth, http.StatusBadGateway, ErrCodeUpstreamError, "upstream provider authentication failed"},
+	{model.ErrDiscoveryUpstream, http.StatusBadGateway, ErrCodeUpstreamError, "upstream provider returned an error"},
+	{model.ErrDiscoveryNetwork, http.StatusBadGateway, ErrCodeUpstreamError, "upstream provider network error"},
+	{model.ErrDiscoveryInvalidResponse, http.StatusBadGateway, ErrCodeUpstreamError, "upstream provider returned an invalid response"},
+
+	{store.ErrConflict, http.StatusConflict, ErrCodeConflict, "resource conflict"},
+	{model.ErrAmbiguousModel, http.StatusConflict, ErrCodeConflict, "ambiguous model reference across multiple providers"},
+	{model.ErrProviderModified, http.StatusConflict, ErrCodeConflict, "provider configuration changed concurrently"},
+
+	{store.ErrInvalidInput, http.StatusBadRequest, ErrCodeInvalidInput, "invalid input"},
+	{model.ErrInvalidModelConfig, http.StatusBadRequest, ErrCodeInvalidInput, "invalid model configuration"},
+	{core.ErrInvalidConfig, http.StatusBadRequest, ErrCodeInvalidInput, "invalid runtime configuration"},
+	{core.ErrModelRequired, http.StatusBadRequest, ErrCodeInvalidInput, "model reference is required"},
+	{core.ErrUnsupportedWireAPI, http.StatusBadRequest, ErrCodeInvalidInput, "unsupported wire_api"},
+	{core.ErrInvalidEventType, http.StatusBadRequest, ErrCodeInvalidInput, "invalid event type"},
+	{core.ErrInvalidEventPayload, http.StatusBadRequest, ErrCodeInvalidInput, "invalid event payload"},
+}
+
+func mapDomainError(err error) APIError {
+	if err == nil {
+		return APIError{Status: http.StatusInternalServerError, Code: ErrCodeInternalError, Message: "internal server error"}
+	}
+	var apiErr *APIError
+	if errors.As(err, &apiErr) && apiErr != nil {
+		out := *apiErr
+		if out.Status <= 0 {
+			out.Status = http.StatusInternalServerError
+		}
+		if out.Code == "" {
+			out.Code = ErrCodeInternalError
+		}
+		if out.Message == "" {
+			out.Message = http.StatusText(out.Status)
+		}
+		return out
+	}
+	var maxBytesErr *http.MaxBytesError
+	if errors.As(err, &maxBytesErr) {
+		return *requestTooLargeError(maxBytesErr.Limit)
+	}
+	for _, r := range domainErrorRules {
+		if errors.Is(err, r.target) {
+			return APIError{Status: r.status, Code: r.code, Message: r.message}
+		}
+	}
+	return APIError{Status: http.StatusInternalServerError, Code: ErrCodeInternalError, Message: "internal server error"}
+}
+
+func writeJSON(w http.ResponseWriter, status int, payload any) {
+	data, err := json.Marshal(payload)
+	if err != nil {
+		w.Header().Set("Content-Type", contentTypeJSON)
+		w.WriteHeader(http.StatusInternalServerError)
+		_, _ = w.Write([]byte(fallbackInternalErrorJSON))
+		return
+	}
+	w.Header().Set("Content-Type", contentTypeJSON)
+	w.WriteHeader(status)
+	_, _ = w.Write(data)
+}
+
+func writeAPIError(w http.ResponseWriter, err error) {
+	apiErr := mapDomainError(err)
+	writeJSON(w, apiErr.Status, ErrorEnvelope{Error: apiErr})
+}
+
+// decodeJSONBody strictly decodes a single JSON value from r.Body into dst.
+// Bodies over MaxJSONBodyBytes fail with 413 request_too_large; unknown fields,
+// empty bodies, malformed JSON, and trailing tokens fail with 400 invalid_input.
+func decodeJSONBody(w http.ResponseWriter, r *http.Request, dst any) error {
+	if r == nil || r.Body == nil {
+		return newAPIError(http.StatusBadRequest, ErrCodeInvalidInput, "request body is required", nil)
+	}
+	dec := json.NewDecoder(http.MaxBytesReader(w, r.Body, MaxJSONBodyBytes))
+	dec.DisallowUnknownFields()
+
+	if err := dec.Decode(dst); err != nil {
+		return classifyJSONDecodeError(err)
+	}
+	if _, err := dec.Token(); !errors.Is(err, io.EOF) {
+		var maxBytesErr *http.MaxBytesError
+		if errors.As(err, &maxBytesErr) {
+			return requestTooLargeError(maxBytesErr.Limit)
+		}
+		return newAPIError(http.StatusBadRequest, ErrCodeInvalidInput, "request body must contain a single JSON value", nil)
+	}
+	return nil
+}
+
+func classifyJSONDecodeError(err error) error {
+	var maxBytesErr *http.MaxBytesError
+	if errors.As(err, &maxBytesErr) {
+		return requestTooLargeError(maxBytesErr.Limit)
+	}
+	var invalidDstErr *json.InvalidUnmarshalError
+	if errors.As(err, &invalidDstErr) {
+		return err
+	}
+	var syntaxErr *json.SyntaxError
+	var typeErr *json.UnmarshalTypeError
+	switch {
+	case errors.Is(err, io.EOF):
+		return newAPIError(http.StatusBadRequest, ErrCodeInvalidInput, "request body must not be empty", nil)
+	case errors.Is(err, io.ErrUnexpectedEOF), errors.As(err, &syntaxErr):
+		return newAPIError(http.StatusBadRequest, ErrCodeInvalidInput, "malformed JSON request body", nil)
+	case errors.As(err, &typeErr):
+		if typeErr.Field != "" {
+			return newAPIError(http.StatusBadRequest, ErrCodeInvalidInput, fmt.Sprintf("invalid type for field %q", typeErr.Field), map[string]any{"field": typeErr.Field})
+		}
+		return newAPIError(http.StatusBadRequest, ErrCodeInvalidInput, "invalid JSON value type", nil)
+	case strings.HasPrefix(err.Error(), "json: unknown field "):
+		return newAPIError(http.StatusBadRequest, ErrCodeInvalidInput, "request body contains unknown field", nil)
+	default:
+		return newAPIError(http.StatusBadRequest, ErrCodeInvalidInput, "invalid JSON request body", nil)
+	}
+}
+
+// PageParams holds parsed cursor pagination query parameters (marker + limit).
+type PageParams struct {
+	Marker string
+	Limit  int
+}
+
+// PageResponse is the canonical cursor-paginated list response envelope.
+type PageResponse[T any] struct {
+	Items      []T    `json:"items"`
+	NextMarker string `json:"next_marker"`
+	HasMore    bool   `json:"has_more"`
+}
+
+func parsePageParams(r *http.Request) (PageParams, error) {
+	params := PageParams{Limit: DefaultPageLimit}
+	if r == nil || r.URL == nil {
+		return params, nil
+	}
+	q := r.URL.Query()
+	if vals, ok := q["marker"]; ok {
+		if len(vals) > 1 {
+			return PageParams{}, newAPIError(http.StatusBadRequest, ErrCodeInvalidInput, "marker query parameter must not be repeated", map[string]any{"field": "marker"})
+		}
+		params.Marker = vals[0]
+	}
+	if vals, ok := q["limit"]; ok {
+		if len(vals) > 1 {
+			return PageParams{}, newAPIError(http.StatusBadRequest, ErrCodeInvalidInput, "limit query parameter must not be repeated", map[string]any{"field": "limit"})
+		}
+		n, err := strconv.Atoi(vals[0])
+		if err != nil || n < 1 || n > MaxPageLimit {
+			return PageParams{}, invalidLimitError()
+		}
+		params.Limit = n
+	}
+	return params, nil
+}
+
+// paginateByKey slices items starting strictly after the element matching marker.
+// Items is always non-nil (serializing as [] when empty). An unknown or expired
+// marker fails with 400 invalid_input so clients restart cleanly from page 1.
+func paginateByKey[T any](items []T, marker string, limit int, keyFn func(T) string) (PageResponse[T], error) {
+	if limit < 1 || limit > MaxPageLimit {
+		return PageResponse[T]{}, invalidLimitError()
+	}
+	if keyFn == nil {
+		return PageResponse[T]{}, errors.New("pagination key function is nil")
+	}
+
+	start := 0
+	if marker != "" {
+		found := -1
+		for i := range items {
+			if keyFn(items[i]) == marker {
+				found = i
+				break
+			}
+		}
+		if found < 0 {
+			return PageResponse[T]{}, newAPIError(http.StatusBadRequest, ErrCodeInvalidInput, "invalid or expired pagination marker", map[string]any{"field": "marker"})
+		}
+		start = found + 1
+	}
+
+	if start >= len(items) {
+		return PageResponse[T]{Items: []T{}}, nil
+	}
+
+	end := min(start+limit, len(items))
+	page := make([]T, end-start)
+	copy(page, items[start:end])
+
+	hasMore := end < len(items)
+	nextMarker := ""
+	if hasMore {
+		nextMarker = keyFn(page[len(page)-1])
+		if nextMarker == "" {
+			return PageResponse[T]{}, errors.New("pagination key must not be empty")
+		}
+	}
+	return PageResponse[T]{Items: page, NextMarker: nextMarker, HasMore: hasMore}, nil
+}
+
+func (s *Server) withSnapshotSeqHeader(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if s != nil && s.runtime != nil {
+			if bus := s.runtime.Events(); bus != nil {
+				w.Header().Set(SnapshotSeqHeader, strconv.FormatUint(bus.SnapshotSeq(), 10))
+			}
+		}
+		next.ServeHTTP(w, r)
+	})
+}
+
+func (s *Server) withAPIEnvelope(apiMux *http.ServeMux) http.Handler {
+	return s.withSnapshotSeqHeader(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		h, pattern := apiMux.Handler(r)
+		if pattern != "" {
+			// Dispatch via ServeMux so Go 1.24 populates r.PathValue(...) and passes
+			// the unwrapped ResponseWriter (preserving http.Flusher for SSE routes).
+			apiMux.ServeHTTP(w, r)
+			return
+		}
+		probe := &statusProbeWriter{header: make(http.Header)}
+		h.ServeHTTP(probe, r)
+		switch probe.status {
+		case http.StatusMethodNotAllowed:
+			if allow := probe.header.Get("Allow"); allow != "" {
+				w.Header().Set("Allow", allow)
+			}
+			writeAPIError(w, newAPIError(http.StatusMethodNotAllowed, ErrCodeMethodNotAllowed, "method not allowed", nil))
+		case http.StatusMovedPermanently, http.StatusTemporaryRedirect, http.StatusPermanentRedirect:
+			if loc := probe.header.Get("Location"); loc != "" {
+				w.Header().Set("Location", loc)
+			}
+			w.WriteHeader(probe.status)
+		default:
+			writeAPIError(w, newAPIError(http.StatusNotFound, ErrCodeNotFound, "api endpoint not found", nil))
+		}
+	}))
+}
+
+type statusProbeWriter struct {
+	header http.Header
+	status int
+}
+
+func (w *statusProbeWriter) Header() http.Header { return w.header }
+
+func (w *statusProbeWriter) WriteHeader(code int) {
+	if w.status == 0 {
+		w.status = code
+	}
+}
+
+func (w *statusProbeWriter) Write(p []byte) (int, error) {
+	if w.status == 0 {
+		w.status = http.StatusOK
+	}
+	return len(p), nil
+}

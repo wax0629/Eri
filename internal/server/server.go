@@ -3,9 +3,10 @@
 package server
 
 import (
-	"encoding/json"
+	"fmt"
 	"io/fs"
 	"net/http"
+	"strings"
 
 	"github.com/wax0629/eri/internal/builtin"
 	"github.com/wax0629/eri/internal/webui"
@@ -31,6 +32,9 @@ type Server struct {
 
 // New constructs the HTTP server around a core Runtime.
 func New(rt *core.Runtime) (*Server, error) {
+	if rt == nil {
+		return nil, fmt.Errorf("%w: runtime is nil", core.ErrInvalidConfig)
+	}
 	skillsFS, err := builtin.SkillsFS()
 	if err != nil {
 		return nil, err
@@ -61,16 +65,36 @@ func New(rt *core.Runtime) (*Server, error) {
 
 // Handler builds the HTTP router for core endpoints and optional embedded UI.
 func (s *Server) Handler() http.Handler {
-	mux := http.NewServeMux()
-	mux.HandleFunc("GET /healthz", s.handleHealthz)
-	mux.HandleFunc("GET /api/capabilities", s.handleCapabilities)
-
+	rootMux := http.NewServeMux()
+	rootMux.HandleFunc("GET /healthz", s.handleHealthz)
 	if s.webUIEmbed && s.webFS != nil {
-		mux.Handle("GET /", http.FileServer(http.FS(s.webFS)))
+		rootMux.Handle("GET /", http.FileServer(http.FS(s.webFS)))
 	} else {
-		mux.HandleFunc("GET /", s.handleDevFallback)
+		rootMux.HandleFunc("GET /", s.handleDevFallback)
 	}
-	return mux
+
+	apiMux := http.NewServeMux()
+	s.registerCoreRoutes(apiMux)
+	apiHandler := s.withAPIEnvelope(apiMux)
+
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if isAPIPath(r.URL.Path) {
+			apiHandler.ServeHTTP(w, r)
+			return
+		}
+		rootMux.ServeHTTP(w, r)
+	})
+}
+
+func isAPIPath(path string) bool {
+	return path == "/api" || strings.HasPrefix(path, "/api/")
+}
+
+// registerCoreRoutes mounts core /api/* endpoints onto the API sub-mux.
+// Downstream route modules attach their routes here to inherit X-Eri-Snapshot-Seq
+// watermarking and uniform JSON 404/405 handling automatically.
+func (s *Server) registerCoreRoutes(mux *http.ServeMux) {
+	mux.HandleFunc("GET /api/capabilities", s.handleCapabilities)
 }
 
 func (s *Server) handleHealthz(w http.ResponseWriter, _ *http.Request) {
@@ -88,15 +112,4 @@ func (s *Server) handleDevFallback(w http.ResponseWriter, _ *http.Request) {
 	w.Header().Set("Content-Type", "text/plain; charset=utf-8")
 	w.WriteHeader(http.StatusOK)
 	_, _ = w.Write([]byte("Eri API server is running (dev build without -tags embedweb). Use Vite dev server or rebuild via `task build`.\n"))
-}
-
-func writeJSON(w http.ResponseWriter, status int, payload any) {
-	data, err := json.Marshal(payload)
-	if err != nil {
-		http.Error(w, "internal encoding error", http.StatusInternalServerError)
-		return
-	}
-	w.Header().Set("Content-Type", "application/json; charset=utf-8")
-	w.WriteHeader(status)
-	_, _ = w.Write(data)
 }
