@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"net/url"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -59,6 +60,58 @@ func (f failingWriter) Write(_ []byte) (int, error) {
 	return 0, f.err
 }
 
+type partialFailWriter struct {
+	buf       bytes.Buffer
+	failCall  int
+	partialN  int
+	err       error
+	calls     int
+	writeLogN []int
+}
+
+func (w *partialFailWriter) Write(p []byte) (int, error) {
+	w.calls++
+	if w.calls == w.failCall {
+		n := min(w.partialN, len(p))
+		if n > 0 {
+			_, _ = w.buf.Write(p[:n])
+		}
+		w.writeLogN = append(w.writeLogN, n)
+		return n, w.err
+	}
+	n, err := w.buf.Write(p)
+	w.writeLogN = append(w.writeLogN, n)
+	return n, err
+}
+
+func textEv(delta string) model.StreamEvent {
+	return model.StreamEvent{Type: model.StreamEventTextDelta, Delta: delta}
+}
+
+func thinkingEv(delta string) model.StreamEvent {
+	return model.StreamEvent{Type: model.StreamEventThinkingDelta, Delta: delta}
+}
+
+func toolStartEv(id, name string) model.StreamEvent {
+	return model.StreamEvent{Type: model.StreamEventToolUseStart, ToolUseID: id, ToolName: name}
+}
+
+func toolDeltaEv(id, delta string) model.StreamEvent {
+	return model.StreamEvent{Type: model.StreamEventToolUseDelta, ToolUseID: id, Delta: delta}
+}
+
+func toolEndEv(id, name, rawJSON string) model.StreamEvent {
+	return model.StreamEvent{Type: model.StreamEventToolUseEnd, ToolUseID: id, ToolName: name, ToolInput: json.RawMessage(rawJSON)}
+}
+
+func doneEv(reason model.StopReason, usage *model.Usage) model.StreamEvent {
+	return model.StreamEvent{Type: model.StreamEventDone, StopReason: reason, Usage: usage}
+}
+
+func errEv(msg string) model.StreamEvent {
+	return model.StreamEvent{Type: model.StreamEventError, Error: msg}
+}
+
 func collectEvents(t *testing.T, ch <-chan model.StreamEvent) []model.StreamEvent {
 	t.Helper()
 	var out []model.StreamEvent
@@ -72,15 +125,13 @@ func assertChannelClosedPromptly(t *testing.T, ch <-chan model.StreamEvent, time
 	t.Helper()
 	timer := time.NewTimer(timeout)
 	defer timer.Stop()
-	for {
-		select {
-		case _, ok := <-ch:
-			if !ok {
-				return
-			}
-		case <-timer.C:
-			t.Fatalf("stream channel did not close within %v after cancel", timeout)
+	select {
+	case ev, ok := <-ch:
+		if ok {
+			t.Fatalf("received unexpected event %#v after cancel; want closed channel", ev)
 		}
+	case <-timer.C:
+		t.Fatalf("stream channel did not close within %v after cancel", timeout)
 	}
 }
 
@@ -332,9 +383,10 @@ func TestRecordingMandatoryRedaction(t *testing.T) {
 	}
 
 	req := &model.GenerateRequest{
-		Model:    spec,
-		System:   systemCanary,
-		Messages: []model.Message{testkit.UserText(messageCanary)},
+		Model:         spec,
+		System:        systemCanary,
+		Messages:      []model.Message{testkit.UserText(messageCanary)},
+		StopSequences: []string{"</done>", "STOP-" + explicitSecret},
 		Metadata: map[string]string{
 			"api_key":        metaSecret,
 			"authorization":  "Bearer " + bearerSecret,
@@ -350,8 +402,8 @@ func TestRecordingMandatoryRedaction(t *testing.T) {
 	script := []model.ReplayTurn{
 		{
 			Events: []model.StreamEvent{
-				{Type: model.StreamEventTextDelta, Delta: "leaked=" + explicitSecret},
-				{Type: model.StreamEventError, Error: "GET https://u:" + urlPassSecret + "@relay.example.com?key=" + googKeySecret + " failed: Authorization: Bearer " + errBearerSecret + ", x-api-key=" + apiKeySecret + ", secret=" + explicitSecret},
+				textEv("leaked=" + explicitSecret),
+				errEv("GET https://u:" + urlPassSecret + "@relay.example.com?key=" + googKeySecret + " failed: Authorization: Bearer " + errBearerSecret + ", x-api-key=" + apiKeySecret + ", secret=" + explicitSecret),
 			},
 		},
 		{
@@ -360,8 +412,9 @@ func TestRecordingMandatoryRedaction(t *testing.T) {
 	}
 
 	var buf bytes.Buffer
+	upstream := model.NewReplayProvider(script)
 	rec, err := model.NewRecordingProvider(
-		model.NewReplayProvider(script),
+		upstream,
 		&buf,
 		model.WithRedactedSecrets(explicitSecret),
 	)
@@ -426,17 +479,41 @@ func TestRecordingMandatoryRedaction(t *testing.T) {
 		}
 	}
 
-	if !strings.Contains(gotReq.BaseURL, "alt=sse") || !strings.Contains(gotReq.BaseURL, "key=REDACTED") || strings.Contains(gotReq.BaseURL, "@") {
-		t.Errorf("sanitized BaseURL = %q, want userinfo stripped, alt=sse kept, key=REDACTED", gotReq.BaseURL)
+	parsedURL, err := url.Parse(gotReq.BaseURL)
+	if err != nil {
+		t.Fatalf("url.Parse(gotReq.BaseURL=%q) error: %v", gotReq.BaseURL, err)
+	}
+	if parsedURL.User != nil {
+		t.Errorf("sanitized BaseURL still contains userinfo: %q", gotReq.BaseURL)
+	}
+	if got := parsedURL.Query().Get("alt"); got != "sse" {
+		t.Errorf("sanitized BaseURL query alt = %q, want sse", got)
+	}
+	if got := parsedURL.Query().Get("key"); got != "REDACTED" {
+		t.Errorf("sanitized BaseURL query key = %q, want REDACTED", got)
+	}
+	if got := parsedURL.Query().Get("access_token"); got != "REDACTED" {
+		t.Errorf("sanitized BaseURL query access_token = %q, want REDACTED", got)
+	}
+	if parsedURL.Fragment != "REDACTED" {
+		t.Errorf("sanitized BaseURL fragment = %q, want REDACTED", parsedURL.Fragment)
+	}
+	if !reflect.DeepEqual(gotReq.StopSequences, []string{"</done>", "STOP-[REDACTED]"}) {
+		t.Errorf("sanitized StopSequences = %#v, want [</done> STOP-[REDACTED]]", gotReq.StopSequences)
+	}
+	// Upstream must still receive unmodified StopSequences.
+	if calls := upstream.Calls(); len(calls) < 1 || !reflect.DeepEqual(calls[0].Request.StopSequences, req.StopSequences) {
+		t.Errorf("upstream StopSequences mutated: got %#v", calls[0].Request.StopSequences)
 	}
 	if turns[1].StreamError == "" || !strings.Contains(turns[1].StreamError, "[REDACTED]") {
 		t.Errorf("sanitized StreamError = %q, want redacted placeholder", turns[1].StreamError)
 	}
 
-	// File-backed recording rejects symlinks and supports append mode.
+	// File-backed recording atomically rejects symlinks without truncating target, and supports append mode.
 	dir := t.TempDir()
 	target := filepath.Join(dir, "target.jsonl")
-	if err := os.WriteFile(target, nil, 0o600); err != nil {
+	const targetSentinel = `{"version":1,"events":[{"type":"done","stop_reason":"stop"}]}` + "\n"
+	if err := os.WriteFile(target, []byte(targetSentinel), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	if runtime.GOOS != "windows" {
@@ -447,32 +524,144 @@ func TestRecordingMandatoryRedaction(t *testing.T) {
 		if _, err := model.NewRecordingProviderFile(model.NewReplayProvider(nil), link); !errors.Is(err, model.ErrInsecureCredentialFile) {
 			t.Fatalf("NewRecordingProviderFile(symlink) err = %v, want ErrInsecureCredentialFile", err)
 		}
+		gotTarget, err := os.ReadFile(target)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if string(gotTarget) != targetSentinel {
+			t.Fatalf("symlink target was modified/truncated: got %q, want %q", string(gotTarget), targetSentinel)
+		}
 	}
 
+	// Append mode onto an existing valid file WITHOUT a trailing newline inserts a separator newline cleanly.
 	appendPath := filepath.Join(dir, "append.jsonl")
-	for _, text := range []string{"turn-a", "turn-b"} {
-		p := model.NewReplayProvider([]model.ReplayTurn{{
-			Events: []model.StreamEvent{
-				{Type: model.StreamEventTextDelta, Delta: text},
-				{Type: model.StreamEventDone, StopReason: model.StopReasonStop},
-			},
-		}})
-		recFile, err := model.NewRecordingProviderFile(p, appendPath, model.WithRecordingAppend())
-		if err != nil {
-			t.Fatalf("NewRecordingProviderFile(append) error: %v", err)
-		}
-		ch, err := recFile.Stream(context.Background(), nil)
-		if err != nil {
-			t.Fatal(err)
-		}
-		_ = collectEvents(t, ch)
-		if err := recFile.Close(); err != nil {
-			t.Fatal(err)
-		}
+	noNewlineFirst := `{"version":1,"turn":1,"events":[{"type":"text_delta","delta":"turn-a"},{"type":"done","stop_reason":"stop"}]}`
+	if err := os.WriteFile(appendPath, []byte(noNewlineFirst), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	pAppend := model.NewReplayProvider([]model.ReplayTurn{{
+		Events: []model.StreamEvent{textEv("turn-b"), doneEv(model.StopReasonStop, nil)},
+	}})
+	recFile, err := model.NewRecordingProviderFile(pAppend, appendPath, model.WithRecordingAppend())
+	if err != nil {
+		t.Fatalf("NewRecordingProviderFile(append) error: %v", err)
+	}
+	chAppend, err := recFile.Stream(context.Background(), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = collectEvents(t, chAppend)
+	if err := recFile.Close(); err != nil {
+		t.Fatal(err)
 	}
 	appended, err := model.ReadReplayFile(appendPath)
-	if err != nil || len(appended) != 2 {
-		t.Fatalf("ReadReplayFile(append) = (%d turns, err=%v), want 2 turns", len(appended), err)
+	if err != nil || len(appended) != 2 || appended[0].Events[0].Delta != "turn-a" || appended[1].Events[0].Delta != "turn-b" {
+		t.Fatalf("ReadReplayFile(append) = (%#v, err=%v), want 2 intact turns", appended, err)
+	}
+
+	// Append mode rejects a file whose existing tail is malformed/truncated.
+	corruptPath := filepath.Join(dir, "corrupt-append.jsonl")
+	if err := os.WriteFile(corruptPath, []byte(`{"version":1,"events":[`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := model.NewRecordingProviderFile(model.NewReplayProvider(nil), corruptPath, model.WithRecordingAppend()); !errors.Is(err, model.ErrInvalidReplayRecord) {
+		t.Fatalf("NewRecordingProviderFile(corrupt append) err = %v, want ErrInvalidReplayRecord", err)
+	}
+}
+
+func TestRecordingRedactionStructureAndCrossDelta(t *testing.T) {
+	t.Parallel()
+
+	const (
+		splitSecret  = "sk-split-secret-9876"
+		numSecret    = "123456"
+		quoteSecret  = `tok"quote`
+		ampSecret    = "amp&secret"
+		toolEscInput = `{"num":123456,"keep":42,"q":"prefix-tok\"quote-suffix","amp":"a-amp\u0026secret-b","arr":[123456,true,null]}`
+	)
+
+	liveEvents := []model.StreamEvent{
+		thinkingEv("plan sk-split-"),
+		thinkingEv("secret-9876 done"),
+		textEv("key is sk-sp"),
+		textEv("lit-sec"),
+		textEv("ret-9876!"),
+		toolStartEv("c1", "run"),
+		toolDeltaEv("c1", `{"q":"tok\"qu`),
+		toolDeltaEv("c1", `ote"}`),
+		toolEndEv("c1", "run", toolEscInput),
+		doneEv(model.StopReasonToolUse, testkit.UsageNoCache(10, 20, 0)),
+	}
+
+	var buf bytes.Buffer
+	rec, err := model.NewRecordingProvider(
+		model.NewReplayProvider([]model.ReplayTurn{{Events: liveEvents}}),
+		&buf,
+		model.WithRedactedSecrets(splitSecret, numSecret, quoteSecret, ampSecret),
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	ch, err := rec.Stream(context.Background(), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	gotLive := collectEvents(t, ch)
+	// Live caller must receive untouched original events.
+	if !reflect.DeepEqual(gotLive, liveEvents) {
+		t.Fatalf("live passthrough modified events:\n got: %#v\nwant: %#v", gotLive, liveEvents)
+	}
+	if err := rec.WriteError(); err != nil {
+		t.Fatalf("WriteError() = %v, want nil", err)
+	}
+
+	raw := buf.String()
+	for _, canary := range []string{splitSecret, "sk-split-", "secret-9876", numSecret, `tok\"quote`, ampSecret, `amp\u0026secret`} {
+		if strings.Contains(raw, canary) {
+			t.Fatalf("recorded JSONL leaked fragment %q:\n%s", canary, raw)
+		}
+	}
+
+	turns, err := model.ParseReplayJSONL(strings.NewReader(raw))
+	if err != nil || len(turns) != 1 {
+		t.Fatalf("ParseReplayJSONL error=%v turns=%d", err, len(turns))
+	}
+
+	// Verify recombined deltas preserved surrounding text with a single [REDACTED] placeholder.
+	evs := turns[0].Events
+	if got := evs[0].Delta + evs[1].Delta; got != "plan [REDACTED] done" {
+		t.Errorf("thinking delta recombined = %q, want %q", got, "plan [REDACTED] done")
+	}
+	if got := evs[2].Delta + evs[3].Delta + evs[4].Delta; got != "key is [REDACTED]!" {
+		t.Errorf("text delta recombined = %q, want %q", got, "key is [REDACTED]!")
+	}
+	if got := evs[6].Delta + evs[7].Delta; got != `{"q":"[REDACTED]"}` {
+		t.Errorf("tool_use_delta recombined = %q, want %q", got, `{"q":"[REDACTED]"}`)
+	}
+
+	// Verify ToolInput remained valid JSON and preserved untouched numeric/bool/null types.
+	var decoded map[string]any
+	dec := json.NewDecoder(bytes.NewReader(evs[8].ToolInput))
+	dec.UseNumber()
+	if err := dec.Decode(&decoded); err != nil {
+		t.Fatalf("redacted ToolInput is invalid JSON (%s): %v", string(evs[8].ToolInput), err)
+	}
+	if decoded["num"] != "[REDACTED]" {
+		t.Errorf("decoded[num] = %#v, want [REDACTED]", decoded["num"])
+	}
+	if n, ok := decoded["keep"].(json.Number); !ok || string(n) != "42" {
+		t.Errorf("decoded[keep] = %#v (%T), want json.Number(42)", decoded["keep"], decoded["keep"])
+	}
+	if decoded["q"] != "prefix-[REDACTED]-suffix" {
+		t.Errorf("decoded[q] = %#v, want prefix-[REDACTED]-suffix", decoded["q"])
+	}
+	if decoded["amp"] != "a-[REDACTED]-b" {
+		t.Errorf("decoded[amp] = %#v, want a-[REDACTED]-b", decoded["amp"])
+	}
+	arr, ok := decoded["arr"].([]any)
+	if !ok || len(arr) != 3 || arr[0] != "[REDACTED]" || arr[1] != true || arr[2] != nil {
+		t.Errorf("decoded[arr] = %#v, want [[REDACTED] true <nil>]", decoded["arr"])
 	}
 }
 
@@ -502,7 +691,7 @@ func TestReplayFaultInjection(t *testing.T) {
 		{
 			name: "pre-first-token StreamEventError",
 			turn: model.ReplayTurn{
-				Events: []model.StreamEvent{{Type: model.StreamEventError, Error: "model overloaded"}},
+				Events: []model.StreamEvent{errEv("model overloaded")},
 			},
 			wantEventsLen: 1,
 			wantLastType:  model.StreamEventError,
@@ -510,12 +699,7 @@ func TestReplayFaultInjection(t *testing.T) {
 		{
 			name: "mid-stream disconnect via CutAfter",
 			turn: model.ReplayTurn{
-				Events: []model.StreamEvent{
-					{Type: model.StreamEventTextDelta, Delta: "chunk 1"},
-					{Type: model.StreamEventTextDelta, Delta: "chunk 2"},
-					{Type: model.StreamEventTextDelta, Delta: "chunk 3"},
-					{Type: model.StreamEventDone, StopReason: model.StopReasonStop},
-				},
+				Events:   []model.StreamEvent{textEv("chunk 1"), textEv("chunk 2"), textEv("chunk 3"), doneEv(model.StopReasonStop, nil)},
 				CutAfter: 2,
 			},
 			wantEventsLen: 2,
@@ -524,10 +708,7 @@ func TestReplayFaultInjection(t *testing.T) {
 		{
 			name: "mid-stream disconnect with StreamEventError",
 			turn: model.ReplayTurn{
-				Events: []model.StreamEvent{
-					{Type: model.StreamEventTextDelta, Delta: "partial"},
-					{Type: model.StreamEventError, Error: "unexpected EOF"},
-				},
+				Events: []model.StreamEvent{textEv("partial"), errEv("unexpected EOF")},
 			},
 			wantEventsLen: 2,
 			wantLastType:  model.StreamEventError,
@@ -536,10 +717,10 @@ func TestReplayFaultInjection(t *testing.T) {
 			name: "length truncation with incomplete tool call (no tool_use_end)",
 			turn: model.ReplayTurn{
 				Events: []model.StreamEvent{
-					{Type: model.StreamEventTextDelta, Delta: "Let me edit..."},
-					{Type: model.StreamEventToolUseStart, ToolUseID: "call_trunc", ToolName: "write"},
-					{Type: model.StreamEventToolUseDelta, ToolUseID: "call_trunc", Delta: `{"path":"a.go","content":"incompl`},
-					{Type: model.StreamEventDone, StopReason: model.StopReasonLength, Usage: testkit.UsageNoCache(500, 4096, 0)},
+					textEv("Let me edit..."),
+					toolStartEv("call_trunc", "write"),
+					toolDeltaEv("call_trunc", `{"path":"a.go","content":"incompl`),
+					doneEv(model.StopReasonLength, testkit.UsageNoCache(500, 4096, 0)),
 				},
 			},
 			wantEventsLen:  4,
@@ -665,14 +846,20 @@ func TestReplayAndRecordingCancelAndConcurrencyRace(t *testing.T) {
 		assertChannelClosedPromptly(t, ch, time.Second)
 	})
 
-	t.Run("RecordingProvider cancels cleanly against hanging upstream and flushes partial events", func(t *testing.T) {
+	t.Run("RecordingProvider cancels cleanly against hanging upstream and blocked pipe writer", func(t *testing.T) {
 		t.Parallel()
 		stop := make(chan struct{})
 		t.Cleanup(func() { close(stop) })
 
+		// Unread io.PipeWriter would block forever if cancel path attempted synchronous writeTurn.
+		pr, pw := io.Pipe()
+		t.Cleanup(func() {
+			_ = pr.Close()
+			_ = pw.Close()
+		})
+
 		bp := &blockingProvider{name: "hanging", emitFirst: true, started: make(chan struct{}), stop: stop}
-		var buf bytes.Buffer
-		rec, err := model.NewRecordingProvider(bp, &buf)
+		rec, err := model.NewRecordingProvider(bp, pw)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -690,14 +877,11 @@ func TestReplayAndRecordingCancelAndConcurrencyRace(t *testing.T) {
 		}
 		cancel()
 		assertChannelClosedPromptly(t, ch, time.Second)
-
-		// Channel closure happens-after JSONL write, so reading buf here is race-free.
-		turns, err := model.ParseReplayJSONL(strings.NewReader(buf.String()))
-		if err != nil || len(turns) != 1 || len(turns[0].Events) != 1 {
-			t.Fatalf("recorded partial turn = (%#v, err=%v), want 1 turn with 1 partial event", turns, err)
+		if err := rec.Close(); err != nil {
+			t.Fatalf("Close() after canceled stream error: %v", err)
 		}
 
-		// Also verify immediate cancel before upstream emits any event.
+		// Verify caller-canceled turns are not written as corrupt/ambiguous fixtures.
 		bpQuiet := &blockingProvider{name: "quiet-hanging", emitFirst: false, started: make(chan struct{}), stop: stop}
 		var quietBuf bytes.Buffer
 		recQuiet, err := model.NewRecordingProvider(bpQuiet, &quietBuf)
@@ -712,6 +896,9 @@ func TestReplayAndRecordingCancelAndConcurrencyRace(t *testing.T) {
 		<-bpQuiet.started
 		cancel2()
 		assertChannelClosedPromptly(t, ch2, time.Second)
+		if quietBuf.Len() != 0 {
+			t.Fatalf("caller-canceled turn unexpectedly wrote %d bytes: %s", quietBuf.Len(), quietBuf.String())
+		}
 	})
 
 	t.Run("concurrent RecordingProvider and ReplayProvider streams under race", func(t *testing.T) {
@@ -776,7 +963,7 @@ func TestReplayAndRecordingCancelAndConcurrencyRace(t *testing.T) {
 		diskErr := errors.New("disk full")
 		rec, err := model.NewRecordingProvider(
 			model.NewReplayProvider([]model.ReplayTurn{{
-				Events: []model.StreamEvent{{Type: model.StreamEventDone, StopReason: model.StopReasonStop}},
+				Events: []model.StreamEvent{doneEv(model.StopReasonStop, nil)},
 			}}),
 			failingWriter{err: diskErr},
 		)
@@ -795,6 +982,100 @@ func TestReplayAndRecordingCancelAndConcurrencyRace(t *testing.T) {
 			t.Fatalf("Close() = %v, want %v", rec.Close(), diskErr)
 		}
 	})
+
+	t.Run("Close rejects subsequent Stream calls and flags in-flight drops", func(t *testing.T) {
+		t.Parallel()
+		upstream := model.NewReplayProvider([]model.ReplayTurn{
+			{Events: []model.StreamEvent{textEv("in-flight"), doneEv(model.StopReasonStop, nil)}},
+			{Events: []model.StreamEvent{doneEv(model.StopReasonStop, nil)}},
+		})
+		var buf bytes.Buffer
+		rec, err := model.NewRecordingProvider(upstream, &buf)
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		ch, err := rec.Stream(context.Background(), nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := rec.Close(); err != nil {
+			t.Fatalf("Close() error: %v", err)
+		}
+		// New Stream calls after Close must fail without calling upstream.
+		if _, err := rec.Stream(context.Background(), nil); !errors.Is(err, model.ErrRecorderClosed) {
+			t.Fatalf("Stream after Close err = %v, want ErrRecorderClosed", err)
+		}
+		if got := len(upstream.Calls()); got != 1 {
+			t.Fatalf("upstream Calls() = %d, want 1 (closed Stream must not hit upstream)", got)
+		}
+		// Draining the already-accepted stream surfaces ErrRecorderClosed via WriteError instead of silently dropping.
+		_ = collectEvents(t, ch)
+		if !errors.Is(rec.WriteError(), model.ErrRecorderClosed) {
+			t.Fatalf("WriteError() for in-flight turn after Close = %v, want ErrRecorderClosed", rec.WriteError())
+		}
+	})
+
+	t.Run("partial write failure fences subsequent writes", func(t *testing.T) {
+		t.Parallel()
+		partialErr := errors.New("short write")
+		pw := &partialFailWriter{failCall: 2, partialN: 12, err: partialErr}
+		rp := model.NewReplayProvider([]model.ReplayTurn{
+			{Events: []model.StreamEvent{textEv("t1"), doneEv(model.StopReasonStop, nil)}},
+			{Events: []model.StreamEvent{textEv("t2"), doneEv(model.StopReasonStop, nil)}},
+			{Events: []model.StreamEvent{textEv("t3"), doneEv(model.StopReasonStop, nil)}},
+		})
+		rec, err := model.NewRecordingProvider(rp, pw)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for range 3 {
+			ch, err := rec.Stream(context.Background(), nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			_ = collectEvents(t, ch)
+		}
+		if !errors.Is(rec.WriteError(), partialErr) {
+			t.Fatalf("WriteError() = %v, want %v", rec.WriteError(), partialErr)
+		}
+		if pw.calls != 2 {
+			t.Fatalf("writer Write() called %d times, want 2 (turn 3 must be fenced after partial write)", pw.calls)
+		}
+	})
+
+	t.Run("oversized turn rejected without corrupting earlier turns", func(t *testing.T) {
+		t.Parallel()
+		var buf bytes.Buffer
+		rp := model.NewReplayProvider([]model.ReplayTurn{
+			{Events: []model.StreamEvent{textEv("small-ok"), doneEv(model.StopReasonStop, nil)}},
+			{Events: []model.StreamEvent{textEv(strings.Repeat("a", 32<<20)), doneEv(model.StopReasonStop, nil)}},
+		})
+		rec, err := model.NewRecordingProvider(rp, &buf)
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		ch1, err := rec.Stream(context.Background(), nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_ = collectEvents(t, ch1)
+
+		ch2, err := rec.Stream(context.Background(), nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_ = collectEvents(t, ch2)
+
+		if !errors.Is(rec.WriteError(), model.ErrReplayRecordTooLarge) {
+			t.Fatalf("WriteError() = %v, want ErrReplayRecordTooLarge", rec.WriteError())
+		}
+		turns, err := model.ParseReplayJSONL(strings.NewReader(buf.String()))
+		if err != nil || len(turns) != 1 || turns[0].Events[0].Delta != "small-ok" {
+			t.Fatalf("earlier turn corrupted after oversized turn: turns=%#v err=%v", turns, err)
+		}
+	})
 }
 
 // Intentionally not t.Parallel() so sibling parallel tests do not skew runtime.NumGoroutine().
@@ -804,13 +1085,13 @@ func TestNoGoroutineLeakOnCancel(t *testing.T) {
 	baseline := runtime.NumGoroutine()
 
 	const iterations = 25
+	unreadChannels := make([]<-chan model.StreamEvent, 0, iterations*2)
+
 	for range iterations {
-		// Scenario 1: consumer drops unbuffered channel and cancels immediately.
+		// Scenario 1: consumer NEVER reads unbuffered ch1 before goroutine exit check.
+		// If ReplayProvider used a plain blocking send ignoring ctx.Done(), all 25 goroutines stay leaked.
 		rp1 := model.NewReplayProvider([]model.ReplayTurn{{
-			Events: []model.StreamEvent{
-				{Type: model.StreamEventTextDelta, Delta: "never-read"},
-				{Type: model.StreamEventDone, StopReason: model.StopReasonStop},
-			},
+			Events: []model.StreamEvent{textEv("never-read"), doneEv(model.StopReasonStop, nil)},
 		}})
 		ctx1, cancel1 := context.WithCancel(context.Background())
 		ch1, err := rp1.Stream(ctx1, nil)
@@ -818,12 +1099,12 @@ func TestNoGoroutineLeakOnCancel(t *testing.T) {
 			t.Fatal(err)
 		}
 		cancel1()
-		assertChannelClosedPromptly(t, ch1, time.Second)
+		unreadChannels = append(unreadChannels, ch1)
 
-		// Scenario 2: canceled during InitialDelay.
+		// Scenario 2: canceled during InitialDelay (also kept unread until goroutines settle).
 		rp2 := model.NewReplayProvider([]model.ReplayTurn{{
 			InitialDelay: 5 * time.Second,
-			Events:       []model.StreamEvent{{Type: model.StreamEventDone, StopReason: model.StopReasonStop}},
+			Events:       []model.StreamEvent{doneEv(model.StopReasonStop, nil)},
 		}})
 		ctx2, cancel2 := context.WithCancel(context.Background())
 		ch2, err := rp2.Stream(ctx2, nil)
@@ -831,15 +1112,12 @@ func TestNoGoroutineLeakOnCancel(t *testing.T) {
 			t.Fatal(err)
 		}
 		cancel2()
-		assertChannelClosedPromptly(t, ch2, time.Second)
+		unreadChannels = append(unreadChannels, ch2)
 
 		// Scenario 3: RecordingProvider canceled mid-stream during EventDelay.
 		rp3 := model.NewReplayProvider([]model.ReplayTurn{{
 			EventDelay: 5 * time.Second,
-			Events: []model.StreamEvent{
-				{Type: model.StreamEventTextDelta, Delta: "first"},
-				{Type: model.StreamEventDone, StopReason: model.StopReasonStop},
-			},
+			Events:     []model.StreamEvent{textEv("first"), doneEv(model.StopReasonStop, nil)},
 		}})
 		var buf bytes.Buffer
 		rec, err := model.NewRecordingProvider(rp3, &buf)
@@ -856,15 +1134,32 @@ func TestNoGoroutineLeakOnCancel(t *testing.T) {
 		assertChannelClosedPromptly(t, ch3, time.Second)
 	}
 
+	// First verify all unread sender goroutines exited on their own without any consumer draining them.
 	deadline := time.Now().Add(2 * time.Second)
+	settled := false
 	for time.Now().Before(deadline) {
 		runtime.Gosched()
 		if runtime.NumGoroutine() <= baseline+2 {
-			return
+			settled = true
+			break
 		}
 		time.Sleep(10 * time.Millisecond)
 	}
-	t.Fatalf("goroutine leak detected: baseline=%d, current=%d", baseline, runtime.NumGoroutine())
+	if !settled {
+		t.Fatalf("goroutine leak detected while channels remained unread: baseline=%d, current=%d", baseline, runtime.NumGoroutine())
+	}
+
+	// Now verify every unread channel is already closed with zero events delivered.
+	for i, ch := range unreadChannels {
+		select {
+		case ev, ok := <-ch:
+			if ok {
+				t.Fatalf("unread channel %d delivered unexpected event %#v after cancel", i, ev)
+			}
+		default:
+			t.Fatalf("unread channel %d is still open after sender goroutine exited", i)
+		}
+	}
 }
 
 func TestReplayJSONLValidationAndNilGuards(t *testing.T) {

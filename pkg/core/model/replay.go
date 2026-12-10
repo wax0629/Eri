@@ -15,6 +15,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"runtime"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -42,6 +43,10 @@ var (
 	ErrReplayExhausted = errors.New("replay script exhausted")
 	// ErrReplayStreamError matches errors synthesized from a recorded or scripted StreamError string.
 	ErrReplayStreamError = errors.New("replayed pre-stream error")
+	// ErrRecorderClosed indicates RecordingProvider.Stream was called after Close.
+	ErrRecorderClosed = errors.New("recording provider is closed")
+	// ErrReplayRecordTooLarge indicates an encoded JSONL turn exceeds the replay scanner's line limit.
+	ErrReplayRecordTooLarge = errors.New("replay record exceeds maximum JSONL line size")
 )
 
 var (
@@ -170,6 +175,9 @@ func WithRecordingAppend() RecordingOption {
 
 // RecordingProvider wraps an upstream Provider, transparently forwarding StreamEvents while
 // writing sanitized request summaries and complete event sequences in JSONL format.
+//
+// RecordingProvider is safe for concurrent use; turns are written upon stream completion.
+// For request-faithful sequential replay order, capture calls serially (e.g. a single session).
 type RecordingProvider struct {
 	upstream   Provider
 	w          io.Writer
@@ -178,10 +186,11 @@ type RecordingProvider struct {
 	secrets    []string
 	appendMode bool
 
-	mu       sync.Mutex
-	turnSeq  int
-	closed   bool
-	writeErr error
+	mu        sync.Mutex
+	turnSeq   int
+	closed    bool
+	corrupted bool
+	writeErr  error
 }
 
 // NewRecordingProvider creates a RecordingProvider that forwards calls to upstream and writes
@@ -203,6 +212,7 @@ func NewRecordingProvider(upstream Provider, w io.Writer, opts ...RecordingOptio
 			opt(r)
 		}
 	}
+	sortSecretsLongestFirst(r.secrets)
 	return r, nil
 }
 
@@ -227,6 +237,7 @@ func NewRecordingProviderFile(upstream Provider, path string, opts ...RecordingO
 			opt(r)
 		}
 	}
+	sortSecretsLongestFirst(r.secrets)
 
 	f, err := openPrivateReplayFile(cleanPath, r.appendMode)
 	if err != nil {
@@ -246,7 +257,9 @@ func (r *RecordingProvider) Name() string {
 }
 
 // Stream delegates to the wrapped Provider, forwards all StreamEvents untouched to the caller,
-// and writes a redacted JSONL turn record before closing the returned channel.
+// and writes a redacted JSONL turn record before closing the returned channel upon upstream completion.
+// If ctx is canceled before the upstream stream ends, the output channel closes immediately without
+// blocking on the recording writer or persisting a caller-canceled partial turn.
 func (r *RecordingProvider) Stream(ctx context.Context, req *GenerateRequest) (<-chan StreamEvent, error) {
 	if r == nil || r.upstream == nil {
 		return nil, ErrNilUpstreamProvider
@@ -256,6 +269,10 @@ func (r *RecordingProvider) Stream(ctx context.Context, req *GenerateRequest) (<
 	}
 
 	r.mu.Lock()
+	if r.closed {
+		r.mu.Unlock()
+		return nil, ErrRecorderClosed
+	}
 	r.turnSeq++
 	turnNum := r.turnSeq
 	r.mu.Unlock()
@@ -266,25 +283,29 @@ func (r *RecordingProvider) Stream(ctx context.Context, req *GenerateRequest) (<
 
 	upstreamCh, err := r.upstream.Stream(ctx, req)
 	if err != nil {
-		r.writeTurn(ReplayTurn{
-			Version:     CurrentReplayVersion,
-			Turn:        turnNum,
-			RecordedAt:  &startedAt,
-			Provider:    providerName,
-			Request:     reqSummary,
-			StreamError: sanitizeErrorText(err.Error(), r.secrets),
-		})
+		if ctx.Err() == nil {
+			r.writeTurn(ReplayTurn{
+				Version:     CurrentReplayVersion,
+				Turn:        turnNum,
+				RecordedAt:  &startedAt,
+				Provider:    providerName,
+				Request:     reqSummary,
+				StreamError: sanitizeErrorText(err.Error(), r.secrets),
+			})
+		}
 		return nil, err
 	}
 	if upstreamCh == nil {
-		r.writeTurn(ReplayTurn{
-			Version:     CurrentReplayVersion,
-			Turn:        turnNum,
-			RecordedAt:  &startedAt,
-			Provider:    providerName,
-			Request:     reqSummary,
-			StreamError: ErrUpstreamNilStream.Error(),
-		})
+		if ctx.Err() == nil {
+			r.writeTurn(ReplayTurn{
+				Version:     CurrentReplayVersion,
+				Turn:        turnNum,
+				RecordedAt:  &startedAt,
+				Provider:    providerName,
+				Request:     reqSummary,
+				StreamError: ErrUpstreamNilStream.Error(),
+			})
+		}
 		return nil, ErrUpstreamNilStream
 	}
 
@@ -292,7 +313,12 @@ func (r *RecordingProvider) Stream(ctx context.Context, req *GenerateRequest) (<
 	go func() {
 		defer close(out)
 		var events []StreamEvent
+		completed := false
 		defer func() {
+			if !completed || ctx.Err() != nil {
+				return
+			}
+			scrubCrossDeltaEvents(events, r.secrets)
 			r.writeTurn(ReplayTurn{
 				Version:    CurrentReplayVersion,
 				Turn:       turnNum,
@@ -312,6 +338,7 @@ func (r *RecordingProvider) Stream(ctx context.Context, req *GenerateRequest) (<
 				return
 			case ev, ok := <-upstreamCh:
 				if !ok {
+					completed = true
 					return
 				}
 				events = append(events, r.sanitizeEvent(ev))
@@ -371,13 +398,53 @@ func (r *RecordingProvider) writeTurn(turn ReplayTurn) {
 		r.recordWriteError(fmt.Errorf("encode replay turn %d: %w", turn.Turn, err))
 		return
 	}
+	if buf.Len() > maxReplayLineBytes {
+		r.recordWriteError(fmt.Errorf("%w: turn %d is %d bytes (max %d)", ErrReplayRecordTooLarge, turn.Turn, buf.Len(), maxReplayLineBytes))
+		return
+	}
 
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	if r.closed || r.w == nil {
+	if r.closed {
+		r.recordWriteErrorLocked(ErrRecorderClosed)
 		return
 	}
-	if _, err := r.w.Write(buf.Bytes()); err != nil {
+	if r.corrupted || r.w == nil {
+		return
+	}
+
+	payload := buf.Bytes()
+	if r.file != nil {
+		offset, seekErr := r.file.Seek(0, io.SeekEnd)
+		if seekErr != nil {
+			r.corrupted = true
+			r.recordWriteErrorLocked(fmt.Errorf("seek replay file before turn %d: %w", turn.Turn, seekErr))
+			return
+		}
+		n, err := r.file.Write(payload)
+		if err != nil || n != len(payload) {
+			if err == nil {
+				err = io.ErrShortWrite
+			}
+			truncErr := r.file.Truncate(offset)
+			_, reseekErr := r.file.Seek(offset, io.SeekStart)
+			if truncErr != nil || reseekErr != nil {
+				r.corrupted = true
+				err = errors.Join(err, truncErr, reseekErr)
+			}
+			r.recordWriteErrorLocked(fmt.Errorf("write replay turn %d: %w", turn.Turn, err))
+		}
+		return
+	}
+
+	n, err := r.w.Write(payload)
+	if err != nil || n != len(payload) {
+		if err == nil {
+			err = io.ErrShortWrite
+		}
+		if n > 0 {
+			r.corrupted = true
+		}
 		r.recordWriteErrorLocked(fmt.Errorf("write replay turn %d: %w", turn.Turn, err))
 	}
 }
@@ -399,16 +466,8 @@ func (r *RecordingProvider) sanitizeEvent(ev StreamEvent) StreamEvent {
 	if cp.Error != "" {
 		cp.Error = sanitizeErrorText(cp.Error, r.secrets)
 	}
-	if len(r.secrets) > 0 {
-		if cp.Delta != "" {
-			cp.Delta = scrubExplicitSecrets(cp.Delta, r.secrets)
-		}
-		if len(cp.ToolInput) > 0 {
-			scrubbed := scrubExplicitSecrets(string(cp.ToolInput), r.secrets)
-			if scrubbed != string(cp.ToolInput) {
-				cp.ToolInput = json.RawMessage(scrubbed)
-			}
-		}
+	if len(r.secrets) > 0 && len(cp.ToolInput) > 0 {
+		cp.ToolInput = sanitizeToolInput(cp.ToolInput, r.secrets)
 	}
 	return cp
 }
@@ -710,24 +769,10 @@ func openPrivateReplayFile(cleanPath string, appendMode bool) (*os.File, error) 
 	if err := os.MkdirAll(dir, privateDirPerm); err != nil {
 		return nil, fmt.Errorf("create recording directory %s: %w", dir, err)
 	}
-	if info, err := os.Lstat(cleanPath); err == nil {
-		if err := validateRegularNonSymlink(cleanPath, info); err != nil {
-			return nil, err
-		}
-	} else if !errors.Is(err, os.ErrNotExist) {
-		return nil, fmt.Errorf("stat recording file %s: %w", cleanPath, err)
-	}
 
-	flags := os.O_CREATE | os.O_WRONLY
-	if appendMode {
-		flags |= os.O_APPEND
-	} else {
-		flags |= os.O_TRUNC
-	}
-	// #nosec G304 -- path is verified via Lstat non-symlink check and opened with 0600 permissions.
-	f, err := os.OpenFile(cleanPath, flags, privateFilePerm)
+	f, err := openReplayFileNoFollow(cleanPath)
 	if err != nil {
-		return nil, fmt.Errorf("open recording file %s: %w", cleanPath, err)
+		return nil, err
 	}
 	info, err := f.Stat()
 	if err != nil {
@@ -744,7 +789,58 @@ func openPrivateReplayFile(cleanPath string, appendMode bool) (*os.File, error) 
 			return nil, fmt.Errorf("%w: chmod 0600 %s: %w", ErrInsecureCredentialFile, cleanPath, err)
 		}
 	}
+
+	if !appendMode {
+		if err := f.Truncate(0); err != nil {
+			_ = f.Close()
+			return nil, fmt.Errorf("truncate recording file %s: %w", cleanPath, err)
+		}
+		if _, err := f.Seek(0, io.SeekStart); err != nil {
+			_ = f.Close()
+			return nil, fmt.Errorf("seek recording file %s: %w", cleanPath, err)
+		}
+		return f, nil
+	}
+
+	if err := prepareAppendReplayFile(f, info.Size(), cleanPath); err != nil {
+		_ = f.Close()
+		return nil, err
+	}
 	return f, nil
+}
+
+func prepareAppendReplayFile(f *os.File, size int64, cleanPath string) error {
+	if size == 0 {
+		if _, err := f.Seek(0, io.SeekEnd); err != nil {
+			return fmt.Errorf("seek recording file %s: %w", cleanPath, err)
+		}
+		return nil
+	}
+	if _, err := f.Seek(0, io.SeekStart); err != nil {
+		return fmt.Errorf("seek recording file %s: %w", cleanPath, err)
+	}
+	if _, err := ParseReplayJSONL(f); err != nil {
+		return fmt.Errorf("validate existing replay file %s before append: %w", cleanPath, err)
+	}
+	var last [1]byte
+	if _, err := f.ReadAt(last[:], size-1); err != nil {
+		return fmt.Errorf("read tail byte of %s: %w", cleanPath, err)
+	}
+	offset, err := f.Seek(0, io.SeekEnd)
+	if err != nil {
+		return fmt.Errorf("seek recording file %s: %w", cleanPath, err)
+	}
+	if last[0] != '\n' {
+		if n, err := f.Write([]byte{'\n'}); err != nil || n != 1 {
+			if err == nil {
+				err = io.ErrShortWrite
+			}
+			_ = f.Truncate(offset)
+			_, _ = f.Seek(offset, io.SeekStart)
+			return fmt.Errorf("append newline to %s: %w", cleanPath, err)
+		}
+	}
+	return nil
 }
 
 func validateRegularNonSymlink(path string, info os.FileInfo) error {
@@ -789,7 +885,7 @@ func sanitizeRequestSummary(req *GenerateRequest, secrets []string) *RecordedReq
 		ThinkingLevel: req.ThinkingLevel,
 		MaxTokens:     req.MaxTokens,
 		Temperature:   clonePtr(req.Temperature),
-		StopSequences: cloneSlice(req.StopSequences),
+		StopSequences: sanitizeStopSequences(req.StopSequences, secrets),
 		SystemBytes:   len(req.System),
 		MessageCount:  len(req.Messages),
 		Metadata:      sanitizeStringMap(req.Metadata, secrets, isSensitiveMetadataKey),
@@ -889,6 +985,240 @@ func scrubExplicitSecrets(s string, secrets []string) string {
 		}
 	}
 	return out
+}
+
+func sortSecretsLongestFirst(secrets []string) {
+	slices.SortFunc(secrets, func(a, b string) int {
+		if len(a) != len(b) {
+			return len(b) - len(a)
+		}
+		return strings.Compare(a, b)
+	})
+}
+
+func sanitizeStopSequences(stops, secrets []string) []string {
+	if stops == nil {
+		return nil
+	}
+	out := make([]string, len(stops))
+	for i, s := range stops {
+		out[i] = sanitizeErrorText(s, secrets)
+	}
+	return out
+}
+
+func sanitizeToolInput(raw json.RawMessage, secrets []string) json.RawMessage {
+	if len(raw) == 0 || len(secrets) == 0 {
+		return raw
+	}
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	dec.UseNumber()
+	var val any
+	if err := dec.Decode(&val); err != nil {
+		return raw
+	}
+	var trailing any
+	if err := dec.Decode(&trailing); !errors.Is(err, io.EOF) {
+		return raw
+	}
+	scrubbed, changed := scrubJSONValue(val, secrets)
+	if !changed {
+		return raw
+	}
+	var buf bytes.Buffer
+	enc := json.NewEncoder(&buf)
+	enc.SetEscapeHTML(false)
+	if err := enc.Encode(scrubbed); err != nil {
+		return raw
+	}
+	return json.RawMessage(bytes.TrimSpace(buf.Bytes()))
+}
+
+func scrubJSONValue(v any, secrets []string) (any, bool) {
+	switch val := v.(type) {
+	case string:
+		scrubbed := scrubExplicitSecrets(val, secrets)
+		return scrubbed, scrubbed != val
+	case json.Number:
+		if scrubExplicitSecrets(string(val), secrets) != string(val) {
+			return redactedValue, true
+		}
+		return val, false
+	case map[string]any:
+		changed := false
+		out := make(map[string]any, len(val))
+		for k, elem := range val {
+			newKey := scrubExplicitSecrets(k, secrets)
+			if newKey != k {
+				changed = true
+			}
+			newElem, elemChanged := scrubJSONValue(elem, secrets)
+			if elemChanged {
+				changed = true
+			}
+			out[newKey] = newElem
+		}
+		if !changed {
+			return val, false
+		}
+		return out, true
+	case []any:
+		changed := false
+		out := make([]any, len(val))
+		for i, elem := range val {
+			newElem, elemChanged := scrubJSONValue(elem, secrets)
+			if elemChanged {
+				changed = true
+			}
+			out[i] = newElem
+		}
+		if !changed {
+			return val, false
+		}
+		return out, true
+	default:
+		return v, false
+	}
+}
+
+type byteSpan struct {
+	start int
+	end   int
+}
+
+func scrubCrossDeltaEvents(events []StreamEvent, secrets []string) {
+	if len(events) == 0 || len(secrets) == 0 {
+		return
+	}
+	var textIdxs []int
+	var thinkingIdxs []int
+	var toolDeltaOrder []string
+	toolDeltaIdxs := make(map[string][]int)
+
+	for i := range events {
+		switch events[i].Type {
+		case StreamEventTextDelta:
+			textIdxs = append(textIdxs, i)
+		case StreamEventThinkingDelta:
+			thinkingIdxs = append(thinkingIdxs, i)
+		case StreamEventToolUseDelta:
+			id := events[i].ToolUseID
+			if _, exists := toolDeltaIdxs[id]; !exists {
+				toolDeltaOrder = append(toolDeltaOrder, id)
+			}
+			toolDeltaIdxs[id] = append(toolDeltaIdxs[id], i)
+		}
+	}
+
+	scrubDeltaRun(events, textIdxs, secrets)
+	scrubDeltaRun(events, thinkingIdxs, secrets)
+	if len(toolDeltaOrder) > 0 {
+		toolSecrets := expandJSONEscapedSecrets(secrets)
+		for _, id := range toolDeltaOrder {
+			scrubDeltaRun(events, toolDeltaIdxs[id], toolSecrets)
+		}
+	}
+}
+
+func expandJSONEscapedSecrets(secrets []string) []string {
+	out := make([]string, 0, len(secrets)*2)
+	seen := make(map[string]struct{}, len(secrets)*2)
+	add := func(s string) {
+		if s == "" {
+			return
+		}
+		if _, exists := seen[s]; !exists {
+			seen[s] = struct{}{}
+			out = append(out, s)
+		}
+	}
+	for _, sec := range secrets {
+		add(sec)
+		var buf bytes.Buffer
+		enc := json.NewEncoder(&buf)
+		enc.SetEscapeHTML(false)
+		if err := enc.Encode(sec); err == nil {
+			escaped := strings.TrimSpace(buf.String())
+			if len(escaped) >= 2 && escaped[0] == '"' && escaped[len(escaped)-1] == '"' {
+				add(escaped[1 : len(escaped)-1])
+			}
+		}
+	}
+	sortSecretsLongestFirst(out)
+	return out
+}
+
+func scrubDeltaRun(events []StreamEvent, idxs []int, secrets []string) {
+	if len(idxs) == 0 {
+		return
+	}
+	spans := make([]byteSpan, len(idxs))
+	var combined strings.Builder
+	for k, idx := range idxs {
+		start := combined.Len()
+		combined.WriteString(events[idx].Delta)
+		spans[k] = byteSpan{start: start, end: combined.Len()}
+	}
+	full := combined.String()
+	matches := findSecretSpans(full, secrets)
+	if len(matches) == 0 {
+		return
+	}
+
+	matchIdx := 0
+	for k, idx := range idxs {
+		evSpan := spans[k]
+		for matchIdx < len(matches) && matches[matchIdx].end <= evSpan.start {
+			matchIdx++
+		}
+		if matchIdx >= len(matches) || matches[matchIdx].start >= evSpan.end {
+			continue
+		}
+
+		var out strings.Builder
+		pos := evSpan.start
+		for m := matchIdx; m < len(matches) && matches[m].start < evSpan.end; m++ {
+			ms := matches[m]
+			if ms.start > pos {
+				out.WriteString(full[pos:ms.start])
+			}
+			if ms.start >= evSpan.start && ms.start < evSpan.end {
+				out.WriteString(redactedValue)
+			}
+			if ms.end > pos {
+				pos = min(ms.end, evSpan.end)
+			}
+		}
+		if pos < evSpan.end {
+			out.WriteString(full[pos:evSpan.end])
+		}
+		events[idx].Delta = out.String()
+	}
+}
+
+func findSecretSpans(s string, secrets []string) []byteSpan {
+	if s == "" || len(secrets) == 0 {
+		return nil
+	}
+	var spans []byteSpan
+	for i := 0; i < len(s); {
+		matchedLen := 0
+		for _, sec := range secrets {
+			if len(sec) <= matchedLen || i+len(sec) > len(s) {
+				continue
+			}
+			if s[i:i+len(sec)] == sec {
+				matchedLen = len(sec)
+			}
+		}
+		if matchedLen > 0 {
+			spans = append(spans, byteSpan{start: i, end: i + matchedLen})
+			i += matchedLen
+		} else {
+			i++
+		}
+	}
+	return spans
 }
 
 func isSensitiveHeaderKey(key string) bool {
