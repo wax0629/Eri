@@ -8,3 +8,16 @@ func WithRetryBackoffObserverForTest(fn func(attempt int, delay time.Duration)) 
 		r.onBackoffStart = fn
 	}
 }
+
+// ConfigureOpenAICompletionsForTest overrides internal limits and exit hooks on an OpenAICompletionsProvider in tests.
+func ConfigureOpenAICompletionsForTest(p *OpenAICompletionsProvider, maxToolCalls, maxToolArgBytes int, onStreamExit func()) {
+	if maxToolCalls > 0 {
+		p.maxToolCalls = maxToolCalls
+	}
+	if maxToolArgBytes > 0 {
+		p.maxToolArgBytes = maxToolArgBytes
+	}
+	if onStreamExit != nil {
+		p.onStreamExit = onStreamExit
+	}
+}
