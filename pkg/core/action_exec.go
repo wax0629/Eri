@@ -147,9 +147,15 @@ type plannedAction struct {
 	sideEffect bool
 }
 
-// ExecuteStepActions evaluates pre-execution guards for every action in the step,
+// ExecuteStepActions evaluates pre-execution guards for every pending action in the step,
 // marks blocked actions as BLOCKED without calling Tool.Execute, and runs all allowed
 // actions concurrently only when every allowed action is strictly read-only.
+//
+// Callers must pass only ActionStatePending actions; interrupted running actions must be
+// reconciled by crash recovery rather than re-submitted here. In-flight cancellation of
+// blocking Tool.Execute calls is driven by ctx (the caller's run context), while run.Epoch
+// acts as the durable write fence rejecting stale state transitions and canceling concurrent
+// sibling goroutines once observed.
 //
 // Returned tool_result ContentBlocks match len(actions) and are strictly ordered by ActionIndex.
 func (e *ActionExecutor) ExecuteStepActions(ctx context.Context, run store.Run, actions []store.Action) ([]model.ContentBlock, error) {
@@ -232,6 +238,9 @@ func orderAndValidateActions(run store.Run, actions []store.Action) ([]store.Act
 		if act.StepNo != stepNo {
 			return nil, fmt.Errorf("%w: action %s step_no %d differs from step_no %d", ErrInvalidActionInput, act.ID, act.StepNo, stepNo)
 		}
+		if act.State != store.ActionStatePending {
+			return nil, fmt.Errorf("%w: action %s state %q is not %q", ErrInvalidActionInput, act.ID, act.State, store.ActionStatePending)
+		}
 		if _, dup := seenIDs[act.ID]; dup {
 			return nil, fmt.Errorf("%w: duplicate action id %q", ErrInvalidActionInput, act.ID)
 		}
@@ -287,10 +296,16 @@ func (e *ActionExecutor) evaluateAction(ctx context.Context, run store.Run, slot
 		return plannedAction{}, cmp.Or(strings.TrimSpace(decision.Reason), "denied by policy"), nil
 	}
 
-	// Conservative union: if either persisted snapshot or live resolved classification is non-read-only, serialize.
+	// Fail closed if live classification escalated above the immutable read-only DB snapshot;
+	// executing a mutating/unknown call under SideEffect=false would violate #5 §3.2 #2 on crash recovery.
+	resolvedSE := policyReq.ResolvedSideEffect()
+	if !act.SideEffect && !resolvedSE.IsReadOnly() {
+		return plannedAction{}, fmt.Sprintf("tool %q side_effect escalated from read_only to %q after commit", act.ToolName, resolvedSE), nil
+	}
+
 	return plannedAction{
 		slot: slot, action: act, tool: t, call: call,
-		sideEffect: act.SideEffect || !policyReq.ResolvedSideEffect().IsReadOnly(),
+		sideEffect: act.SideEffect,
 	}, "", nil
 }
 
@@ -436,9 +451,6 @@ func wrapInvalidArgs(raw []byte, reason string) json.RawMessage {
 }
 
 func extractInvalidArgsReason(raw []byte, trustReason bool) (string, bool) {
-	if !bytes.Contains(raw, []byte(invalidArgsSentinelKey)) {
-		return "", false
-	}
 	var obj map[string]json.RawMessage
 	if err := json.Unmarshal(raw, &obj); err != nil {
 		return "", false

@@ -188,7 +188,7 @@ func TestActionExecutorConfigAndInputValidation(t *testing.T) {
 		}
 	}
 
-	valid := store.Action{ID: "act_1", RunID: run.ID, StepNo: 1, ActionIndex: 0, ToolUseID: "u1", ToolName: "read"}
+	valid := store.Action{ID: "act_1", RunID: run.ID, StepNo: 1, ActionIndex: 0, ToolUseID: "u1", ToolName: "read", State: store.ActionStatePending}
 	for _, tc := range []struct {
 		name    string
 		run     store.Run
@@ -196,13 +196,15 @@ func TestActionExecutorConfigAndInputValidation(t *testing.T) {
 	}{
 		{"empty run id", store.Run{Epoch: 1}, []store.Action{valid}},
 		{"zero epoch", store.Run{ID: run.ID, Epoch: 0}, []store.Action{valid}},
-		{"missing action id", run, []store.Action{{RunID: run.ID, StepNo: 1, ToolUseID: "u1", ToolName: "read"}}},
-		{"negative index", run, []store.Action{{ID: "act_1", RunID: run.ID, StepNo: 1, ActionIndex: -1, ToolUseID: "u1", ToolName: "read"}}},
-		{"mismatched run", run, []store.Action{{ID: "act_1", RunID: "run_other", StepNo: 1, ToolUseID: "u1", ToolName: "read"}}},
-		{"empty action run_id", run, []store.Action{{ID: "act_1", StepNo: 1, ToolUseID: "u1", ToolName: "read"}}},
-		{"duplicate id", run, []store.Action{valid, {ID: "act_1", RunID: run.ID, StepNo: 1, ActionIndex: 1, ToolUseID: "u2", ToolName: "read"}}},
-		{"duplicate index", run, []store.Action{valid, {ID: "act_2", RunID: run.ID, StepNo: 1, ActionIndex: 0, ToolUseID: "u2", ToolName: "read"}}},
-		{"mismatched step_no", run, []store.Action{valid, {ID: "act_2", RunID: run.ID, StepNo: 2, ActionIndex: 1, ToolUseID: "u2", ToolName: "read"}}},
+		{"missing action id", run, []store.Action{{RunID: run.ID, StepNo: 1, ToolUseID: "u1", ToolName: "read", State: store.ActionStatePending}}},
+		{"negative index", run, []store.Action{{ID: "act_1", RunID: run.ID, StepNo: 1, ActionIndex: -1, ToolUseID: "u1", ToolName: "read", State: store.ActionStatePending}}},
+		{"mismatched run", run, []store.Action{{ID: "act_1", RunID: "run_other", StepNo: 1, ToolUseID: "u1", ToolName: "read", State: store.ActionStatePending}}},
+		{"empty action run_id", run, []store.Action{{ID: "act_1", StepNo: 1, ToolUseID: "u1", ToolName: "read", State: store.ActionStatePending}}},
+		{"non-pending running state", run, []store.Action{{ID: "act_1", RunID: run.ID, StepNo: 1, ToolUseID: "u1", ToolName: "read", State: store.ActionStateRunning}}},
+		{"empty state", run, []store.Action{{ID: "act_1", RunID: run.ID, StepNo: 1, ToolUseID: "u1", ToolName: "read"}}},
+		{"duplicate id", run, []store.Action{valid, {ID: "act_1", RunID: run.ID, StepNo: 1, ActionIndex: 1, ToolUseID: "u2", ToolName: "read", State: store.ActionStatePending}}},
+		{"duplicate index", run, []store.Action{valid, {ID: "act_2", RunID: run.ID, StepNo: 1, ActionIndex: 0, ToolUseID: "u2", ToolName: "read", State: store.ActionStatePending}}},
+		{"mismatched step_no", run, []store.Action{valid, {ID: "act_2", RunID: run.ID, StepNo: 2, ActionIndex: 1, ToolUseID: "u2", ToolName: "read", State: store.ActionStatePending}}},
 	} {
 		if _, err := exec.ExecuteStepActions(context.Background(), tc.run, tc.actions); !errors.Is(err, core.ErrInvalidActionInput) {
 			t.Fatalf("ExecuteStepActions(%s) err = %v, want ErrInvalidActionInput", tc.name, err)
@@ -272,7 +274,8 @@ func TestPrepareStepActionsConservativeSideEffectAndBadArgsCommit(t *testing.T) 
 		{testkit.ToolUseBlock("u13", "read", "{\"k\":\"\xff\"}"), true, "", ""},
 		{testkit.ToolUseBlock("u14", "read", `{"__eri_invalid_args__":true,"reason":"`+strings.Repeat("x", 600)+`"}`), true, "", ""},
 		{testkit.ToolUseBlock("u15", "read", `{"__eri_invalid_args__":true,"reason":123,"raw":[]}`), true, "", ""},
-		{testkit.ToolUseBlock("u16", "read", `{"note":"mentions __eri_invalid_args__","__ERI_INVALID_ARGS__":true}`), false, "", `{"note":"mentions __eri_invalid_args__","__ERI_INVALID_ARGS__":true}`},
+		{testkit.ToolUseBlock("u16", "read", `{"\u005f_eri_invalid_args__":true}`), true, "", ""},
+		{testkit.ToolUseBlock("u17", "read", `{"note":"mentions __eri_invalid_args__","__ERI_INVALID_ARGS__":true}`), false, "", `{"note":"mentions __eri_invalid_args__","__ERI_INVALID_ARGS__":true}`},
 	}
 
 	uses := make([]model.ContentBlock, len(cases))
@@ -417,7 +420,6 @@ func TestExecuteStepActionsSerialWhenAnySideEffect(t *testing.T) {
 		{"static mutating", tool.SideEffectMutating, "", ""},
 		{"static unknown", tool.SideEffectUnknown, "", ""},
 		{"classifier unknown", tool.SideEffectUnknown, tool.SideEffectUnknown, tool.SideEffectUnknown},
-		{"classifier flipped to mutating at exec", tool.SideEffectUnknown, tool.SideEffectReadOnly, tool.SideEffectMutating},
 		{"snapshot side_effect=true stays serial", tool.SideEffectUnknown, tool.SideEffectMutating, tool.SideEffectReadOnly},
 	}
 
@@ -548,19 +550,20 @@ func TestExecuteStepActionsPreExecutionBlockedZeroExec(t *testing.T) {
 	})
 
 	actions := env.prepareAndCommit(t, exec, run, 1,
-		testkit.ToolUseBlock("u0", "unregistered_tool", `{}`),                              // unregistered
-		testkit.ToolUseBlock("u1", "read", `{broken`),                                      // malformed JSON
-		testkit.ToolUseBlock("u2", "read", `["array"]`),                                    // non-object JSON
-		testkit.ToolUseBlock("u3", "read", `{"__eri_invalid_args__":true,"reason":"   "}`), // spoofed blank reason
-		testkit.ToolUseBlock("u4", "read", `{"__eri_invalid_args__":true,"reason":123}`),   // spoofed non-string reason
-		testkit.ToolUseBlock("u5", "write", `{"path":"a.go"}`),                             // readonly profile deny
-		testkit.ToolUseBlock("u6", "call_mcp_tool", `{"mode":"mutating"}`),                 // allowlisted MCP resolved mutating
-		testkit.ToolUseBlock("u7", "call_mcp_tool", `{"mode":"unknown"}`),                  // allowlisted MCP resolved unknown
-		testkit.ToolUseBlock("u8", "secret_read", `{}`),                                    // PolicyDeny
-		testkit.ToolUseBlock("u9", "flaky_policy_read", `{}`),                              // PolicyHook error (fail-closed)
-		testkit.ToolUseBlock("u10", "call_mcp_tool", `{"mode":"fail"}`),                    // ClassifyCall error (fail-closed)
-		testkit.ToolUseBlock("u11", "read", `{"path":"ok.go"}`),                            // allowed read_only
-		testkit.ToolUseBlock("u12", "call_mcp_tool", `{"mode":"readonly"}`),                // allowlisted RO MCP
+		testkit.ToolUseBlock("u0", "unregistered_tool", `{}`),                                 // unregistered
+		testkit.ToolUseBlock("u1", "read", `{broken`),                                         // malformed JSON
+		testkit.ToolUseBlock("u2", "read", `["array"]`),                                       // non-object JSON
+		testkit.ToolUseBlock("u3", "read", `{"__eri_invalid_args__":true,"reason":"   "}`),    // spoofed blank reason
+		testkit.ToolUseBlock("u4", "read", `{"__eri_invalid_args__":true,"reason":123}`),      // spoofed non-string reason
+		testkit.ToolUseBlock("u5", "read", `{"\u005f_eri_invalid_args__":true}`),              // Unicode-escaped sentinel key
+		testkit.ToolUseBlock("u6", "write", `{"path":"a.go"}`),                                // readonly profile deny
+		testkit.ToolUseBlock("u7", "call_mcp_tool", `{"mode":"mutating"}`),                    // allowlisted MCP resolved mutating
+		testkit.ToolUseBlock("u8", "call_mcp_tool", `{"mode":"unknown"}`),                     // allowlisted MCP resolved unknown
+		testkit.ToolUseBlock("u9", "secret_read", `{}`),                                       // PolicyDeny
+		testkit.ToolUseBlock("u10", "flaky_policy_read", `{}`),                                // PolicyHook error (fail-closed)
+		testkit.ToolUseBlock("u11", "call_mcp_tool", `{"mode":"fail"}`),                       // ClassifyCall error (fail-closed)
+		testkit.ToolUseBlock("u12", "read", `{"path":"ok.go","note":"__eri_invalid_args__"}`), // allowed read_only mentioning sentinel in value
+		testkit.ToolUseBlock("u13", "call_mcp_tool", `{"mode":"readonly"}`),                   // allowlisted RO MCP
 	)
 
 	blocks, err := exec.ExecuteStepActions(context.Background(), run, actions)
@@ -571,11 +574,11 @@ func TestExecuteStepActionsPreExecutionBlockedZeroExec(t *testing.T) {
 		t.Fatalf("blocked tool execute counts write=%d secret=%d errPolicy=%d, want all 0",
 			writeT.calls.Load(), deniedReadT.calls.Load(), errPolicyT.calls.Load())
 	}
-	if readT.calls.Load() != 1 || mcpT.calls.Load() != 1 || observedInput != `{"path":"ok.go"}` {
+	if readT.calls.Load() != 1 || mcpT.calls.Load() != 1 || observedInput != `{"path":"ok.go","note":"__eri_invalid_args__"}` {
 		t.Fatalf("allowed counts read=%d mcp=%d observedInput=%q", readT.calls.Load(), mcpT.calls.Load(), observedInput)
 	}
 	if sawMCPReq.Profile != tool.ToolProfileReadOnly || sawMCPReq.ResolvedTarget != "mcp/ro" ||
-		sawMCPReq.EffectiveSideEffect != tool.SideEffectReadOnly || sawMCPReq.Call.ActionID != actions[12].ID ||
+		sawMCPReq.EffectiveSideEffect != tool.SideEffectReadOnly || sawMCPReq.Call.ActionID != actions[13].ID ||
 		sawMCPReq.Call.RunID != run.ID || sawMCPReq.Call.SessionID != env.session.ID || sawMCPReq.Call.StepNo != 1 {
 		t.Fatalf("unexpected PolicyRequest forwarded to custom hook: %+v", sawMCPReq)
 	}
@@ -584,33 +587,96 @@ func TestExecuteStepActionsPreExecutionBlockedZeroExec(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ListActionsByRun() error: %v", err)
 	}
-	for i := 0; i < 11; i++ {
+	for i := 0; i < 12; i++ {
 		if stored[i].State != store.ActionStateBlocked || strings.TrimSpace(stored[i].ErrorMessage) == "" || !blocks[i].IsError || blocks[i].ToolOutput == "" {
 			t.Fatalf("blocked[%d] db=(%q,%q) block=%+v", i, stored[i].State, stored[i].ErrorMessage, blocks[i])
 		}
 	}
-	if !strings.Contains(stored[3].ErrorMessage, "reserved sentinel key") || !strings.Contains(stored[4].ErrorMessage, "reserved sentinel key") {
-		t.Fatalf("spoofed sentinel reasons = (%q, %q), want trusted reserved sentinel reason", stored[3].ErrorMessage, stored[4].ErrorMessage)
+	for _, idx := range []int{3, 4, 5} {
+		if !strings.Contains(stored[idx].ErrorMessage, "reserved sentinel key") {
+			t.Fatalf("stored[%d] sentinel reason = %q, want trusted reserved sentinel reason", idx, stored[idx].ErrorMessage)
+		}
 	}
-	for i := 11; i < 13; i++ {
+	for i := 12; i < 14; i++ {
 		if stored[i].State != store.ActionStateAccepted || blocks[i].IsError {
 			t.Fatalf("allowed[%d] db=%q block=%+v, want ACCEPTED non-error", i, stored[i].State, blocks[i])
 		}
 	}
 
 	blockedEvents := 0
-	for _, d := range decodeActionEvents(t, readN(t, sub, 15)) {
+	for _, d := range decodeActionEvents(t, readN(t, sub, 16)) {
 		if d.State == store.ActionStateBlocked {
 			blockedEvents++
 		}
 	}
-	if blockedEvents != 11 {
-		t.Fatalf("blocked EventActionUpdated count = %d, want 11", blockedEvents)
+	if blockedEvents != 12 {
+		t.Fatalf("blocked EventActionUpdated count = %d, want 12", blockedEvents)
+	}
+
+	// Direct ExecuteStepActions call with raw Unicode-escaped sentinel key (bypassing PrepareStepActions)
+	// must also be blocked with zero executions.
+	_, rawEscaped, err := env.store.CommitAssistantStepActions(context.Background(), store.CommitStepActionsParams{
+		RunID: run.ID, ExpectedEpoch: run.Epoch, StepNo: 2,
+		Message: store.StoredMessage{Role: model.RoleAssistant, Content: []model.ContentBlock{testkit.ToolUseBlock("raw_esc", "read", `{"\u005f_eri_invalid_args__":true}`)}, StopReason: model.StopReasonToolUse},
+		Actions: []store.Action{{ToolUseID: "raw_esc", ToolName: "read", ArgsJSON: json.RawMessage(`{"\u005f_eri_invalid_args__":true}`), SideEffect: true}},
+	})
+	if err != nil {
+		t.Fatalf("CommitAssistantStepActions(raw escaped) error: %v", err)
+	}
+	if escBlocks, err := exec.ExecuteStepActions(context.Background(), run, rawEscaped); err != nil || len(escBlocks) != 1 || !escBlocks[0].IsError || readT.calls.Load() != 1 {
+		t.Fatalf("raw escaped sentinel = (%+v, %v) calls=%d, want 1 blocked result and 0 new executions", escBlocks, err, readT.calls.Load())
+	}
+
+	// Risk escalation after commit (read_only snapshot -> live mutating/unknown under full profile)
+	// must fail closed to BLOCKED with zero execution so SideEffect=false can never run a mutation.
+	envEsc := newExecEnv(t)
+	fullRun := envEsc.createRun(t, tool.ToolProfileFull)
+	var liveSE atomic.Value
+	liveSE.Store(tool.SideEffectReadOnly)
+	escalatingT := &testClassifierTool{
+		testTool: testTool{name: "dyn_mcp", sideEffect: tool.SideEffectUnknown},
+		classifyFn: func(_ context.Context, call tool.Call) (tool.CallMetadata, error) {
+			if strings.Contains(string(call.Input), `"unk"`) && liveSE.Load() != tool.SideEffectReadOnly {
+				return tool.CallMetadata{ResolvedTarget: "srv/unk", SideEffect: tool.SideEffectUnknown}, nil
+			}
+			return tool.CallMetadata{ResolvedTarget: "srv/mut", SideEffect: liveSE.Load().(tool.SideEffect)}, nil
+		},
+	}
+	safeReadT := &testTool{name: "read", sideEffect: tool.SideEffectReadOnly}
+	escExec := mustExecutor(t, core.ActionExecutorConfig{Store: envEsc.store, Tools: mustRegistry(t, escalatingT, safeReadT)})
+	escActions := envEsc.prepareAndCommit(t, escExec, fullRun, 1,
+		testkit.ToolUseBlock("e0", "dyn_mcp", `{"kind":"mut"}`),
+		testkit.ToolUseBlock("e1", "dyn_mcp", `{"kind":"unk"}`),
+		testkit.ToolUseBlock("e2", "read", `{}`),
+	)
+	if escActions[0].SideEffect || escActions[1].SideEffect {
+		t.Fatalf("expected initial read_only snapshot (SideEffect=false), got (%v, %v)", escActions[0].SideEffect, escActions[1].SideEffect)
+	}
+	liveSE.Store(tool.SideEffectMutating)
+
+	escResults, err := escExec.ExecuteStepActions(context.Background(), fullRun, escActions)
+	if err != nil {
+		t.Fatalf("ExecuteStepActions(escalated) error: %v", err)
+	}
+	if escalatingT.calls.Load() != 0 || safeReadT.calls.Load() != 1 {
+		t.Fatalf("escalatingCalls=%d safeReadCalls=%d, want 0/1", escalatingT.calls.Load(), safeReadT.calls.Load())
+	}
+	escStored, err := envEsc.store.ListActionsByRun(context.Background(), fullRun.ID)
+	if err != nil {
+		t.Fatalf("ListActionsByRun(escalated) error: %v", err)
+	}
+	for i := 0; i < 2; i++ {
+		if escStored[i].State != store.ActionStateBlocked || !strings.Contains(escStored[i].ErrorMessage, "escalated") || !escResults[i].IsError {
+			t.Fatalf("escalated[%d] db=(%q,%q) res=%+v, want BLOCKED with escalated error", i, escStored[i].State, escStored[i].ErrorMessage, escResults[i])
+		}
+	}
+	if escStored[2].State != store.ActionStateAccepted || escResults[2].IsError {
+		t.Fatalf("sibling read db=%q res=%+v, want ACCEPTED non-error", escStored[2].State, escResults[2])
 	}
 
 	// Nil Tools registry must block all actions cleanly.
 	nilExec := mustExecutor(t, core.ActionExecutorConfig{Store: env.store})
-	a2 := env.prepareAndCommit(t, nilExec, run, 2, testkit.ToolUseBlock("n0", "read", `{}`))
+	a2 := env.prepareAndCommit(t, nilExec, run, 3, testkit.ToolUseBlock("n0", "read", `{}`))
 	if b2, err := nilExec.ExecuteStepActions(context.Background(), run, a2); err != nil || len(b2) != 1 || !b2[0].IsError {
 		t.Fatalf("nil-tools ExecuteStepActions = (%+v, %v), want 1 blocked error result", b2, err)
 	}
@@ -785,6 +851,21 @@ func TestExecuteStepActionsStaleEpochAndCancellation(t *testing.T) {
 		}
 		if secondT.calls.Load() != 0 || stored[0].State != store.ActionStateRunning || stored[1].State != store.ActionStatePending {
 			t.Fatalf("secondCalls=%d states=(%q,%q), want 0 and (running,pending)", secondT.calls.Load(), stored[0].State, stored[1].State)
+		}
+		// Re-submitting reloaded running actions (even under a denying policy) must be rejected
+		// instead of overwriting running -> BLOCKED or masking unconfirmed side effects.
+		denyAllExec := mustExecutor(t, core.ActionExecutorConfig{
+			Store: env.store, Tools: mustRegistry(t, firstT, secondT),
+			Policies: tool.NewPolicyChain(tool.PolicyHookFunc(func(context.Context, tool.PolicyRequest) (tool.PolicyDecision, error) {
+				return tool.DenyDecision("deny on resubmission"), nil
+			})),
+		})
+		if _, err := denyAllExec.ExecuteStepActions(context.Background(), run, stored); !errors.Is(err, core.ErrInvalidActionInput) {
+			t.Fatalf("resubmit running actions err = %v, want ErrInvalidActionInput", err)
+		}
+		afterResubmit, err := env.store.GetAction(context.Background(), stored[0].ID)
+		if err != nil || afterResubmit.State != store.ActionStateRunning {
+			t.Fatalf("running action state after rejected resubmit = (%q, %v), want running", afterResubmit.State, err)
 		}
 	})
 
