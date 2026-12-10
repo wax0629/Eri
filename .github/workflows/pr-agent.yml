@@ -8,6 +8,7 @@ on:
 concurrency:
   group: pr-agent-${{ github.event.issue.number }}
   cancel-in-progress: false
+  queue: max
 
 jobs:
   pr_agent:
@@ -37,8 +38,11 @@ jobs:
           GOOGLE_AI_STUDIO.GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
           config.model: "gemini/gemini-4-carbon"
           config.fallback_models: '[]'
+          config.reasoning_effort: "high"
+          config.additional_reasoning_effort_models: '["gemini/gemini-4-carbon"]'
           config.num_retries: "3"
           config.ai_timeout: "300"
+          PR_REVIEWER.PUBLISH_ERROR_DETAILS: "true"
           github_action_config.auto_review: "false"
           github_action_config.auto_describe: "false"
           github_action_config.auto_improve: "false"
