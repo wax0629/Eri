@@ -29,8 +29,9 @@ data/
 .env
 .env.*
 !.env.example
+auth.json
+auth.local.json
 models.local.json
-config.local.yaml
 
 # OS & Editor files (macOS / Windows)
 .DS_Store
