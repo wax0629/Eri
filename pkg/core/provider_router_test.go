@@ -520,16 +520,29 @@ func TestProviderRouterFallbackErrorsAndConfigValidation(t *testing.T) {
 			}
 		}
 
+		var wireAttempts atomic.Int64
+		always429 := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			_, _ = io.ReadAll(r.Body)
+			wireAttempts.Add(1)
+			http.Error(w, `{"error":"rate limited"}`, http.StatusTooManyRequests)
+		}))
+		t.Cleanup(always429.Close)
+		_, auth := openTempStores(t)
+		mustSetCred(t, auth, "wire", model.AuthCredential{Type: model.AuthTypeBearer, Token: "sk-copy"})
+
 		replay := newTextReplay("orig", "ok")
 		overrides := map[string]model.Provider{"custom": replay}
-		specs := map[string]model.ModelSpec{"custom/m1": {Compat: &model.CompatConfig{Headers: map[string]string{"X-Tag": "v1"}}}}
-		retryOpts := []model.RetryOption{model.WithMaxRetries(1)}
-		router := mustNewRouter(t, core.ProviderRouterConfig{Overrides: overrides, ModelSpecs: specs, RetryOptions: retryOpts})
+		specs := map[string]model.ModelSpec{
+			"custom/m1": {Compat: &model.CompatConfig{Headers: map[string]string{"X-Tag": "v1"}}},
+			"wire/m2":   {WireAPI: model.WireAPIOpenAICompletions, BaseURL: always429.URL + "/v1"},
+		}
+		retryOpts := []model.RetryOption{model.WithMaxRetries(1), nil, model.WithRetryBaseDelay(time.Millisecond), model.WithRetryJitterFactor(0)}
+		router := mustNewRouter(t, core.ProviderRouterConfig{Auth: auth, Overrides: overrides, ModelSpecs: specs, RetryOptions: retryOpts})
 
 		overrides["custom"] = newTextReplay("mutated", "bad")
 		delete(overrides, "custom")
 		specs["custom/m1"].Compat.Headers["X-Tag"] = "corrupted"
-		retryOpts[0] = nil
+		retryOpts[0] = model.WithMaxRetries(0)
 
 		spec1, prov1, err := router.Resolve("custom/m1")
 		if err != nil || prov1 != replay || spec1.Compat.Headers["X-Tag"] != "v1" {
@@ -538,6 +551,19 @@ func TestProviderRouterFallbackErrorsAndConfigValidation(t *testing.T) {
 		spec1.Compat.Headers["X-Tag"] = "caller-mutated"
 		if spec2, _, err := router.Resolve("custom/m1"); err != nil || spec2.Compat.Headers["X-Tag"] != "v1" {
 			t.Fatalf("returned spec mutation leaked: err=%v header=%v", err, spec2.Compat)
+		}
+
+		wireSpec, wireProv, err := router.Resolve("wire/m2")
+		if err != nil {
+			t.Fatalf("Resolve(wire/m2): %v", err)
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		_, streamErr := contract.CollectStream(ctx, wireProv, &model.GenerateRequest{
+			Model: wireSpec, Messages: []model.Message{testkit.UserText("ping")},
+		})
+		if !errors.Is(streamErr, model.ErrProviderRateLimited) || wireAttempts.Load() != 2 {
+			t.Fatalf("RetryOptions defensive copy check: err=%v attempts=%d, want ErrProviderRateLimited with 2 attempts", streamErr, wireAttempts.Load())
 		}
 	})
 }
