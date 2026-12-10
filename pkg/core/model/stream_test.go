@@ -14,6 +14,7 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"github.com/wax0629/eri/internal/testkit"
 	"github.com/wax0629/eri/pkg/core/model"
 )
 
@@ -434,6 +435,179 @@ func TestOpenSSEStreamTimeoutsCancelBodyCloseAndRedirects(t *testing.T) {
 			t.Errorf("empty auth err=%v", err)
 		}
 	})
+}
+
+func TestOpenSSEStreamPlaintextQueryCredentials(t *testing.T) {
+	t.Parallel()
+
+	const secretCanary = "sec-canary-01"
+	const malformedSecretCanary = "sec%zz-canary-01"
+
+	cases := []struct {
+		name          string
+		url           string
+		allowInsecure bool
+		wantReject    bool
+	}{
+		// Non-loopback plaintext http:// with credential query params must be rejected.
+		{name: "reject_key", url: "http://relay.example.com/v1?key=" + secretCanary, wantReject: true},
+		{name: "reject_api_key", url: "http://relay.example.com/v1?api_key=" + secretCanary, wantReject: true},
+		{name: "reject_api_hyphen_key", url: "http://relay.example.com/v1?api-key=" + secretCanary, wantReject: true},
+		{name: "reject_apikey", url: "http://relay.example.com/v1?apikey=" + secretCanary, wantReject: true},
+		{name: "reject_token", url: "http://relay.example.com/v1?token=" + secretCanary, wantReject: true},
+		{name: "reject_access_token", url: "http://relay.example.com/v1?access_token=" + secretCanary, wantReject: true},
+		{name: "reject_access_hyphen_token", url: "http://relay.example.com/v1?access-token=" + secretCanary, wantReject: true},
+		{name: "reject_auth_token", url: "http://relay.example.com/v1?auth_token=" + secretCanary, wantReject: true},
+		{name: "reject_auth_hyphen_token", url: "http://relay.example.com/v1?auth-token=" + secretCanary, wantReject: true},
+		{name: "reject_refresh_token", url: "http://relay.example.com/v1?refresh_token=" + secretCanary, wantReject: true},
+		{name: "reject_secret", url: "http://relay.example.com/v1?secret=" + secretCanary, wantReject: true},
+		{name: "reject_camel_accesstoken", url: "http://relay.example.com/v1?accessToken=" + secretCanary, wantReject: true},
+		{name: "reject_case_insensitive_KEY", url: "http://relay.example.com/v1?KEY=" + secretCanary, wantReject: true},
+		{name: "reject_case_insensitive_ApiKey", url: "HTTP://relay.example.com/v1?Api-Key=" + secretCanary, wantReject: true},
+		{name: "reject_semicolon_query", url: "http://relay.example.com/v1?alt=sse;key=" + secretCanary, wantReject: true},
+		{name: "reject_malformed_prior_param", url: "http://relay.example.com/v1?foo=%zz&key=" + secretCanary, wantReject: true},
+		{name: "reject_malformed_secret_value", url: "http://relay.example.com/v1?key=" + malformedSecretCanary, wantReject: true},
+		{name: "reject_percent_encoded_key", url: "http://relay.example.com/v1?%6Bey=" + secretCanary, wantReject: true},
+		{name: "reject_empty_then_nonempty_key", url: "http://relay.example.com/v1?key=&key=" + secretCanary, wantReject: true},
+
+		// Allowed requests: non-credential query params, blank values, HTTPS, loopback, and AllowInsecureHTTP.
+		{name: "allow_alt_sse", url: "http://relay.example.com/v1?alt=sse"},
+		{name: "allow_api_version", url: "http://relay.example.com/v1?api-version=2025"},
+		{name: "allow_non_credential_params", url: "http://relay.example.com/v1?alt=sse&api-version=2025-04-01&pageToken=pg1"},
+		{name: "allow_empty_key_value", url: "http://relay.example.com/v1?key="},
+		{name: "allow_valueless_key", url: "http://relay.example.com/v1?key"},
+		{name: "allow_blank_encoded_values", url: "http://relay.example.com/v1?key=%20&api_key=+"},
+		{name: "allow_https_credentials", url: "https://relay.example.com/v1?key=" + secretCanary + "&access_token=" + secretCanary},
+		{name: "allow_loopback_localhost", url: "http://localhost:8080/v1?key=" + secretCanary},
+		{name: "allow_loopback_sub_localhost", url: "http://gw.localhost/v1?api_key=" + secretCanary},
+		{name: "allow_loopback_ipv4", url: "http://127.0.0.1:8080/v1?token=" + secretCanary},
+		{name: "allow_loopback_ipv6", url: "http://[::1]:8080/v1?access_token=" + secretCanary},
+		{name: "allow_insecure_override", url: "http://relay.example.com/v1?key=" + secretCanary, allowInsecure: true},
+		{name: "allow_insecure_override_semicolon", url: "http://relay.example.com/v1?alt=sse;api_key=" + secretCanary, allowInsecure: true},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			var called atomic.Bool
+			rt := roundTripFunc(func(*http.Request) (*http.Response, error) {
+				called.Store(true)
+				return &http.Response{StatusCode: 200, Header: make(http.Header), Body: io.NopCloser(strings.NewReader("data: ok\n\n"))}, nil
+			})
+			cfg := model.StreamClientConfig{
+				HTTPClient:        &http.Client{Transport: rt},
+				AllowInsecureHTTP: tc.allowInsecure,
+			}
+			s, err := model.OpenSSEStream(context.Background(), cfg, model.HTTPStreamRequest{URL: tc.url})
+			if tc.wantReject {
+				if !errors.Is(err, model.ErrProviderInvalidInput) {
+					t.Fatalf("OpenSSEStream(%q) err = %v, want ErrProviderInvalidInput", tc.url, err)
+				}
+				if called.Load() {
+					t.Fatalf("OpenSSEStream(%q) reached transport despite rejection", tc.url)
+				}
+				if strings.Contains(err.Error(), secretCanary) || strings.Contains(err.Error(), malformedSecretCanary) {
+					t.Fatalf("OpenSSEStream(%q) leaked secret in error %q", tc.url, err.Error())
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("OpenSSEStream(%q) unexpected err = %v", tc.url, err)
+			}
+			_ = s.Close()
+			if !called.Load() {
+				t.Fatalf("OpenSSEStream(%q) did not reach transport", tc.url)
+			}
+		})
+	}
+}
+
+func TestProviderPlaintextQueryCredentialsGuard(t *testing.T) {
+	t.Parallel()
+
+	const (
+		geminiCanary = "AIzaCanaryQuerySecret01"
+		openAICanary = "sk-proj-canary-query-02"
+		anthroCanary = "tok-anthropic-canary-03"
+	)
+
+	newProvider := func(t *testing.T, wire model.WireAPI, cfg model.StreamClientConfig) (model.Provider, model.ModelSpec) {
+		t.Helper()
+		switch wire {
+		case model.WireAPIGoogleGemini:
+			return model.NewGeminiProvider(model.WithGeminiStreamClient(cfg)), testkit.Spec("google", wire, "gemini-2.5-pro")
+		case model.WireAPIOpenAICompletions:
+			return model.NewOpenAICompletionsProvider(model.OpenAICompletionsConfig{StreamConfig: cfg}), testkit.Spec("openai", wire, "gpt-5")
+		case model.WireAPIOpenAIResponses:
+			return model.NewOpenAIResponsesProvider(model.WithOpenAIResponsesStreamConfig(cfg)), testkit.Spec("openai", wire, "gpt-5")
+		case model.WireAPIAnthropicMessages:
+			return model.NewAnthropicMessagesProvider(model.WithAnthropicStreamConfig(cfg)), testkit.Spec("anthropic", wire, "claude-sonnet-4-5")
+		default:
+			t.Fatalf("unsupported wire %q", wire)
+			return nil, model.ModelSpec{}
+		}
+	}
+
+	cases := []struct {
+		name       string
+		wire       model.WireAPI
+		baseURL    string
+		allowHTTP  bool
+		wantReject bool
+		canary     string
+	}{
+		{name: "gemini_reject_query_key", wire: model.WireAPIGoogleGemini, baseURL: "http://relay.example.com/v1beta?key=" + geminiCanary, wantReject: true, canary: geminiCanary},
+		{name: "gemini_allow_alt_sse", wire: model.WireAPIGoogleGemini, baseURL: "http://relay.example.com/v1beta?alt=sse"},
+		{name: "gemini_allow_insecure_override", wire: model.WireAPIGoogleGemini, baseURL: "http://relay.example.com/v1beta?key=" + geminiCanary, allowHTTP: true},
+		{name: "gemini_allow_loopback", wire: model.WireAPIGoogleGemini, baseURL: "http://127.0.0.1:8080/v1beta?key=" + geminiCanary},
+		{name: "openai_completions_reject_api_key", wire: model.WireAPIOpenAICompletions, baseURL: "http://relay.example.com/v1?api_key=" + openAICanary, wantReject: true, canary: openAICanary},
+		{name: "openai_completions_reject_semicolon_key", wire: model.WireAPIOpenAICompletions, baseURL: "http://relay.example.com/v1?api-version=2025;api_key=" + openAICanary, wantReject: true, canary: openAICanary},
+		{name: "openai_completions_allow_api_version", wire: model.WireAPIOpenAICompletions, baseURL: "http://relay.example.com/v1?api-version=2025"},
+		{name: "openai_responses_reject_api_key", wire: model.WireAPIOpenAIResponses, baseURL: "http://relay.example.com/v1?api_key=" + openAICanary, wantReject: true, canary: openAICanary},
+		{name: "anthropic_reject_access_token", wire: model.WireAPIAnthropicMessages, baseURL: "http://relay.example.com/v1?access_token=" + anthroCanary, wantReject: true, canary: anthroCanary},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			var called atomic.Bool
+			rt := roundTripFunc(func(*http.Request) (*http.Response, error) {
+				called.Store(true)
+				return &http.Response{StatusCode: 200, Header: make(http.Header), Body: io.NopCloser(strings.NewReader("data: [DONE]\n\n"))}, nil
+			})
+			p, spec := newProvider(t, tc.wire, model.StreamClientConfig{
+				HTTPClient:        &http.Client{Transport: rt},
+				AllowInsecureHTTP: tc.allowHTTP,
+			})
+			spec.BaseURL = tc.baseURL
+			ch, err := p.Stream(context.Background(), &model.GenerateRequest{
+				Model:    spec,
+				Messages: []model.Message{testkit.UserText("ping")},
+			})
+			if tc.wantReject {
+				if !errors.Is(err, model.ErrProviderInvalidInput) {
+					t.Fatalf("Stream() err = %v, want ErrProviderInvalidInput", err)
+				}
+				if called.Load() {
+					t.Fatal("Stream() reached transport despite plaintext query credential")
+				}
+				if tc.canary != "" && strings.Contains(err.Error(), tc.canary) {
+					t.Fatalf("Stream() leaked secret %q in error %q", tc.canary, err.Error())
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("Stream() unexpected err = %v", err)
+			}
+			for range ch {
+			}
+			if !called.Load() {
+				t.Fatal("Stream() did not reach transport")
+			}
+		})
+	}
 }
 
 type closeFunc func() error

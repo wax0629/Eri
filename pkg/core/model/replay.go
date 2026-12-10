@@ -1253,8 +1253,15 @@ func isSensitiveQueryKey(key string) bool {
 }
 
 func containsSensitiveToken(lower string) bool {
-	if strings.Contains(lower, "apikey") || strings.Contains(lower, "api_key") || strings.Contains(lower, "api-key") {
-		return true
+	for _, substr := range []string{
+		"apikey", "api_key", "api-key",
+		"accesstoken", "authtoken", "refreshtoken", "idtoken", "sessiontoken",
+		"accesskey", "access_key", "access-key",
+		"apisecret", "clientsecret", "secretkey",
+	} {
+		if strings.Contains(lower, substr) {
+			return true
+		}
 	}
 	segments := strings.FieldsFunc(lower, func(r rune) bool {
 		return r == '-' || r == '_' || r == '.' || r == '/' || r == ' '

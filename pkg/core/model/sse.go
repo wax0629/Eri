@@ -325,7 +325,7 @@ func buildStreamHTTPRequest(ctx context.Context, req HTTPStreamRequest, allowIns
 	if err != nil || u.String() == "" || u.User != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
 		return nil, invalid("expected valid http(s) stream endpoint URL without userinfo", nil)
 	}
-	if u.Scheme == "http" && !allowInsecureHTTP && hasRequestCredentials(req) && !isLoopbackHost(u.Hostname()) {
+	if u.Scheme == "http" && !allowInsecureHTTP && hasRequestCredentials(req, u) && !isLoopbackHost(u.Hostname()) {
 		return nil, invalid("refusing to send credentials over plaintext http to non-loopback host (set AllowInsecureHTTP to override)", nil)
 	}
 	method := req.Method
@@ -362,7 +362,7 @@ func buildStreamHTTPRequest(ctx context.Context, req HTTPStreamRequest, allowIns
 	return httpReq, nil
 }
 
-func hasRequestCredentials(req HTTPStreamRequest) bool {
+func hasRequestCredentials(req HTTPStreamRequest, u *url.URL) bool {
 	if req.Auth != nil {
 		return true
 	}
@@ -375,7 +375,39 @@ func hasRequestCredentials(req HTTPStreamRequest) bool {
 			return true
 		}
 	}
+	return u != nil && hasSensitiveQueryCredentials(u.RawQuery)
+}
+
+func hasSensitiveQueryCredentials(rawQuery string) bool {
+	for rest := rawQuery; rest != ""; {
+		var pair string
+		if idx := strings.IndexAny(rest, "&;"); idx >= 0 {
+			pair, rest = rest[:idx], rest[idx+1:]
+		} else {
+			pair, rest = rest, ""
+		}
+		if pair == "" {
+			continue
+		}
+		rawKey, rawVal, hasVal := strings.Cut(pair, "=")
+		if !hasVal {
+			continue
+		}
+		if !isSensitiveQueryKey(unescapeQueryPart(rawKey)) {
+			continue
+		}
+		if strings.TrimSpace(unescapeQueryPart(rawVal)) != "" {
+			return true
+		}
+	}
 	return false
+}
+
+func unescapeQueryPart(raw string) string {
+	if unescaped, err := url.QueryUnescape(raw); err == nil {
+		return unescaped
+	}
+	return raw
 }
 
 func isLoopbackHost(host string) bool {
