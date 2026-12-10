@@ -28,19 +28,19 @@ func completedResponsesSSE(usageJSON string) string {
 		`data: {"type":"response.completed","response":{"status":"completed"` + usageJSON + `}}` + "\n\n"
 }
 
-type capturedHTTPReq struct {
+type responsesCapturedReq struct {
 	headers http.Header
 	body    []byte
 	path    string
 }
 
-func startCaptureServer(t *testing.T, status int, sseBody string) (*httptest.Server, <-chan capturedHTTPReq) {
+func startResponsesCaptureServer(t *testing.T, status int, sseBody string) (*httptest.Server, <-chan responsesCapturedReq) {
 	t.Helper()
-	captured := make(chan capturedHTTPReq, 1)
+	captured := make(chan responsesCapturedReq, 1)
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		body, _ := io.ReadAll(r.Body)
 		select {
-		case captured <- capturedHTTPReq{headers: r.Header.Clone(), body: body, path: r.URL.RequestURI()}:
+		case captured <- responsesCapturedReq{headers: r.Header.Clone(), body: body, path: r.URL.RequestURI()}:
 		default:
 		}
 		if status != http.StatusOK {
@@ -62,7 +62,7 @@ func TestOpenAIResponsesRequestMappingAndAuth(t *testing.T) {
 
 	t.Run("transform_input_tools_store_headers_and_auth", func(t *testing.T) {
 		t.Parallel()
-		srv, captured := startCaptureServer(t, http.StatusOK, completedResponsesSSE(""))
+		srv, captured := startResponsesCaptureServer(t, http.StatusOK, completedResponsesSSE(""))
 
 		// Configure AuthStore with ${ENV_VAR} expansion so we verify end-to-end AuthProvider.Apply.
 		authStore, err := model.OpenAuthStore(
@@ -289,7 +289,7 @@ func TestOpenAIResponsesRequestMappingAndAuth(t *testing.T) {
 		} {
 			t.Run(tc.name, func(t *testing.T) {
 				t.Parallel()
-				srv, captured := startCaptureServer(t, http.StatusOK, completedResponsesSSE(""))
+				srv, captured := startResponsesCaptureServer(t, http.StatusOK, completedResponsesSSE(""))
 				spec := sameSpec.Clone()
 				spec.Reasoning = tc.reasoning
 				spec.ThinkingLevelMap = tc.thinkingMap
@@ -418,7 +418,7 @@ func TestOpenAIResponsesUsageAndTerminalEvents(t *testing.T) {
 		} {
 			t.Run(tc.name, func(t *testing.T) {
 				t.Parallel()
-				srv, _ := startCaptureServer(t, http.StatusOK, completedResponsesSSE(tc.usageJSON))
+				srv, _ := startResponsesCaptureServer(t, http.StatusOK, completedResponsesSSE(tc.usageJSON))
 				p := model.NewOpenAIResponsesProvider(model.WithOpenAIResponsesBaseURL(srv.URL), model.WithOpenAIResponsesHTTPClient(srv.Client()))
 				events, err := contract.CollectStream(context.Background(), p, &model.GenerateRequest{
 					Model:    testkit.Spec("openai", model.WireAPIOpenAIResponses, "gpt-5"),
@@ -520,7 +520,7 @@ func TestOpenAIResponsesUsageAndTerminalEvents(t *testing.T) {
 		} {
 			t.Run(tc.name, func(t *testing.T) {
 				t.Parallel()
-				srv, _ := startCaptureServer(t, http.StatusOK, tc.sse)
+				srv, _ := startResponsesCaptureServer(t, http.StatusOK, tc.sse)
 				p := model.NewOpenAIResponsesProvider(model.WithOpenAIResponsesBaseURL(srv.URL), model.WithOpenAIResponsesHTTPClient(srv.Client()))
 				events, err := contract.CollectStream(context.Background(), p, &model.GenerateRequest{
 					Model:    testkit.Spec("openai", model.WireAPIOpenAIResponses, "gpt-5"),
@@ -568,7 +568,7 @@ func TestOpenAIResponsesUsageAndTerminalEvents(t *testing.T) {
 		bigArgsSSE := "event: response.output_item.added\n" +
 			`data: {"type":"response.output_item.added","output_index":0,"item":{"id":"fc_1","type":"function_call","call_id":"call_1","name":"write"}}` + "\n\n" +
 			strings.Repeat(`data: {"type":"response.function_call_arguments.delta","item_id":"fc_1","output_index":0,"delta":"`+chunk+`"}`+"\n\n", 4)
-		srvArgs, _ := startCaptureServer(t, http.StatusOK, bigArgsSSE)
+		srvArgs, _ := startResponsesCaptureServer(t, http.StatusOK, bigArgsSSE)
 		pArgs := model.NewOpenAIResponsesProvider(
 			model.WithOpenAIResponsesBaseURL(srvArgs.URL),
 			model.WithOpenAIResponsesStreamConfig(model.StreamClientConfig{HTTPClient: srvArgs.Client(), MaxSSEEventBytes: 300}),
@@ -586,7 +586,7 @@ func TestOpenAIResponsesUsageAndTerminalEvents(t *testing.T) {
 			id := strconv.Itoa(i)
 			manyItems.WriteString(`data: {"type":"response.output_item.added","output_index":` + id + `,"item":{"id":"fc_` + id + `","type":"message"}}` + "\n\n")
 		}
-		srvItems, _ := startCaptureServer(t, http.StatusOK, manyItems.String())
+		srvItems, _ := startResponsesCaptureServer(t, http.StatusOK, manyItems.String())
 		pItems := model.NewOpenAIResponsesProvider(model.WithOpenAIResponsesBaseURL(srvItems.URL), model.WithOpenAIResponsesHTTPClient(srvItems.Client()))
 		evItems, err := contract.CollectStream(context.Background(), pItems, &model.GenerateRequest{
 			Model: testkit.Spec("openai", model.WireAPIOpenAIResponses, "gpt-5"), Messages: []model.Message{testkit.UserText("hi")},
