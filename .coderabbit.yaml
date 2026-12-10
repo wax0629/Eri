@@ -7,7 +7,7 @@ reviews:
   auto_review:
     enabled: true
     drafts: false
-    auto_incremental_review: true
+    auto_incremental_review: false # 后续 commit/push 不自动触发，按需手动 @coderabbitai review
   path_filters:
     - "!web/package-lock.json"
     - "!assets/**"
