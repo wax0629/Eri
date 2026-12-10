@@ -1,6 +1,7 @@
 package model
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -26,7 +27,7 @@ var (
 	ErrInvalidEnvPlaceholder = errors.New("invalid environment variable placeholder")
 	// ErrMissingEnvVar indicates a referenced ${ENV_VAR} is unset or empty.
 	ErrMissingEnvVar = errors.New("referenced environment variable is unset or empty")
-	// ErrInsecureCredentialFile indicates auth.json is a symlink, directory, or has unsafe permissions.
+	// ErrInsecureCredentialFile indicates auth.json is a symlink, directory, non-regular file, or has unsafe permissions.
 	ErrInsecureCredentialFile = errors.New("insecure credential file")
 )
 
@@ -67,6 +68,9 @@ func atomicWriteFile(path string, data []byte, perm os.FileMode, isPrivate bool)
 			}
 			if info.IsDir() {
 				return fmt.Errorf("%w: %s is a directory", ErrInsecureCredentialFile, cleanPath)
+			}
+			if !info.Mode().IsRegular() {
+				return fmt.Errorf("%w: %s must be a regular file", ErrInsecureCredentialFile, cleanPath)
 			}
 		} else if !errors.Is(err, os.ErrNotExist) {
 			return fmt.Errorf("stat %s: %w", cleanPath, err)
@@ -124,6 +128,9 @@ func ensurePrivateFilePerm(path string) error {
 	if info.IsDir() {
 		return fmt.Errorf("%w: %s is a directory", ErrInsecureCredentialFile, path)
 	}
+	if !info.Mode().IsRegular() {
+		return fmt.Errorf("%w: %s must be a regular file", ErrInsecureCredentialFile, path)
+	}
 	if runtime.GOOS == "windows" {
 		return nil
 	}
@@ -137,9 +144,6 @@ func ensurePrivateFilePerm(path string) error {
 }
 
 func verifyPrivateFilePerm(path string) error {
-	if runtime.GOOS == "windows" {
-		return nil
-	}
 	info, err := os.Lstat(path)
 	if err != nil {
 		return fmt.Errorf("%w: stat %s: %w", ErrInsecureCredentialFile, path, err)
@@ -147,10 +151,27 @@ func verifyPrivateFilePerm(path string) error {
 	if info.Mode()&os.ModeSymlink != 0 {
 		return fmt.Errorf("%w: %s must not be a symlink", ErrInsecureCredentialFile, path)
 	}
+	if !info.Mode().IsRegular() {
+		return fmt.Errorf("%w: %s must be a regular file", ErrInsecureCredentialFile, path)
+	}
+	if runtime.GOOS == "windows" {
+		return nil
+	}
 	if got := info.Mode().Perm(); got != privateFilePerm {
 		return fmt.Errorf("%w: %s has mode %04o, want %04o", ErrInsecureCredentialFile, path, got, privateFilePerm)
 	}
 	return nil
+}
+
+func unmarshalJSONObject(raw []byte, dst any) error {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 {
+		return errors.New("empty JSON document")
+	}
+	if trimmed[0] != '{' {
+		return fmt.Errorf("expected JSON object, got %q", trimmed[0])
+	}
+	return json.Unmarshal(trimmed, dst)
 }
 
 func expandEnvPlaceholders(raw string, lookup func(string) (string, bool)) (string, []string, error) {

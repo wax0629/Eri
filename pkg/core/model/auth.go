@@ -2,7 +2,6 @@ package model
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"net/http"
@@ -75,7 +74,7 @@ func (c AuthCredential) Validate() error {
 	if c.Key != "" && c.Token != "" && c.Key != c.Token {
 		return fmt.Errorf("%w: key and token cannot both be set to different values", ErrInvalidCredential)
 	}
-	if strings.ContainsAny(c.Header, "\r\n:") {
+	if c.Header != "" && !isValidHTTPHeaderName(c.Header) {
 		return fmt.Errorf("%w: invalid header name %q", ErrInvalidCredential, c.Header)
 	}
 	if strings.ContainsAny(c.Prefix, "\r\n") {
@@ -249,29 +248,38 @@ func (s *AuthStore) DeleteCredential(providerID string) error {
 // View returns the redacted credential view for providerID without exposing plaintext secrets.
 func (s *AuthStore) View(providerID string) (AuthCredentialView, bool) {
 	s.mu.RLock()
-	defer s.mu.RUnlock()
-
 	cred, ok := s.cfg.Providers[providerID]
+	lookup := s.lookupEnv
+	s.mu.RUnlock()
+
 	if !ok {
 		return AuthCredentialView{}, false
 	}
-	return buildAuthCredentialView(providerID, cred, s.lookupEnv), true
+	return buildAuthCredentialView(providerID, cred, lookup), true
 }
 
 // Views returns redacted credential views for all configured providers sorted by provider ID.
 func (s *AuthStore) Views() []AuthCredentialView {
-	s.mu.RLock()
-	defer s.mu.RUnlock()
-
-	ids := make([]string, 0, len(s.cfg.Providers))
-	for id := range s.cfg.Providers {
-		ids = append(ids, id)
+	type snapshotEntry struct {
+		id   string
+		cred AuthCredential
 	}
-	slices.Sort(ids)
 
-	views := make([]AuthCredentialView, 0, len(ids))
-	for _, id := range ids {
-		views = append(views, buildAuthCredentialView(id, s.cfg.Providers[id], s.lookupEnv))
+	s.mu.RLock()
+	entries := make([]snapshotEntry, 0, len(s.cfg.Providers))
+	for id, cred := range s.cfg.Providers {
+		entries = append(entries, snapshotEntry{id: id, cred: cred})
+	}
+	lookup := s.lookupEnv
+	s.mu.RUnlock()
+
+	slices.SortFunc(entries, func(a, b snapshotEntry) int {
+		return strings.Compare(a.id, b.id)
+	})
+
+	views := make([]AuthCredentialView, 0, len(entries))
+	for _, entry := range entries {
+		views = append(views, buildAuthCredentialView(entry.id, entry.cred, lookup))
 	}
 	return views
 }
@@ -307,7 +315,9 @@ func (s *AuthStore) Resolve(providerID string) (ResolvedCredential, error) {
 	}, nil
 }
 
-// AuthProvider builds a dynamic APIKeyAuthProvider or BearerAuthProvider bound to s for providerID.
+// AuthProvider builds a dynamic AuthProvider bound to s for providerID.
+// It resolves the latest credential on each Apply/Refresh call and adapts automatically
+// if the provider switches between api_key and bearer credentials via SetCredential.
 func (s *AuthStore) AuthProvider(providerID string, wireAPI WireAPI) (AuthProvider, error) {
 	s.mu.RLock()
 	cred, ok := s.cfg.Providers[providerID]
@@ -316,44 +326,81 @@ func (s *AuthStore) AuthProvider(providerID string, wireAPI WireAPI) (AuthProvid
 	if !ok {
 		return nil, fmt.Errorf("%w: %s", ErrAuthNotFound, providerID)
 	}
-
-	switch cred.Type {
-	case AuthTypeBearer:
-		return &BearerAuthProvider{
-			resolveFn: func(_ context.Context) (string, error) {
-				res, err := s.Resolve(providerID)
-				if err != nil {
-					return "", err
-				}
-				if res.Type != AuthTypeBearer {
-					return "", fmt.Errorf("%w: provider %s switched auth type to %s", ErrInvalidCredential, providerID, res.Type)
-				}
-				return res.Secret, nil
-			},
-		}, nil
-	case AuthTypeAPIKey:
-		defaultHeader := defaultHeaderForWireAPI(wireAPI)
-		return &APIKeyAuthProvider{
-			header: cred.Header,
-			prefix: cred.Prefix,
-			resolveFn: func(_ context.Context) (string, string, string, error) {
-				res, err := s.Resolve(providerID)
-				if err != nil {
-					return "", "", "", err
-				}
-				if res.Type != AuthTypeAPIKey {
-					return "", "", "", fmt.Errorf("%w: provider %s switched auth type to %s", ErrInvalidCredential, providerID, res.Type)
-				}
-				hdr := res.Header
-				if hdr == "" {
-					hdr = defaultHeader
-				}
-				return hdr, res.Prefix, res.Secret, nil
-			},
-		}, nil
-	default:
+	if !cred.Type.IsValid() {
 		return nil, fmt.Errorf("%w: unsupported auth type %q", ErrInvalidCredential, cred.Type)
 	}
+
+	return &storeAuthProvider{
+		store:         s,
+		providerID:    providerID,
+		defaultHeader: defaultHeaderForWireAPI(wireAPI),
+		fallbackType:  cred.Type,
+	}, nil
+}
+
+type storeAuthProvider struct {
+	store         *AuthStore
+	providerID    string
+	defaultHeader string
+	fallbackType  AuthType
+}
+
+func (p *storeAuthProvider) Type() string {
+	p.store.mu.RLock()
+	cred, ok := p.store.cfg.Providers[p.providerID]
+	p.store.mu.RUnlock()
+	if ok && cred.Type.IsValid() {
+		return string(cred.Type)
+	}
+	return string(p.fallbackType)
+}
+
+func (p *storeAuthProvider) Apply(ctx context.Context, req *http.Request) error {
+	if ctx != nil {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+	}
+	if req == nil {
+		return ErrNilHTTPRequest
+	}
+	res, err := p.store.Resolve(p.providerID)
+	if err != nil {
+		return err
+	}
+	if req.Header == nil {
+		req.Header = make(http.Header)
+	}
+	switch res.Type {
+	case AuthTypeBearer:
+		req.Header.Set("Authorization", "Bearer "+res.Secret)
+		return nil
+	case AuthTypeAPIKey:
+		hdr := res.Header
+		if strings.TrimSpace(hdr) == "" {
+			hdr = p.defaultHeader
+		}
+		req.Header.Set(hdr, res.Prefix+res.Secret)
+		return nil
+	default:
+		return fmt.Errorf("%w: unsupported auth type %q", ErrInvalidCredential, res.Type)
+	}
+}
+
+func (p *storeAuthProvider) Refresh(ctx context.Context) error {
+	if ctx != nil {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+	}
+	res, err := p.store.Resolve(p.providerID)
+	if err != nil {
+		return err
+	}
+	if !res.Type.IsValid() {
+		return fmt.Errorf("%w: unsupported auth type %q", ErrInvalidCredential, res.Type)
+	}
+	return nil
 }
 
 func defaultHeaderForWireAPI(wireAPI WireAPI) string {
@@ -396,7 +443,7 @@ func readAndValidateAuthFile(path string) (AuthConfig, error) {
 		return AuthConfig{}, fmt.Errorf("read %s: %w", path, err)
 	}
 	var cfg AuthConfig
-	if err := json.Unmarshal(raw, &cfg); err != nil {
+	if err := unmarshalJSONObject(raw, &cfg); err != nil {
 		return AuthConfig{}, fmt.Errorf("parse %s: %w", path, err)
 	}
 	if cfg.Version == 0 {
@@ -432,10 +479,9 @@ func cloneAuthConfig(cfg AuthConfig) AuthConfig {
 
 // APIKeyAuthProvider applies API key credentials via a configurable HTTP header (default x-api-key).
 type APIKeyAuthProvider struct {
-	header    string
-	prefix    string
-	apiKey    string
-	resolveFn func(context.Context) (header string, prefix string, key string, err error)
+	header string
+	prefix string
+	apiKey string
 }
 
 // NewAPIKeyAuthProvider constructs an APIKeyAuthProvider using header (default "x-api-key") and apiKey.
@@ -464,29 +510,29 @@ func (p *APIKeyAuthProvider) Apply(ctx context.Context, req *http.Request) error
 	if req == nil {
 		return ErrNilHTTPRequest
 	}
-	header, prefix, key, err := p.resolve(ctx)
+	header, prefix, key, err := p.resolve()
 	if err != nil {
 		return err
+	}
+	if req.Header == nil {
+		req.Header = make(http.Header)
 	}
 	req.Header.Set(header, prefix+key)
 	return nil
 }
 
-// Refresh verifies or reloads the API key credential.
+// Refresh verifies the API key credential is configured.
 func (p *APIKeyAuthProvider) Refresh(ctx context.Context) error {
 	if ctx != nil {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
 	}
-	_, _, _, err := p.resolve(ctx)
+	_, _, _, err := p.resolve()
 	return err
 }
 
-func (p *APIKeyAuthProvider) resolve(ctx context.Context) (string, string, string, error) {
-	if p.resolveFn != nil {
-		return p.resolveFn(ctx)
-	}
+func (p *APIKeyAuthProvider) resolve() (string, string, string, error) {
 	if strings.TrimSpace(p.apiKey) == "" {
 		return "", "", "", ErrAuthNotConfigured
 	}
@@ -499,8 +545,7 @@ func (p *APIKeyAuthProvider) resolve(ctx context.Context) (string, string, strin
 
 // BearerAuthProvider applies Authorization: Bearer <token> credentials to outbound requests.
 type BearerAuthProvider struct {
-	token     string
-	resolveFn func(context.Context) (string, error)
+	token string
 }
 
 // NewBearerAuthProvider constructs a BearerAuthProvider for a static bearer token.
@@ -523,31 +568,56 @@ func (p *BearerAuthProvider) Apply(ctx context.Context, req *http.Request) error
 	if req == nil {
 		return ErrNilHTTPRequest
 	}
-	token, err := p.resolve(ctx)
+	token, err := p.resolve()
 	if err != nil {
 		return err
+	}
+	if req.Header == nil {
+		req.Header = make(http.Header)
 	}
 	req.Header.Set("Authorization", "Bearer "+token)
 	return nil
 }
 
-// Refresh verifies or reloads the bearer token credential.
+// Refresh verifies the bearer token credential is configured.
 func (p *BearerAuthProvider) Refresh(ctx context.Context) error {
 	if ctx != nil {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
 	}
-	_, err := p.resolve(ctx)
+	_, err := p.resolve()
 	return err
 }
 
-func (p *BearerAuthProvider) resolve(ctx context.Context) (string, error) {
-	if p.resolveFn != nil {
-		return p.resolveFn(ctx)
-	}
+func (p *BearerAuthProvider) resolve() (string, error) {
 	if strings.TrimSpace(p.token) == "" {
 		return "", ErrAuthNotConfigured
 	}
 	return p.token, nil
+}
+
+// isValidHTTPHeaderName validates RFC 7230 token syntax (1*tchar) for HTTP field names.
+func isValidHTTPHeaderName(name string) bool {
+	if name == "" {
+		return false
+	}
+	for i := 0; i < len(name); i++ {
+		if !isHTTPTokenChar(name[i]) {
+			return false
+		}
+	}
+	return true
+}
+
+func isHTTPTokenChar(c byte) bool {
+	if (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') {
+		return true
+	}
+	switch c {
+	case '!', '#', '$', '%', '&', '\'', '*', '+', '-', '.', '^', '_', '`', '|', '~':
+		return true
+	default:
+		return false
+	}
 }

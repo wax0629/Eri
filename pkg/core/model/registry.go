@@ -1,9 +1,9 @@
 package model
 
 import (
-	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -29,6 +29,8 @@ var (
 	ErrModelNotFound = errors.New("model not found")
 	// ErrAmbiguousModel indicates an unqualified model ID matches multiple providers.
 	ErrAmbiguousModel = errors.New("ambiguous model reference across multiple providers")
+	// ErrProviderModified indicates the provider configuration changed concurrently during model discovery.
+	ErrProviderModified = errors.New("provider configuration changed during discovery")
 )
 
 var thinkingOrder = []ThinkingLevel{
@@ -137,9 +139,9 @@ type ModelConfig struct {
 	WireAPI           WireAPI                   `json:"wire_api,omitempty"`
 	ContextWindow     int                       `json:"context_window,omitempty"`
 	MaxOutput         int                       `json:"max_output,omitempty"`
-	SupportsTools     bool                      `json:"supports_tools,omitempty"`
+	SupportsTools     *bool                     `json:"supports_tools,omitempty"`
 	Inputs            []string                  `json:"inputs,omitempty"`
-	Reasoning         bool                      `json:"reasoning,omitempty"`
+	Reasoning         *bool                     `json:"reasoning,omitempty"`
 	DefaultThinking   ThinkingLevel             `json:"default_thinking,omitempty"`
 	ThinkingLevelMap  map[ThinkingLevel]*string `json:"thinking_level_map,omitempty"`
 	ThinkingMapSource ThinkingMapSource         `json:"thinking_map_source,omitempty"`
@@ -150,7 +152,9 @@ type ModelConfig struct {
 // Clone returns a deep copy of m.
 func (m ModelConfig) Clone() ModelConfig {
 	cp := m
+	cp.SupportsTools = clonePtr(m.SupportsTools)
 	cp.Inputs = cloneSlice(m.Inputs)
+	cp.Reasoning = clonePtr(m.Reasoning)
 	cp.ThinkingLevelMap = cloneThinkingLevelMap(m.ThinkingLevelMap)
 	cp.Pricing = m.Pricing.Clone()
 	cp.Compat = m.Compat.Clone()
@@ -159,8 +163,8 @@ func (m ModelConfig) Clone() ModelConfig {
 
 // Validate checks a single ModelConfig entry.
 func (m ModelConfig) Validate() error {
-	if strings.TrimSpace(m.ID) == "" {
-		return fmt.Errorf("%w: model id must not be empty", ErrInvalidModelConfig)
+	if m.ID == "" || strings.TrimSpace(m.ID) != m.ID {
+		return fmt.Errorf("%w: model id %q must not be empty or have leading/trailing whitespace", ErrInvalidModelConfig, m.ID)
 	}
 	if m.WireAPI != "" && !m.WireAPI.IsValid() {
 		return fmt.Errorf("%w: model %q has invalid wire_api %q", ErrInvalidModelConfig, m.ID, m.WireAPI)
@@ -204,9 +208,9 @@ func (m ModelConfig) ToSpec(providerID string, prov ProviderConfig) ModelSpec {
 		DisplayName:       m.DisplayName,
 		ContextWindow:     m.ContextWindow,
 		MaxOutput:         m.MaxOutput,
-		SupportsTools:     m.SupportsTools,
+		SupportsTools:     boolValue(m.SupportsTools),
 		Inputs:            cloneSlice(m.Inputs),
-		Reasoning:         m.Reasoning,
+		Reasoning:         boolValue(m.Reasoning),
 		DefaultThinking:   m.DefaultThinking,
 		ThinkingLevelMap:  cloneThinkingLevelMap(m.ThinkingLevelMap),
 		ThinkingMapSource: m.ThinkingMapSource,
@@ -297,9 +301,11 @@ func thinkingLevelRank(lvl ThinkingLevel) int {
 //
 //nolint:revive // ModelRegistry is the canonical type name specified in Issue #24.
 type ModelRegistry struct {
-	mu   sync.RWMutex
-	path string
-	cfg  ModelsConfig
+	mu           sync.RWMutex
+	path         string
+	cfg          ModelsConfig
+	revSeq       uint64
+	providerRevs map[string]uint64
 }
 
 // OpenModelRegistry loads models.json from path, initializing an empty v1 config if missing.
@@ -308,7 +314,10 @@ func OpenModelRegistry(path string) (*ModelRegistry, error) {
 	if cleanPath == "" || cleanPath == "." {
 		return nil, fmt.Errorf("%w: empty models.json path", ErrInvalidModelConfig)
 	}
-	r := &ModelRegistry{path: cleanPath}
+	r := &ModelRegistry{
+		path:         cleanPath,
+		providerRevs: make(map[string]uint64),
+	}
 	if err := r.loadOrInit(); err != nil {
 		return nil, err
 	}
@@ -329,6 +338,7 @@ func (r *ModelRegistry) loadOrInit() error {
 			return err
 		}
 		r.cfg = initCfg
+		r.bumpAllProviderRevsLocked()
 		return nil
 	} else if err != nil {
 		return fmt.Errorf("stat %s: %w", r.path, err)
@@ -339,6 +349,7 @@ func (r *ModelRegistry) loadOrInit() error {
 		return err
 	}
 	r.cfg = cfg
+	r.bumpAllProviderRevsLocked()
 	return nil
 }
 
@@ -352,6 +363,7 @@ func (r *ModelRegistry) Reload() error {
 		return err
 	}
 	r.cfg = cfg
+	r.bumpAllProviderRevsLocked()
 	return nil
 }
 
@@ -384,6 +396,7 @@ func (r *ModelRegistry) SaveConfig(cfg ModelsConfig) error {
 		return err
 	}
 	r.cfg = next
+	r.bumpAllProviderRevsLocked()
 	return nil
 }
 
@@ -397,9 +410,12 @@ func (r *ModelRegistry) UpsertProvider(providerID string, cfg ProviderConfig) er
 		prov.Name = providerID
 	}
 
-	return r.mutate(func(next *ModelsConfig) error {
+	return r.mutateWithPostCommit(func(next *ModelsConfig) error {
 		next.Providers[providerID] = prov
 		return nil
+	}, func() {
+		r.revSeq++
+		r.providerRevs[providerID] = r.revSeq
 	})
 }
 
@@ -409,20 +425,31 @@ func (r *ModelRegistry) DeleteProvider(providerID string) error {
 		return err
 	}
 
-	return r.mutate(func(next *ModelsConfig) error {
+	return r.mutateWithPostCommit(func(next *ModelsConfig) error {
 		if _, exists := next.Providers[providerID]; !exists {
 			return fmt.Errorf("%w: %s", ErrProviderNotFound, providerID)
 		}
-		delete(next.Providers, providerID)
+		sortedIDs := sortedProviderIDs(next.Providers)
 		prefix := providerID + "/"
 		filtered := make([]string, 0, len(next.Favorites))
 		for _, fav := range next.Favorites {
-			if !strings.HasPrefix(fav, prefix) {
+			if entry, ok := resolveFavoriteEntry(next.Providers, sortedIDs, fav); ok {
+				if entry.ProviderID == providerID {
+					continue
+				}
 				filtered = append(filtered, fav)
+				continue
 			}
+			if strings.HasPrefix(strings.TrimSpace(fav), prefix) {
+				continue
+			}
+			filtered = append(filtered, fav)
 		}
+		delete(next.Providers, providerID)
 		next.Favorites = filtered
 		return nil
+	}, func() {
+		delete(r.providerRevs, providerID)
 	})
 }
 
@@ -459,8 +486,8 @@ func (r *ModelRegistry) DeleteModel(providerID, modelID string) error {
 	if err := validateProviderID(providerID); err != nil {
 		return err
 	}
-	if strings.TrimSpace(modelID) == "" {
-		return fmt.Errorf("%w: empty model id", ErrInvalidModelConfig)
+	if modelID == "" || strings.TrimSpace(modelID) != modelID {
+		return fmt.Errorf("%w: invalid model id %q", ErrInvalidModelConfig, modelID)
 	}
 
 	return r.mutate(func(next *ModelsConfig) error {
@@ -478,16 +505,26 @@ func (r *ModelRegistry) DeleteModel(providerID, modelID string) error {
 		if idx < 0 {
 			return fmt.Errorf("%w: %s/%s", ErrModelNotFound, providerID, modelID)
 		}
-		prov.Models = append(prov.Models[:idx], prov.Models[idx+1:]...)
-		next.Providers[providerID] = prov
 
+		sortedIDs := sortedProviderIDs(next.Providers)
 		targetRef := FormatModelRef(providerID, modelID)
 		filtered := make([]string, 0, len(next.Favorites))
 		for _, fav := range next.Favorites {
-			if fav != targetRef {
+			if entry, ok := resolveFavoriteEntry(next.Providers, sortedIDs, fav); ok {
+				if entry.Ref == targetRef {
+					continue
+				}
 				filtered = append(filtered, fav)
+				continue
 			}
+			if strings.TrimSpace(fav) == targetRef {
+				continue
+			}
+			filtered = append(filtered, fav)
 		}
+
+		prov.Models = append(prov.Models[:idx], prov.Models[idx+1:]...)
+		next.Providers[providerID] = prov
 		next.Favorites = filtered
 		return nil
 	})
@@ -499,8 +536,8 @@ func (r *ModelRegistry) SetThinkingLevelMap(providerID, modelID string, levelMap
 	if err := validateProviderID(providerID); err != nil {
 		return err
 	}
-	if strings.TrimSpace(modelID) == "" {
-		return fmt.Errorf("%w: empty model id", ErrInvalidModelConfig)
+	if modelID == "" || strings.TrimSpace(modelID) != modelID {
+		return fmt.Errorf("%w: invalid model id %q", ErrInvalidModelConfig, modelID)
 	}
 
 	return r.mutate(func(next *ModelsConfig) error {
@@ -542,6 +579,14 @@ func (r *ModelRegistry) SetFavorites(favorites []string) error {
 // MergeDiscoveredModels merges discovered/inferred models into providerID while preserving manual overrides
 // and locking any model whose thinking_map_source is "user".
 func (r *ModelRegistry) MergeDiscoveredModels(providerID string, discovered []ModelConfig) error {
+	return r.mergeDiscoveredModels(providerID, 0, false, discovered)
+}
+
+func (r *ModelRegistry) mergeDiscoveredModelsWithRev(providerID string, expectedRev uint64, discovered []ModelConfig) error {
+	return r.mergeDiscoveredModels(providerID, expectedRev, true, discovered)
+}
+
+func (r *ModelRegistry) mergeDiscoveredModels(providerID string, expectedRev uint64, checkRev bool, discovered []ModelConfig) error {
 	if err := validateProviderID(providerID); err != nil {
 		return err
 	}
@@ -550,6 +595,9 @@ func (r *ModelRegistry) MergeDiscoveredModels(providerID string, discovered []Mo
 		prov, exists := next.Providers[providerID]
 		if !exists {
 			return fmt.Errorf("%w: %s", ErrProviderNotFound, providerID)
+		}
+		if checkRev && r.providerRevs[providerID] != expectedRev {
+			return fmt.Errorf("%w: %s", ErrProviderModified, providerID)
 		}
 		indexByID := make(map[string]int, len(prov.Models))
 		for i := range prov.Models {
@@ -569,7 +617,30 @@ func (r *ModelRegistry) MergeDiscoveredModels(providerID string, discovered []Mo
 	})
 }
 
+func (r *ModelRegistry) bumpAllProviderRevsLocked() {
+	nextRevs := make(map[string]uint64, len(r.cfg.Providers))
+	for id := range r.cfg.Providers {
+		r.revSeq++
+		nextRevs[id] = r.revSeq
+	}
+	r.providerRevs = nextRevs
+}
+
+func (r *ModelRegistry) providerSnapshot(providerID string) (ProviderConfig, uint64, bool) {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	prov, ok := r.cfg.Providers[providerID]
+	if !ok {
+		return ProviderConfig{}, 0, false
+	}
+	return prov.Clone(), r.providerRevs[providerID], true
+}
+
 func (r *ModelRegistry) mutate(fn func(*ModelsConfig) error) error {
+	return r.mutateWithPostCommit(fn, nil)
+}
+
+func (r *ModelRegistry) mutateWithPostCommit(fn func(*ModelsConfig) error, postCommit func()) error {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 
@@ -585,6 +656,9 @@ func (r *ModelRegistry) mutate(fn func(*ModelsConfig) error) error {
 		return err
 	}
 	r.cfg = next
+	if postCommit != nil {
+		postCommit()
+	}
 	return nil
 }
 
@@ -633,7 +707,6 @@ func (r *ModelRegistry) Resolve(ref string) (ModelSpec, error) {
 					return prov.Models[i].ToSpec(provID, prov), nil
 				}
 			}
-			return ModelSpec{}, fmt.Errorf("%w: %s", ErrModelNotFound, trimmed)
 		}
 	}
 
@@ -756,7 +829,6 @@ func resolveFavoriteEntry(providers map[string]ProviderConfig, sortedProvIDs []s
 					}, true
 				}
 			}
-			return CatalogEntry{}, false
 		}
 	}
 
@@ -792,8 +864,8 @@ func MergeModelConfig(existing, inferred ModelConfig) ModelConfig {
 	if merged.MaxOutput == 0 {
 		merged.MaxOutput = inferred.MaxOutput
 	}
-	if !merged.SupportsTools && inferred.SupportsTools {
-		merged.SupportsTools = inferred.SupportsTools
+	if merged.SupportsTools == nil && inferred.SupportsTools != nil {
+		merged.SupportsTools = clonePtr(inferred.SupportsTools)
 	}
 	if len(merged.Inputs) == 0 && len(inferred.Inputs) > 0 {
 		merged.Inputs = cloneSlice(inferred.Inputs)
@@ -809,14 +881,53 @@ func MergeModelConfig(existing, inferred ModelConfig) ModelConfig {
 		return merged
 	}
 
-	merged.Reasoning = inferred.Reasoning
+	// Preserve explicit manual reasoning/thinking configuration (ThinkingMapSource == "")
+	// so re-discovery does not overwrite user-configured reasoning settings.
+	manualReasoning := merged.ThinkingMapSource == "" && merged.Reasoning != nil
+	manualThinkingMap := merged.ThinkingMapSource == "" && len(merged.ThinkingLevelMap) > 0
+	if manualReasoning || manualThinkingMap {
+		if merged.Reasoning == nil && inferred.Reasoning != nil {
+			merged.Reasoning = clonePtr(inferred.Reasoning)
+		}
+		reasoningOn := boolValue(merged.Reasoning)
+		if len(merged.ThinkingLevelMap) == 0 {
+			if reasoningOn {
+				if hasActiveThinkingLevel(inferred.ThinkingLevelMap) {
+					merged.ThinkingLevelMap = cloneThinkingLevelMap(inferred.ThinkingLevelMap)
+				} else {
+					merged.ThinkingLevelMap = standardThinkingMap("off", []ThinkingLevel{ThinkingLevelLow, ThinkingLevelMedium, ThinkingLevelHigh})
+				}
+			} else {
+				merged.ThinkingLevelMap = nonReasoningThinkingMap()
+			}
+		}
+		if merged.DefaultThinking == "" {
+			if reasoningOn {
+				if inferred.DefaultThinking != "" && inferred.DefaultThinking != ThinkingLevelOff {
+					merged.DefaultThinking = inferred.DefaultThinking
+				} else {
+					merged.DefaultThinking = ThinkingLevelMedium
+				}
+			} else {
+				merged.DefaultThinking = ThinkingLevelOff
+			}
+		}
+		merged.DefaultThinking = ClampThinkingLevel(ModelSpec{
+			Reasoning:        reasoningOn,
+			DefaultThinking:  merged.DefaultThinking,
+			ThinkingLevelMap: merged.ThinkingLevelMap,
+		}, merged.DefaultThinking)
+		return merged
+	}
+
+	merged.Reasoning = clonePtr(inferred.Reasoning)
 	merged.ThinkingLevelMap = cloneThinkingLevelMap(inferred.ThinkingLevelMap)
 	merged.ThinkingMapSource = ThinkingMapSourceAuto
 	if merged.DefaultThinking == "" {
 		merged.DefaultThinking = inferred.DefaultThinking
 	}
 	merged.DefaultThinking = ClampThinkingLevel(ModelSpec{
-		Reasoning:        merged.Reasoning,
+		Reasoning:        boolValue(merged.Reasoning),
 		DefaultThinking:  merged.DefaultThinking,
 		ThinkingLevelMap: merged.ThinkingLevelMap,
 	}, merged.DefaultThinking)
@@ -852,17 +963,17 @@ func InferModelConfig(wireAPI WireAPI, hint MetadataHint) ModelConfig {
 		cfg.Inputs = cloneSlice(hint.Inputs)
 	}
 	if hint.SupportsTools != nil {
-		cfg.SupportsTools = *hint.SupportsTools
+		cfg.SupportsTools = clonePtr(hint.SupportsTools)
 	}
 	if hint.Pricing != nil {
 		cfg.Pricing = hint.Pricing.Clone()
 	}
 	if hint.HasReasoning != nil {
-		cfg.Reasoning = *hint.HasReasoning
-		if cfg.Reasoning && !hasActiveThinkingLevel(cfg.ThinkingLevelMap) {
+		cfg.Reasoning = clonePtr(hint.HasReasoning)
+		if boolValue(cfg.Reasoning) && !hasActiveThinkingLevel(cfg.ThinkingLevelMap) {
 			cfg.ThinkingLevelMap = standardThinkingMap("off", []ThinkingLevel{ThinkingLevelLow, ThinkingLevelMedium, ThinkingLevelHigh})
 			cfg.DefaultThinking = ThinkingLevelMedium
-		} else if !cfg.Reasoning {
+		} else if !boolValue(cfg.Reasoning) {
 			cfg.ThinkingLevelMap = nonReasoningThinkingMap()
 			cfg.DefaultThinking = ThinkingLevelOff
 		}
@@ -877,8 +988,9 @@ func inferModelDefaultsByID(wireAPI WireAPI, modelID string) ModelConfig {
 		ID:                modelID,
 		ContextWindow:     defaultUnknownContextWindow,
 		MaxOutput:         defaultUnknownMaxOutput,
-		SupportsTools:     true,
+		SupportsTools:     boolPtr(true),
 		Inputs:            []string{"text"},
+		Reasoning:         boolPtr(false),
 		ThinkingMapSource: ThinkingMapSourceAuto,
 	}
 
@@ -902,14 +1014,14 @@ func inferModelDefaultsByID(wireAPI WireAPI, modelID string) ModelConfig {
 		cfg.ContextWindow = 200000
 		cfg.MaxOutput = 100000
 		cfg.Inputs = []string{"text", "image"}
-		cfg.Reasoning = true
+		cfg.Reasoning = boolPtr(true)
 		cfg.DefaultThinking = ThinkingLevelMedium
 		cfg.ThinkingLevelMap = standardThinkingMap("off", []ThinkingLevel{ThinkingLevelLow, ThinkingLevelMedium, ThinkingLevelHigh})
 		cfg.Pricing = estimatedPricing(1.1, 0.275, 0, 4.4, nil)
 	case isGenericReasoningID(norm):
 		cfg.ContextWindow = 131072
 		cfg.MaxOutput = 32768
-		cfg.Reasoning = true
+		cfg.Reasoning = boolPtr(true)
 		cfg.DefaultThinking = ThinkingLevelMedium
 		cfg.ThinkingLevelMap = standardThinkingMap("off", []ThinkingLevel{ThinkingLevelLow, ThinkingLevelMedium, ThinkingLevelHigh})
 		cfg.Pricing = estimatedPricing(0.55, 0.14, 0, 2.19, nil)
@@ -919,7 +1031,7 @@ func inferModelDefaultsByID(wireAPI WireAPI, modelID string) ModelConfig {
 		cfg.Pricing = estimatedPricing(0.27, 0.07, 0, 1.1, nil)
 	}
 
-	if !cfg.Reasoning {
+	if !boolValue(cfg.Reasoning) {
 		cfg.DefaultThinking = ThinkingLevelOff
 		cfg.ThinkingLevelMap = nonReasoningThinkingMap()
 	}
@@ -939,7 +1051,7 @@ func applyClaudeDefaults(cfg *ModelConfig, norm string) {
 		return
 	}
 	cfg.MaxOutput = 64000
-	cfg.Reasoning = true
+	cfg.Reasoning = boolPtr(true)
 	cfg.DefaultThinking = ThinkingLevelMedium
 	levels := []ThinkingLevel{ThinkingLevelLow, ThinkingLevelMedium, ThinkingLevelHigh}
 	switch {
@@ -965,7 +1077,7 @@ func applyGeminiDefaults(cfg *ModelConfig, norm string) {
 		return
 	}
 	cfg.MaxOutput = 65536
-	cfg.Reasoning = true
+	cfg.Reasoning = boolPtr(true)
 	cfg.DefaultThinking = ThinkingLevelMedium
 	levels := []ThinkingLevel{ThinkingLevelLow, ThinkingLevelMedium, ThinkingLevelHigh}
 	if strings.Contains(norm, "gemini-3") || strings.Contains(norm, "deep-think") {
@@ -983,7 +1095,7 @@ func applyGPT5Defaults(cfg *ModelConfig, norm string) {
 	cfg.ContextWindow = 400000
 	cfg.MaxOutput = 128000
 	cfg.Inputs = []string{"text", "image"}
-	cfg.Reasoning = true
+	cfg.Reasoning = boolPtr(true)
 	cfg.DefaultThinking = ThinkingLevelMedium
 	levels := []ThinkingLevel{ThinkingLevelLow, ThinkingLevelMedium, ThinkingLevelHigh}
 	if strings.Contains(norm, "codex") || strings.Contains(norm, "5.2") || strings.Contains(norm, "5.3") || strings.Contains(norm, "5.4") || strings.Contains(norm, "5.6") {
@@ -1070,7 +1182,7 @@ func readAndValidateModelsFile(path string) (ModelsConfig, error) {
 		return ModelsConfig{}, fmt.Errorf("read %s: %w", path, err)
 	}
 	var cfg ModelsConfig
-	if err := json.Unmarshal(raw, &cfg); err != nil {
+	if err := unmarshalJSONObject(raw, &cfg); err != nil {
 		return ModelsConfig{}, fmt.Errorf("parse %s: %w", path, err)
 	}
 	if cfg.Version == 0 {
@@ -1104,10 +1216,13 @@ func validateProviderID(id string) error {
 func validateHTTPBaseURL(raw string) error {
 	u, err := url.Parse(raw)
 	if err != nil {
-		return err
+		return errors.New("malformed http(s) URL")
+	}
+	if u.User != nil {
+		return errors.New("base_url must not contain userinfo credentials")
 	}
 	if (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
-		return fmt.Errorf("expected http(s) URL with host, got %q", raw)
+		return errors.New("expected http(s) URL with host")
 	}
 	return nil
 }
@@ -1124,11 +1239,25 @@ func validatePricing(p *Pricing) error {
 		p.ReasoningPer1M,
 	}
 	for _, r := range rates {
-		if r != nil && *r < 0 {
+		if r == nil {
+			continue
+		}
+		if math.IsNaN(*r) || math.IsInf(*r, 0) {
+			return fmt.Errorf("%w: non-finite pricing rate %v", ErrInvalidModelConfig, *r)
+		}
+		if *r < 0 {
 			return fmt.Errorf("%w: negative pricing rate %v", ErrInvalidModelConfig, *r)
 		}
 	}
 	return nil
+}
+
+func boolPtr(v bool) *bool {
+	return &v
+}
+
+func boolValue(p *bool) bool {
+	return p != nil && *p
 }
 
 func mergeCompatConfig(base, override *CompatConfig) *CompatConfig {

@@ -19,7 +19,7 @@ func ProviderCfg(name string, wireAPI model.WireAPI, baseURL string, models ...m
 func ModelCfg(id string, opts ...func(*model.ModelConfig)) model.ModelConfig {
 	cfg := model.ModelConfig{
 		ID:            id,
-		SupportsTools: true,
+		SupportsTools: Ptr(true),
 		Inputs:        []string{"text"},
 	}
 	for _, opt := range opts {

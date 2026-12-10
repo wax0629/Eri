@@ -3,9 +3,12 @@ package model_test
 import (
 	"errors"
 	"fmt"
+	"math"
 	"os"
 	"path/filepath"
 	"reflect"
+	"runtime"
+	"strings"
 	"sync"
 	"testing"
 
@@ -39,7 +42,7 @@ func TestModelRegistryLifecycleAndAtomicReplace(t *testing.T) {
 					m.ContextWindow = 200000
 					m.MaxOutput = 64000
 					m.Inputs = []string{"text", "image"}
-					m.Reasoning = true
+					m.Reasoning = testkit.Ptr(true)
 					m.DefaultThinking = model.ThinkingLevelMedium
 					m.ThinkingLevelMap = testkit.ThinkingMap(
 						map[model.ThinkingLevel]string{
@@ -62,8 +65,19 @@ func TestModelRegistryLifecycleAndAtomicReplace(t *testing.T) {
 	}
 	testkit.AssertJSONRoundtrip(t, cfg)
 
+	beforeInfo, err := os.Stat(modelsPath)
+	if err != nil {
+		t.Fatalf("os.Stat(before) error: %v", err)
+	}
 	if err := reg.SaveConfig(cfg); err != nil {
 		t.Fatalf("SaveConfig error: %v", err)
+	}
+	afterInfo, err := os.Stat(modelsPath)
+	if err != nil {
+		t.Fatalf("os.Stat(after) error: %v", err)
+	}
+	if runtime.GOOS != "windows" && os.SameFile(beforeInfo, afterInfo) {
+		t.Fatal("SaveConfig overwrote models.json in place instead of atomically replacing the file")
 	}
 	assertZeroTmpFiles(t, filepath.Dir(modelsPath))
 
@@ -76,29 +90,64 @@ func TestModelRegistryLifecycleAndAtomicReplace(t *testing.T) {
 		t.Fatalf("reloaded Config() mismatch:\n got: %#v\nwant: %#v", reloaded.Config(), cfg)
 	}
 
-	// Failed Reload on corrupted disk file preserves valid in-memory registry.
-	if err := os.WriteFile(modelsPath, []byte("{bad-json"), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	if err := reg.Reload(); err == nil {
-		t.Fatal("Reload() on corrupted JSON succeeded, want error")
-	}
-	if _, ok := reg.Model("anthropic", "claude-sonnet-4-5"); !ok {
-		t.Fatal("in-memory model lost after failed Reload()")
+	// Failed Reload on corrupted JSON or top-level null preserves valid in-memory registry.
+	for _, raw := range []string{"{bad-json", "null", "  null\n"} {
+		if err := os.WriteFile(modelsPath, []byte(raw), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := reg.Reload(); err == nil {
+			t.Fatalf("Reload() on %q succeeded, want error", raw)
+		}
+		if _, ok := reg.Model("anthropic", "claude-sonnet-4-5"); !ok {
+			t.Fatalf("in-memory model lost after failed Reload(%q)", raw)
+		}
 	}
 
-	// UpsertModel, DeleteModel, and DeleteProvider cascade favorite cleanup cleanly.
+	// A valid empty JSON object clears models cleanly on Reload.
+	emptyRegPath := filepath.Join(dir, "empty-reload-models.json")
+	emptyReg, err := model.OpenModelRegistry(emptyRegPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := emptyReg.UpsertProvider("p", testkit.ProviderCfg("P", model.WireAPIOpenAIResponses, "", testkit.ModelCfg("m"))); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(emptyRegPath, []byte(`{}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := emptyReg.Reload(); err != nil {
+		t.Fatalf("Reload() on valid empty JSON object failed: %v", err)
+	}
+	if got := emptyReg.Models(); len(got) != 0 {
+		t.Fatalf("Models() after empty object Reload = %#v, want empty", got)
+	}
+
+	// UpsertModel, DeleteModel, and DeleteProvider cascade favorite cleanup by resolved target (including bare/trimmed favorites).
 	if err := reg.UpsertModel("anthropic", testkit.ModelCfg("claude-haiku-4-5")); err != nil {
 		t.Fatalf("UpsertModel error: %v", err)
+	}
+	if err := reg.SetFavorites([]string{"anthropic/claude-sonnet-4-5", " claude-sonnet-4-5 ", " claude-haiku-4-5 "}); err != nil {
+		t.Fatalf("SetFavorites error: %v", err)
 	}
 	if err := reg.DeleteModel("anthropic", "claude-sonnet-4-5"); err != nil {
 		t.Fatalf("DeleteModel error: %v", err)
 	}
-	if len(reg.Config().Favorites) != 0 {
-		t.Fatalf("Favorites after deleting model = %#v, want empty", reg.Config().Favorites)
+	if got := reg.Config().Favorites; !reflect.DeepEqual(got, []string{" claude-haiku-4-5 "}) {
+		t.Fatalf("Favorites after deleting claude-sonnet-4-5 = %#v, want only claude-haiku-4-5", got)
+	}
+	// Re-adding deleted model must not resurrect removed bare favorite.
+	if err := reg.UpsertModel("anthropic", testkit.ModelCfg("claude-sonnet-4-5")); err != nil {
+		t.Fatalf("re-add UpsertModel error: %v", err)
+	}
+	groupedAfterReadd := reg.GroupedModels()
+	if len(groupedAfterReadd.Favorites) != 1 || groupedAfterReadd.Favorites[0].Ref != "anthropic/claude-haiku-4-5" {
+		t.Fatalf("deleted favorite resurrected after re-add: %#v", groupedAfterReadd.Favorites)
 	}
 	if err := reg.DeleteProvider("anthropic"); err != nil {
 		t.Fatalf("DeleteProvider error: %v", err)
+	}
+	if got := reg.Config().Favorites; len(got) != 0 {
+		t.Fatalf("Favorites after DeleteProvider = %#v, want empty", got)
 	}
 	if err := reg.DeleteProvider("anthropic"); !errors.Is(err, model.ErrProviderNotFound) {
 		t.Fatalf("DeleteProvider(missing) err = %v, want ErrProviderNotFound", err)
@@ -193,10 +242,15 @@ func TestModelRegistryGroupingResolveAndCompatMerge(t *testing.T) {
 		t.Fatalf("openai remaining models = %#v, want only gpt-4.1", grouped.Providers[1].Models)
 	}
 
-	// Resolve supports canonical ref, OpenRouter slashed model ID, unique bare ID, and detects ambiguity.
+	// Resolve supports canonical ref, OpenRouter slashed model ID (both qualified and unqualified even when "anthropic" provider exists),
+	// unique bare ID, and detects ambiguity.
 	orSpec, err := reg.Resolve("openrouter/anthropic/claude-sonnet-4")
 	if err != nil || orSpec.Provider != "openrouter" || orSpec.Model != "anthropic/claude-sonnet-4" {
 		t.Fatalf("Resolve(openrouter slashed) = (%#v, %v)", orSpec, err)
+	}
+	unqualifiedSlashed, err := reg.Resolve("anthropic/claude-sonnet-4")
+	if err != nil || unqualifiedSlashed.Provider != "openrouter" || unqualifiedSlashed.Model != "anthropic/claude-sonnet-4" {
+		t.Fatalf("Resolve(unqualified slashed model ID) = (%#v, %v), want openrouter/anthropic/claude-sonnet-4", unqualifiedSlashed, err)
 	}
 	bareSpec, err := reg.Resolve("claude-haiku-4-5")
 	if err != nil || bareSpec.Provider != "anthropic" {
@@ -204,6 +258,17 @@ func TestModelRegistryGroupingResolveAndCompatMerge(t *testing.T) {
 	}
 	if _, err := reg.Resolve("gpt-5"); !errors.Is(err, model.ErrAmbiguousModel) {
 		t.Fatalf("Resolve(ambiguous gpt-5) err = %v, want ErrAmbiguousModel", err)
+	}
+
+	// Deleting "anthropic" must not drop a favorite that actually resolves to openrouter's "anthropic/claude-sonnet-4".
+	if err := reg.SetFavorites([]string{"anthropic/claude-sonnet-4", "anthropic/claude-haiku-4-5"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := reg.DeleteProvider("anthropic"); err != nil {
+		t.Fatal(err)
+	}
+	if got := reg.Config().Favorites; !reflect.DeepEqual(got, []string{"anthropic/claude-sonnet-4"}) {
+		t.Fatalf("Favorites after deleting anthropic = %#v, want [anthropic/claude-sonnet-4]", got)
 	}
 
 	// Provider/Model Compat merge and WireAPI override.
@@ -347,13 +412,18 @@ func TestThinkingClampAndUserLockProtection(t *testing.T) {
 	if err := reg.UpsertProvider("anthropic", testkit.ProviderCfg("Anthropic", model.WireAPIAnthropicMessages, "https://api.anthropic.com",
 		testkit.ModelCfg("claude-sonnet-4-5", func(m *model.ModelConfig) {
 			m.ContextWindow = 64000 // user custom threshold for earlier M3 compaction
-			m.Reasoning = true
+			m.Reasoning = testkit.Ptr(true)
 			m.ThinkingMapSource = model.ThinkingMapSourceAuto
 		}),
 		testkit.ModelCfg("claude-opus-4-6", func(m *model.ModelConfig) {
-			m.Reasoning = true
+			m.Reasoning = testkit.Ptr(true)
 			m.ThinkingMapSource = model.ThinkingMapSourceAuto
 		}),
+		model.ModelConfig{
+			ID:            "custom-manual-model",
+			SupportsTools: testkit.Ptr(false),
+			Reasoning:     testkit.Ptr(true),
+		},
 	)); err != nil {
 		t.Fatal(err)
 	}
@@ -366,10 +436,16 @@ func TestThinkingClampAndUserLockProtection(t *testing.T) {
 		t.Fatalf("SetThinkingLevelMap error: %v", err)
 	}
 
-	// Re-run auto-inference & merge for both models.
+	// Re-run auto-inference & merge for all models, including a manual model whose upstream metadata
+	// reports supports_tools:true and reasoning:false.
 	inferredSonnet := model.InferModelConfig(model.WireAPIAnthropicMessages, model.MetadataHint{ID: "claude-sonnet-4-5"})
 	inferredOpus := model.InferModelConfig(model.WireAPIAnthropicMessages, model.MetadataHint{ID: "claude-opus-4-6"})
-	if err := reg.MergeDiscoveredModels("anthropic", []model.ModelConfig{inferredSonnet, inferredOpus}); err != nil {
+	inferredManual := model.InferModelConfig(model.WireAPIAnthropicMessages, model.MetadataHint{
+		ID:            "custom-manual-model",
+		SupportsTools: testkit.Ptr(true),
+		HasReasoning:  testkit.Ptr(false),
+	})
+	if err := reg.MergeDiscoveredModels("anthropic", []model.ModelConfig{inferredSonnet, inferredOpus, inferredManual}); err != nil {
 		t.Fatalf("MergeDiscoveredModels error: %v", err)
 	}
 
@@ -402,6 +478,33 @@ func TestThinkingClampAndUserLockProtection(t *testing.T) {
 	if err != nil || clamped != model.ThinkingLevelXHigh {
 		t.Fatalf("ClampThinking = (%q, %v), want (xhigh, nil)", clamped, err)
 	}
+
+	// Verify explicit manual supports_tools:false and reasoning:true survive merge AND disk reload.
+	reloadedReg, err := model.OpenModelRegistry(reg.Path())
+	if err != nil {
+		t.Fatalf("OpenModelRegistry reload error: %v", err)
+	}
+	manualSpec, ok := reloadedReg.Model("anthropic", "custom-manual-model")
+	if !ok {
+		t.Fatal("custom-manual-model missing after reload")
+	}
+	if manualSpec.SupportsTools {
+		t.Fatalf("manual supports_tools:false was overwritten to true after merge+reload: %#v", manualSpec)
+	}
+	if !manualSpec.Reasoning {
+		t.Fatalf("manual reasoning:true was overwritten to false after merge+reload: %#v", manualSpec)
+	}
+	if manualClamped := model.ClampThinkingLevel(manualSpec, model.ThinkingLevelHigh); manualClamped != model.ThinkingLevelHigh {
+		t.Fatalf("ClampThinkingLevel on manual reasoning:true model = %q, want high", manualClamped)
+	}
+	// A second discovery merge must continue preserving those manual settings.
+	if err := reloadedReg.MergeDiscoveredModels("anthropic", []model.ModelConfig{inferredManual}); err != nil {
+		t.Fatalf("second MergeDiscoveredModels error: %v", err)
+	}
+	manualSpec2, ok := reloadedReg.Model("anthropic", "custom-manual-model")
+	if !ok || manualSpec2.SupportsTools || !manualSpec2.Reasoning {
+		t.Fatalf("manual overrides lost on second merge: %#v, ok=%v", manualSpec2, ok)
+	}
 }
 
 func TestModelRegistryConcurrentRace(t *testing.T) {
@@ -414,7 +517,7 @@ func TestModelRegistryConcurrentRace(t *testing.T) {
 	}
 	if err := reg.UpsertProvider("openai", testkit.ProviderCfg("OpenAI", model.WireAPIOpenAIResponses, "https://api.openai.com/v1",
 		testkit.ModelCfg("gpt-5", func(m *model.ModelConfig) {
-			m.Reasoning = true
+			m.Reasoning = testkit.Ptr(true)
 			m.ThinkingLevelMap = testkit.ThinkingMap(map[model.ThinkingLevel]string{
 				model.ThinkingLevelOff:  "none",
 				model.ThinkingLevelHigh: "high",
@@ -483,7 +586,8 @@ func TestInferModelConfigAndValidation(t *testing.T) {
 		t.Run(tc.id, func(t *testing.T) {
 			t.Parallel()
 			got := model.InferModelConfig(tc.wireAPI, model.MetadataHint{ID: tc.id})
-			if got.Reasoning != tc.wantReasoning || got.ContextWindow < tc.wantMinCtx ||
+			gotReasoning := got.Reasoning != nil && *got.Reasoning
+			if gotReasoning != tc.wantReasoning || got.ContextWindow < tc.wantMinCtx ||
 				got.ThinkingMapSource != model.ThinkingMapSourceAuto {
 				t.Fatalf("InferModelConfig(%q) = %#v", tc.id, got)
 			}
@@ -500,6 +604,12 @@ func TestInferModelConfigAndValidation(t *testing.T) {
 		{Version: 1, Providers: map[string]model.ProviderConfig{"p": {WireAPI: "invalid"}}},
 		{Version: 1, Providers: map[string]model.ProviderConfig{"p": {WireAPI: model.WireAPIOpenAIResponses, BaseURL: "ftp://bad"}}},
 		{Version: 1, Providers: map[string]model.ProviderConfig{
+			"p": testkit.ProviderCfg("P", model.WireAPIOpenAIResponses, "", testkit.ModelCfg("demo ")),
+		}},
+		{Version: 1, Providers: map[string]model.ProviderConfig{
+			"p": testkit.ProviderCfg("P", model.WireAPIOpenAIResponses, "", testkit.ModelCfg(" demo")),
+		}},
+		{Version: 1, Providers: map[string]model.ProviderConfig{
 			"p": testkit.ProviderCfg("P", model.WireAPIOpenAIResponses, "", testkit.ModelCfg("m"), testkit.ModelCfg("m")),
 		}},
 		{Version: 1, Providers: map[string]model.ProviderConfig{
@@ -510,10 +620,52 @@ func TestInferModelConfigAndValidation(t *testing.T) {
 				m.Pricing = &model.Pricing{Source: model.PricingSourceConfigured, OutputPer1M: testkit.Ptr(-1.0)}
 			})),
 		}},
+		{Version: 1, Providers: map[string]model.ProviderConfig{
+			"p": testkit.ProviderCfg("P", model.WireAPIOpenAIResponses, "", testkit.ModelCfg("m", func(m *model.ModelConfig) {
+				m.Pricing = &model.Pricing{Source: model.PricingSourceConfigured, InputUncachedPer1M: testkit.Ptr(math.NaN())}
+			})),
+		}},
+		{Version: 1, Providers: map[string]model.ProviderConfig{
+			"p": testkit.ProviderCfg("P", model.WireAPIOpenAIResponses, "", testkit.ModelCfg("m", func(m *model.ModelConfig) {
+				m.Pricing = &model.Pricing{Source: model.PricingSourceConfigured, OutputPer1M: testkit.Ptr(math.Inf(1))}
+			})),
+		}},
+		{Version: 1, Providers: map[string]model.ProviderConfig{
+			"p": testkit.ProviderCfg("P", model.WireAPIOpenAIResponses, "", testkit.ModelCfg("m", func(m *model.ModelConfig) {
+				m.Pricing = &model.Pricing{Source: model.PricingSourceConfigured, CacheReadPer1M: testkit.Ptr(math.Inf(-1))}
+			})),
+		}},
 	}
 	for i, bad := range invalidConfigs {
 		if err := reg.SaveConfig(bad); !errors.Is(err, model.ErrInvalidModelConfig) {
 			t.Fatalf("invalidConfigs[%d] err = %v, want ErrInvalidModelConfig", i, err)
 		}
+	}
+
+	// BaseURL with userinfo credentials must be rejected without echoing the credentials in the error.
+	const secretUser = "relayuser"
+	const secretPass = "super-secret-userinfo-pw"
+	userInfoErr := reg.UpsertProvider("leaky", model.ProviderConfig{
+		WireAPI: model.WireAPIOpenAIResponses,
+		BaseURL: "https://" + secretUser + ":" + secretPass + "@relay.example.com/v1",
+	})
+	if !errors.Is(userInfoErr, model.ErrInvalidModelConfig) {
+		t.Fatalf("UpsertProvider(userinfo base_url) err = %v, want ErrInvalidModelConfig", userInfoErr)
+	}
+	if strings.Contains(userInfoErr.Error(), secretPass) || strings.Contains(userInfoErr.Error(), secretUser) {
+		t.Fatalf("UpsertProvider(userinfo base_url) error echoed credentials: %v", userInfoErr)
+	}
+
+	// Finite zero pricing rates remain valid.
+	if err := reg.UpsertProvider("free", testkit.ProviderCfg("Free", model.WireAPIOpenAIResponses, "https://free.example.com/v1",
+		testkit.ModelCfg("free-model", func(m *model.ModelConfig) {
+			m.Pricing = &model.Pricing{
+				Source:             model.PricingSourceConfigured,
+				InputUncachedPer1M: testkit.Ptr(0.0),
+				OutputPer1M:        testkit.Ptr(0.0),
+			}
+		}),
+	)); err != nil {
+		t.Fatalf("UpsertProvider with finite zero pricing failed: %v", err)
 	}
 }

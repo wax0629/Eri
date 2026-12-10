@@ -92,15 +92,36 @@ func TestAuthStoreLifecycleAndPermissions(t *testing.T) {
 		t.Fatalf("Resolve(anthropic) = %#v, unexpected credential", res)
 	}
 
-	// Invalid JSON on disk during Reload preserves previous in-memory state.
-	if err := os.WriteFile(authPath, []byte("{corrupted"), 0o600); err != nil {
-		t.Fatalf("WriteFile corrupted error: %v", err)
+	// Invalid JSON and top-level JSON null on disk during Reload preserve previous in-memory state.
+	for _, raw := range []string{"{corrupted", "null", "   null\n"} {
+		if err := os.WriteFile(authPath, []byte(raw), 0o600); err != nil {
+			t.Fatalf("WriteFile(%q) error: %v", raw, err)
+		}
+		if err := store.Reload(); err == nil {
+			t.Fatalf("Reload() on %q succeeded, want error", raw)
+		}
+		if v, ok := store.View("openai"); !ok || !v.Configured {
+			t.Fatalf("in-memory state corrupted after failed Reload(%q): %#v, ok=%v", raw, v, ok)
+		}
 	}
-	if err := store.Reload(); err == nil {
-		t.Fatal("Reload() on corrupted JSON succeeded, want error")
+
+	// A valid empty JSON object clears credentials cleanly on Reload.
+	emptyStorePath := filepath.Join(dir, "empty-reload-auth.json")
+	emptyStore, err := model.OpenAuthStore(emptyStorePath)
+	if err != nil {
+		t.Fatalf("OpenAuthStore(emptyStore) error: %v", err)
 	}
-	if v, ok := store.View("openai"); !ok || !v.Configured {
-		t.Fatalf("in-memory state corrupted after failed Reload(): %#v, ok=%v", v, ok)
+	if err := emptyStore.SetCredential("temp", model.AuthCredential{Type: model.AuthTypeAPIKey, Key: "sk-temp-1234567890"}); err != nil {
+		t.Fatalf("SetCredential(temp) error: %v", err)
+	}
+	if err := os.WriteFile(emptyStorePath, []byte(`{"version":1,"providers":{}}`), 0o600); err != nil {
+		t.Fatalf("WriteFile(empty object) error: %v", err)
+	}
+	if err := emptyStore.Reload(); err != nil {
+		t.Fatalf("Reload() on empty valid object failed: %v", err)
+	}
+	if views := emptyStore.Views(); len(views) != 0 {
+		t.Fatalf("Views() after empty object reload = %#v, want empty", views)
 	}
 
 	// Re-persist valid state and verify DeleteCredential.
@@ -141,6 +162,7 @@ func TestAuthStoreEnvPlaceholderAndNoPlaintextWriteback(t *testing.T) {
 	const envName = "ERI_TEST_OPENAI_KEY"
 	const envSecret = "sk-proj-secret-value-9a2b"
 	t.Setenv(envName, envSecret)
+	t.Setenv("ERI_TEST_MISSING_KEY", "")
 
 	authPath := filepath.Join(t.TempDir(), "auth.json")
 	store, err := model.OpenAuthStore(authPath)
@@ -205,8 +227,12 @@ func TestAuthStoreEnvPlaceholderAndNoPlaintextWriteback(t *testing.T) {
 	if strings.Contains(diskText, envSecret) {
 		t.Fatalf("auth.json leaked plaintext env secret onto disk:\n%s", diskText)
 	}
-	if !strings.Contains(diskText, placeholder) {
-		t.Fatalf("auth.json lost placeholder %q:\n%s", placeholder, diskText)
+	var diskCfg model.AuthConfig
+	if err := json.Unmarshal(diskBytes, &diskCfg); err != nil {
+		t.Fatalf("json.Unmarshal(auth.json) error: %v", err)
+	}
+	if got := diskCfg.Providers["openai"].Token; got != placeholder {
+		t.Fatalf("auth.json providers.openai.token = %q, want %q", got, placeholder)
 	}
 
 	// Unset env var resolves to ErrMissingEnvVar and View reports Configured=false.
@@ -230,6 +256,8 @@ func TestAuthStoreEnvPlaceholderAndNoPlaintextWriteback(t *testing.T) {
 		{id: "bad", cred: model.AuthCredential{Type: "oauth", Key: "abc"}, wantErr: model.ErrInvalidCredential},
 		{id: "bad", cred: model.AuthCredential{Type: model.AuthTypeBearer, Key: "a", Token: "b"}, wantErr: model.ErrInvalidCredential},
 		{id: "bad", cred: model.AuthCredential{Type: model.AuthTypeAPIKey, Key: "abc", Header: "Bad\r\nHeader"}, wantErr: model.ErrInvalidCredential},
+		{id: "bad", cred: model.AuthCredential{Type: model.AuthTypeAPIKey, Key: "abc", Header: "X Bad Header"}, wantErr: model.ErrInvalidCredential},
+		{id: "bad", cred: model.AuthCredential{Type: model.AuthTypeAPIKey, Key: "abc", Header: "X-Key(1)"}, wantErr: model.ErrInvalidCredential},
 		{id: "bad/slash", cred: model.AuthCredential{Type: model.AuthTypeAPIKey, Key: "abc"}, wantErr: model.ErrInvalidModelConfig},
 	} {
 		if err := store.SetCredential(tc.id, tc.cred); !errors.Is(err, tc.wantErr) {
@@ -301,6 +329,22 @@ func TestMaskSecretAllLengthsInvariant(t *testing.T) {
 	if strings.Contains(string(rawJSON), "tiny-999") || strings.Contains(string(rawJSON), "super-secret-middle-chunk") {
 		t.Fatalf("Views() JSON leaked secret fragment: %s", string(rawJSON))
 	}
+	var decodedViews []model.AuthCredentialView
+	if err := json.Unmarshal(rawJSON, &decodedViews); err != nil {
+		t.Fatalf("json.Unmarshal(Views) error: %v", err)
+	}
+	byProvider := make(map[string]model.AuthCredentialView, len(decodedViews))
+	for _, v := range decodedViews {
+		byProvider[v.Provider] = v
+	}
+	shortView, ok := byProvider["short"]
+	if !ok || !shortView.Configured || shortView.MaskedValue != "****" {
+		t.Fatalf("short view = (%#v, ok=%v), want configured with full mask", shortView, ok)
+	}
+	longView, ok := byProvider["long"]
+	if !ok || !longView.Configured || longView.MaskedValue != "sk-****9a2b" {
+		t.Fatalf("long view = (%#v, ok=%v), want configured with sk-****9a2b", longView, ok)
+	}
 }
 
 func TestAuthProvidersAndWireHeaders(t *testing.T) {
@@ -346,11 +390,24 @@ func TestAuthProvidersAndWireHeaders(t *testing.T) {
 				t.Fatalf("Refresh error: %v", err)
 			}
 			req := httptest.NewRequest(http.MethodPost, "https://example.invalid", nil)
+			req.Header.Set("X-Existing", "keep-me")
 			if err := tc.provider.Apply(context.Background(), req); err != nil {
 				t.Fatalf("Apply error: %v", err)
 			}
 			if got := req.Header.Get(tc.wantHeader); got != tc.wantValue {
 				t.Fatalf("header %s = %q, want %q", tc.wantHeader, got, tc.wantValue)
+			}
+			if got := req.Header.Get("X-Existing"); got != "keep-me" {
+				t.Fatalf("existing header clobbered: got %q", got)
+			}
+
+			// Passing &http.Request{} with nil Header must initialize Header rather than panicking.
+			nilHdrReq := &http.Request{}
+			if err := tc.provider.Apply(context.Background(), nilHdrReq); err != nil {
+				t.Fatalf("Apply(nil Header req) error: %v", err)
+			}
+			if got := nilHdrReq.Header.Get(tc.wantHeader); got != tc.wantValue {
+				t.Fatalf("nil Header req %s = %q, want %q", tc.wantHeader, got, tc.wantValue)
 			}
 
 			canceled, cancel := context.WithCancel(context.Background())
@@ -385,6 +442,101 @@ func TestAuthProvidersAndWireHeaders(t *testing.T) {
 	}
 	if got := req.Header.Get("X-Goog-Api-Key"); got != "gem-v2" {
 		t.Fatalf("X-Goog-Api-Key after hot update = %q, want gem-v2", got)
+	}
+
+	// Bidirectional auth-type switch (api_key -> bearer -> api_key) works seamlessly on a long-lived AuthProvider.
+	if err := store.SetCredential("google", model.AuthCredential{
+		Type:  model.AuthTypeBearer,
+		Token: "oauth-tok-v3",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if ap.Type() != string(model.AuthTypeBearer) {
+		t.Fatalf("Type() after switch to bearer = %q, want bearer", ap.Type())
+	}
+	if err := ap.Refresh(context.Background()); err != nil {
+		t.Fatalf("Refresh() after switch to bearer error: %v", err)
+	}
+	bearerReq := &http.Request{}
+	if err := ap.Apply(context.Background(), bearerReq); err != nil {
+		t.Fatalf("Apply() after switch to bearer error: %v", err)
+	}
+	if got := bearerReq.Header.Get("Authorization"); got != "Bearer oauth-tok-v3" {
+		t.Fatalf("Authorization after switch to bearer = %q, want Bearer oauth-tok-v3", got)
+	}
+
+	if err := store.SetCredential("google", model.AuthCredential{
+		Type:   model.AuthTypeAPIKey,
+		Key:    "custom-key-v4",
+		Header: "X-Custom-Auth",
+		Prefix: "Key ",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if ap.Type() != string(model.AuthTypeAPIKey) {
+		t.Fatalf("Type() after switch back to api_key = %q, want api_key", ap.Type())
+	}
+	if err := ap.Refresh(context.Background()); err != nil {
+		t.Fatalf("Refresh() after switch back to api_key error: %v", err)
+	}
+	apiKeyReq := httptest.NewRequest(http.MethodGet, "https://example.invalid", nil)
+	if err := ap.Apply(context.Background(), apiKeyReq); err != nil {
+		t.Fatalf("Apply() after switch back to api_key error: %v", err)
+	}
+	if got := apiKeyReq.Header.Get("X-Custom-Auth"); got != "Key custom-key-v4" {
+		t.Fatalf("X-Custom-Auth after switch back to api_key = %q, want Key custom-key-v4", got)
+	}
+}
+
+func TestAuthStoreViewReleasesLockBeforeEnvLookup(t *testing.T) {
+	t.Parallel()
+
+	var store *model.AuthStore
+	var reentered bool
+	lookup := func(key string) (string, bool) {
+		if !reentered && store != nil {
+			reentered = true
+			// Calling SetCredential (write lock) inside custom env lookup must not deadlock View/Views.
+			if err := store.SetCredential("sidecar", model.AuthCredential{
+				Type: model.AuthTypeAPIKey,
+				Key:  "sk-sidecar-1234567890",
+			}); err != nil {
+				t.Errorf("reentrant SetCredential failed: %v", err)
+			}
+		}
+		if key == "REENTRANT_KEY" {
+			return "sk-reentrant-secret-9a2b", true
+		}
+		return "", false
+	}
+
+	var err error
+	store, err = model.OpenAuthStore(filepath.Join(t.TempDir(), "auth.json"), model.WithEnvLookup(lookup))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := store.SetCredential("primary", model.AuthCredential{
+		Type:  model.AuthTypeBearer,
+		Token: "${REENTRANT_KEY}",
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	view, ok := store.View("primary")
+	if !ok || !view.Configured || view.MaskedValue != "sk-****9a2b" {
+		t.Fatalf("View(primary) = (%#v, ok=%v), want configured view", view, ok)
+	}
+	if !reentered {
+		t.Fatal("expected reentrant lookup callback to execute during View")
+	}
+
+	reentered = false
+	views := store.Views()
+	if len(views) < 2 {
+		t.Fatalf("Views() = %#v, want at least 2 providers", views)
+	}
+	if !reentered {
+		t.Fatal("expected reentrant lookup callback to execute during Views")
 	}
 }
 

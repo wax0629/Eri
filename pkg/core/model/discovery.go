@@ -17,6 +17,8 @@ import (
 const (
 	defaultDiscoveryTimeout   = 15 * time.Second
 	maxDiscoveryBodyBytes     = 8 << 20 // 8 MiB metadata response cap
+	maxDiscoveryRedirects     = 10
+	maxDiscoveryPages         = 20
 	anthropicVersionHeaderKey = "anthropic-version"
 	anthropicDefaultVersion   = "2023-06-01"
 )
@@ -155,10 +157,7 @@ func DiscoverModels(ctx context.Context, req DiscoverRequest) (DiscoveryResult, 
 		return DiscoveryResult{}, err
 	}
 
-	client := req.HTTPClient
-	if client == nil {
-		client = &http.Client{Timeout: defaultDiscoveryTimeout}
-	}
+	client := wrapDiscoveryClient(req.HTTPClient)
 
 	for idx, endpointURL := range candidates {
 		status, body, fetchErr := fetchDiscoveryEndpoint(ctx, client, endpointURL, req)
@@ -168,7 +167,7 @@ func DiscoverModels(ctx context.Context, req DiscoverRequest) (DiscoveryResult, 
 			}
 			return DiscoveryResult{}, fetchErr
 		}
-		models, parseErr := parseDiscoveredModels(body, req.WireAPI)
+		allItems, nextToken, parseErr := parseDiscoveredModelsPage(body)
 		if parseErr != nil {
 			return DiscoveryResult{}, &DiscoveryError{
 				Kind:       DiscoveryErrorInvalidResponse,
@@ -178,10 +177,56 @@ func DiscoverModels(ctx context.Context, req DiscoverRequest) (DiscoveryResult, 
 				Err:        parseErr,
 			}
 		}
+
+		seenTokens := make(map[string]struct{})
+		for page := 1; nextToken != ""; page++ {
+			if page >= maxDiscoveryPages {
+				return DiscoveryResult{}, &DiscoveryError{
+					Kind:    DiscoveryErrorInvalidResponse,
+					URL:     endpointURL,
+					Message: "discovery pagination exceeded maximum page limit",
+				}
+			}
+			if _, dup := seenTokens[nextToken]; dup {
+				return DiscoveryResult{}, &DiscoveryError{
+					Kind:    DiscoveryErrorInvalidResponse,
+					URL:     endpointURL,
+					Message: "discovery pagination repeated page token",
+				}
+			}
+			seenTokens[nextToken] = struct{}{}
+
+			pageURL, urlErr := appendPageToken(endpointURL, nextToken)
+			if urlErr != nil {
+				return DiscoveryResult{}, &DiscoveryError{
+					Kind:    DiscoveryErrorInvalidResponse,
+					URL:     endpointURL,
+					Message: "build paginated discovery URL",
+					Err:     urlErr,
+				}
+			}
+			pageStatus, pageBody, pageFetchErr := fetchDiscoveryEndpoint(ctx, client, pageURL, req)
+			if pageFetchErr != nil {
+				return DiscoveryResult{}, pageFetchErr
+			}
+			pageItems, next, pageParseErr := parseDiscoveredModelsPage(pageBody)
+			if pageParseErr != nil {
+				return DiscoveryResult{}, &DiscoveryError{
+					Kind:       DiscoveryErrorInvalidResponse,
+					StatusCode: pageStatus,
+					URL:        pageURL,
+					Message:    "parse paginated discovery response",
+					Err:        pageParseErr,
+				}
+			}
+			allItems = append(allItems, pageItems...)
+			nextToken = next
+		}
+
 		return DiscoveryResult{
 			EndpointURL:  endpointURL,
 			UsedFallback: idx > 0,
-			Models:       models,
+			Models:       finalizeDiscoveredModels(allItems, req.WireAPI),
 		}, nil
 	}
 
@@ -235,11 +280,36 @@ func WithDiscoveryHeaders(headers map[string]string) DiscoveryOption {
 
 // DiscoverModels queries GET /models for an existing provider in r without mutating models.json.
 func (r *ModelRegistry) DiscoverModels(ctx context.Context, providerID string, opts ...DiscoveryOption) (DiscoveryResult, error) {
-	prov, ok := r.Provider(providerID)
+	prov, _, ok := r.providerSnapshot(providerID)
 	if !ok {
 		return DiscoveryResult{}, fmt.Errorf("%w: %s", ErrProviderNotFound, providerID)
 	}
+	return discoverProviderModels(ctx, providerID, prov, opts...)
+}
 
+// DiscoverAndMerge queries GET /models for providerID and merges inferred candidates into models.json
+// while preserving user overrides, locking models where thinking_map_source == "user", and verifying
+// that the provider configuration did not change concurrently during discovery.
+func (r *ModelRegistry) DiscoverAndMerge(ctx context.Context, providerID string, opts ...DiscoveryOption) (DiscoveryResult, error) {
+	prov, rev, ok := r.providerSnapshot(providerID)
+	if !ok {
+		return DiscoveryResult{}, fmt.Errorf("%w: %s", ErrProviderNotFound, providerID)
+	}
+	res, err := discoverProviderModels(ctx, providerID, prov, opts...)
+	if err != nil {
+		return DiscoveryResult{}, err
+	}
+	configs := make([]ModelConfig, len(res.Models))
+	for i := range res.Models {
+		configs[i] = res.Models[i].Config
+	}
+	if err := r.mergeDiscoveredModelsWithRev(providerID, rev, configs); err != nil {
+		return DiscoveryResult{}, err
+	}
+	return res, nil
+}
+
+func discoverProviderModels(ctx context.Context, providerID string, prov ProviderConfig, opts ...DiscoveryOption) (DiscoveryResult, error) {
 	var optCfg discoveryOptions
 	for _, opt := range opts {
 		if opt != nil {
@@ -273,37 +343,88 @@ func (r *ModelRegistry) DiscoverModels(ctx context.Context, providerID string, o
 	})
 }
 
-// DiscoverAndMerge queries GET /models for providerID and merges inferred candidates into models.json
-// while preserving user overrides and locking models where thinking_map_source == "user".
-func (r *ModelRegistry) DiscoverAndMerge(ctx context.Context, providerID string, opts ...DiscoveryOption) (DiscoveryResult, error) {
-	res, err := r.DiscoverModels(ctx, providerID, opts...)
-	if err != nil {
-		return DiscoveryResult{}, err
-	}
-	configs := make([]ModelConfig, len(res.Models))
-	for i := range res.Models {
-		configs[i] = res.Models[i].Config
-	}
-	if err := r.MergeDiscoveredModels(providerID, configs); err != nil {
-		return DiscoveryResult{}, err
-	}
-	return res, nil
-}
-
 func mergeHeaders(compat *CompatConfig, extra map[string]string) map[string]string {
-	var out map[string]string
-	if compat != nil && len(compat.Headers) > 0 {
-		out = cloneMap(compat.Headers)
+	total := len(extra)
+	if compat != nil {
+		total += len(compat.Headers)
 	}
-	if len(extra) > 0 {
-		if out == nil {
-			out = make(map[string]string, len(extra))
+	if total == 0 {
+		return nil
+	}
+	out := make(map[string]string, total)
+	if compat != nil {
+		for k, v := range compat.Headers {
+			out[http.CanonicalHeaderKey(k)] = v
 		}
-		for k, v := range extra {
-			out[k] = v
-		}
+	}
+	for k, v := range extra {
+		out[http.CanonicalHeaderKey(k)] = v
 	}
 	return out
+}
+
+func wrapDiscoveryClient(base *http.Client) *http.Client {
+	var client http.Client
+	if base != nil {
+		client = *base
+	} else {
+		client = http.Client{Timeout: defaultDiscoveryTimeout}
+	}
+	origCheck := client.CheckRedirect
+	client.CheckRedirect = func(nextReq *http.Request, via []*http.Request) error {
+		if len(via) >= maxDiscoveryRedirects {
+			return errors.New("stopped after too many redirects")
+		}
+		if len(via) > 0 && !sameOrigin(via[0].URL, nextReq.URL) {
+			return fmt.Errorf("cross-origin redirect blocked from %s to %s", urlOrigin(via[0].URL), urlOrigin(nextReq.URL))
+		}
+		if origCheck != nil {
+			return origCheck(nextReq, via)
+		}
+		return nil
+	}
+	return &client
+}
+
+func sameOrigin(a, b *url.URL) bool {
+	if a == nil || b == nil {
+		return false
+	}
+	return strings.EqualFold(a.Scheme, b.Scheme) &&
+		strings.EqualFold(a.Hostname(), b.Hostname()) &&
+		effectivePort(a) == effectivePort(b)
+}
+
+func effectivePort(u *url.URL) string {
+	if p := u.Port(); p != "" {
+		return p
+	}
+	switch strings.ToLower(u.Scheme) {
+	case "http":
+		return "80"
+	case "https":
+		return "443"
+	default:
+		return ""
+	}
+}
+
+func urlOrigin(u *url.URL) string {
+	if u == nil {
+		return ""
+	}
+	return strings.ToLower(u.Scheme) + "://" + u.Host
+}
+
+func appendPageToken(endpointURL, pageToken string) (string, error) {
+	u, err := url.Parse(endpointURL)
+	if err != nil {
+		return "", err
+	}
+	q := u.Query()
+	q.Set("pageToken", pageToken)
+	u.RawQuery = q.Encode()
+	return u.String(), nil
 }
 
 func buildDiscoveryURLs(rawBaseURL string) ([]string, error) {
@@ -315,11 +436,22 @@ func buildDiscoveryURLs(rawBaseURL string) ([]string, error) {
 		}
 	}
 	u, err := url.Parse(trimmed)
-	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
+	if err != nil {
 		return nil, &DiscoveryError{
 			Kind:    DiscoveryErrorInvalidInput,
-			Message: fmt.Sprintf("invalid base_url %q", rawBaseURL),
-			Err:     err,
+			Message: "malformed base_url",
+		}
+	}
+	if u.User != nil {
+		return nil, &DiscoveryError{
+			Kind:    DiscoveryErrorInvalidInput,
+			Message: "base_url must not contain userinfo credentials",
+		}
+	}
+	if (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
+		return nil, &DiscoveryError{
+			Kind:    DiscoveryErrorInvalidInput,
+			Message: "expected http(s) base_url with host",
 		}
 	}
 
@@ -504,42 +636,49 @@ type rawDiscoveredModel struct {
 	} `json:"top_provider"`
 }
 
-func parseDiscoveredModels(body []byte, wireAPI WireAPI) ([]DiscoveredModel, error) {
+func parseDiscoveredModelsPage(body []byte) ([]rawDiscoveredModel, string, error) {
 	trimmed := bytes.TrimSpace(body)
 	if len(trimmed) == 0 {
-		return nil, errors.New("empty JSON response")
+		return nil, "", errors.New("empty JSON response")
 	}
 
 	var items []rawDiscoveredModel
+	var nextPageToken string
 	switch trimmed[0] {
 	case '[':
 		if err := json.Unmarshal(trimmed, &items); err != nil {
-			return nil, err
+			return nil, "", err
 		}
 	case '{':
 		var envelope struct {
-			Data   json.RawMessage `json:"data"`
-			Models json.RawMessage `json:"models"`
+			Data               json.RawMessage `json:"data"`
+			Models             json.RawMessage `json:"models"`
+			NextPageToken      string          `json:"nextPageToken"`
+			NextPageTokenSnake string          `json:"next_page_token"`
 		}
 		if err := json.Unmarshal(trimmed, &envelope); err != nil {
-			return nil, err
+			return nil, "", err
 		}
 		switch {
 		case len(envelope.Data) > 0 && string(envelope.Data) != "null":
 			if err := json.Unmarshal(envelope.Data, &items); err != nil {
-				return nil, err
+				return nil, "", err
 			}
 		case len(envelope.Models) > 0 && string(envelope.Models) != "null":
 			if err := json.Unmarshal(envelope.Models, &items); err != nil {
-				return nil, err
+				return nil, "", err
 			}
 		default:
-			return nil, errors.New("JSON object missing \"data\" or \"models\" array")
+			return nil, "", errors.New("JSON object missing \"data\" or \"models\" array")
 		}
+		nextPageToken = strings.TrimSpace(firstNonEmpty(envelope.NextPageToken, envelope.NextPageTokenSnake))
 	default:
-		return nil, errors.New("unexpected non-JSON response payload")
+		return nil, "", errors.New("unexpected non-JSON response payload")
 	}
+	return items, nextPageToken, nil
+}
 
+func finalizeDiscoveredModels(items []rawDiscoveredModel, wireAPI WireAPI) []DiscoveredModel {
 	seen := make(map[string]struct{}, len(items))
 	out := make([]DiscoveredModel, 0, len(items))
 	for i := range items {
@@ -556,7 +695,7 @@ func parseDiscoveredModels(body []byte, wireAPI WireAPI) ([]DiscoveredModel, err
 			Config: InferModelConfig(wireAPI, hint),
 		})
 	}
-	return out, nil
+	return out
 }
 
 func (r rawDiscoveredModel) toHint() (MetadataHint, bool) {
