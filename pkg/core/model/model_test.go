@@ -35,7 +35,7 @@ func TestEnumIsValid(t *testing.T) {
 		model.Role.IsValid,
 	)
 	assertEnumValidity(t, "BlockType",
-		[]model.BlockType{model.BlockTypeText, model.BlockTypeThinking, model.BlockTypeToolUse, model.BlockTypeToolResult, model.BlockTypeMedia},
+		[]model.BlockType{model.BlockTypeText, model.BlockTypeThinking, model.BlockTypeRedactedThinking, model.BlockTypeToolUse, model.BlockTypeToolResult, model.BlockTypeMedia},
 		[]model.BlockType{"", "image", "TEXT"},
 		model.BlockType.IsValid,
 	)
@@ -75,6 +75,7 @@ func TestEnumIsValid(t *testing.T) {
 	assertEnumValidity(t, "StreamEventType",
 		[]model.StreamEventType{
 			model.StreamEventTextDelta, model.StreamEventThinkingDelta, model.StreamEventThinkingSignature,
+			model.StreamEventRedactedThinking,
 			model.StreamEventToolUseStart, model.StreamEventToolUseDelta, model.StreamEventToolUseEnd,
 			model.StreamEventUsage, model.StreamEventDone, model.StreamEventError,
 		},
@@ -93,6 +94,7 @@ func TestJSONRoundtrip(t *testing.T) {
 		blocks := []model.ContentBlock{
 			testkit.TextBlock("hello eri"),
 			testkit.ThinkingBlock("step 1: check invariants", "sig_anthropic_abc"),
+			testkit.RedactedThinkingBlock("EmwK_opaque_redacted_abc"),
 			testkit.WithSignatures(testkit.ToolUseBlock("call_001", "read", `{"path":"pkg/core/model/ir.go"}`), "", "gemini_sig_xyz"),
 			testkit.ToolErrorBlock("call_001", "read", "file not found"),
 			testkit.MediaBlock("image/png", "https://example.invalid/chart.png", []byte{0x89, 0x50, 0x4e, 0x47}),
@@ -117,6 +119,7 @@ func TestJSONRoundtrip(t *testing.T) {
 
 		asstWithUsage := testkit.AssistantMsg(claudeSpec, model.StopReasonToolUse,
 			testkit.ThinkingBlock("thinking...", "sig1"),
+			testkit.RedactedThinkingBlock("EmwK_opaque_msg"),
 			testkit.ToolUseBlock("t1", "bash", `{"cmd":"go test ./..."}`),
 		)
 		asstWithUsage.ThinkingLevel = model.ThinkingLevelMedium
@@ -142,6 +145,7 @@ func TestJSONRoundtrip(t *testing.T) {
 			{Type: model.StreamEventTextDelta, Delta: "hello "},
 			{Type: model.StreamEventThinkingDelta, Delta: "analyzing"},
 			{Type: model.StreamEventThinkingSignature, Signature: "sig_v1"},
+			{Type: model.StreamEventRedactedThinking, RedactedData: "EmwK_opaque_ev"},
 			{Type: model.StreamEventToolUseStart, ToolUseID: "call_1", ToolName: "read", ThoughtSignature: "gem_sig"},
 			{Type: model.StreamEventToolUseDelta, ToolUseID: "call_1", Delta: `{"path":`},
 			{Type: model.StreamEventToolUseEnd, ToolUseID: "call_1", ToolName: "read", ToolInput: json.RawMessage(`{"path":"go.mod"}`)},
@@ -265,6 +269,7 @@ func TestCloneDeepImmutability(t *testing.T) {
 		}, "", "thought_1"),
 		testkit.MediaBlock("image/png", "https://example.invalid/a.png", origMedia),
 		model.ContentBlock{Type: model.BlockTypeMedia, Media: &model.Media{MIME: "image/gif"}},
+		testkit.RedactedThinkingBlock("EmwK_opaque_orig"),
 	)
 	asst.Usage = &model.Usage{UncachedInputTokens: 100, OutputTokens: 50, HasCacheBreakdown: true}
 
@@ -320,6 +325,7 @@ func TestCloneDeepImmutability(t *testing.T) {
 	cp.Messages[0].Content[1].ToolInput[2] = 'X'
 	cp.Messages[0].Content[2].Media.MIME = "image/jpeg"
 	cp.Messages[0].Content[2].Media.Data[0] = 0xff
+	cp.Messages[0].Content[4].RedactedData = "tampered"
 	cp.Messages[0].Usage.OutputTokens = 9999
 	cp.Messages[0].Content = append(cp.Messages[0].Content, testkit.TextBlock("extra"))
 	cp.Tools[0].Parameters[0] = '['
@@ -350,5 +356,19 @@ func TestCloneDeepImmutability(t *testing.T) {
 	evCopy.Usage.OutputTokens = 777
 	if string(ev.ToolInput) != `{"path":"a.go"}` || ev.Usage.OutputTokens != 5 {
 		t.Fatalf("original StreamEvent mutated: input=%q usage=%#v", string(ev.ToolInput), ev.Usage)
+	}
+
+	origRedactedBlock := testkit.RedactedThinkingBlock("EmwK_opaque_block")
+	clonedRedactedBlock := origRedactedBlock.Clone()
+	clonedRedactedBlock.RedactedData = "tampered"
+	if origRedactedBlock.RedactedData != "EmwK_opaque_block" {
+		t.Fatalf("original redacted ContentBlock mutated: %#v", origRedactedBlock)
+	}
+
+	origRedactedEv := model.StreamEvent{Type: model.StreamEventRedactedThinking, RedactedData: "EmwK_opaque_ev"}
+	clonedRedactedEv := origRedactedEv.Clone()
+	clonedRedactedEv.RedactedData = "tampered"
+	if origRedactedEv.RedactedData != "EmwK_opaque_ev" {
+		t.Fatalf("original redacted StreamEvent mutated: %#v", origRedactedEv)
 	}
 }

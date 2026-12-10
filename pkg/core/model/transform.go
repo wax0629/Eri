@@ -25,15 +25,17 @@ type pendingToolCall struct {
 //
 // It is a strict pure function that never mutates msgs or any nested Content,
 // ToolInput, Media, or Usage data:
-//   - Native thinking signatures (Signature) and Gemini ThoughtSignature are kept
-//     only when an assistant message's provenance matches target on provider,
-//     wire_api, and model (all non-empty). For protocols that mandate a block-level
-//     signature on every native thinking block (anthropic-messages and
-//     openai-responses), unsigned thinking blocks are also safely downgraded even
-//     on the same model (e.g., max_tokens truncation before signature_delta).
-//     Across different providers, wire APIs, or models, thinking blocks with text
-//     are downgraded to plain text blocks, empty/redacted thinking blocks are
-//     dropped, and all Signature and ThoughtSignature fields are stripped.
+//   - Native thinking signatures (Signature), redacted thinking payloads
+//     (BlockTypeRedactedThinking), and Gemini ThoughtSignature are kept only when
+//     an assistant message's provenance matches target on provider, wire_api, and
+//     model (all non-empty). For protocols that mandate a block-level signature on
+//     every native thinking block (anthropic-messages and openai-responses),
+//     unsigned thinking blocks are also safely downgraded even on the same model
+//     (e.g., max_tokens truncation before signature_delta). Across different
+//     providers, wire APIs, or models, thinking blocks with text are downgraded to
+//     plain text blocks, empty thinking and redacted_thinking blocks are dropped
+//     (never downgraded to visible text), and all Signature and ThoughtSignature
+//     fields are stripped.
 //   - Tool call IDs are normalized to target.WireAPI's character set and length
 //     constraints, and matching tool_result.tool_use_id values are remapped 1:1
 //     (backfilling missing ToolName from the matched tool_use for Gemini safety).
@@ -153,6 +155,15 @@ func transformAssistantMessage(
 			cleaned = append(cleaned, ContentBlock{
 				Type: BlockTypeText,
 				Text: b.Text,
+			})
+
+		case BlockTypeRedactedThinking:
+			if !sameModel || target.WireAPI != WireAPIAnthropicMessages || b.RedactedData == "" {
+				continue
+			}
+			cleaned = append(cleaned, ContentBlock{
+				Type:         BlockTypeRedactedThinking,
+				RedactedData: b.RedactedData,
 			})
 
 		case BlockTypeToolUse:

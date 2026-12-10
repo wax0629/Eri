@@ -32,6 +32,14 @@ func ThinkingBlock(text, signature string) model.ContentBlock {
 	}
 }
 
+// RedactedThinkingBlock constructs an opaque redacted_thinking ContentBlock.
+func RedactedThinkingBlock(data string) model.ContentBlock {
+	return model.ContentBlock{
+		Type:         model.BlockTypeRedactedThinking,
+		RedactedData: data,
+	}
+}
+
 // GeminiThinkingBlock constructs a thinking ContentBlock carrying a Gemini ThoughtSignature.
 func GeminiThinkingBlock(text, thoughtSignature string) model.ContentBlock {
 	return model.ContentBlock{

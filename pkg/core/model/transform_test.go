@@ -270,6 +270,90 @@ func TestTransformMessagesThinkingSignatureIsolation(t *testing.T) {
 			},
 			want: []model.Message{testkit.UserText("hi"), testkit.UserText("next")},
 		},
+		{
+			name:   "same anthropic model preserves redacted_thinking block and exact order, drops empty redacted_thinking",
+			target: claude,
+			input: []model.Message{
+				testkit.AssistantMsg(claude, model.StopReasonToolUse,
+					testkit.RedactedThinkingBlock("EmwK_opaque_first"),
+					testkit.ThinkingBlock("visible thought", "sig_1"),
+					testkit.RedactedThinkingBlock(""),
+					testkit.RedactedThinkingBlock("EmwK_opaque_second"),
+					testkit.TextBlock("calling read"),
+					testkit.ToolUseBlock("toolu_1", "read", `{"path":"a.go"}`),
+				),
+				testkit.ToolResultMsg(testkit.ToolResultBlock("toolu_1", "read", "ok")),
+			},
+			want: []model.Message{
+				testkit.AssistantMsg(claude, model.StopReasonToolUse,
+					testkit.RedactedThinkingBlock("EmwK_opaque_first"),
+					testkit.ThinkingBlock("visible thought", "sig_1"),
+					testkit.RedactedThinkingBlock("EmwK_opaque_second"),
+					testkit.TextBlock("calling read"),
+					testkit.ToolUseBlock("toolu_1", "read", `{"path":"a.go"}`),
+				),
+				testkit.ToolResultMsg(testkit.ToolResultBlock("toolu_1", "read", "ok")),
+			},
+		},
+		{
+			name:   "cross provider drops redacted_thinking without leaking ciphertext as text",
+			target: claudeRelay,
+			input: []model.Message{
+				testkit.AssistantMsg(claude, model.StopReasonToolUse,
+					testkit.RedactedThinkingBlock("EmwK_secret_ciphertext"),
+					testkit.ThinkingBlock("thought", "sig_1"),
+					testkit.ToolUseBlock("toolu_1", "read", ""),
+				),
+				testkit.ToolResultMsg(testkit.ToolResultBlock("toolu_1", "read", "ok")),
+			},
+			want: []model.Message{
+				testkit.AssistantMsg(claude, model.StopReasonToolUse,
+					testkit.TextBlock("thought"),
+					testkit.ToolUseBlock("toolu_1", "read", ""),
+				),
+				testkit.ToolResultMsg(testkit.ToolResultBlock("toolu_1", "read", "ok")),
+			},
+		},
+		{
+			name:   "cross model drops redacted_thinking-only assistant message",
+			target: claudeOpus,
+			input: []model.Message{
+				testkit.UserText("hi"),
+				testkit.AssistantMsg(claude, model.StopReasonStop, testkit.RedactedThinkingBlock("EmwK_secret_only")),
+				testkit.UserText("next"),
+			},
+			want: []model.Message{testkit.UserText("hi"), testkit.UserText("next")},
+		},
+		{
+			name:   "cross wire_api drops redacted_thinking without leaking ciphertext",
+			target: openaiComp,
+			input: []model.Message{
+				testkit.AssistantMsg(claude, model.StopReasonStop,
+					testkit.RedactedThinkingBlock("EmwK_secret_ciphertext"),
+					testkit.TextBlock("safe reply"),
+				),
+			},
+			want: []model.Message{
+				testkit.AssistantMsg(claude, model.StopReasonStop,
+					testkit.TextBlock("safe reply"),
+				),
+			},
+		},
+		{
+			name:   "cross wire_api gemini drops redacted_thinking without leaking ciphertext",
+			target: gemini,
+			input: []model.Message{
+				testkit.AssistantMsg(claude, model.StopReasonStop,
+					testkit.RedactedThinkingBlock("EmwK_secret_ciphertext"),
+					testkit.TextBlock("safe reply"),
+				),
+			},
+			want: []model.Message{
+				testkit.AssistantMsg(claude, model.StopReasonStop,
+					testkit.TextBlock("safe reply"),
+				),
+			},
+		},
 	}
 
 	for _, tc := range cases {

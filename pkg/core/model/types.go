@@ -30,6 +30,8 @@ const (
 	BlockTypeText BlockType = "text"
 	// BlockTypeThinking holds model reasoning text and optional vendor signatures.
 	BlockTypeThinking BlockType = "thinking"
+	// BlockTypeRedactedThinking holds opaque encrypted reasoning payload that must be echoed verbatim.
+	BlockTypeRedactedThinking BlockType = "redacted_thinking"
 	// BlockTypeToolUse holds a model-requested tool invocation.
 	BlockTypeToolUse BlockType = "tool_use"
 	// BlockTypeToolResult holds the output of an executed tool invocation.
@@ -41,7 +43,7 @@ const (
 // IsValid reports whether t is a supported ContentBlock type.
 func (t BlockType) IsValid() bool {
 	switch t {
-	case BlockTypeText, BlockTypeThinking, BlockTypeToolUse, BlockTypeToolResult, BlockTypeMedia:
+	case BlockTypeText, BlockTypeThinking, BlockTypeRedactedThinking, BlockTypeToolUse, BlockTypeToolResult, BlockTypeMedia:
 		return true
 	default:
 		return false
@@ -251,6 +253,8 @@ const (
 	StreamEventThinkingDelta StreamEventType = "thinking_delta"
 	// StreamEventThinkingSignature carries a vendor thinking verification signature.
 	StreamEventThinkingSignature StreamEventType = "thinking_signature"
+	// StreamEventRedactedThinking carries an opaque encrypted reasoning block that must be echoed verbatim.
+	StreamEventRedactedThinking StreamEventType = "redacted_thinking"
 	// StreamEventToolUseStart signals the start of a tool call with its ID and name.
 	StreamEventToolUseStart StreamEventType = "tool_use_start"
 	// StreamEventToolUseDelta carries an incremental JSON argument fragment for a tool call.
@@ -271,6 +275,7 @@ func (t StreamEventType) IsValid() bool {
 	case StreamEventTextDelta,
 		StreamEventThinkingDelta,
 		StreamEventThinkingSignature,
+		StreamEventRedactedThinking,
 		StreamEventToolUseStart,
 		StreamEventToolUseDelta,
 		StreamEventToolUseEnd,

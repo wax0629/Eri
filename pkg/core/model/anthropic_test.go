@@ -556,6 +556,163 @@ func TestAnthropicMessagesSSEParsingUsageAndStopReasons(t *testing.T) {
 		}
 	})
 
+	t.Run("redacted_thinking_tool_use_multi_turn_roundtrip", func(t *testing.T) {
+		t.Parallel()
+		const (
+			redactedFirst  = "EmwK_opaque_redacted_block_1"
+			redactedSecond = "EmwK_opaque_redacted_block_2"
+		)
+		var turn atomic.Int32
+		var secondReqBody string
+		var mu sync.Mutex
+		srv := newAnthropicSSEServer(t, func(w http.ResponseWriter, r *http.Request) {
+			raw, _ := io.ReadAll(r.Body)
+			if turn.Add(1) == 2 {
+				mu.Lock()
+				secondReqBody = string(raw)
+				mu.Unlock()
+			}
+			w.Header().Set("Content-Type", "text/event-stream")
+			fl, _ := w.(http.Flusher)
+			if turn.Load() == 1 {
+				writeAnthropicSSE(t, w, fl,
+					sseFrame("message_start", `{"type":"message_start","message":{"usage":{"input_tokens":100,"cache_read_input_tokens":0,"cache_creation_input_tokens":0,"output_tokens":1}}}`),
+					sseFrame("content_block_start", fmt.Sprintf(`{"type":"content_block_start","index":0,"content_block":{"type":"redacted_thinking","data":%q}}`, redactedFirst)),
+					sseFrame("content_block_stop", `{"type":"content_block_stop","index":0}`),
+					sseFrame("content_block_start", `{"type":"content_block_start","index":1,"content_block":{"type":"thinking","thinking":""}}`),
+					sseFrame("content_block_delta", `{"type":"content_block_delta","index":1,"delta":{"type":"thinking_delta","thinking":"inspecting "}}`),
+					sseFrame("content_block_delta", `{"type":"content_block_delta","index":1,"delta":{"type":"signature_delta","signature":"sig_ant_1"}}`),
+					sseFrame("content_block_stop", `{"type":"content_block_stop","index":1}`),
+					sseFrame("content_block_start", fmt.Sprintf(`{"type":"content_block_start","index":2,"content_block":{"type":"redacted_thinking","data":%q}}`, redactedSecond)),
+					sseFrame("content_block_stop", `{"type":"content_block_stop","index":2}`),
+					sseFrame("content_block_start", `{"type":"content_block_start","index":3,"content_block":{"type":"tool_use","id":"toolu_rt_1","name":"read"}}`),
+					sseFrame("content_block_delta", `{"type":"content_block_delta","index":3,"delta":{"type":"input_json_delta","partial_json":"{\"path\":\"ir.go\"}"}}`),
+					sseFrame("content_block_stop", `{"type":"content_block_stop","index":3}`),
+					sseFrame("message_delta", `{"type":"message_delta","delta":{"stop_reason":"tool_use"},"usage":{"output_tokens":20}}`),
+					sseFrame("message_stop", `{"type":"message_stop"}`),
+				)
+				return
+			}
+			writeAnthropicSSE(t, w, fl,
+				sseFrame("message_start", `{"type":"message_start","message":{"usage":{"input_tokens":150,"cache_read_input_tokens":0,"cache_creation_input_tokens":0,"output_tokens":1}}}`),
+				sseFrame("content_block_start", `{"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}`),
+				sseFrame("content_block_delta", `{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"done"}}`),
+				sseFrame("content_block_stop", `{"type":"content_block_stop","index":0}`),
+				sseFrame("message_delta", `{"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":5}}`),
+				sseFrame("message_stop", `{"type":"message_stop"}`),
+			)
+		})
+
+		spec := claudeSonnetSpec(srv.URL)
+		p := model.NewAnthropicMessagesProvider(model.WithAnthropicHTTPClient(srv.Client()))
+		events, err := contract.CollectStream(context.Background(), p, &model.GenerateRequest{
+			Model: spec, Messages: []model.Message{testkit.UserText("read ir.go")},
+		})
+		if err != nil {
+			t.Fatalf("turn 1 CollectStream: %v", err)
+		}
+
+		// Build turn-1 assistant blocks in exact stream arrival order and verify ciphertext never hits thinking/text deltas.
+		var assistantBlocks []model.ContentBlock
+		var thinkingBuf strings.Builder
+		for _, ev := range events {
+			switch ev.Type {
+			case model.StreamEventThinkingDelta:
+				if strings.Contains(ev.Delta, "EmwK_opaque") {
+					t.Fatalf("redacted_thinking data leaked into ThinkingDelta: %q", ev.Delta)
+				}
+				thinkingBuf.WriteString(ev.Delta)
+			case model.StreamEventThinkingSignature:
+				assistantBlocks = append(assistantBlocks, testkit.ThinkingBlock(thinkingBuf.String(), ev.Signature))
+				thinkingBuf.Reset()
+			case model.StreamEventRedactedThinking:
+				assistantBlocks = append(assistantBlocks, testkit.RedactedThinkingBlock(ev.RedactedData))
+			case model.StreamEventTextDelta:
+				if strings.Contains(ev.Delta, "EmwK_opaque") {
+					t.Fatalf("redacted_thinking data leaked into TextDelta: %q", ev.Delta)
+				}
+			case model.StreamEventToolUseEnd:
+				assistantBlocks = append(assistantBlocks, model.ContentBlock{
+					Type: model.BlockTypeToolUse, ToolUseID: ev.ToolUseID, ToolName: ev.ToolName, ToolInput: ev.ToolInput,
+				})
+			}
+		}
+		if len(assistantBlocks) != 4 ||
+			assistantBlocks[0].Type != model.BlockTypeRedactedThinking || assistantBlocks[0].RedactedData != redactedFirst ||
+			assistantBlocks[1].Type != model.BlockTypeThinking ||
+			assistantBlocks[2].Type != model.BlockTypeRedactedThinking || assistantBlocks[2].RedactedData != redactedSecond ||
+			assistantBlocks[3].Type != model.BlockTypeToolUse {
+			t.Fatalf("unexpected reconstructed assistant blocks: %+v", assistantBlocks)
+		}
+
+		// Turn 2: empty WireAPI must still fill in WireAPIAnthropicMessages on a copy and preserve block order & data.
+		turn2Spec := spec.Clone()
+		turn2Spec.WireAPI = ""
+		turn2Req := &model.GenerateRequest{
+			Model: turn2Spec,
+			Messages: []model.Message{
+				testkit.UserText("read ir.go"),
+				testkit.AssistantMsg(spec, model.StopReasonToolUse, assistantBlocks...),
+				testkit.ToolResultMsg(testkit.ToolResultBlock("toolu_rt_1", "read", "package model")),
+			},
+		}
+		turn2Orig := turn2Req.Clone()
+		if _, err := contract.CollectStream(context.Background(), p, turn2Req); err != nil {
+			t.Fatalf("turn 2 CollectStream: %v", err)
+		}
+		if !reflect.DeepEqual(turn2Req, turn2Orig) {
+			t.Fatal("AnthropicMessagesProvider.Stream mutated caller GenerateRequest")
+		}
+
+		mu.Lock()
+		rawTurn2 := secondReqBody
+		mu.Unlock()
+		var parsedTurn2 struct {
+			Messages []struct {
+				Role    string           `json:"role"`
+				Content []map[string]any `json:"content"`
+			} `json:"messages"`
+		}
+		if err := json.Unmarshal([]byte(rawTurn2), &parsedTurn2); err != nil {
+			t.Fatalf("unmarshal turn 2 body: %v", err)
+		}
+		if len(parsedTurn2.Messages) != 3 || parsedTurn2.Messages[1].Role != "assistant" || len(parsedTurn2.Messages[1].Content) != 4 {
+			t.Fatalf("unexpected turn 2 messages: %+v", parsedTurn2.Messages)
+		}
+		c := parsedTurn2.Messages[1].Content
+		if !reflect.DeepEqual(c[0], map[string]any{"type": "redacted_thinking", "data": redactedFirst}) ||
+			c[1]["type"] != "thinking" || c[1]["thinking"] != "inspecting " || c[1]["signature"] != "sig_ant_1" ||
+			!reflect.DeepEqual(c[2], map[string]any{"type": "redacted_thinking", "data": redactedSecond}) ||
+			c[3]["type"] != "tool_use" || c[3]["id"] != "toolu_rt_1" || c[3]["name"] != "read" {
+			t.Fatalf("unexpected turn 2 assistant content order/fields: %+v", c)
+		}
+
+		// Cross-model outbound requests must drop redacted_thinking completely and never leak ciphertext.
+		var crossReqBody string
+		crossSrv := newAnthropicSSEServer(t, func(w http.ResponseWriter, r *http.Request) {
+			raw, _ := io.ReadAll(r.Body)
+			crossReqBody = string(raw)
+			w.Header().Set("Content-Type", "text/event-stream")
+			fl, _ := w.(http.Flusher)
+			writeAnthropicSSE(t, w, fl,
+				sseFrame("message_start", `{"type":"message_start","message":{"usage":{"input_tokens":10,"cache_read_input_tokens":0,"cache_creation_input_tokens":0,"output_tokens":1}}}`),
+				sseFrame("message_delta", `{"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":1}}`),
+				sseFrame("message_stop", `{"type":"message_stop"}`),
+			)
+		})
+		otherSpec := claudeModelSpec("claude-opus-4-5", crossSrv.URL)
+		crossProv := model.NewAnthropicMessagesProvider(model.WithAnthropicHTTPClient(crossSrv.Client()))
+		if _, err := contract.CollectStream(context.Background(), crossProv, &model.GenerateRequest{
+			Model:    otherSpec,
+			Messages: turn2Req.Messages,
+		}); err != nil {
+			t.Fatalf("cross-model CollectStream: %v", err)
+		}
+		if strings.Contains(crossReqBody, "redacted_thinking") || strings.Contains(crossReqBody, redactedFirst) || strings.Contains(crossReqBody, redactedSecond) {
+			t.Fatalf("cross-model outbound request leaked redacted_thinking: %s", crossReqBody)
+		}
+	})
+
 	t.Run("stop_reason_truncation_and_usage_without_cache_fields", func(t *testing.T) {
 		t.Parallel()
 		for _, stopReason := range []string{"max_tokens", "model_context_window_exceeded"} {
@@ -835,6 +992,58 @@ func TestAnthropicMessagesErrorsAndRetryIntegration(t *testing.T) {
 			})
 			if err != nil || len(events) == 0 || events[len(events)-1].Type != model.StreamEventError || !errors.Is(events[len(events)-1].Err, model.ErrProviderStream) {
 				t.Fatalf("expected ErrProviderStream on cumulative buffer overflow, err=%v events=%+v", err, events)
+			}
+		})
+
+		t.Run("redacted_thinking_buffer_limit", func(t *testing.T) {
+			t.Parallel()
+			for _, tc := range []struct {
+				name       string
+				maxBytes   int
+				frames     []string
+				wantEvents int
+			}{
+				{
+					name:     "cumulative_reserveBuffer_across_blocks",
+					maxBytes: 240,
+					frames: []string{
+						sseFrame("content_block_start", fmt.Sprintf(`{"type":"content_block_start","index":0,"content_block":{"type":"thinking","signature":%q}}`, strings.Repeat("s", 120))),
+						sseFrame("content_block_stop", `{"type":"content_block_stop","index":0}`),
+						sseFrame("content_block_start", fmt.Sprintf(`{"type":"content_block_start","index":1,"content_block":{"type":"redacted_thinking","data":%q}}`, strings.Repeat("r", 130))),
+					},
+					wantEvents: 2, // ThinkingSignature + Error (overflowing RedactedThinking must not emit)
+				},
+				{
+					name:     "single_oversized_redacted_thinking_frame",
+					maxBytes: 200,
+					frames: []string{
+						sseFrame("content_block_start", fmt.Sprintf(`{"type":"content_block_start","index":0,"content_block":{"type":"redacted_thinking","data":%q}}`, strings.Repeat("x", 220))),
+					},
+					wantEvents: 1, // Error only
+				},
+			} {
+				t.Run(tc.name, func(t *testing.T) {
+					t.Parallel()
+					srv := newAnthropicSSEServer(t, func(w http.ResponseWriter, _ *http.Request) {
+						w.Header().Set("Content-Type", "text/event-stream")
+						fl, _ := w.(http.Flusher)
+						writeAnthropicSSE(t, w, fl, tc.frames...)
+					})
+					p := model.NewAnthropicMessagesProvider(model.WithAnthropicStreamConfig(model.StreamClientConfig{
+						HTTPClient: srv.Client(), MaxSSEEventBytes: tc.maxBytes,
+					}))
+					events, err := contract.CollectStream(context.Background(), p, &model.GenerateRequest{
+						Model: claudeSonnetSpec(srv.URL), Messages: []model.Message{testkit.UserText("hi")},
+					})
+					if err != nil || len(events) != tc.wantEvents || events[len(events)-1].Type != model.StreamEventError || !errors.Is(events[len(events)-1].Err, model.ErrProviderStream) {
+						t.Fatalf("expected ErrProviderStream (%d events), err=%v events=%+v", tc.wantEvents, err, events)
+					}
+					for _, ev := range events {
+						if ev.Type == model.StreamEventRedactedThinking {
+							t.Fatalf("overflowing redacted_thinking block must not emit event: %+v", ev)
+						}
+					}
+				})
 			}
 		})
 
