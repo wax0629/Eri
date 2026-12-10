@@ -708,8 +708,35 @@ func TestAnthropicMessagesSSEParsingUsageAndStopReasons(t *testing.T) {
 		}); err != nil {
 			t.Fatalf("cross-model CollectStream: %v", err)
 		}
-		if strings.Contains(crossReqBody, "redacted_thinking") || strings.Contains(crossReqBody, redactedFirst) || strings.Contains(crossReqBody, redactedSecond) {
-			t.Fatalf("cross-model outbound request leaked redacted_thinking: %s", crossReqBody)
+		var parsedCross struct {
+			Messages []struct {
+				Role    string           `json:"role"`
+				Content []map[string]any `json:"content"`
+			} `json:"messages"`
+		}
+		if err := json.Unmarshal([]byte(crossReqBody), &parsedCross); err != nil {
+			t.Fatalf("unmarshal cross-model request body: %v (raw=%s)", err, crossReqBody)
+		}
+		if len(parsedCross.Messages) != 3 || parsedCross.Messages[1].Role != "assistant" {
+			t.Fatalf("unexpected cross-model messages: %+v", parsedCross.Messages)
+		}
+		for mi, m := range parsedCross.Messages {
+			for bi, blk := range m.Content {
+				if blk["type"] == "redacted_thinking" {
+					t.Fatalf("cross-model message[%d].content[%d] leaked redacted_thinking block: %+v", mi, bi, blk)
+				}
+				for k, v := range blk {
+					if s, ok := v.(string); ok && (strings.Contains(s, redactedFirst) || strings.Contains(s, redactedSecond)) {
+						t.Fatalf("cross-model message[%d].content[%d][%q] leaked ciphertext: %q", mi, bi, k, s)
+					}
+				}
+			}
+		}
+		crossAsst := parsedCross.Messages[1].Content
+		if len(crossAsst) != 2 ||
+			crossAsst[0]["type"] != "text" || crossAsst[0]["text"] != "inspecting " ||
+			crossAsst[1]["type"] != "tool_use" || crossAsst[1]["id"] != "toolu_rt_1" {
+			t.Fatalf("unexpected cross-model assistant blocks after filtering: %+v", crossAsst)
 		}
 	})
 
@@ -1001,17 +1028,30 @@ func TestAnthropicMessagesErrorsAndRetryIntegration(t *testing.T) {
 				name       string
 				maxBytes   int
 				frames     []string
-				wantEvents int
+				wantTypes  []model.StreamEventType
+				wantErrEvt bool
 			}{
 				{
-					name:     "cumulative_reserveBuffer_across_blocks",
+					name:     "cumulative_reserveBuffer_thinking_then_redacted",
 					maxBytes: 240,
 					frames: []string{
 						sseFrame("content_block_start", fmt.Sprintf(`{"type":"content_block_start","index":0,"content_block":{"type":"thinking","signature":%q}}`, strings.Repeat("s", 120))),
 						sseFrame("content_block_stop", `{"type":"content_block_stop","index":0}`),
 						sseFrame("content_block_start", fmt.Sprintf(`{"type":"content_block_start","index":1,"content_block":{"type":"redacted_thinking","data":%q}}`, strings.Repeat("r", 130))),
 					},
-					wantEvents: 2, // ThinkingSignature + Error (overflowing RedactedThinking must not emit)
+					wantTypes:  []model.StreamEventType{model.StreamEventThinkingSignature, model.StreamEventError},
+					wantErrEvt: true,
+				},
+				{
+					name:     "cumulative_reserveBuffer_redacted_then_thinking",
+					maxBytes: 240,
+					frames: []string{
+						sseFrame("content_block_start", fmt.Sprintf(`{"type":"content_block_start","index":0,"content_block":{"type":"redacted_thinking","data":%q}}`, strings.Repeat("r", 120))),
+						sseFrame("content_block_stop", `{"type":"content_block_stop","index":0}`),
+						sseFrame("content_block_start", fmt.Sprintf(`{"type":"content_block_start","index":1,"content_block":{"type":"thinking","signature":%q}}`, strings.Repeat("s", 130))),
+					},
+					wantTypes:  []model.StreamEventType{model.StreamEventRedactedThinking, model.StreamEventError},
+					wantErrEvt: true,
 				},
 				{
 					name:     "single_oversized_redacted_thinking_frame",
@@ -1019,7 +1059,8 @@ func TestAnthropicMessagesErrorsAndRetryIntegration(t *testing.T) {
 					frames: []string{
 						sseFrame("content_block_start", fmt.Sprintf(`{"type":"content_block_start","index":0,"content_block":{"type":"redacted_thinking","data":%q}}`, strings.Repeat("x", 220))),
 					},
-					wantEvents: 1, // Error only
+					wantTypes:  []model.StreamEventType{model.StreamEventError},
+					wantErrEvt: true,
 				},
 			} {
 				t.Run(tc.name, func(t *testing.T) {
@@ -1035,13 +1076,18 @@ func TestAnthropicMessagesErrorsAndRetryIntegration(t *testing.T) {
 					events, err := contract.CollectStream(context.Background(), p, &model.GenerateRequest{
 						Model: claudeSonnetSpec(srv.URL), Messages: []model.Message{testkit.UserText("hi")},
 					})
-					if err != nil || len(events) != tc.wantEvents || events[len(events)-1].Type != model.StreamEventError || !errors.Is(events[len(events)-1].Err, model.ErrProviderStream) {
-						t.Fatalf("expected ErrProviderStream (%d events), err=%v events=%+v", tc.wantEvents, err, events)
+					if err != nil {
+						t.Fatalf("unexpected pre-stream err=%v", err)
 					}
-					for _, ev := range events {
-						if ev.Type == model.StreamEventRedactedThinking {
-							t.Fatalf("overflowing redacted_thinking block must not emit event: %+v", ev)
-						}
+					gotTypes := make([]model.StreamEventType, len(events))
+					for i, ev := range events {
+						gotTypes[i] = ev.Type
+					}
+					if !reflect.DeepEqual(gotTypes, tc.wantTypes) {
+						t.Fatalf("event types = %v, want %v (events=%+v)", gotTypes, tc.wantTypes, events)
+					}
+					if tc.wantErrEvt && !errors.Is(events[len(events)-1].Err, model.ErrProviderStream) {
+						t.Fatalf("terminal error = %v, want ErrProviderStream", events[len(events)-1].Err)
 					}
 				})
 			}
