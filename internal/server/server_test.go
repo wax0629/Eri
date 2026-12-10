@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"reflect"
 	"strings"
 	"testing"
 
@@ -19,6 +20,11 @@ func TestServerEndpoints(t *testing.T) {
 	if err != nil {
 		t.Fatalf("core.New() unexpected error: %v", err)
 	}
+	t.Cleanup(func() {
+		if err := rt.Close(); err != nil {
+			t.Errorf("rt.Close() error: %v", err)
+		}
+	})
 
 	srv, err := server.New(rt)
 	if err != nil {
@@ -57,8 +63,42 @@ func TestServerEndpoints(t *testing.T) {
 		if err := json.Unmarshal(rec.Body.Bytes(), &caps); err != nil {
 			t.Fatalf("GET /api/capabilities invalid json: %v", err)
 		}
-		if len(caps.Modules) == 0 || caps.Modules[0] != "core" {
-			t.Fatalf("capabilities.Modules = %v, want [core]", caps.Modules)
+		if !reflect.DeepEqual(caps.Modules, []string{"core"}) || caps.Packs == nil || len(caps.Packs) != 0 {
+			t.Fatalf("capabilities = %+v, want modules=[core] packs=[]", caps)
+		}
+	})
+
+	t.Run("capabilities reflects registered runtime modules and packs", func(t *testing.T) {
+		t.Parallel()
+		extRT, err := core.New(
+			core.WithHome(t.TempDir()),
+			core.WithCapability(core.CapabilityRegistration{Module: "coding", Pack: "coding-pack"}),
+		)
+		if err != nil {
+			t.Fatalf("core.New() unexpected error: %v", err)
+		}
+		t.Cleanup(func() {
+			if err := extRT.Close(); err != nil {
+				t.Errorf("extRT.Close() error: %v", err)
+			}
+		})
+		extSrv, err := server.New(extRT)
+		if err != nil {
+			t.Fatalf("server.New() unexpected error: %v", err)
+		}
+		req := httptest.NewRequest(http.MethodGet, "/api/capabilities", http.NoBody)
+		rec := httptest.NewRecorder()
+		extSrv.Handler().ServeHTTP(rec, req)
+
+		if rec.Code != http.StatusOK {
+			t.Fatalf("GET /api/capabilities status = %d, want %d", rec.Code, http.StatusOK)
+		}
+		var caps server.Capabilities
+		if err := json.Unmarshal(rec.Body.Bytes(), &caps); err != nil {
+			t.Fatalf("GET /api/capabilities invalid json: %v", err)
+		}
+		if !reflect.DeepEqual(caps.Modules, []string{"coding", "core"}) || !reflect.DeepEqual(caps.Packs, []string{"coding-pack"}) {
+			t.Fatalf("capabilities = %+v, want modules=[coding core] packs=[coding-pack]", caps)
 		}
 	})
 

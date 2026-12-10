@@ -19,6 +19,11 @@ func TestSmokeServerRoundTrip(t *testing.T) {
 	if err != nil {
 		t.Fatalf("core.New() unexpected error: %v", err)
 	}
+	t.Cleanup(func() {
+		if err := rt.Close(); err != nil {
+			t.Errorf("rt.Close() error: %v", err)
+		}
+	})
 	srv, err := server.New(rt)
 	if err != nil {
 		t.Fatalf("server.New() unexpected error: %v", err)

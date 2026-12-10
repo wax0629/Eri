@@ -10,7 +10,6 @@ import (
 	"io"
 	"net"
 	"net/http"
-	"os"
 	"time"
 
 	"github.com/wax0629/eri/internal/server"
@@ -70,11 +69,7 @@ func runServe(ctx context.Context, args []string, stdout, stderr io.Writer) int 
 		_, _ = fmt.Fprintf(stderr, "init runtime failed: %v\n", err)
 		return 1
 	}
-
-	if err := os.MkdirAll(rt.HomeDir(), 0o700); err != nil {
-		_, _ = fmt.Fprintf(stderr, "create home directory failed: %v\n", err)
-		return 1
-	}
+	defer func() { _ = rt.Close() }()
 
 	srv, err := server.New(rt)
 	if err != nil {
@@ -103,16 +98,34 @@ func runServe(ctx context.Context, args []string, stdout, stderr io.Writer) int 
 
 	select {
 	case <-ctx.Done():
-		shutdownCtx, cancel := context.WithTimeout(context.Background(), shutdownTimeout)
-		defer cancel()
-		if err := httpServer.Shutdown(shutdownCtx); err != nil {
-			_, _ = fmt.Fprintf(stderr, "shutdown error: %v\n", err)
+		httpShutdownCtx, httpCancel := context.WithTimeout(context.Background(), shutdownTimeout)
+		defer httpCancel()
+		httpErr := httpServer.Shutdown(httpShutdownCtx)
+		if httpErr != nil {
+			_ = httpServer.Close()
+		}
+		if serveErr := <-errCh; httpErr == nil && serveErr != nil && !errors.Is(serveErr, http.ErrServerClosed) {
+			httpErr = serveErr
+		}
+		rtShutdownCtx, rtCancel := context.WithTimeout(context.Background(), shutdownTimeout)
+		defer rtCancel()
+		rtErr := rt.Shutdown(rtShutdownCtx)
+		if httpErr != nil {
+			_, _ = fmt.Fprintf(stderr, "shutdown error: %v\n", httpErr)
+			return 1
+		}
+		if rtErr != nil {
+			_, _ = fmt.Fprintf(stderr, "runtime shutdown error: %v\n", rtErr)
 			return 1
 		}
 		return 0
 	case err := <-errCh:
 		if err != nil && !errors.Is(err, http.ErrServerClosed) {
 			_, _ = fmt.Fprintf(stderr, "server error: %v\n", err)
+			return 1
+		}
+		if rtErr := rt.Close(); rtErr != nil {
+			_, _ = fmt.Fprintf(stderr, "runtime close error: %v\n", rtErr)
 			return 1
 		}
 		return 0

@@ -4,44 +4,26 @@
 package core
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	"github.com/wax0629/eri/pkg/core/model"
+	"github.com/wax0629/eri/pkg/core/store"
+	"github.com/wax0629/eri/pkg/core/tool"
 )
 
 const (
-	// EnvHome overrides the default ~/.eri runtime directory when no explicit --home is passed.
-	EnvHome = "ERI_HOME"
-	// DefaultHomeDirName is the default directory under the user's home directory.
-	DefaultHomeDirName = ".eri"
+	privateDirPerm         = 0o700
+	defaultShutdownTimeout = 30 * time.Second
 )
-
-// ErrInvalidHome indicates that the resolved runtime home path is invalid.
-var ErrInvalidHome = errors.New("invalid eri home directory")
-
-// Config holds the core runtime configuration assembled via functional Options.
-type Config struct {
-	HomeDir string
-}
-
-// Option configures a core Runtime during construction.
-// Extension packages in pkg/ext/* export their own Option constructors to attach
-// capabilities without introducing reverse dependencies from pkg/core.
-type Option func(*Config) error
-
-// WithHome sets an explicit runtime home directory (highest precedence).
-func WithHome(dir string) Option {
-	return func(c *Config) error {
-		trimmed := strings.TrimSpace(dir)
-		if trimmed == "" {
-			return fmt.Errorf("%w: empty path", ErrInvalidHome)
-		}
-		c.HomeDir = trimmed
-		return nil
-	}
-}
 
 // ResolveHome resolves the runtime directory using precedence:
 // explicit flag > $ERI_HOME > ~/.eri.
@@ -62,11 +44,46 @@ func ResolveHome(explicit string) (string, error) {
 // Runtime is the minimal headless Eri microkernel instance.
 type Runtime struct {
 	homeDir string
+
+	store         *store.Store
+	ownedStore    bool
+	models        *model.ModelRegistry
+	auth          *model.AuthStore
+	tools         *tool.Registry
+	toolFilterOpt []tool.FilterOption
+	policies      *tool.PolicyChain
+	events        *EventBus
+	ownedEventBus bool
+
+	defaultModel    string
+	systemPrompt    string
+	maxSteps        int
+	streamClientCfg model.StreamClientConfig
+	retryOpts       []model.RetryOption
+
+	loopHooks    []LoopHook
+	contextHooks []ContextHook
+	capabilities RuntimeCapabilities
+	closers      []capabilityCloser
+
+	closeMu   sync.Mutex
+	closed    atomic.Bool
+	closeDone chan struct{}
+	closeErr  error
+	opWG      sync.WaitGroup
+
+	// Test-only synchronization hook (nil in production) used by internal concurrency tests
+	// to deterministically pause an in-flight ForkSession after beginOp.
+	beforeForkStore func()
 }
 
 // New constructs a core Runtime with the provided functional options.
+// Pure in-memory option and tool validations run before creating files or mutating stores;
+// if any later initialization step fails, resources opened by New itself are immediately closed.
 func New(opts ...Option) (*Runtime, error) {
-	cfg := &Config{}
+	cfg := &Config{
+		maxSteps: DefaultMaxSteps,
+	}
 	for _, opt := range opts {
 		if opt == nil {
 			continue
@@ -80,10 +97,220 @@ func New(opts ...Option) (*Runtime, error) {
 	if err != nil {
 		return nil, err
 	}
-	return &Runtime{homeDir: homeDir}, nil
+
+	// Validate pure in-memory registries and declarations before touching disk or external stores.
+	toolsReg := tool.NewRegistry()
+	if err := toolsReg.Register(cfg.tools...); err != nil {
+		return nil, fmt.Errorf("register runtime tools: %w", err)
+	}
+	policies := tool.NewPolicyChain(cfg.policyHooks...)
+	caps, closers := buildCapabilities(cfg.capabilities)
+
+	if err := os.MkdirAll(homeDir, privateDirPerm); err != nil {
+		return nil, fmt.Errorf("create home directory %s: %w", homeDir, err)
+	}
+
+	var (
+		st            *store.Store
+		ownedStore    bool
+		bus           *EventBus
+		ownedEventBus bool
+		success       bool
+	)
+	defer func() {
+		if success {
+			return
+		}
+		if ownedEventBus && bus != nil {
+			_ = bus.Close()
+		}
+		if ownedStore && st != nil {
+			_ = st.Close()
+		}
+	}()
+
+	if cfg.store != nil {
+		st = cfg.store
+		for i := range cfg.storeMigrations {
+			m := cfg.storeMigrations[i]
+			if err := st.RegisterMigration(m.namespace, m.sqls); err != nil {
+				return nil, fmt.Errorf("register store migration %q: %w", m.namespace, err)
+			}
+		}
+	} else {
+		storeOpts := make([]store.Option, 0, len(cfg.storeMigrations))
+		for i := range cfg.storeMigrations {
+			m := cfg.storeMigrations[i]
+			storeOpts = append(storeOpts, store.WithMigration(m.namespace, m.sqls))
+		}
+		st, err = store.Open(filepath.Join(homeDir, "state.db"), storeOpts...)
+		if err != nil {
+			return nil, fmt.Errorf("open runtime store: %w", err)
+		}
+		ownedStore = true
+	}
+
+	models := cfg.models
+	if models == nil {
+		models, err = model.OpenModelRegistry(filepath.Join(homeDir, "models.json"))
+		if err != nil {
+			return nil, fmt.Errorf("open model registry: %w", err)
+		}
+	}
+
+	auth := cfg.auth
+	if auth == nil {
+		auth, err = model.OpenAuthStore(filepath.Join(homeDir, "auth.json"))
+		if err != nil {
+			return nil, fmt.Errorf("open auth store: %w", err)
+		}
+	}
+
+	if cfg.eventBus != nil {
+		bus = cfg.eventBus
+	} else {
+		bus = NewEventBus(cfg.eventBusOpts...)
+		ownedEventBus = true
+	}
+
+	rt := &Runtime{
+		homeDir:         homeDir,
+		store:           st,
+		ownedStore:      ownedStore,
+		models:          models,
+		auth:            auth,
+		tools:           toolsReg,
+		toolFilterOpt:   slices.Clone(cfg.toolFilterOpts),
+		policies:        policies,
+		events:          bus,
+		ownedEventBus:   ownedEventBus,
+		defaultModel:    cfg.defaultModel,
+		systemPrompt:    cfg.systemPrompt,
+		maxSteps:        cfg.maxSteps,
+		streamClientCfg: cfg.streamClientCfg,
+		retryOpts:       slices.Clone(cfg.retryOpts),
+		loopHooks:       slices.Clone(cfg.loopHooks),
+		contextHooks:    slices.Clone(cfg.contextHooks),
+		capabilities:    caps,
+		closers:         closers,
+		closeDone:       make(chan struct{}),
+	}
+	success = true
+	return rt, nil
 }
 
 // HomeDir returns the resolved runtime home directory.
 func (r *Runtime) HomeDir() string {
+	if r == nil {
+		return ""
+	}
 	return r.homeDir
+}
+
+func (r *Runtime) beginOp() error {
+	if r == nil || r.store == nil {
+		return ErrRuntimeClosed
+	}
+	r.closeMu.Lock()
+	defer r.closeMu.Unlock()
+	if r.closed.Load() {
+		return ErrRuntimeClosed
+	}
+	r.opWG.Add(1)
+	return nil
+}
+
+// Close idempotently shuts down the runtime using a bounded default timeout.
+func (r *Runtime) Close() error {
+	if r == nil {
+		return nil
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), defaultShutdownTimeout)
+	defer cancel()
+	return r.Shutdown(ctx)
+}
+
+// Shutdown idempotently stops the runtime: rejects new operations, waits for in-flight
+// operations to complete, invokes registered capability closers in registration order,
+// closes any runtime-owned EventBus, and finally closes any runtime-owned Store.
+// Externally injected resources (WithStore, WithEventBus) are never closed.
+//
+// Both the first caller and concurrent callers respect ctx's deadline/cancellation.
+// If ctx expires while in-flight operations or capability closers are still running,
+// Shutdown returns ctx.Err() without closing in-use resources; the single background
+// shutdown worker retains ownership of cleanup and closes owned EventBus/Store once
+// in-flight operations finish. Callers may invoke Shutdown again to wait for completion.
+func (r *Runtime) Shutdown(ctx context.Context) error {
+	if r == nil {
+		return nil
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+
+	r.closeMu.Lock()
+	if r.closeDone == nil {
+		r.closeDone = make(chan struct{})
+	}
+	done := r.closeDone
+	isFirst := !r.closed.Swap(true)
+	if isFirst {
+		go r.runShutdown(ctx, done)
+	}
+	r.closeMu.Unlock()
+
+	select {
+	case <-done:
+		if isFirst {
+			return r.closeErr
+		}
+		return nil
+	default:
+	}
+
+	select {
+	case <-done:
+		if isFirst {
+			return r.closeErr
+		}
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+func (r *Runtime) runShutdown(ctx context.Context, done chan struct{}) {
+	defer close(done)
+
+	r.opWG.Wait()
+
+	var errs []error
+	for _, c := range r.closers {
+		if err := invokeCapabilityCloser(ctx, c); err != nil {
+			errs = append(errs, err)
+		}
+	}
+	if r.ownedEventBus && r.events != nil {
+		if err := r.events.Close(); err != nil {
+			errs = append(errs, fmt.Errorf("close event bus: %w", err))
+		}
+	}
+	if r.ownedStore && r.store != nil {
+		if err := r.store.Close(); err != nil {
+			errs = append(errs, fmt.Errorf("close store: %w", err))
+		}
+	}
+	r.closeErr = errors.Join(errs...)
+}
+
+func invokeCapabilityCloser(ctx context.Context, c capabilityCloser) (retErr error) {
+	defer func() {
+		if rec := recover(); rec != nil {
+			retErr = fmt.Errorf("close capability %s panicked: %v", c.label, rec)
+		}
+	}()
+	if err := c.closeFn(ctx); err != nil {
+		return fmt.Errorf("close capability %s: %w", c.label, err)
+	}
+	return nil
 }

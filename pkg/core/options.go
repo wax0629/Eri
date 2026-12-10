@@ -1,0 +1,292 @@
+package core
+
+import (
+	"errors"
+	"fmt"
+	"reflect"
+	"slices"
+	"strings"
+
+	"github.com/wax0629/eri/pkg/core/model"
+	"github.com/wax0629/eri/pkg/core/store"
+	"github.com/wax0629/eri/pkg/core/tool"
+)
+
+const (
+	// EnvHome overrides the default ~/.eri runtime directory when no explicit --home is passed.
+	EnvHome = "ERI_HOME"
+	// DefaultHomeDirName is the default directory under the user's home directory.
+	DefaultHomeDirName = ".eri"
+	// DefaultMaxSteps is the default upper bound on inference/tool steps per Run.
+	DefaultMaxSteps = 32
+)
+
+var (
+	// ErrInvalidHome indicates that the resolved runtime home path is invalid.
+	ErrInvalidHome = errors.New("invalid eri home directory")
+	// ErrInvalidConfig indicates an invalid Runtime option or configuration parameter.
+	ErrInvalidConfig = errors.New("invalid core runtime configuration")
+	// ErrRuntimeClosed indicates an operation was attempted after Runtime.Close or Shutdown.
+	ErrRuntimeClosed = errors.New("core runtime is closed")
+)
+
+type storeMigration struct {
+	namespace string
+	sqls      []string
+}
+
+// Config holds the core runtime configuration assembled via functional Options.
+type Config struct {
+	HomeDir string
+
+	store           *store.Store
+	storeMigrations []storeMigration
+	models          *model.ModelRegistry
+	auth            *model.AuthStore
+	tools           []tool.Tool
+	toolFilterOpts  []tool.FilterOption
+	policyHooks     []tool.PolicyHook
+	eventBus        *EventBus
+	eventBusOpts    []EventBusOption
+	defaultModel    string
+	systemPrompt    string
+	maxSteps        int
+	streamClientCfg model.StreamClientConfig
+	retryOpts       []model.RetryOption
+	loopHooks       []LoopHook
+	contextHooks    []ContextHook
+	capabilities    []CapabilityRegistration
+}
+
+// Option configures a core Runtime during construction.
+// Extension packages in pkg/ext/* export their own Option constructors to attach
+// capabilities without introducing reverse dependencies from pkg/core.
+type Option func(*Config) error
+
+// WithHome sets an explicit runtime home directory (highest precedence).
+func WithHome(dir string) Option {
+	return func(c *Config) error {
+		trimmed := strings.TrimSpace(dir)
+		if trimmed == "" {
+			return fmt.Errorf("%w: empty path", ErrInvalidHome)
+		}
+		c.HomeDir = trimmed
+		return nil
+	}
+}
+
+// WithStore injects a caller-managed *store.Store instead of opening <HomeDir>/state.db.
+// Caller-injected stores are never closed by Runtime.Close or Runtime.Shutdown.
+func WithStore(st *store.Store) Option {
+	return func(c *Config) error {
+		if st == nil {
+			return fmt.Errorf("%w: store is nil", ErrInvalidConfig)
+		}
+		c.store = st
+		return nil
+	}
+}
+
+// WithStoreMigration queues versioned SQL migrations for an extension namespace.
+// Migrations are applied during New whether the store is opened by Runtime or injected via WithStore.
+func WithStoreMigration(namespace string, sqls []string) Option {
+	copied := slices.Clone(sqls)
+	return func(c *Config) error {
+		if trimmed := strings.TrimSpace(namespace); trimmed == "" || trimmed != namespace {
+			return fmt.Errorf("%w: invalid store migration namespace %q", ErrInvalidConfig, namespace)
+		}
+		c.storeMigrations = append(c.storeMigrations, storeMigration{
+			namespace: namespace,
+			sqls:      slices.Clone(copied),
+		})
+		return nil
+	}
+}
+
+// WithModelRegistry injects a caller-managed *model.ModelRegistry instead of opening <HomeDir>/models.json.
+func WithModelRegistry(reg *model.ModelRegistry) Option {
+	return func(c *Config) error {
+		if reg == nil {
+			return fmt.Errorf("%w: model registry is nil", ErrInvalidConfig)
+		}
+		c.models = reg
+		return nil
+	}
+}
+
+// WithAuthStore injects a caller-managed *model.AuthStore instead of opening <HomeDir>/auth.json.
+// A runtime home directory assumes a single writer for auth.json at a time; multiple Runtime
+// instances in the same process targeting the same HomeDir must share one *model.AuthStore via
+// WithAuthStore to avoid stale-snapshot overwrites.
+func WithAuthStore(auth *model.AuthStore) Option {
+	return func(c *Config) error {
+		if auth == nil {
+			return fmt.Errorf("%w: auth store is nil", ErrInvalidConfig)
+		}
+		c.auth = auth
+		return nil
+	}
+}
+
+// WithTools registers one or more stateless tools into the runtime tool registry.
+func WithTools(tools ...tool.Tool) Option {
+	copied := slices.Clone(tools)
+	return func(c *Config) error {
+		c.tools = append(c.tools, copied...)
+		return nil
+	}
+}
+
+// WithToolFilterOptions appends tool visibility filter options applied when assembling tool declarations.
+func WithToolFilterOptions(opts ...tool.FilterOption) Option {
+	copied := slices.Clone(opts)
+	return func(c *Config) error {
+		for _, opt := range copied {
+			if opt != nil {
+				c.toolFilterOpts = append(c.toolFilterOpts, opt)
+			}
+		}
+		return nil
+	}
+}
+
+// WithPolicyHooks appends pre-execution tool PolicyHooks to the runtime PolicyChain (nil hooks ignored).
+func WithPolicyHooks(hooks ...tool.PolicyHook) Option {
+	copied := slices.Clone(hooks)
+	return func(c *Config) error {
+		c.policyHooks = append(c.policyHooks, copied...)
+		return nil
+	}
+}
+
+// WithEventBus injects a caller-managed *EventBus instead of constructing an owned bus.
+// Caller-injected event buses are never closed by Runtime.Close or Runtime.Shutdown.
+func WithEventBus(bus *EventBus) Option {
+	return func(c *Config) error {
+		if bus == nil {
+			return fmt.Errorf("%w: event bus is nil", ErrInvalidConfig)
+		}
+		c.eventBus = bus
+		return nil
+	}
+}
+
+// WithEventBusOptions appends EventBusOptions used when Runtime constructs its owned EventBus.
+// Ignored when WithEventBus injects an external bus.
+func WithEventBusOptions(opts ...EventBusOption) Option {
+	copied := slices.Clone(opts)
+	return func(c *Config) error {
+		for _, opt := range copied {
+			if opt != nil {
+				c.eventBusOpts = append(c.eventBusOpts, opt)
+			}
+		}
+		return nil
+	}
+}
+
+// WithDefaultModel sets the default model reference used when a session or run specifies none.
+func WithDefaultModel(ref string) Option {
+	return func(c *Config) error {
+		c.defaultModel = strings.TrimSpace(ref)
+		return nil
+	}
+}
+
+// WithSystemPrompt sets the base Layer 1 static system prompt.
+func WithSystemPrompt(prompt string) Option {
+	return func(c *Config) error {
+		c.systemPrompt = prompt
+		return nil
+	}
+}
+
+// WithMaxSteps sets the maximum number of steps per Run (must be > 0; defaults to DefaultMaxSteps).
+func WithMaxSteps(n int) Option {
+	return func(c *Config) error {
+		if n <= 0 {
+			return fmt.Errorf("%w: max steps must be > 0, got %d", ErrInvalidConfig, n)
+		}
+		c.maxSteps = n
+		return nil
+	}
+}
+
+// WithStreamClientConfig configures the outbound streaming HTTP client parameters.
+func WithStreamClientConfig(cfg model.StreamClientConfig) Option {
+	return func(c *Config) error {
+		c.streamClientCfg = cfg
+		return nil
+	}
+}
+
+// WithRetryOptions appends pre-first-event retry options for model providers.
+func WithRetryOptions(opts ...model.RetryOption) Option {
+	copied := slices.Clone(opts)
+	return func(c *Config) error {
+		for _, opt := range copied {
+			if opt != nil {
+				c.retryOpts = append(c.retryOpts, opt)
+			}
+		}
+		return nil
+	}
+}
+
+// WithLoopHooks registers LoopHook callbacks invoked at step and run-end boundaries (nil hooks ignored).
+func WithLoopHooks(hooks ...LoopHook) Option {
+	copied := slices.Clone(hooks)
+	return func(c *Config) error {
+		for _, h := range copied {
+			if !isNilValue(h) {
+				c.loopHooks = append(c.loopHooks, h)
+			}
+		}
+		return nil
+	}
+}
+
+// WithContextHooks registers ContextHook callbacks invoked during 4-layer context assembly (nil hooks ignored).
+func WithContextHooks(hooks ...ContextHook) Option {
+	copied := slices.Clone(hooks)
+	return func(c *Config) error {
+		for _, h := range copied {
+			if !isNilValue(h) {
+				c.contextHooks = append(c.contextHooks, h)
+			}
+		}
+		return nil
+	}
+}
+
+// WithCapability declares an extension module/pack capability and an optional shutdown callback.
+// Close hooks are invoked only during Runtime.Shutdown/Close after New succeeds; callers should
+// not rely on New's failure rollback to invoke CapabilityRegistration.Close.
+func WithCapability(reg CapabilityRegistration) Option {
+	return func(c *Config) error {
+		if reg.Module != "" && strings.TrimSpace(reg.Module) != reg.Module {
+			return fmt.Errorf("%w: invalid capability module name %q", ErrInvalidConfig, reg.Module)
+		}
+		if reg.Pack != "" && strings.TrimSpace(reg.Pack) != reg.Pack {
+			return fmt.Errorf("%w: invalid capability pack name %q", ErrInvalidConfig, reg.Pack)
+		}
+		if reg.Module == "" && reg.Pack == "" && reg.Close == nil {
+			return fmt.Errorf("%w: capability registration requires module, pack, or close hook", ErrInvalidConfig)
+		}
+		c.capabilities = append(c.capabilities, reg)
+		return nil
+	}
+}
+
+func isNilValue(v any) bool {
+	if v == nil {
+		return true
+	}
+	rv := reflect.ValueOf(v)
+	switch rv.Kind() {
+	case reflect.Chan, reflect.Func, reflect.Interface, reflect.Map, reflect.Ptr, reflect.Slice:
+		return rv.IsNil()
+	default:
+		return false
+	}
+}
