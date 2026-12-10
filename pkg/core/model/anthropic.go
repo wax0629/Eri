@@ -241,6 +241,7 @@ type anthropicContentOut struct {
 	Text      string             `json:"text,omitempty"`
 	Thinking  *string            `json:"thinking,omitempty"`
 	Signature string             `json:"signature,omitempty"`
+	Data      string             `json:"data,omitempty"`
 	ID        string             `json:"id,omitempty"`
 	Name      string             `json:"name,omitempty"`
 	Input     json.RawMessage    `json:"input,omitempty"`
@@ -374,7 +375,7 @@ func encodeAnthropicMessages(msgs []Message) ([]anthropicWireMessage, error) {
 		if msgs[i].Role == RoleAssistant {
 			role = "assistant"
 		}
-		blocks, err := encodeAnthropicBlocks(msgs[i].Content)
+		blocks, err := encodeAnthropicBlocks(msgs[i].Role, msgs[i].Content)
 		if err != nil {
 			return nil, err
 		}
@@ -390,7 +391,7 @@ func encodeAnthropicMessages(msgs []Message) ([]anthropicWireMessage, error) {
 	return out, nil
 }
 
-func encodeAnthropicBlocks(blocks []ContentBlock) ([]anthropicContentOut, error) {
+func encodeAnthropicBlocks(role Role, blocks []ContentBlock) ([]anthropicContentOut, error) {
 	out := make([]anthropicContentOut, 0, len(blocks))
 	for i := range blocks {
 		b := blocks[i]
@@ -405,6 +406,10 @@ func encodeAnthropicBlocks(blocks []ContentBlock) ([]anthropicContentOut, error)
 				out = append(out, anthropicContentOut{Type: "thinking", Thinking: &txt, Signature: b.Signature})
 			} else if strings.TrimSpace(b.Text) != "" {
 				out = append(out, anthropicContentOut{Type: "text", Text: b.Text})
+			}
+		case BlockTypeRedactedThinking:
+			if role == RoleAssistant && b.RedactedData != "" {
+				out = append(out, anthropicContentOut{Type: "redacted_thinking", Data: b.RedactedData})
 			}
 		case BlockTypeToolUse:
 			input, err := normalizeJSONObjectOrDefault(b.ToolInput, `{}`)
@@ -480,6 +485,7 @@ type anthropicSSEEnvelope struct {
 		Text      string          `json:"text"`
 		Thinking  string          `json:"thinking"`
 		Signature string          `json:"signature"`
+		Data      string          `json:"data"`
 		ID        string          `json:"id"`
 		Name      string          `json:"name"`
 		Input     json.RawMessage `json:"input"`
@@ -698,6 +704,14 @@ func (s *anthropicStreamState) handleContentBlockStart(env anthropicSSEEnvelope)
 		s.activeBlocks[idx] = blk
 		if cb.Thinking != "" {
 			return !s.emit(StreamEvent{Type: StreamEventThinkingDelta, Delta: cb.Thinking})
+		}
+	case "redacted_thinking":
+		if !s.reserveBuffer(len(cb.Data)) {
+			return true
+		}
+		s.activeBlocks[idx] = &anthropicActiveBlock{kind: "redacted_thinking"}
+		if cb.Data != "" {
+			return !s.emit(StreamEvent{Type: StreamEventRedactedThinking, RedactedData: cb.Data})
 		}
 	case "tool_use":
 		if strings.TrimSpace(cb.ID) == "" || strings.TrimSpace(cb.Name) == "" {

@@ -149,6 +149,7 @@ func TestRecordingAndReplayRoundtrip(t *testing.T) {
 	turn1Events := []model.StreamEvent{
 		{Type: model.StreamEventThinkingDelta, Delta: "plan step 1"},
 		{Type: model.StreamEventThinkingSignature, Signature: "sig_ant_01"},
+		{Type: model.StreamEventRedactedThinking, RedactedData: "EmwK_opaque_ant_01"},
 		{Type: model.StreamEventTextDelta, Delta: "Checking file <go.mod> & deps..."},
 		{Type: model.StreamEventToolUseStart, ToolUseID: "call_1", ToolName: "read", ThoughtSignature: "gem_sig_1"},
 		{Type: model.StreamEventToolUseDelta, ToolUseID: "call_1", Delta: `{"path":"go.mod"}`},
@@ -289,8 +290,8 @@ func TestRecordingAndReplayRoundtrip(t *testing.T) {
 	}
 
 	// Mutating returned event slices/pointers must not corrupt internal replay script.
-	got1[5].ToolInput[2] = 'X'
-	got1[6].Usage.UncachedInputTokens = 999999
+	got1[6].ToolInput[2] = 'X'
+	got1[7].Usage.UncachedInputTokens = 999999
 
 	rCh2, err := replayer.Stream(ctx, req2)
 	if err != nil {

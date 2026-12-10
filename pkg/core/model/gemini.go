@@ -375,6 +375,9 @@ func encodeGeminiPart(providerName string, b ContentBlock) (geminiPart, bool, er
 		}
 		return geminiPart{Text: textPtr, Thought: true, ThoughtSignature: b.ThoughtSignature}, true, nil
 
+	case BlockTypeRedactedThinking:
+		return geminiPart{}, false, nil
+
 	case BlockTypeToolUse:
 		if strings.TrimSpace(b.ToolName) == "" {
 			return geminiPart{}, false, geminiInvalidErr(providerName, WireAPIGoogleGemini, "tool_use block missing tool_name", nil)

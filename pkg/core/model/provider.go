@@ -154,6 +154,7 @@ type StreamEvent struct {
 	Type             StreamEventType `json:"type"`
 	Delta            string          `json:"delta,omitempty"`
 	Signature        string          `json:"signature,omitempty"`
+	RedactedData     string          `json:"redacted_data,omitempty"`
 	ToolUseID        string          `json:"tool_use_id,omitempty"`
 	ToolName         string          `json:"tool_name,omitempty"`
 	ToolInput        json.RawMessage `json:"tool_input,omitempty"`

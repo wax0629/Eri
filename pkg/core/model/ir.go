@@ -24,6 +24,7 @@ type ContentBlock struct {
 	Type             BlockType       `json:"type"`
 	Text             string          `json:"text,omitempty"`
 	Signature        string          `json:"signature,omitempty"`
+	RedactedData     string          `json:"redacted_data,omitempty"`
 	ToolUseID        string          `json:"tool_use_id,omitempty"`
 	ToolName         string          `json:"tool_name,omitempty"`
 	ToolInput        json.RawMessage `json:"tool_input,omitempty"`
