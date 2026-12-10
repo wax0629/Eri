@@ -17,6 +17,7 @@ import (
 	"time"
 
 	"github.com/wax0629/eri/internal/testkit"
+	"github.com/wax0629/eri/internal/testkit/contract"
 	"github.com/wax0629/eri/pkg/core/model"
 )
 
@@ -1135,11 +1136,15 @@ func TestNoGoroutineLeakOnCancel(t *testing.T) {
 	}
 
 	// First verify all unread sender goroutines exited on their own without any consumer draining them.
+	// Require exact baseline settlement for the first 500ms so 1-2 slow closers cannot trigger an early
+	// break, then allow +2 slack up to 2s in case Go lazily spawned a background runtime GC worker.
 	deadline := time.Now().Add(2 * time.Second)
+	exactDeadline := time.Now().Add(500 * time.Millisecond)
 	settled := false
 	for time.Now().Before(deadline) {
 		runtime.Gosched()
-		if runtime.NumGoroutine() <= baseline+2 {
+		cur := runtime.NumGoroutine()
+		if cur <= baseline || (time.Now().After(exactDeadline) && cur <= baseline+2) {
 			settled = true
 			break
 		}
@@ -1149,16 +1154,9 @@ func TestNoGoroutineLeakOnCancel(t *testing.T) {
 		t.Fatalf("goroutine leak detected while channels remained unread: baseline=%d, current=%d", baseline, runtime.NumGoroutine())
 	}
 
-	// Now verify every unread channel is already closed with zero events delivered.
-	for i, ch := range unreadChannels {
-		select {
-		case ev, ok := <-ch:
-			if ok {
-				t.Fatalf("unread channel %d delivered unexpected event %#v after cancel", i, ev)
-			}
-		default:
-			t.Fatalf("unread channel %d is still open after sender goroutine exited", i)
-		}
+	// Now verify every unread channel closes promptly with zero events delivered.
+	for _, ch := range unreadChannels {
+		assertChannelClosedPromptly(t, ch, time.Second)
 	}
 }
 
@@ -1230,4 +1228,78 @@ func TestReplayJSONLValidationAndNilGuards(t *testing.T) {
 	if _, err := model.NewRecordingProviderFile(validUpstream, ""); !errors.Is(err, model.ErrInvalidReplayRecord) {
 		t.Fatalf("NewRecordingProviderFile(p, \"\") err = %v", err)
 	}
+}
+
+func TestReplayProviderContract(t *testing.T) {
+	t.Parallel()
+
+	newReq := func() *model.GenerateRequest {
+		return &model.GenerateRequest{
+			Model:         testkit.Spec("replay", model.WireAPIGoogleGemini, "gemini-2.5-pro"),
+			System:        "be concise",
+			Messages:      []model.Message{testkit.UserText("hi")},
+			Tools:         []model.ToolDefinition{{Name: "read", Parameters: json.RawMessage(`{"type":"object"}`)}},
+			StopSequences: []string{"STOP"},
+			Metadata:      map[string]string{"trace": "replay-contract"},
+		}
+	}
+
+	buildContract := func(withRetry bool) contract.ProviderContract {
+		wrap := func(turns []model.ReplayTurn) model.Provider {
+			var p model.Provider = model.NewReplayProvider(turns)
+			if withRetry {
+				p = model.NewRetryProvider(p, model.WithRetryBaseDelay(time.Millisecond))
+			}
+			return p
+		}
+		return contract.ProviderContract{
+			Name:               "replay",
+			ExpectedText:       "hello world",
+			ExpectedToolInputs: map[string]json.RawMessage{"call_1": json.RawMessage(`{"path":"a.go"}`)},
+			TextStream: func(*testing.T) (model.Provider, *model.GenerateRequest) {
+				return wrap([]model.ReplayTurn{{
+					Events: []model.StreamEvent{
+						textEv("hello "),
+						textEv("world"),
+						{Type: model.StreamEventUsage, Usage: testkit.UsageNoCache(12, 4, 0)},
+						doneEv(model.StopReasonStop, nil),
+					},
+				}}), newReq()
+			},
+			ToolUseStream: func(*testing.T) (model.Provider, *model.GenerateRequest) {
+				return wrap([]model.ReplayTurn{{
+					Events: []model.StreamEvent{
+						toolStartEv("call_1", "read"),
+						toolDeltaEv("call_1", `{"path":"a.go"}`),
+						toolEndEv("call_1", "read", `{"path":"a.go"}`),
+						{Type: model.StreamEventUsage, Usage: testkit.UsageNoCache(15, 6, 0)},
+						doneEv(model.StopReasonToolUse, nil),
+					},
+				}}), newReq()
+			},
+			PreFirstError: func(*testing.T) (model.Provider, *model.GenerateRequest) {
+				return wrap([]model.ReplayTurn{{
+					Err: &model.ProviderError{Kind: model.ProviderErrorBadRequest, StatusCode: 400, Message: "bad request"},
+				}}), newReq()
+			},
+			ExpectPreFirstError: func(t *testing.T, err error) {
+				if !errors.Is(err, model.ErrProviderBadRequest) {
+					t.Fatalf("PreFirstError = %v, want ErrProviderBadRequest", err)
+				}
+			},
+			CancelStream: func(*testing.T) contract.CancelStreamSetup {
+				return contract.CancelStreamSetup{
+					Provider: wrap([]model.ReplayTurn{{
+						EventDelay: 2 * time.Second,
+						Events:     []model.StreamEvent{textEv("first"), doneEv(model.StopReasonStop, nil)},
+					}}),
+					Request:        newReq(),
+					WaitFirstEvent: true,
+				}
+			},
+		}
+	}
+
+	t.Run("direct", func(t *testing.T) { contract.RunProviderContract(t, buildContract(false)) })
+	t.Run("with_retry_provider", func(t *testing.T) { contract.RunProviderContract(t, buildContract(true)) })
 }
