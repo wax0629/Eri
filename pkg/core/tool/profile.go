@@ -1,0 +1,150 @@
+package tool
+
+import (
+	"fmt"
+	"strings"
+)
+
+// ToolProfile controls which registered tools are exposed to a Run.
+//
+//nolint:revive // ToolProfile is the canonical type name specified in Issues #5, #6, and #41.
+type ToolProfile string
+
+const (
+	// ToolProfileFull exposes all registered tools without profile restrictions.
+	ToolProfileFull ToolProfile = "full"
+	// ToolProfileDream exposes local read-only tools plus memory_* and load_skill.
+	ToolProfileDream ToolProfile = "dream"
+	// ToolProfileReadOnly exposes strictly read-only tools (plus any explicitly allowlisted
+	// read-only unknown-side-effect dispatch tools enforced per call by PolicyHook).
+	ToolProfileReadOnly ToolProfile = "readonly"
+)
+
+// IsValid reports whether p is a supported ToolProfile.
+func (p ToolProfile) IsValid() bool {
+	return p == ToolProfileFull || p == ToolProfileDream || p == ToolProfileReadOnly
+}
+
+// Allows reports whether def satisfies p's baseline safety boundary without overrides.
+func (p ToolProfile) Allows(def Definition) bool { return profileAllows(p, def, nil) }
+
+type filterConfig struct {
+	allow           map[string]struct{}
+	hasAllow        bool
+	deny            map[string]struct{}
+	readOnlyUnknown map[string]struct{}
+	predicates      []func(Definition) bool
+}
+
+// FilterOption customizes tool selection within a ToolProfile's safety boundary.
+type FilterOption func(*filterConfig)
+
+// WithAllowTools restricts filtered results to tools whose names are in names.
+func WithAllowTools(names ...string) FilterOption {
+	return func(cfg *filterConfig) {
+		cfg.hasAllow = true
+		addToSet(&cfg.allow, names)
+	}
+}
+
+// WithDenyTools excludes the named tools across all profiles (including ToolProfileFull).
+func WithDenyTools(names ...string) FilterOption {
+	return func(cfg *filterConfig) { addToSet(&cfg.deny, names) }
+}
+
+// WithAllowReadOnlyUnknown explicitly permits named tools with SideEffectUnknown
+// (e.g. call_mcp_tool when local read-only MCP targets are allowlisted) under
+// ToolProfileReadOnly and ToolProfileDream. It never permits SideEffectMutating under readonly.
+func WithAllowReadOnlyUnknown(names ...string) FilterOption {
+	return func(cfg *filterConfig) { addToSet(&cfg.readOnlyUnknown, names) }
+}
+
+// WithFilterPredicate applies an additional custom filter predicate.
+func WithFilterPredicate(fn func(Definition) bool) FilterOption {
+	return func(cfg *filterConfig) {
+		if fn != nil {
+			cfg.predicates = append(cfg.predicates, fn)
+		}
+	}
+}
+
+// FilterDefinitions filters defs according to profile and optional FilterOptions,
+// returning deep-cloned Definitions in the input slice order.
+func FilterDefinitions(defs []Definition, profile ToolProfile, opts ...FilterOption) ([]Definition, error) {
+	if !profile.IsValid() {
+		return nil, fmt.Errorf("%w: %q", ErrInvalidProfile, profile)
+	}
+	var cfg filterConfig
+	for _, opt := range opts {
+		if opt != nil {
+			opt(&cfg)
+		}
+	}
+	out := make([]Definition, 0, len(defs))
+	for i := range defs {
+		def := defs[i]
+		if !matchesFilter(&cfg, profile, def) {
+			continue
+		}
+		out = append(out, def.Clone())
+	}
+	return out, nil
+}
+
+func matchesFilter(cfg *filterConfig, profile ToolProfile, def Definition) bool {
+	if _, denied := cfg.deny[def.Name]; denied {
+		return false
+	}
+	if cfg.hasAllow {
+		if _, allowed := cfg.allow[def.Name]; !allowed {
+			return false
+		}
+	}
+	if !profileAllows(profile, def, cfg.readOnlyUnknown) {
+		return false
+	}
+	for _, pred := range cfg.predicates {
+		if !pred(def.Clone()) {
+			return false
+		}
+	}
+	return true
+}
+
+func profileAllows(profile ToolProfile, def Definition, readOnlyUnknown map[string]struct{}) bool {
+	switch profile {
+	case ToolProfileFull:
+		return def.SideEffect.IsValid()
+	case ToolProfileDream:
+		if def.SideEffect == SideEffectMutating && len(def.Name) > len("memory_") && strings.HasPrefix(def.Name, "memory_") {
+			return true
+		}
+		return isReadOnlyOrAllowlisted(def, readOnlyUnknown)
+	case ToolProfileReadOnly:
+		return isReadOnlyOrAllowlisted(def, readOnlyUnknown)
+	default:
+		return false
+	}
+}
+
+func isReadOnlyOrAllowlisted(def Definition, readOnlyUnknown map[string]struct{}) bool {
+	if def.SideEffect.IsReadOnly() {
+		return true
+	}
+	if def.SideEffect != SideEffectUnknown || len(readOnlyUnknown) == 0 {
+		return false
+	}
+	_, ok := readOnlyUnknown[def.Name]
+	return ok
+}
+
+func addToSet(dst *map[string]struct{}, names []string) {
+	if *dst == nil {
+		*dst = make(map[string]struct{}, len(names))
+	}
+	for _, name := range names {
+		if name != "" {
+			(*dst)[name] = struct{}{}
+		}
+	}
+}
