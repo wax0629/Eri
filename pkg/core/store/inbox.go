@@ -261,77 +261,41 @@ func (s *Store) ClaimNextRunnableSessionBatch(ctx context.Context, p ClaimSessio
 	})
 }
 
-type runnableEventCandidate struct {
-	event      InboxEvent
-	createdRaw string
-	rowID      int64
-}
-
-// findOldestRunnableEventTx selects runnable sessions first and inspects only each session's
-// head pending event via idx_event_inbox_pending(session_id, claimed_at, created_at), avoiding
-// scans over large paused-session backlogs while preserving exact global FIFO ordering.
+// findOldestRunnableEventTx pushes per-session head probing into a single SQLite query:
+// it inspects only unpaused, unarchived sessions via idx_event_inbox_pending(session_id,
+// claimed_at, created_at), drops idle sessions before checking active runs, and preserves
+// exact global FIFO ordering without scanning paused session backlogs.
 func findOldestRunnableEventTx(ctx context.Context, tx *sql.Tx) (InboxEvent, bool, error) {
-	sessionIDs, err := listRows(ctx, tx,
-		`SELECT s.id FROM sessions s
-		 WHERE s.paused = 0 AND s.archived_at IS NULL
-		   AND NOT EXISTS (SELECT 1 FROM runs r WHERE r.session_id = s.id AND r.status IN ('queued', 'running'))`,
-		func(s rowScanner) (string, error) {
-			var id string
-			return id, s.Scan(&id)
-		},
+	ev, err := queryOne(ctx, tx,
+		`WITH candidates AS MATERIALIZED (
+			SELECT (
+				SELECT e.rowid FROM event_inbox e
+				WHERE e.session_id = s.id AND e.claimed_at IS NULL AND e.status = 'pending'
+				ORDER BY e.created_at ASC, e.rowid ASC
+				LIMIT 1
+			) AS head_rowid
+			FROM sessions s
+			WHERE s.paused = 0 AND s.archived_at IS NULL
+		)
+		SELECT e.id, e.idempotency_key, e.session_id, e.type, e.payload_json, e.status, e.run_id, e.claimed_at, e.discarded_at, e.created_at
+		FROM candidates c
+		JOIN event_inbox e ON e.rowid = c.head_rowid
+		WHERE c.head_rowid IS NOT NULL
+		  AND NOT EXISTS (
+			  SELECT 1 FROM runs r
+			  WHERE r.session_id = e.session_id AND r.status IN ('queued', 'running')
+		  )
+		ORDER BY e.created_at ASC, e.rowid ASC
+		LIMIT 1`,
+		scanInboxEvent,
 	)
+	if errors.Is(err, ErrNotFound) {
+		return InboxEvent{}, false, nil
+	}
 	if err != nil {
 		return InboxEvent{}, false, err
 	}
-	var best *runnableEventCandidate
-	for _, sid := range sessionIDs {
-		cand, err := queryOne(ctx, tx,
-			`SELECT rowid, created_at, `+inboxCols+` FROM event_inbox
-			 WHERE session_id = ? AND claimed_at IS NULL AND status = 'pending'
-			 ORDER BY created_at ASC, rowid ASC LIMIT 1`,
-			scanRunnableCandidate, sid,
-		)
-		if errors.Is(err, ErrNotFound) {
-			continue
-		}
-		if err != nil {
-			return InboxEvent{}, false, err
-		}
-		if best == nil || cand.createdRaw < best.createdRaw || (cand.createdRaw == best.createdRaw && cand.rowID < best.rowID) {
-			c := cand
-			best = &c
-		}
-	}
-	if best == nil {
-		return InboxEvent{}, false, nil
-	}
-	return best.event, true, nil
-}
-
-func scanRunnableCandidate(s rowScanner) (runnableEventCandidate, error) {
-	var cand runnableEventCandidate
-	var ev InboxEvent
-	var payloadRaw, statusStr, created string
-	var runID, claimedAt, discardedAt sql.NullString
-	if err := s.Scan(
-		&cand.rowID, &cand.createdRaw,
-		&ev.ID, &ev.IdempotencyKey, &ev.SessionID, &ev.Type, &payloadRaw, &statusStr, &runID, &claimedAt, &discardedAt, &created,
-	); err != nil {
-		return runnableEventCandidate{}, err
-	}
-	ev.Payload, ev.Status, ev.RunID = json.RawMessage(payloadRaw), InboxEventStatus(statusStr), runID.String
-	var err error
-	if ev.ClaimedAt, err = parseTimePtr(claimedAt); err != nil {
-		return runnableEventCandidate{}, err
-	}
-	if ev.DiscardedAt, err = parseTimePtr(discardedAt); err != nil {
-		return runnableEventCandidate{}, err
-	}
-	if ev.CreatedAt, err = parseTime(created); err != nil {
-		return runnableEventCandidate{}, err
-	}
-	cand.event = ev
-	return cand, nil
+	return ev, true, nil
 }
 
 func discardPendingSteersTx(ctx context.Context, tx *sql.Tx, sessionID, runID, nowStr string) (int64, error) {

@@ -2,10 +2,12 @@ package core
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -102,7 +104,7 @@ func (r *Runtime) Start(ctx context.Context) error {
 		acquiredOwnedLock = lock
 	}
 
-	if err := r.recoverOrphanRunningRuns(ctx); err != nil {
+	if err := r.recoverOrphanActiveRuns(ctx); err != nil {
 		if acquiredOwnedLock != nil {
 			_ = acquiredOwnedLock.Release()
 		}
@@ -115,22 +117,12 @@ func (r *Runtime) Start(ctx context.Context) error {
 	r.ownedSchedLock = acquiredOwnedLock
 	r.borrowedExtLock = acquiredExtBorrow
 
-	if r.wakeupCh == nil {
-		r.wakeupCh = make(chan struct{}, 1)
-	}
-	if r.activeRuns == nil {
-		r.activeRuns = make(map[string]*activeSessionSlot)
-	}
 	r.stopIntakeOnce = sync.Once{}
 	r.stopIntakeCh = make(chan struct{})
 	r.workerRunCtx, r.workerRunCancel = context.WithCancel(context.WithoutCancel(ctx))
 	r.schedStarted = true
 
-	workers := r.workerCount
-	if workers <= 0 {
-		workers = DefaultWorkerCount
-	}
-	for range workers {
+	for range r.workerCount {
 		r.workerWG.Add(1)
 		go r.workerLoop()
 	}
@@ -151,9 +143,10 @@ func (r *Runtime) SubmitInboxEvent(ctx context.Context, req SubmitEventRequest) 
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	if strings.TrimSpace(req.IdempotencyKey) == "" ||
-		strings.TrimSpace(req.SessionID) == "" ||
-		strings.TrimSpace(req.Type) == "" {
+	req.IdempotencyKey = strings.TrimSpace(req.IdempotencyKey)
+	req.SessionID = strings.TrimSpace(req.SessionID)
+	req.Type = strings.TrimSpace(req.Type)
+	if req.IdempotencyKey == "" || req.SessionID == "" || req.Type == "" {
 		return store.InboxEvent{}, false, fmt.Errorf("%w: idempotency_key, session_id, and type are required", store.ErrInvalidInput)
 	}
 	if err := validateInboxEventPayload(req.Type, req.Payload); err != nil {
@@ -300,9 +293,6 @@ func (r *Runtime) workerLoop() {
 	defer r.workerWG.Done()
 
 	poll := r.pollInterval
-	if poll <= 0 {
-		poll = DefaultPollInterval
-	}
 	timer := time.NewTimer(poll)
 	defer timer.Stop()
 
@@ -342,7 +332,7 @@ func (r *Runtime) claimAndExecuteOne() (bool, error) {
 		return false, ErrRuntimeClosed
 	}
 
-	claimCtx, claimCancel := context.WithTimeout(context.Background(), r.abortPersistTimeout())
+	claimCtx, claimCancel := context.WithTimeout(r.workerRunCtx, r.abortPersistTimeout())
 	defer claimCancel()
 
 	claimed, err := r.store.ClaimNextRunnableSessionBatch(claimCtx, store.ClaimSessionBatchParams{
@@ -411,12 +401,22 @@ func (r *Runtime) finalizeStrandedRun(runCtx context.Context, run store.Run, run
 		errors.Is(runErr, store.ErrClosed) {
 		return
 	}
+	isAbort := runCtx.Err() != nil || isContextErr(runErr)
+	toStatus := store.RunStatusFailed
+	stopReason := model.StopReasonError
+	errMsg := cmp.Or(errString(runErr), "run execution failed")
+	if isAbort {
+		toStatus = store.RunStatusAborted
+		stopReason = model.StopReasonAborted
+		errMsg = cmp.Or(errString(runCtx.Err()), errString(runErr), context.Canceled.Error())
+	}
+
 	const maxAttempts = 2
 	for attempt := range maxAttempts {
-		checkCtx, cancel := context.WithTimeout(context.Background(), r.abortPersistTimeout())
-		current, err := r.store.GetRun(checkCtx, run.ID)
-		cancel()
+		writeCtx, cancel := context.WithTimeout(context.Background(), r.abortPersistTimeout())
+		current, err := r.store.GetRun(writeCtx, run.ID)
 		if err != nil {
+			cancel()
 			if errors.Is(err, store.ErrNotFound) || errors.Is(err, store.ErrClosed) {
 				return
 			}
@@ -426,9 +426,12 @@ func (r *Runtime) finalizeStrandedRun(runCtx context.Context, run store.Run, run
 			continue
 		}
 		if current.Status != store.RunStatusRunning || current.Epoch != run.Epoch {
+			cancel()
 			return
 		}
-		if _, ferr := r.abortOrFail(runCtx, current, "", nil, nil, runErr); ferr == nil ||
+		_, ferr := r.reconcileAndFinalizeRun(writeCtx, current, isAbort, toStatus, stopReason, errMsg)
+		cancel()
+		if ferr == nil ||
 			errors.Is(ferr, store.ErrStaleEpoch) ||
 			errors.Is(ferr, store.ErrInvalidTransition) ||
 			errors.Is(ferr, store.ErrNotFound) ||
@@ -441,15 +444,34 @@ func (r *Runtime) finalizeStrandedRun(runCtx context.Context, run store.Run, run
 	}
 }
 
-// recoverOrphanRunningRuns runs after acquiring exclusive scheduler ownership and before
-// starting workers. It safely finalizes any left-over running Runs from a prior crashed
-// process without replaying old Runs or re-executing unknown side-effect actions.
-func (r *Runtime) recoverOrphanRunningRuns(ctx context.Context) error {
-	orphans, err := r.store.ListRunningRuns(ctx)
+const orphanCrashErrMsg = "run interrupted by unexpected process termination before completion"
+
+// recoverOrphanActiveRuns runs after acquiring exclusive scheduler ownership and before
+// starting workers. It safely finalizes any left-over queued or running Runs from a prior
+// crashed process, reconciling tool-step actions and pairing any unpaired tool_use blocks
+// without replaying old Runs or re-executing unknown side-effect actions.
+func (r *Runtime) recoverOrphanActiveRuns(ctx context.Context) error {
+	orphans, err := r.store.ListActiveRuns(ctx)
 	if err != nil {
-		return fmt.Errorf("list orphan running runs: %w", err)
+		return fmt.Errorf("list orphan active runs: %w", err)
 	}
 	for _, run := range orphans {
+		if run.Status == store.RunStatusQueued {
+			if _, err := r.transitionRunAndPublish(ctx, store.TransitionRunParams{
+				RunID:         run.ID,
+				ExpectedEpoch: run.Epoch,
+				ToStatus:      store.RunStatusFailed,
+				StopReason:    model.StopReasonError,
+				ErrorMessage:  orphanCrashErrMsg,
+			}); err != nil {
+				if errors.Is(err, store.ErrNotFound) || errors.Is(err, store.ErrInvalidTransition) || errors.Is(err, store.ErrStaleEpoch) {
+					continue
+				}
+				return fmt.Errorf("finalize orphan queued run %s: %w", run.ID, err)
+			}
+			continue
+		}
+
 		leased, err := r.store.AcquireRunLease(ctx, run.ID, run.Epoch)
 		if err != nil {
 			if errors.Is(err, store.ErrNotFound) || errors.Is(err, store.ErrInvalidTransition) || errors.Is(err, store.ErrStaleEpoch) {
@@ -457,43 +479,150 @@ func (r *Runtime) recoverOrphanRunningRuns(ctx context.Context) error {
 			}
 			return fmt.Errorf("take over orphan run %s: %w", run.ID, err)
 		}
-		actions, err := r.store.ListActionsByRun(ctx, leased.ID)
-		if err != nil {
-			return fmt.Errorf("list actions for orphan run %s: %w", leased.ID, err)
-		}
-		for _, act := range actions {
-			if act.State != store.ActionStateRunning {
-				continue
-			}
-			errMsg := "action interrupted by unexpected process termination; outcome unknown"
-			if act.SideEffect {
-				errMsg = "side-effect action interrupted by unexpected process termination; outcome unknown and not re-executed"
-			}
-			if _, err := r.store.TransitionActionState(ctx, store.TransitionActionParams{
-				ActionID:      act.ID,
-				ExpectedEpoch: leased.Epoch,
-				ToState:       store.ActionStateUnknown,
-				ErrorMessage:  errMsg,
-			}); err != nil && !errors.Is(err, store.ErrInvalidTransition) {
-				return fmt.Errorf("mark orphan action %s unknown: %w", act.ID, err)
-			}
-		}
-		failed, err := r.store.TransitionRunStatus(ctx, store.TransitionRunParams{
-			RunID:         leased.ID,
-			ExpectedEpoch: leased.Epoch,
-			ToStatus:      store.RunStatusFailed,
-			StopReason:    model.StopReasonError,
-			ErrorMessage:  "run interrupted by unexpected process termination before completion",
-		})
-		if err != nil {
+		if _, err := r.reconcileAndFinalizeRun(ctx, leased, false, store.RunStatusFailed, model.StopReasonError, orphanCrashErrMsg); err != nil {
 			if errors.Is(err, store.ErrNotFound) || errors.Is(err, store.ErrInvalidTransition) || errors.Is(err, store.ErrStaleEpoch) {
 				continue
 			}
 			return fmt.Errorf("finalize orphan run %s: %w", leased.ID, err)
 		}
-		r.publishRunEvent(EventRunFinished, failed)
 	}
 	return nil
+}
+
+type unpairedToolUse struct {
+	stepNo    int
+	toolUseID string
+	toolName  string
+}
+
+// reconcileAndFinalizeRun reconciles unfinished step actions under the loop's action state
+// contract (Pending/read-only Running -> BLOCKED, side-effect Running -> UNKNOWN, completed
+// actions rebuilt via RebuildToolResultBlock), appends paired RoleToolResult messages for any
+// unpaired tool_use blocks in run, discards pending steers, and transitions run to toStatus.
+func (r *Runtime) reconcileAndFinalizeRun(
+	ctx context.Context,
+	run store.Run,
+	isAbort bool,
+	toStatus store.RunStatus,
+	stopReason model.StopReason,
+	errMsg string,
+) (store.Run, error) {
+	msgs, err := r.store.ListMessages(ctx, run.SessionID)
+	if err != nil {
+		return run, fmt.Errorf("list session messages for run %s: %w", run.ID, err)
+	}
+	actions, err := r.store.ListActionsByRun(ctx, run.ID)
+	if err != nil {
+		return run, fmt.Errorf("list actions for run %s: %w", run.ID, err)
+	}
+
+	pairedToolUseIDs := make(map[string]struct{})
+	for _, m := range msgs {
+		for _, blk := range m.Content {
+			if blk.Type == model.BlockTypeToolResult && blk.ToolUseID != "" {
+				pairedToolUseIDs[blk.ToolUseID] = struct{}{}
+			}
+		}
+	}
+
+	unpairedByID := make(map[string]unpairedToolUse)
+	var unpairedOrder []unpairedToolUse
+	for _, m := range msgs {
+		if m.RunID != run.ID || m.Role != model.RoleAssistant {
+			continue
+		}
+		for _, blk := range m.Content {
+			if blk.Type != model.BlockTypeToolUse || blk.ToolUseID == "" {
+				continue
+			}
+			if _, ok := pairedToolUseIDs[blk.ToolUseID]; ok {
+				continue
+			}
+			if _, seen := unpairedByID[blk.ToolUseID]; seen {
+				continue
+			}
+			u := unpairedToolUse{stepNo: m.StepNo, toolUseID: blk.ToolUseID, toolName: blk.ToolName}
+			unpairedByID[blk.ToolUseID] = u
+			unpairedOrder = append(unpairedOrder, u)
+		}
+	}
+
+	stepBlocks := make(map[int][]model.ContentBlock)
+	matchedUnpaired := make(map[string]struct{})
+	for _, act := range actions {
+		u, needsResult := unpairedByID[act.ToolUseID]
+		needsTransition := act.State == store.ActionStatePending || act.State == store.ActionStateRunning
+		if !needsResult && !needsTransition {
+			continue
+		}
+		blk, err := r.reconcileOneAction(ctx, run, act, isAbort, errMsg)
+		if err != nil {
+			return run, fmt.Errorf("reconcile action %s: %w", act.ID, err)
+		}
+		if needsResult {
+			stepNo := act.StepNo
+			if stepNo <= 0 {
+				stepNo = u.stepNo
+			}
+			stepBlocks[stepNo] = append(stepBlocks[stepNo], blk)
+			matchedUnpaired[act.ToolUseID] = struct{}{}
+		}
+	}
+
+	// Ensure any unpaired tool_use lacking a matching actions row still gets a paired error tool_result.
+	for _, u := range unpairedOrder {
+		if _, ok := matchedUnpaired[u.toolUseID]; ok {
+			continue
+		}
+		stepBlocks[u.stepNo] = append(stepBlocks[u.stepNo], model.ContentBlock{
+			Type:       model.BlockTypeToolResult,
+			ToolUseID:  u.toolUseID,
+			ToolName:   u.toolName,
+			ToolOutput: interruptedActionReason("before completion", false, isAbort, errMsg),
+			IsError:    true,
+		})
+	}
+
+	var toolResultMsgs []store.StoredMessage
+	finalStep := run.CurrentStep
+	if len(stepBlocks) > 0 {
+		stepNos := make([]int, 0, len(stepBlocks))
+		for stepNo := range stepBlocks {
+			stepNos = append(stepNos, stepNo)
+		}
+		slices.Sort(stepNos)
+		toolResultMsgs = make([]store.StoredMessage, 0, len(stepNos))
+		for _, stepNo := range stepNos {
+			toolResultMsgs = append(toolResultMsgs, store.StoredMessage{
+				StepNo:  stepNo,
+				Role:    model.RoleToolResult,
+				Content: stepBlocks[stepNo],
+			})
+			if stepNo > finalStep {
+				finalStep = stepNo
+			}
+		}
+	}
+
+	var stepPtr *int
+	if finalStep > run.CurrentStep {
+		stepPtr = &finalStep
+	}
+	res, err := r.commitRunStepAndPublish(ctx, store.CommitRunStepParams{
+		RunID:               run.ID,
+		ExpectedEpoch:       run.Epoch,
+		StepNo:              stepPtr,
+		UsageTotal:          &run.UsageTotal,
+		Messages:            toolResultMsgs,
+		ToStatus:            toStatus,
+		StopReason:          stopReason,
+		ErrorMessage:        errMsg,
+		DiscardPendingSteer: true,
+	})
+	if err != nil {
+		return run, err
+	}
+	return res.Run, nil
 }
 
 func validateUserBlocks(blocks []model.ContentBlock) error {
@@ -510,30 +639,41 @@ func validateInboxEventPayload(evType string, payload json.RawMessage) error {
 		return nil
 	}
 	trimmed := bytes.TrimSpace(payload)
-	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("{}")) || bytes.Equal(trimmed, []byte("null")) {
-		return nil
-	}
-	if !json.Valid(trimmed) {
-		return fmt.Errorf("%w: invalid JSON payload", store.ErrInvalidInput)
+	if len(trimmed) == 0 {
+		return fmt.Errorf("%w: %s requires non-empty JSON payload", store.ErrInvalidInput, evType)
 	}
 	var p inboxUserPayload
-	if json.Unmarshal(trimmed, &p) == nil && len(p.Blocks) > 0 {
+	if err := json.Unmarshal(trimmed, &p); err != nil {
+		return fmt.Errorf("%w: decode %s payload: %w", store.ErrInvalidInput, evType, err)
+	}
+	if len(p.Blocks) > 0 {
 		return validateUserBlocks(p.Blocks)
+	}
+	if strings.TrimSpace(p.Text) == "" {
+		return fmt.Errorf("%w: %s requires non-empty text or blocks", store.ErrInvalidInput, evType)
 	}
 	return nil
 }
 
+// inboxEventToStoredMessage converts a persisted event_inbox row into a non-empty user message.
+// Persisted events are never rejected with an error so a legacy or directly-inserted malformed row
+// in one session cannot poison-pill the global FIFO scheduler and starve other sessions.
 func inboxEventToStoredMessage(ev store.InboxEvent) (store.StoredMessage, error) {
-	if err := validateInboxEventPayload(ev.Type, ev.Payload); err != nil {
-		return store.StoredMessage{}, err
-	}
-	var p inboxUserPayload
+	evType := strings.TrimSpace(ev.Type)
 	trimmed := bytes.TrimSpace(ev.Payload)
+	var p inboxUserPayload
 	if len(trimmed) > 0 && json.Unmarshal(trimmed, &p) == nil {
 		if len(p.Blocks) > 0 {
 			blocks := make([]model.ContentBlock, len(p.Blocks))
-			for i := range p.Blocks {
-				blocks[i] = p.Blocks[i].Clone()
+			for i, blk := range p.Blocks {
+				if blk.Type.IsValid() {
+					blocks[i] = blk.Clone()
+				} else {
+					blocks[i] = model.ContentBlock{
+						Type: model.BlockTypeText,
+						Text: fmt.Sprintf("[unsupported_block:%s]", blk.Type),
+					}
+				}
 			}
 			return store.StoredMessage{StepNo: 0, Role: model.RoleUser, Content: blocks}, nil
 		}
@@ -546,9 +686,13 @@ func inboxEventToStoredMessage(ev store.InboxEvent) (store.StoredMessage, error)
 		}
 	}
 
-	if ev.Type == InboxEventTypeUserMessage || ev.Type == "steer" {
+	if evType == InboxEventTypeUserMessage || evType == "steer" {
 		if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("{}")) || bytes.Equal(trimmed, []byte("null")) {
-			return store.StoredMessage{StepNo: 0, Role: model.RoleUser, Content: []model.ContentBlock{}}, nil
+			return store.StoredMessage{
+				StepNo:  0,
+				Role:    model.RoleUser,
+				Content: []model.ContentBlock{{Type: model.BlockTypeText, Text: fmt.Sprintf("[empty:%s]", evType)}},
+			}, nil
 		}
 		return store.StoredMessage{
 			StepNo:  0,
@@ -557,9 +701,9 @@ func inboxEventToStoredMessage(ev store.InboxEvent) (store.StoredMessage, error)
 		}, nil
 	}
 
-	label := fmt.Sprintf("[event:%s]", ev.Type)
+	label := fmt.Sprintf("[event:%s]", evType)
 	if len(trimmed) > 0 && !bytes.Equal(trimmed, []byte("{}")) && !bytes.Equal(trimmed, []byte("null")) {
-		label = fmt.Sprintf("[event:%s] %s", ev.Type, string(trimmed))
+		label = fmt.Sprintf("[event:%s] %s", evType, string(trimmed))
 	}
 	return store.StoredMessage{
 		StepNo:  0,

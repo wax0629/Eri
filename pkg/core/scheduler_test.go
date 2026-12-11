@@ -2,6 +2,7 @@ package core_test
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -822,7 +823,7 @@ func TestSchedulerToolProfileCustomEventsAndShutdown(t *testing.T) {
 		}
 	})
 
-	t.Run("empty user payload and custom inbox event during shutdown abort cleanly", func(t *testing.T) {
+	t.Run("user message and custom inbox event during shutdown abort cleanly", func(t *testing.T) {
 		t.Parallel()
 		home := t.TempDir()
 		started := make(chan struct{})
@@ -845,9 +846,9 @@ func TestSchedulerToolProfileCustomEventsAndShutdown(t *testing.T) {
 		sub := mustSubscribeSession(t, rt, sess.ID)
 
 		if _, inserted, err := rt.SubmitInboxEvent(ctx, core.SubmitEventRequest{
-			IdempotencyKey: "empty-user-1", SessionID: sess.ID, Type: core.InboxEventTypeUserMessage, Payload: json.RawMessage(`{}`),
+			IdempotencyKey: "user-1", SessionID: sess.ID, Type: core.InboxEventTypeUserMessage, Payload: json.RawMessage(`{"text":"hello shutdown"}`),
 		}); err != nil || !inserted {
-			t.Fatalf("SubmitInboxEvent(empty user) = (%v, %v)", inserted, err)
+			t.Fatalf("SubmitInboxEvent(user) = (%v, %v)", inserted, err)
 		}
 		if _, inserted, err := rt.SubmitInboxEvent(ctx, core.SubmitEventRequest{
 			IdempotencyKey: "cron-1", SessionID: sess.ID, Type: "timer_cron", Payload: json.RawMessage(`{"job":"dream"}`),
@@ -876,7 +877,7 @@ func TestSchedulerToolProfileCustomEventsAndShutdown(t *testing.T) {
 			t.Fatalf("persisted runs after Shutdown = (%+v, %v), want 1 aborted", runs, err)
 		}
 		msgs, err := st.ListMessages(ctx, sess.ID)
-		if err != nil || len(msgs) != 3 || len(msgs[0].Content) != 0 ||
+		if err != nil || len(msgs) != 3 || msgs[0].Content[0].Text != "hello shutdown" ||
 			msgs[1].Content[0].Text != `[event:timer_cron] {"job":"dream"}` ||
 			msgs[2].Role != model.RoleAssistant || msgs[2].StopReason != model.StopReasonAborted {
 			t.Fatalf("persisted msgs after Shutdown = (%+v, %v)", msgs, err)
@@ -942,23 +943,25 @@ func TestSchedulerInjectedLockBorrowingOrphanRecoveryValidationAndEventOrder(t *
 		}
 	})
 
-	t.Run("Start recovers orphan running Run and unknown side-effect Action without replaying", func(t *testing.T) {
+	t.Run("Start recovers orphan running and queued Runs with full action reconciliation and ForkSession integrity", func(t *testing.T) {
 		t.Parallel()
 		prov := model.NewReplayProvider([]model.ReplayTurn{
-			turnEvents(model.StopReasonStop, nil, testkit.TextBlock("fresh run succeeded")),
+			turnEvents(model.StopReasonStop, nil, testkit.TextBlock("side-effect session ok")),
+			turnEvents(model.StopReasonStop, nil, testkit.TextBlock("forkable session ok")),
+			turnEvents(model.StopReasonStop, nil, testkit.TextBlock("queued session ok")),
 		})
 		rt := newSchedulerTestRuntime(t, prov, core.WithWorkerCount(1))
 		ctx := context.Background()
-		sess := mustCreateSession(t, rt, store.Session{Title: "CrashRecovery"})
 
-		// Simulate a crashed prior process leaving a running Run and an in-flight side-effect Action.
-		orphanRun, err := rt.Store().CreateRun(ctx, store.Run{SessionID: sess.ID, Status: store.RunStatusRunning})
+		// Session 1: orphan running Run with an in-flight side-effect Action -> Action must become UNKNOWN (never re-run).
+		sideSess := mustCreateSession(t, rt, store.Session{Title: "CrashSideEffect"})
+		sideOrphan, err := rt.Store().CreateRun(ctx, store.Run{SessionID: sideSess.ID, Status: store.RunStatusRunning})
 		if err != nil {
 			t.Fatal(err)
 		}
-		_, actions, err := rt.Store().CommitAssistantStepActions(ctx, store.CommitStepActionsParams{
-			RunID:         orphanRun.ID,
-			ExpectedEpoch: orphanRun.Epoch,
+		_, sideActions, err := rt.Store().CommitAssistantStepActions(ctx, store.CommitStepActionsParams{
+			RunID:         sideOrphan.ID,
+			ExpectedEpoch: sideOrphan.Epoch,
 			StepNo:        1,
 			Message: store.StoredMessage{
 				Role:       model.RoleAssistant,
@@ -974,67 +977,283 @@ func TestSchedulerInjectedLockBorrowingOrphanRecoveryValidationAndEventOrder(t *
 				SideEffect:     true,
 			}},
 		})
-		if err != nil || len(actions) != 1 {
-			t.Fatalf("CommitAssistantStepActions = (%+v, %v)", actions, err)
+		if err != nil || len(sideActions) != 1 {
+			t.Fatalf("CommitAssistantStepActions(side) = (%+v, %v)", sideActions, err)
 		}
 		if _, err := rt.Store().TransitionActionState(ctx, store.TransitionActionParams{
-			ActionID:      actions[0].ID,
-			ExpectedEpoch: orphanRun.Epoch,
+			ActionID:      sideActions[0].ID,
+			ExpectedEpoch: sideOrphan.Epoch,
 			ToState:       store.ActionStateRunning,
 		}); err != nil {
 			t.Fatal(err)
 		}
 
-		// Queue a fresh user message before Start.
-		mustSendMsg(t, rt, sess.ID, "after-crash-1", "continue cleanly")
+		// Session 2: orphan running Run with mixed read-only actions (ACCEPTED + running + pending).
+		// Recovery must rebuild ACCEPTED output, mark running/pending read-only actions BLOCKED,
+		// append a paired RoleToolResult message, and keep subsequent ForkSession healthy.
+		forkSess := mustCreateSession(t, rt, store.Session{Title: "CrashForkIntegrity"})
+		forkOrphan, err := rt.Store().CreateRun(ctx, store.Run{SessionID: forkSess.ID, Status: store.RunStatusRunning})
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, forkActions, err := rt.Store().CommitAssistantStepActions(ctx, store.CommitStepActionsParams{
+			RunID:         forkOrphan.ID,
+			ExpectedEpoch: forkOrphan.Epoch,
+			StepNo:        1,
+			Message: store.StoredMessage{
+				Role:       model.RoleAssistant,
+				StopReason: model.StopReasonToolUse,
+				Content: []model.ContentBlock{
+					testkit.ToolUseBlock("tu_ro_acc", "read_file", `{"path":"a.go"}`),
+					testkit.ToolUseBlock("tu_ro_run", "read_file", `{"path":"b.go"}`),
+					testkit.ToolUseBlock("tu_ro_pend", "read_file", `{"path":"c.go"}`),
+				},
+			},
+			Actions: []store.Action{
+				{ActionIndex: 0, ToolUseID: "tu_ro_acc", ToolName: "read_file", ResolvedTarget: "a.go", ArgsJSON: json.RawMessage(`{"path":"a.go"}`), SideEffect: false},
+				{ActionIndex: 1, ToolUseID: "tu_ro_run", ToolName: "read_file", ResolvedTarget: "b.go", ArgsJSON: json.RawMessage(`{"path":"b.go"}`), SideEffect: false},
+				{ActionIndex: 2, ToolUseID: "tu_ro_pend", ToolName: "read_file", ResolvedTarget: "c.go", ArgsJSON: json.RawMessage(`{"path":"c.go"}`), SideEffect: false},
+			},
+		})
+		if err != nil || len(forkActions) != 3 {
+			t.Fatalf("CommitAssistantStepActions(fork) = (%+v, %v)", forkActions, err)
+		}
+		if _, err := rt.Store().TransitionActionState(ctx, store.TransitionActionParams{
+			ActionID: forkActions[0].ID, ExpectedEpoch: forkOrphan.Epoch, ToState: store.ActionStateRunning,
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := rt.Store().TransitionActionState(ctx, store.TransitionActionParams{
+			ActionID: forkActions[0].ID, ExpectedEpoch: forkOrphan.Epoch, ToState: store.ActionStateAccepted, ResultContent: "ok", ResultSummary: "ok",
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := rt.Store().TransitionActionState(ctx, store.TransitionActionParams{
+			ActionID: forkActions[1].ID, ExpectedEpoch: forkOrphan.Epoch, ToState: store.ActionStateRunning,
+		}); err != nil {
+			t.Fatal(err)
+		}
+
+		// Session 3: orphan queued Run left behind before lease acquisition.
+		queuedSess := mustCreateSession(t, rt, store.Session{Title: "CrashQueued"})
+		queuedOrphan, err := rt.Store().CreateRun(ctx, store.Run{SessionID: queuedSess.ID, Status: store.RunStatusQueued})
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		mustSendMsg(t, rt, sideSess.ID, "after-crash-side", "continue side session")
+		mustSendMsg(t, rt, forkSess.ID, "after-crash-fork", "continue fork session")
+		mustSendMsg(t, rt, queuedSess.ID, "after-crash-queued", "continue queued session")
 		mustStartScheduler(t, rt)
 
-		// The orphan Run must be marked failed with its running side-effect Action marked UNKNOWN,
-		// and the queued fresh message must be claimed and completed in a brand-new Run.
-		allRuns := waitForRunCount(t, rt, sess.ID, store.RunStatusCompleted, 1)
-		if len(allRuns) != 2 || allRuns[0].ID != orphanRun.ID || allRuns[0].Status != store.RunStatusFailed ||
-			allRuns[1].ID == orphanRun.ID || allRuns[1].Status != store.RunStatusCompleted {
-			t.Fatalf("allRuns = %+v, want [orphan failed, fresh completed]", allRuns)
+		// All 3 sessions must recover and complete their fresh Runs.
+		sideRuns := waitForRunCount(t, rt, sideSess.ID, store.RunStatusCompleted, 1)
+		forkRuns := waitForRunCount(t, rt, forkSess.ID, store.RunStatusCompleted, 1)
+		queuedRuns := waitForRunCount(t, rt, queuedSess.ID, store.RunStatusCompleted, 1)
+		if len(sideRuns) != 2 || sideRuns[0].ID != sideOrphan.ID || sideRuns[0].Status != store.RunStatusFailed || sideRuns[1].Status != store.RunStatusCompleted {
+			t.Fatalf("sideRuns = %+v", sideRuns)
 		}
-		recoveredRun, err := rt.Store().GetRun(ctx, orphanRun.ID)
-		if err != nil || recoveredRun.Status != store.RunStatusFailed || recoveredRun.Epoch <= orphanRun.Epoch {
-			t.Fatalf("recovered orphan run = (%+v, %v), want failed with bumped epoch", recoveredRun, err)
+		if len(forkRuns) != 2 || forkRuns[0].ID != forkOrphan.ID || forkRuns[0].Status != store.RunStatusFailed || forkRuns[1].Status != store.RunStatusCompleted {
+			t.Fatalf("forkRuns = %+v", forkRuns)
 		}
-		recoveredAct, err := rt.Store().GetAction(ctx, actions[0].ID)
-		if err != nil || recoveredAct.State != store.ActionStateUnknown {
-			t.Fatalf("recovered side-effect action = (%+v, %v), want UNKNOWN", recoveredAct, err)
+		if len(queuedRuns) != 2 || queuedRuns[0].ID != queuedOrphan.ID || queuedRuns[0].Status != store.RunStatusFailed || queuedRuns[1].Status != store.RunStatusCompleted {
+			t.Fatalf("queuedRuns = %+v", queuedRuns)
 		}
-		if len(prov.Calls()) != 1 {
-			t.Fatalf("provider calls = %d, want 1 (orphan run must not replay)", len(prov.Calls()))
+
+		// Verify side-effect running action transitioned to UNKNOWN with ResultIsError=true.
+		recoveredSideAct, err := rt.Store().GetAction(ctx, sideActions[0].ID)
+		if err != nil || recoveredSideAct.State != store.ActionStateUnknown || !recoveredSideAct.ResultIsError || recoveredSideAct.ResultContent == "" {
+			t.Fatalf("recovered side-effect action = (%+v, %v), want UNKNOWN with ResultIsError=true", recoveredSideAct, err)
+		}
+
+		// Verify read-only running and pending actions transitioned to BLOCKED with paired RoleToolResult preserving ACCEPTED "ok".
+		for idx, wantState := range []store.ActionState{store.ActionStateAccepted, store.ActionStateBlocked, store.ActionStateBlocked} {
+			act, err := rt.Store().GetAction(ctx, forkActions[idx].ID)
+			if err != nil || act.State != wantState {
+				t.Fatalf("forkActions[%d] = (%+v, %v), want %s", idx, act, err, wantState)
+			}
+			if idx > 0 && (!act.ResultIsError || act.ResultContent == "") {
+				t.Fatalf("forkActions[%d] missing error result metadata: %+v", idx, act)
+			}
+		}
+		forkMsgs, err := rt.Store().ListMessages(ctx, forkSess.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var sawPairedToolResult bool
+		for _, m := range forkMsgs {
+			if m.RunID == forkOrphan.ID && m.Role == model.RoleToolResult && len(m.Content) == 3 {
+				if m.Content[0].ToolUseID == "tu_ro_acc" && m.Content[0].ToolOutput == "ok" && !m.Content[0].IsError &&
+					m.Content[1].ToolUseID == "tu_ro_run" && m.Content[1].IsError &&
+					m.Content[2].ToolUseID == "tu_ro_pend" && m.Content[2].IsError {
+					sawPairedToolResult = true
+				}
+			}
+		}
+		if !sawPairedToolResult {
+			t.Fatalf("missing reconciled RoleToolResult preserving ACCEPTED output for orphan run; msgs=%+v", forkMsgs)
+		}
+
+		// ForkSession on the new Run after crash recovery must succeed (no store.ErrIncompleteStep).
+		forked, err := rt.ForkSession(ctx, core.ForkRequest{
+			SourceSessionID: forkSess.ID,
+			RunID:           forkRuns[1].ID,
+			StepNo:          1,
+			Title:           "ForkAfterRecovery",
+		})
+		if err != nil || forked.ParentSessionID != forkSess.ID {
+			t.Fatalf("ForkSession after orphan recovery = (%+v, %v), want success", forked, err)
+		}
+		if len(prov.Calls()) != 3 {
+			t.Fatalf("provider calls = %d, want 3 (orphan runs must never replay)", len(prov.Calls()))
 		}
 	})
 
-	t.Run("SubmitInboxEvent rejects invalid user_message and steer blocks before enqueue", func(t *testing.T) {
+	t.Run("SubmitInboxEvent rejects malformed or empty user payloads and consumer degrades poison pills without starving other sessions", func(t *testing.T) {
 		t.Parallel()
 		prov := model.NewReplayProvider([]model.ReplayTurn{
-			turnEvents(model.StopReasonStop, nil, testkit.TextBlock("healthy session")),
+			turnEvents(model.StopReasonStop, nil, testkit.TextBlock("degraded poison ok")),
+			turnEvents(model.StopReasonStop, nil, testkit.TextBlock("healthy session ok")),
 		})
-		rt := newSchedulerTestRuntime(t, prov, core.WithWorkerCount(1))
+		rt := newSchedulerTestRuntime(t, prov, core.WithWorkerCount(1), core.WithPollInterval(10*time.Millisecond))
 		ctx := context.Background()
-		sess := mustCreateSession(t, rt, store.Session{Title: "BlockValidation"})
+		sessA := mustCreateSession(t, rt, store.Session{Title: "PoisonSession"})
+		sessB := mustCreateSession(t, rt, store.Session{Title: "HealthySession"})
 
-		for _, evType := range []string{core.InboxEventTypeUserMessage, "steer"} {
-			if _, inserted, err := rt.SubmitInboxEvent(ctx, core.SubmitEventRequest{
-				IdempotencyKey: "bad-" + evType,
-				SessionID:      sess.ID,
-				Type:           evType,
-				Payload:        json.RawMessage(`{"blocks":[{"type":"bogus"}]}`),
-			}); !errors.Is(err, store.ErrInvalidInput) || inserted {
-				t.Fatalf("SubmitInboxEvent(%s, bogus block) = (%v, %v), want ErrInvalidInput", evType, inserted, err)
+		badCases := []core.SubmitEventRequest{
+			{IdempotencyKey: "bad-trim", SessionID: sessA.ID, Type: " user_message ", Payload: json.RawMessage(`{"blocks":[{"type":"bogus"}]}`)},
+			{IdempotencyKey: "bad-steer", SessionID: sessA.ID, Type: "steer", Payload: json.RawMessage(`{"blocks":[{"type":"bogus"}]}`)},
+			{IdempotencyKey: "bad-blocks-type", SessionID: sessA.ID, Type: core.InboxEventTypeUserMessage, Payload: json.RawMessage(`{"blocks":"not-array"}`)},
+			{IdempotencyKey: "bad-text-type", SessionID: sessA.ID, Type: core.InboxEventTypeUserMessage, Payload: json.RawMessage(`{"text":123}`)},
+			{IdempotencyKey: "bad-array", SessionID: sessA.ID, Type: core.InboxEventTypeUserMessage, Payload: json.RawMessage(`[1,2,3]`)},
+			{IdempotencyKey: "bad-empty-obj", SessionID: sessA.ID, Type: core.InboxEventTypeUserMessage, Payload: json.RawMessage(`{}`)},
+		}
+		for _, tc := range badCases {
+			if _, inserted, err := rt.SubmitInboxEvent(ctx, tc); !errors.Is(err, store.ErrInvalidInput) || inserted {
+				t.Fatalf("SubmitInboxEvent(%s) = (%v, %v), want ErrInvalidInput", tc.IdempotencyKey, inserted, err)
 			}
 		}
-		if pending, err := rt.Store().ListPendingEvents(ctx, sess.ID); err != nil || len(pending) != 0 {
+		if pending, err := rt.Store().ListPendingEvents(ctx, sessA.ID); err != nil || len(pending) != 0 {
 			t.Fatalf("pending events after rejected payloads = (%d, %v), want 0", len(pending), err)
 		}
 
+		// Directly inject a legacy/poison-pill event via Store into Session A, then enqueue a healthy
+		// message in Session B. Session A must degrade safely and Session B must not starve.
+		if _, inserted, err := rt.Store().EnqueueEvent(ctx, store.InboxEvent{
+			IdempotencyKey: "poison-direct-1",
+			SessionID:      sessA.ID,
+			Type:           core.InboxEventTypeUserMessage,
+			Payload:        json.RawMessage(`{"blocks":[{"type":"bogus"}]}`),
+		}); err != nil || !inserted {
+			t.Fatalf("direct Store.EnqueueEvent(poison) = (%v, %v)", inserted, err)
+		}
+		mustSendMsg(t, rt, sessB.ID, "healthy-b-1", "do not starve me")
 		mustStartScheduler(t, rt)
-		mustSendMsg(t, rt, sess.ID, "good-1", "valid message")
-		waitForRunCount(t, rt, sess.ID, store.RunStatusCompleted, 1)
+
+		waitForRunCount(t, rt, sessA.ID, store.RunStatusCompleted, 1)
+		waitForRunCount(t, rt, sessB.ID, store.RunStatusCompleted, 1)
+
+		msgsA, err := rt.Store().ListMessages(ctx, sessA.ID)
+		if err != nil || len(msgsA) < 1 || len(msgsA[0].Content) != 1 || msgsA[0].Content[0].Type != model.BlockTypeText || msgsA[0].Content[0].Text != "[unsupported_block:bogus]" {
+			t.Fatalf("degraded poison message in sessA = (%+v, %v)", msgsA, err)
+		}
+	})
+
+	t.Run("Shutdown cancels pending claim waiting on SQLite write lock without swallowing queued inbox events", func(t *testing.T) {
+		t.Parallel()
+		home := t.TempDir()
+		startedA := make(chan struct{})
+		prov := &blockingStreamProvider{name: "anthropic", started: startedA, release: make(chan struct{})}
+
+		rt, err := core.New(
+			core.WithHome(home),
+			core.WithDefaultModel("anthropic/claude-sonnet-4-5"),
+			core.WithModelSpec("anthropic/claude-sonnet-4-5", testkit.Spec("anthropic", model.WireAPIAnthropicMessages, "claude-sonnet-4-5")),
+			core.WithProvider("anthropic", prov),
+			core.WithWorkerCount(2),
+			core.WithPollInterval(20*time.Second),
+		)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = rt.Close() })
+
+		ctx := context.Background()
+		sessA := mustCreateSession(t, rt, store.Session{Title: "ActiveA"})
+		sessB := mustCreateSession(t, rt, store.Session{Title: "QueuedB", Paused: true})
+
+		mustSendMsg(t, rt, sessA.ID, "shutdown-a-1", "block worker 1")
+		mustSendMsg(t, rt, sessB.ID, "shutdown-b-keep", "must remain pending across shutdown")
+		mustStartScheduler(t, rt)
+
+		select {
+		case <-startedA:
+		case <-time.After(5 * time.Second):
+			t.Fatal("timed out waiting for session A stream to start")
+		}
+
+		// Unpause Session B directly in Store without waking Worker 2, then hold the SQLite write lock
+		// before waking Worker 2 via idempotent ResumeSession so Worker 2 blocks waiting for the write lock.
+		sessB.Paused = false
+		if _, err := rt.Store().UpdateSession(ctx, sessB); err != nil {
+			t.Fatal(err)
+		}
+		txLocked := make(chan struct{})
+		releaseTx := make(chan struct{})
+		txDone := make(chan error, 1)
+		go func() {
+			txDone <- rt.Store().WithTx(ctx, func(_ *sql.Tx) error {
+				close(txLocked)
+				<-releaseTx
+				return nil
+			})
+		}()
+		select {
+		case <-txLocked:
+		case <-time.After(5 * time.Second):
+			t.Fatal("timed out acquiring test write lock")
+		}
+
+		// Idempotent ResumeSession does not write to SQLite and sends wakeup to Worker 2.
+		if _, err := rt.ResumeSession(ctx, sessB.ID); err != nil {
+			t.Fatalf("ResumeSession(B): %v", err)
+		}
+		// Give Worker 2 a moment to pass the read-only precheck and enter write-lock acquisition.
+		time.Sleep(40 * time.Millisecond)
+
+		shutdownErrCh := make(chan error, 1)
+		go func() {
+			shutdownErrCh <- rt.Shutdown(ctx)
+		}()
+		// Release the held write lock slightly after Shutdown begins cancelling workerRunCtx.
+		time.Sleep(40 * time.Millisecond)
+		close(releaseTx)
+
+		if err := <-txDone; err != nil {
+			t.Fatalf("test WithTx err = %v", err)
+		}
+		if err := <-shutdownErrCh; err != nil {
+			t.Fatalf("Shutdown err = %v", err)
+		}
+
+		st, err := store.OpenReadOnly(filepath.Join(home, "state.db"))
+		if err != nil {
+			t.Fatalf("OpenReadOnly: %v", err)
+		}
+		defer func() { _ = st.Close() }()
+
+		runsA, err := st.ListRuns(ctx, sessA.ID)
+		if err != nil || len(runsA) != 1 || runsA[0].Status != store.RunStatusAborted {
+			t.Fatalf("Session A runs after Shutdown = (%+v, %v), want 1 aborted", runsA, err)
+		}
+		runsB, err := st.ListRuns(ctx, sessB.ID)
+		if err != nil || len(runsB) != 0 {
+			t.Fatalf("Session B runs after Shutdown = (%+v, %v), want 0 (must not swallow queued event)", runsB, err)
+		}
+		pendingB, err := st.ListPendingEvents(ctx, sessB.ID)
+		if err != nil || len(pendingB) != 1 || pendingB[0].IdempotencyKey != "shutdown-b-keep" || pendingB[0].Status != store.InboxEventStatusPending {
+			t.Fatalf("Session B pending events after Shutdown = (%+v, %v), want [shutdown-b-keep pending]", pendingB, err)
+		}
 	})
 
 	t.Run("EventInboxUpdated pending always precedes claimed for same event under rapid polling", func(t *testing.T) {

@@ -399,7 +399,7 @@ func TestClaimNextRunnableSessionBatchAtomicityPausedBacklogAndRunningList(t *te
 		t.Fatalf("ClaimNextRunnableSessionBatch(B) = (%+v, %v)", batchB, err)
 	}
 
-	// ListRunningRuns returns only running runs across all sessions, excluding queued/terminal runs.
+	// ListActiveRuns returns both queued and running runs across all sessions, excluding terminal runs.
 	queuedRun, err := st.CreateRun(ctx, store.Run{SessionID: pausedSess.ID, Status: store.RunStatusQueued})
 	if err != nil {
 		t.Fatal(err)
@@ -409,8 +409,12 @@ func TestClaimNextRunnableSessionBatchAtomicityPausedBacklogAndRunningList(t *te
 	}); err != nil {
 		t.Fatal(err)
 	}
-	running, err := st.ListRunningRuns(ctx)
-	if err != nil || len(running) != 1 || running[0].ID != batchA.Run.ID || running[0].ID == queuedRun.ID {
-		t.Fatalf("ListRunningRuns = (%+v, %v), want only %s", running, err, batchA.Run.ID)
+	active, err := st.ListActiveRuns(ctx)
+	if err != nil || len(active) != 2 {
+		t.Fatalf("ListActiveRuns = (%+v, %v), want 2 active runs", active, err)
+	}
+	activeIDs := map[string]store.RunStatus{active[0].ID: active[0].Status, active[1].ID: active[1].Status}
+	if activeIDs[batchA.Run.ID] != store.RunStatusRunning || activeIDs[queuedRun.ID] != store.RunStatusQueued {
+		t.Fatalf("ListActiveRuns statuses = %+v, want %s=running and %s=queued", activeIDs, batchA.Run.ID, queuedRun.ID)
 	}
 }
