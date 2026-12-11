@@ -39,23 +39,25 @@ type storeMigration struct {
 type Config struct {
 	HomeDir string
 
-	store           *store.Store
-	storeMigrations []storeMigration
-	models          *model.ModelRegistry
-	auth            *model.AuthStore
-	tools           []tool.Tool
-	toolFilterOpts  []tool.FilterOption
-	policyHooks     []tool.PolicyHook
-	eventBus        *EventBus
-	eventBusOpts    []EventBusOption
-	defaultModel    string
-	systemPrompt    string
-	maxSteps        int
-	streamClientCfg model.StreamClientConfig
-	retryOpts       []model.RetryOption
-	loopHooks       []LoopHook
-	contextHooks    []ContextHook
-	capabilities    []CapabilityRegistration
+	store             *store.Store
+	storeMigrations   []storeMigration
+	models            *model.ModelRegistry
+	auth              *model.AuthStore
+	tools             []tool.Tool
+	toolFilterOpts    []tool.FilterOption
+	policyHooks       []tool.PolicyHook
+	eventBus          *EventBus
+	eventBusOpts      []EventBusOption
+	defaultModel      string
+	systemPrompt      string
+	maxSteps          int
+	streamClientCfg   model.StreamClientConfig
+	retryOpts         []model.RetryOption
+	providerOverrides map[string]model.Provider
+	modelSpecs        map[string]model.ModelSpec
+	loopHooks         []LoopHook
+	contextHooks      []ContextHook
+	capabilities      []CapabilityRegistration
 }
 
 // Option configures a core Runtime during construction.
@@ -229,6 +231,39 @@ func WithRetryOptions(opts ...model.RetryOption) Option {
 				c.retryOpts = append(c.retryOpts, opt)
 			}
 		}
+		return nil
+	}
+}
+
+// WithProvider registers an explicit model.Provider override keyed by providerID, wireAPI, or "*".
+// Matching overrides bypass AuthStore and RetryProvider in ProviderRouter.Resolve.
+func WithProvider(key string, p model.Provider) Option {
+	return func(c *Config) error {
+		if key == "" || strings.ContainsAny(key, "/ \t\r\n") {
+			return fmt.Errorf("%w: invalid override key %q", ErrInvalidProviderRouterConfig, key)
+		}
+		if isNilValue(p) {
+			return fmt.Errorf("%w: override %q has nil provider", ErrInvalidProviderRouterConfig, key)
+		}
+		if c.providerOverrides == nil {
+			c.providerOverrides = make(map[string]model.Provider)
+		}
+		c.providerOverrides[key] = p
+		return nil
+	}
+}
+
+// WithModelSpec registers a programmatic ModelSpec override keyed by model reference
+// (such as "anthropic/claude-sonnet-4-5" or "my-model").
+func WithModelSpec(key string, spec model.ModelSpec) Option {
+	return func(c *Config) error {
+		if _, _, _, valid := splitModelRef(key); !valid {
+			return fmt.Errorf("%w: invalid model spec key %q", ErrInvalidProviderRouterConfig, key)
+		}
+		if c.modelSpecs == nil {
+			c.modelSpecs = make(map[string]model.ModelSpec)
+		}
+		c.modelSpecs[key] = spec.Clone()
 		return nil
 	}
 }

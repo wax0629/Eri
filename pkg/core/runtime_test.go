@@ -244,6 +244,10 @@ func TestNewRuntimeValidationAndRollbackCleanup(t *testing.T) {
 		{name: "untrimmed capability pack", opts: []core.Option{core.WithCapability(core.CapabilityRegistration{Pack: " pack "})}, wantErr: core.ErrInvalidConfig},
 		{name: "nil tool", opts: []core.Option{core.WithTools(nil)}, wantErr: tool.ErrInvalidTool},
 		{name: "duplicate tools across options", opts: []core.Option{core.WithTools(dup), core.WithTools(dup)}, wantErr: tool.ErrDuplicateTool},
+		{name: "empty provider override key", opts: []core.Option{core.WithProvider("", model.NewReplayProvider(nil))}, wantErr: core.ErrInvalidProviderRouterConfig},
+		{name: "slash provider override key", opts: []core.Option{core.WithProvider("a/b", model.NewReplayProvider(nil))}, wantErr: core.ErrInvalidProviderRouterConfig},
+		{name: "nil provider override", opts: []core.Option{core.WithProvider("openai", nil)}, wantErr: core.ErrInvalidProviderRouterConfig},
+		{name: "invalid model spec key", opts: []core.Option{core.WithModelSpec("bad/", model.ModelSpec{})}, wantErr: core.ErrInvalidProviderRouterConfig},
 	}
 
 	for _, tc := range invalidCases {
@@ -474,10 +478,16 @@ func TestRuntimeShutdownEdgeCases(t *testing.T) {
 		if err := nilRT.Shutdown(context.Background()); err != nil {
 			t.Fatalf("(*Runtime)(nil).Shutdown() = %v", err)
 		}
+		if _, _, err := nilRT.ResolveProvider(""); !errors.Is(err, core.ErrInvalidProviderRouterConfig) {
+			t.Fatalf("(*Runtime)(nil).ResolveProvider() = %v, want ErrInvalidProviderRouterConfig", err)
+		}
 
 		var zeroRT core.Runtime
 		if _, err := zeroRT.ForkSession(context.Background(), core.ForkRequest{SourceSessionID: "s1", UpToSeq: 1}); !errors.Is(err, core.ErrRuntimeClosed) {
 			t.Fatalf("zero Runtime.ForkSession() = %v, want %v", err, core.ErrRuntimeClosed)
+		}
+		if _, _, err := zeroRT.ResolveProvider(""); !errors.Is(err, core.ErrInvalidProviderRouterConfig) {
+			t.Fatalf("zero Runtime.ResolveProvider() = %v, want ErrInvalidProviderRouterConfig", err)
 		}
 		if err := zeroRT.Close(); err != nil {
 			t.Fatalf("zero Runtime.Close() = %v", err)
