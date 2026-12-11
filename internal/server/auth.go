@@ -79,7 +79,7 @@ func (s *Server) handleUpsertAuth(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var req upsertAuthRequest
-	if _, err := decodeJSONObjectBody(w, r, &req, false); err != nil {
+	if err := decodeJSONObjectBody(w, r, &req, false); err != nil {
 		writeAPIError(w, err)
 		return
 	}

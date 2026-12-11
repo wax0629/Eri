@@ -117,6 +117,9 @@ func (p ProviderConfig) Validate(providerID string) error {
 			return fmt.Errorf("%w: provider %q base_url: %w", ErrInvalidModelConfig, providerID, err)
 		}
 	}
+	if err := validateCompatConfig(p.Compat); err != nil {
+		return fmt.Errorf("provider %q compat: %w", providerID, err)
+	}
 	seen := make(map[string]struct{}, len(p.Models))
 	for i := range p.Models {
 		m := p.Models[i]
@@ -191,6 +194,9 @@ func (m ModelConfig) Validate() error {
 		if err := validatePricing(m.Pricing); err != nil {
 			return fmt.Errorf("model %q pricing: %w", m.ID, err)
 		}
+	}
+	if err := validateCompatConfig(m.Compat); err != nil {
+		return fmt.Errorf("model %q compat: %w", m.ID, err)
 	}
 	return nil
 }
@@ -1230,8 +1236,20 @@ func readAndValidateModelsFile(path string) (ModelsConfig, error) {
 }
 
 func validateProviderID(id string) error {
-	if id == "" || strings.TrimSpace(id) != id || strings.ContainsAny(id, "/ \t\r\n") {
+	if id == "" || strings.TrimSpace(id) != id || strings.ContainsAny(id, "/ \t\r\n") || strings.ContainsFunc(id, unicode.IsControl) {
 		return fmt.Errorf("%w: invalid provider id %q", ErrInvalidModelConfig, id)
+	}
+	return nil
+}
+
+func validateCompatConfig(c *CompatConfig) error {
+	if c == nil {
+		return nil
+	}
+	for k, v := range c.Headers {
+		if !isValidHTTPHeaderName(k) || strings.ContainsAny(v, "\r\n") {
+			return fmt.Errorf("%w: invalid compat header %q", ErrInvalidModelConfig, k)
+		}
 	}
 	return nil
 }

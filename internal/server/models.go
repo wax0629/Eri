@@ -140,7 +140,7 @@ func (s *Server) handleSetFavorites(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var req setFavoritesRequest
-	if _, err := decodeJSONObjectBody(w, r, &req, false); err != nil {
+	if err := decodeJSONObjectBody(w, r, &req, false); err != nil {
 		writeAPIError(w, err)
 		return
 	}
@@ -200,7 +200,7 @@ func (s *Server) handleUpsertProvider(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var req upsertProviderRequest
-	if _, err := decodeJSONObjectBody(w, r, &req, false); err != nil {
+	if err := decodeJSONObjectBody(w, r, &req, false); err != nil {
 		writeAPIError(w, err)
 		return
 	}
@@ -266,7 +266,7 @@ func (s *Server) handleUpsertModel(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var req model.ModelConfig
-	if _, err := decodeJSONObjectBody(w, r, &req, false); err != nil {
+	if err := decodeJSONObjectBody(w, r, &req, false); err != nil {
 		writeAPIError(w, err)
 		return
 	}
@@ -322,7 +322,7 @@ func (s *Server) handleSetThinkingMap(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var req setThinkingMapRequest
-	if _, err := decodeJSONObjectBody(w, r, &req, false); err != nil {
+	if err := decodeJSONObjectBody(w, r, &req, false); err != nil {
 		writeAPIError(w, err)
 		return
 	}
@@ -410,7 +410,7 @@ func parseDiscoverMergeParam(w http.ResponseWriter, r *http.Request) (bool, erro
 	}
 
 	var req discoverModelsRequest
-	if _, err := decodeJSONObjectBody(w, r, &req, true); err != nil {
+	if err := decodeJSONObjectBody(w, r, &req, true); err != nil {
 		return false, err
 	}
 	if queryMerge != nil && req.Merge != nil && *queryMerge != *req.Merge {
@@ -489,40 +489,40 @@ func hasControlRune(s string) bool {
 }
 
 // decodeJSONObjectBody strictly decodes a single JSON object from r.Body into dst.
-// When allowEmpty is true, nil or whitespace-only bodies return (false, nil).
-func decodeJSONObjectBody(w http.ResponseWriter, r *http.Request, dst any, allowEmpty bool) (bool, error) {
+// When allowEmpty is true, nil or whitespace-only bodies return nil.
+func decodeJSONObjectBody(w http.ResponseWriter, r *http.Request, dst any, allowEmpty bool) error {
 	if r == nil || r.Body == nil {
 		if allowEmpty {
-			return false, nil
+			return nil
 		}
-		return false, newAPIError(http.StatusBadRequest, ErrCodeInvalidInput, "request body is required", nil)
+		return newAPIError(http.StatusBadRequest, ErrCodeInvalidInput, "request body is required", nil)
 	}
 	raw, err := io.ReadAll(http.MaxBytesReader(w, r.Body, MaxJSONBodyBytes))
 	if err != nil {
 		var maxBytesErr *http.MaxBytesError
 		if errors.As(err, &maxBytesErr) {
-			return false, requestTooLargeError(maxBytesErr.Limit)
+			return requestTooLargeError(maxBytesErr.Limit)
 		}
-		return false, newAPIError(http.StatusBadRequest, ErrCodeInvalidInput, "failed to read request body", nil)
+		return newAPIError(http.StatusBadRequest, ErrCodeInvalidInput, "failed to read request body", nil)
 	}
 	trimmed := bytes.TrimSpace(raw)
 	if len(trimmed) == 0 {
 		if allowEmpty {
-			return false, nil
+			return nil
 		}
-		return false, newAPIError(http.StatusBadRequest, ErrCodeInvalidInput, "request body must not be empty", nil)
+		return newAPIError(http.StatusBadRequest, ErrCodeInvalidInput, "request body must not be empty", nil)
 	}
 	if trimmed[0] != '{' {
-		return false, newAPIError(http.StatusBadRequest, ErrCodeInvalidInput, "request body must be a JSON object", nil)
+		return newAPIError(http.StatusBadRequest, ErrCodeInvalidInput, "request body must be a JSON object", nil)
 	}
 
 	dec := json.NewDecoder(bytes.NewReader(trimmed))
 	dec.DisallowUnknownFields()
 	if err := dec.Decode(dst); err != nil {
-		return false, classifyJSONDecodeError(err)
+		return classifyJSONDecodeError(err)
 	}
 	if _, err := dec.Token(); !errors.Is(err, io.EOF) {
-		return false, newAPIError(http.StatusBadRequest, ErrCodeInvalidInput, "request body must contain a single JSON value", nil)
+		return newAPIError(http.StatusBadRequest, ErrCodeInvalidInput, "request body must contain a single JSON value", nil)
 	}
-	return true, nil
+	return nil
 }

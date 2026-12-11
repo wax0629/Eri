@@ -828,3 +828,136 @@ func TestDiscoverAndMergeRejectsConcurrentSingleModelMutation(t *testing.T) {
 		})
 	}
 }
+
+type queryParamAuthProvider struct {
+	param string
+	value string
+}
+
+func (queryParamAuthProvider) Type() string { return string(model.AuthTypeAPIKey) }
+
+func (a queryParamAuthProvider) Apply(_ context.Context, req *http.Request) error {
+	q := req.URL.Query()
+	q.Set(a.param, a.value)
+	req.URL.RawQuery = q.Encode()
+	return nil
+}
+
+func (queryParamAuthProvider) Refresh(context.Context) error { return nil }
+
+func TestDiscoveryErrorRedactsQueryCredentialsAndValidatesHeaders(t *testing.T) {
+	t.Parallel()
+
+	const (
+		baseQueryCanary     = "canary-query-secret-9988"
+		baseQueryChunk      = "query-secret-9988"
+		expandedQueryCanary = "canary-expanded-query-7766"
+		expandedQueryChunk  = "expanded-query-7766"
+	)
+
+	var dialed atomic.Int32
+	failOnDial := &http.Client{
+		Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			dialed.Add(1)
+			return nil, errors.New("unexpected dial to " + r.URL.String())
+		}),
+	}
+
+	// 1. Non-loopback http:// with non-sk query secret: blocked before dial, err.Error() must redact query secret.
+	_, err := model.DiscoverModels(context.Background(), model.DiscoverRequest{
+		WireAPI:    model.WireAPIOpenAIResponses,
+		BaseURL:    "http://provider.example/v1?api_key=" + baseQueryCanary,
+		HTTPClient: failOnDial,
+	})
+	if !errors.Is(err, model.ErrDiscoveryInvalidInput) {
+		t.Fatalf("non-loopback http query secret err = %v, want ErrDiscoveryInvalidInput", err)
+	}
+	if dialed.Load() != 0 {
+		t.Fatalf("expected 0 dials, got %d", dialed.Load())
+	}
+	if strings.Contains(err.Error(), baseQueryCanary) || strings.Contains(err.Error(), baseQueryChunk) {
+		t.Fatalf("DiscoveryError.Error() leaked query secret: %s", err.Error())
+	}
+
+	// 2. AuthProvider writing ?key=<secret> when client.Do fails with *url.Error (wrapping context.Canceled):
+	//    error text must redact URL query secret while preserving errors.Is(err, context.Canceled).
+	cancelClient := &http.Client{
+		Transport: roundTripFunc(func(_ *http.Request) (*http.Response, error) {
+			return nil, context.Canceled
+		}),
+	}
+	_, transportErr := model.DiscoverModels(context.Background(), model.DiscoverRequest{
+		WireAPI:    model.WireAPIGoogleGemini,
+		BaseURL:    "https://127.0.0.1:1/v1",
+		Auth:       queryParamAuthProvider{param: "key", value: expandedQueryCanary},
+		HTTPClient: cancelClient,
+	})
+	if !errors.Is(transportErr, model.ErrDiscoveryNetwork) || !errors.Is(transportErr, context.Canceled) {
+		t.Fatalf("transport err = %v, want ErrDiscoveryNetwork wrapping context.Canceled", transportErr)
+	}
+	if strings.Contains(transportErr.Error(), expandedQueryCanary) || strings.Contains(transportErr.Error(), expandedQueryChunk) {
+		t.Fatalf("transport DiscoveryError.Error() leaked query secret: %s", transportErr.Error())
+	}
+
+	// 3. Upstream 404 / 500 with query secret in URL must redact URL in DiscoveryError.
+	for _, status := range []int{http.StatusNotFound, http.StatusInternalServerError} {
+		errSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			http.Error(w, `{"error":{"message":"upstream failed"}}`, status)
+		}))
+		defer errSrv.Close()
+
+		_, statusErr := model.DiscoverModels(context.Background(), model.DiscoverRequest{
+			WireAPI:    model.WireAPIOpenAIResponses,
+			BaseURL:    errSrv.URL + "/v1?api_key=" + baseQueryCanary,
+			HTTPClient: errSrv.Client(),
+		})
+		if statusErr == nil {
+			t.Fatalf("status %d expected error, got nil", status)
+		}
+		if strings.Contains(statusErr.Error(), baseQueryCanary) || strings.Contains(statusErr.Error(), baseQueryChunk) {
+			t.Fatalf("status %d DiscoveryError.Error() leaked query secret: %s", status, statusErr.Error())
+		}
+	}
+
+	// 4. Invalid req.Headers in SDK DiscoverModels rejected before dial with ErrDiscoveryInvalidInput.
+	for _, hdr := range []map[string]string{
+		{"Bad Header": "v"},
+		{"X-Test": "v1\r\nX-Injected: v2"},
+	} {
+		_, hdrErr := model.DiscoverModels(context.Background(), model.DiscoverRequest{
+			WireAPI:    model.WireAPIOpenAIResponses,
+			BaseURL:    "https://api.example.com/v1",
+			Headers:    hdr,
+			HTTPClient: failOnDial,
+		})
+		if !errors.Is(hdrErr, model.ErrDiscoveryInvalidInput) {
+			t.Fatalf("invalid header %v err = %v, want ErrDiscoveryInvalidInput", hdr, hdrErr)
+		}
+	}
+	if dialed.Load() != 0 {
+		t.Fatalf("expected 0 dials for invalid headers, got %d", dialed.Load())
+	}
+
+	// 5. DiscoverAndMerge does not write models.json when ctx is canceled before merge.
+	reg, err := model.OpenModelRegistry(filepath.Join(t.TempDir(), "models.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	cancelOnRespSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"data":[{"id":"should-not-persist"}]}`))
+		cancel()
+	}))
+	defer cancelOnRespSrv.Close()
+
+	if err := reg.UpsertProvider("cancelprov", testkit.ProviderCfg("CancelProv", model.WireAPIOpenAIResponses, cancelOnRespSrv.URL+"/v1")); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := reg.DiscoverAndMerge(ctx, "cancelprov", model.WithDiscoveryHTTPClient(cancelOnRespSrv.Client())); !errors.Is(err, context.Canceled) {
+		t.Fatalf("DiscoverAndMerge with canceled ctx err = %v, want context.Canceled", err)
+	}
+	if _, ok := reg.Model("cancelprov", "should-not-persist"); ok {
+		t.Fatal("DiscoverAndMerge persisted models despite canceled context")
+	}
+}

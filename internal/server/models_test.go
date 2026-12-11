@@ -476,17 +476,115 @@ func TestDiscoverEndpointRejectsCleartextCredentialsToNonLoopbackHTTP(t *testing
 		t.Fatal(err)
 	}
 
+	// Case 3: sensitive query credential in non-loopback http:// base_url (non-sk prefix).
+	const querySecretCanary = "canary-query-secret-9988"
+	if err := rt.Models().UpsertProvider("cleartext-query", testkit.ProviderCfg("CleartextQuery", model.WireAPIOpenAIResponses, "http://provider.example/v1?api_key="+querySecretCanary)); err != nil {
+		t.Fatal(err)
+	}
+
 	rtTrip := &failingRoundTripper{}
 	ctx := withDiscoveryHTTPClient(context.Background(), &http.Client{Transport: rtTrip})
-	for _, providerID := range []string{"cleartext-auth", "cleartext-compat"} {
+	for _, providerID := range []string{"cleartext-auth", "cleartext-compat", "cleartext-query"} {
 		rec := doAPIRequestWithContext(ctx, t, h, http.MethodPost, "/api/providers/"+providerID+"/discover", nil)
 		assertAPIError(t, rec, http.StatusBadRequest, ErrCodeInvalidInput)
-		if strings.Contains(rec.Body.String(), "sk-cleartext-") {
-			t.Fatalf("cleartext rejection leaked secret: %s", rec.Body.String())
-		}
+		assertNoSecretLeak(t, "discover cleartext "+providerID, rec.Body.String(),
+			"sk-cleartext-auth-canary-9876", "sk-cleartext-compat-canary-5432", querySecretCanary, "query-secret-9988")
 	}
 	if got := rtTrip.called.Load(); got != 0 {
 		t.Fatalf("expected 0 outbound calls for cleartext non-loopback http, got %d", got)
+	}
+}
+
+func TestDiscoverAndMergeSkipsDirtyUpstreamModelIDs(t *testing.T) {
+	t.Parallel()
+
+	srv, rt := newTestServer(t)
+	h := srv.Handler()
+
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"models":[{"id":"gpt-5.2"},{"id":"dirty\tmodel"},{"id":"nul\u0000id"},{"name":"models/ gemini-2.5-pro"}]}`))
+	}))
+	defer upstream.Close()
+
+	if err := rt.Models().UpsertProvider("dirty-gw", testkit.ProviderCfg("DirtyGW", model.WireAPIOpenAIResponses, upstream.URL+"/v1")); err != nil {
+		t.Fatal(err)
+	}
+
+	rec := doAPIRequest(t, h, http.MethodPost, "/api/providers/dirty-gw/discover?merge=true", nil)
+	resp := decodeAPIJSON[discoverModelsResponse](t, rec, http.StatusOK)
+	if !resp.Merged || len(resp.Models) != 2 {
+		t.Fatalf("discover?merge=true with dirty upstream IDs = %+v, want 2 clean models", resp)
+	}
+	if _, ok := rt.Models().Model("dirty-gw", "gpt-5.2"); !ok {
+		t.Fatal("expected gpt-5.2 to be persisted")
+	}
+	if _, ok := rt.Models().Model("dirty-gw", "gemini-2.5-pro"); !ok {
+		t.Fatal("expected trimmed gemini-2.5-pro to be persisted")
+	}
+	if _, ok := rt.Models().Model("dirty-gw", "dirty\tmodel"); ok {
+		t.Fatal("dirty tab model ID should have been skipped")
+	}
+	if err := rt.Models().Config().Validate(); err != nil {
+		t.Fatalf("persisted ModelsConfig invalid after merge: %v", err)
+	}
+}
+
+func TestCompatHeadersValidationRejectsInvalidNamesAndCRLF(t *testing.T) {
+	t.Parallel()
+
+	srv, rt := newTestServer(t)
+	h := srv.Handler()
+	if err := rt.Models().UpsertProvider("openai", testkit.ProviderCfg("OpenAI", model.WireAPIOpenAIResponses, "https://api.openai.com/v1",
+		testkit.ModelCfg("gpt-5"),
+	)); err != nil {
+		t.Fatal(err)
+	}
+
+	modelsPath := filepath.Join(rt.HomeDir(), "models.json")
+	beforeBytes, err := os.ReadFile(modelsPath)
+	if err != nil {
+		t.Fatalf("ReadFile(%s): %v", modelsPath, err)
+	}
+
+	cases := []struct {
+		name   string
+		target string
+		body   string
+	}{
+		{
+			name:   "provider compat invalid header name",
+			target: "/api/providers/openai",
+			body:   `{"wire_api":"openai-responses","compat":{"headers":{"Bad Header":"1"}}}`,
+		},
+		{
+			name:   "provider compat CRLF header value",
+			target: "/api/providers/openai",
+			body:   `{"wire_api":"openai-responses","compat":{"headers":{"X-Test":"v1\r\nX-Injected: v2"}}}`,
+		},
+		{
+			name:   "model compat invalid header name",
+			target: "/api/providers/openai/models/gpt-5",
+			body:   `{"compat":{"headers":{"Bad Header":"1"}}}`,
+		},
+		{
+			name:   "model compat CRLF header value",
+			target: "/api/providers/openai/models/gpt-5",
+			body:   `{"compat":{"headers":{"X-Test":"v1\r\nX-Injected: v2"}}}`,
+		},
+	}
+
+	for _, tc := range cases {
+		rec := doAPIRequest(t, h, http.MethodPut, tc.target, strings.NewReader(tc.body))
+		assertAPIError(t, rec, http.StatusBadRequest, ErrCodeInvalidInput)
+	}
+
+	afterBytes, err := os.ReadFile(modelsPath)
+	if err != nil {
+		t.Fatalf("ReadFile(%s) after invalid writes: %v", modelsPath, err)
+	}
+	if !bytes.Equal(beforeBytes, afterBytes) {
+		t.Fatalf("models.json mutated by invalid compat.headers:\nbefore: %s\nafter: %s", beforeBytes, afterBytes)
 	}
 }
 

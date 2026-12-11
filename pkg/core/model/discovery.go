@@ -69,7 +69,7 @@ type DiscoveryError struct {
 	Err        error
 }
 
-// Error formats a concise diagnostic message without exposing credential headers.
+// Error formats a concise diagnostic message without exposing credential headers or URL secrets.
 func (e *DiscoveryError) Error() string {
 	var parts []string
 	parts = append(parts, fmt.Sprintf("model discovery (%s)", e.Kind))
@@ -77,7 +77,7 @@ func (e *DiscoveryError) Error() string {
 		parts = append(parts, fmt.Sprintf("status=%d", e.StatusCode))
 	}
 	if e.URL != "" {
-		parts = append(parts, fmt.Sprintf("url=%s", e.URL))
+		parts = append(parts, fmt.Sprintf("url=%s", redactDiscoveryURL(e.URL)))
 	}
 	if e.Message != "" {
 		parts = append(parts, e.Message)
@@ -161,6 +161,7 @@ func DiscoverModels(ctx context.Context, req DiscoverRequest) (DiscoveryResult, 
 	client := wrapDiscoveryClient(req.HTTPClient)
 
 	for idx, endpointURL := range candidates {
+		safeEndpointURL := redactDiscoveryURL(endpointURL)
 		status, body, fetchErr := fetchDiscoveryEndpoint(ctx, client, endpointURL, req)
 		if fetchErr != nil {
 			if status == http.StatusNotFound && idx+1 < len(candidates) {
@@ -173,7 +174,7 @@ func DiscoverModels(ctx context.Context, req DiscoverRequest) (DiscoveryResult, 
 			return DiscoveryResult{}, &DiscoveryError{
 				Kind:       DiscoveryErrorInvalidResponse,
 				StatusCode: status,
-				URL:        endpointURL,
+				URL:        safeEndpointURL,
 				Message:    "parse discovery response",
 				Err:        parseErr,
 			}
@@ -184,14 +185,14 @@ func DiscoverModels(ctx context.Context, req DiscoverRequest) (DiscoveryResult, 
 			if page >= maxDiscoveryPages {
 				return DiscoveryResult{}, &DiscoveryError{
 					Kind:    DiscoveryErrorInvalidResponse,
-					URL:     endpointURL,
+					URL:     safeEndpointURL,
 					Message: "discovery pagination exceeded maximum page limit",
 				}
 			}
 			if _, dup := seenTokens[nextToken]; dup {
 				return DiscoveryResult{}, &DiscoveryError{
 					Kind:    DiscoveryErrorInvalidResponse,
-					URL:     endpointURL,
+					URL:     safeEndpointURL,
 					Message: "discovery pagination repeated page token",
 				}
 			}
@@ -201,9 +202,9 @@ func DiscoverModels(ctx context.Context, req DiscoverRequest) (DiscoveryResult, 
 			if urlErr != nil {
 				return DiscoveryResult{}, &DiscoveryError{
 					Kind:    DiscoveryErrorInvalidResponse,
-					URL:     endpointURL,
+					URL:     safeEndpointURL,
 					Message: "build paginated discovery URL",
-					Err:     urlErr,
+					Err:     redactDiscoveryTransportErr(urlErr),
 				}
 			}
 			pageStatus, pageBody, pageFetchErr := fetchDiscoveryEndpoint(ctx, client, pageURL, req)
@@ -215,7 +216,7 @@ func DiscoverModels(ctx context.Context, req DiscoverRequest) (DiscoveryResult, 
 				return DiscoveryResult{}, &DiscoveryError{
 					Kind:       DiscoveryErrorInvalidResponse,
 					StatusCode: pageStatus,
-					URL:        pageURL,
+					URL:        redactDiscoveryURL(pageURL),
 					Message:    "parse paginated discovery response",
 					Err:        pageParseErr,
 				}
@@ -225,7 +226,7 @@ func DiscoverModels(ctx context.Context, req DiscoverRequest) (DiscoveryResult, 
 		}
 
 		return DiscoveryResult{
-			EndpointURL:  endpointURL,
+			EndpointURL:  safeEndpointURL,
 			UsedFallback: idx > 0,
 			Models:       finalizeDiscoveredModels(allItems, req.WireAPI),
 		}, nil
@@ -234,7 +235,7 @@ func DiscoverModels(ctx context.Context, req DiscoverRequest) (DiscoveryResult, 
 	return DiscoveryResult{}, &DiscoveryError{
 		Kind:       DiscoveryErrorNotFound,
 		StatusCode: http.StatusNotFound,
-		URL:        candidates[len(candidates)-1],
+		URL:        redactDiscoveryURL(candidates[len(candidates)-1]),
 		Message:    "models metadata endpoint returned 404",
 	}
 }
@@ -308,6 +309,16 @@ func (r *ModelRegistry) DiscoverAndMerge(ctx context.Context, providerID string,
 	res, err := discoverProviderModels(ctx, providerID, prov, opts...)
 	if err != nil {
 		return DiscoveryResult{}, err
+	}
+	if ctx != nil {
+		if err := ctx.Err(); err != nil {
+			return DiscoveryResult{}, &DiscoveryError{
+				Kind:    DiscoveryErrorNetwork,
+				URL:     redactDiscoveryURL(res.EndpointURL),
+				Message: "discovery canceled before merge",
+				Err:     err,
+			}
+		}
 	}
 	configs := make([]ModelConfig, len(res.Models))
 	for i := range res.Models {
@@ -482,7 +493,36 @@ func hasVersionPathSuffix(cleanPath string) bool {
 	return false
 }
 
-func validateDiscoveryTransportSafety(httpReq *http.Request, req DiscoverRequest, endpointURL string) error {
+func redactDiscoveryURL(raw string) string {
+	if raw == "" {
+		return ""
+	}
+	clean, _ := sanitizeURLString(raw)
+	return clean
+}
+
+func redactDiscoveryTransportErr(err error) error {
+	if err == nil {
+		return nil
+	}
+	var urlErr *url.Error
+	if errors.As(err, &urlErr) {
+		cp := *urlErr
+		cp.URL, _ = sanitizeURLString(urlErr.URL)
+		if cp.Err != nil {
+			if sanitized, changed := sanitizeTransportCauseText(cp.Err.Error()); changed {
+				cp.Err = &redactedCauseError{msg: sanitized, cause: cp.Err}
+			}
+		}
+		return &cp
+	}
+	if sanitized, changed := sanitizeTransportCauseText(err.Error()); changed {
+		return &redactedCauseError{msg: sanitized, cause: err}
+	}
+	return err
+}
+
+func validateDiscoveryTransportSafety(httpReq *http.Request, req DiscoverRequest, safeEndpointURL string) error {
 	if httpReq == nil || httpReq.URL == nil {
 		return nil
 	}
@@ -492,7 +532,7 @@ func validateDiscoveryTransportSafety(httpReq *http.Request, req DiscoverRequest
 		!isLoopbackHost(httpReq.URL.Hostname()) {
 		return &DiscoveryError{
 			Kind:    DiscoveryErrorInvalidInput,
-			URL:     endpointURL,
+			URL:     safeEndpointURL,
 			Message: "refusing to send credentials over plaintext http to non-loopback host (set AllowInsecureHTTP to override)",
 		}
 	}
@@ -527,37 +567,42 @@ func fetchDiscoveryEndpoint(
 	endpointURL string,
 	req DiscoverRequest,
 ) (int, []byte, error) {
+	safeURL := redactDiscoveryURL(endpointURL)
 	httpReq, err := http.NewRequestWithContext(ctx, http.MethodGet, endpointURL, nil)
 	if err != nil {
 		return 0, nil, &DiscoveryError{
 			Kind:    DiscoveryErrorInvalidInput,
-			URL:     endpointURL,
+			URL:     safeURL,
 			Message: "build HTTP GET request",
-			Err:     err,
+			Err:     redactDiscoveryTransportErr(err),
 		}
-	}
-	if err := validateDiscoveryTransportSafety(httpReq, req, endpointURL); err != nil {
-		return 0, nil, err
 	}
 	httpReq.Header.Set("Accept", "application/json")
 	for k, v := range req.Headers {
+		if !isValidHTTPHeaderName(k) || strings.ContainsAny(v, "\r\n") {
+			return 0, nil, &DiscoveryError{
+				Kind:    DiscoveryErrorInvalidInput,
+				URL:     safeURL,
+				Message: fmt.Sprintf("invalid HTTP header %q", k),
+			}
+		}
 		httpReq.Header.Set(k, v)
 	}
 	if req.WireAPI == WireAPIAnthropicMessages && httpReq.Header.Get(anthropicVersionHeaderKey) == "" {
 		httpReq.Header.Set(anthropicVersionHeaderKey, anthropicDefaultVersion)
 	}
+	if err := validateDiscoveryTransportSafety(httpReq, req, safeURL); err != nil {
+		return 0, nil, err
+	}
 	if req.Auth != nil {
 		if err := req.Auth.Apply(ctx, httpReq); err != nil {
 			return 0, nil, &DiscoveryError{
 				Kind:    DiscoveryErrorAuth,
-				URL:     endpointURL,
+				URL:     safeURL,
 				Message: "apply auth credentials",
-				Err:     err,
+				Err:     redactDiscoveryTransportErr(err),
 			}
 		}
-	}
-	if err := validateDiscoveryTransportSafety(httpReq, req, endpointURL); err != nil {
-		return 0, nil, err
 	}
 
 	// #nosec G704 -- endpointURL is validated as an explicit user/provider http(s) base_url in buildDiscoveryURLs.
@@ -565,9 +610,9 @@ func fetchDiscoveryEndpoint(
 	if err != nil {
 		return 0, nil, &DiscoveryError{
 			Kind:    DiscoveryErrorNetwork,
-			URL:     endpointURL,
+			URL:     safeURL,
 			Message: "GET /models transport failed",
-			Err:     err,
+			Err:     redactDiscoveryTransportErr(err),
 		}
 	}
 	body, readErr := io.ReadAll(io.LimitReader(resp.Body, maxDiscoveryBodyBytes+1))
@@ -576,16 +621,16 @@ func fetchDiscoveryEndpoint(
 		return resp.StatusCode, nil, &DiscoveryError{
 			Kind:       DiscoveryErrorNetwork,
 			StatusCode: resp.StatusCode,
-			URL:        endpointURL,
+			URL:        safeURL,
 			Message:    "read response body",
-			Err:        readErr,
+			Err:        redactDiscoveryTransportErr(readErr),
 		}
 	}
 	if len(body) > maxDiscoveryBodyBytes {
 		return resp.StatusCode, nil, &DiscoveryError{
 			Kind:       DiscoveryErrorInvalidResponse,
 			StatusCode: resp.StatusCode,
-			URL:        endpointURL,
+			URL:        safeURL,
 			Message:    "response body exceeded maximum metadata limit",
 		}
 	}
@@ -594,11 +639,10 @@ func fetchDiscoveryEndpoint(
 		return resp.StatusCode, body, nil
 	}
 
-	return resp.StatusCode, body, classifyHTTPStatusError(resp.StatusCode, endpointURL, body)
+	return resp.StatusCode, body, classifyHTTPStatusError(resp.StatusCode, safeURL, body)
 }
 
 func classifyHTTPStatusError(statusCode int, endpointURL string, body []byte) error {
-	detail := extractErrorMessage(body)
 	kind := DiscoveryErrorUpstream
 	switch statusCode {
 	case http.StatusUnauthorized, http.StatusForbidden:
@@ -608,15 +652,11 @@ func classifyHTTPStatusError(statusCode int, endpointURL string, body []byte) er
 	case http.StatusTooManyRequests:
 		kind = DiscoveryErrorRateLimited
 	}
-	msg := http.StatusText(statusCode)
-	if detail != "" {
-		msg = detail
-	}
 	return &DiscoveryError{
 		Kind:       kind,
 		StatusCode: statusCode,
-		URL:        endpointURL,
-		Message:    msg,
+		URL:        redactDiscoveryURL(endpointURL),
+		Message:    summarizeProviderErrorBody(statusCode, body),
 	}
 }
 
@@ -745,9 +785,9 @@ func finalizeDiscoveredModels(items []rawDiscoveredModel, wireAPI WireAPI) []Dis
 func (r rawDiscoveredModel) toHint() (MetadataHint, bool) {
 	id := strings.TrimSpace(r.ID)
 	if id == "" && r.Name != "" {
-		id = strings.TrimPrefix(strings.TrimSpace(r.Name), "models/")
+		id = strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(r.Name), "models/"))
 	}
-	if id == "" {
+	if validateModelID(id) != nil {
 		return MetadataHint{}, false
 	}
 
@@ -756,15 +796,13 @@ func (r rawDiscoveredModel) toHint() (MetadataHint, bool) {
 		displayName = r.Name
 	}
 
-	ctxWin := firstPositive(r.ContextWindow, r.ContextLength, r.MaxContextLength, r.InputTokenLimit, r.InputTokenLimitSn)
-	if ctxWin == 0 && r.TopProvider != nil {
-		ctxWin = r.TopProvider.ContextLength
+	var topCtxWin, topMaxOut int
+	if r.TopProvider != nil {
+		topCtxWin = r.TopProvider.ContextLength
+		topMaxOut = r.TopProvider.MaxCompletionTokens
 	}
-
-	maxOut := firstPositive(r.MaxOutput, r.MaxOutputTokens, r.MaxCompletionTokens, r.OutputTokenLimit, r.OutputTokenLimitSn)
-	if maxOut == 0 && r.TopProvider != nil {
-		maxOut = r.TopProvider.MaxCompletionTokens
-	}
+	ctxWin := firstPositive(r.ContextWindow, r.ContextLength, r.MaxContextLength, r.InputTokenLimit, r.InputTokenLimitSn, topCtxWin)
+	maxOut := firstPositive(r.MaxOutput, r.MaxOutputTokens, r.MaxCompletionTokens, r.OutputTokenLimit, r.OutputTokenLimitSn, topMaxOut)
 
 	var inputs []string
 	switch {
