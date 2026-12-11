@@ -1,0 +1,62 @@
+{
+  "$schema": "https://repomix.com/schemas/latest/schema.json",
+  "input": {
+    "maxFileSize": 5242880
+  },
+  "output": {
+    "filePath": ".runtime/repomix/out/bundle.xml",
+    "style": "xml",
+    "filePathStyle": "target-relative",
+    "parsableStyle": false,
+    "fileSummary": true,
+    "directoryStructure": true,
+    "includeFullDirectoryStructure": true,
+    "files": true,
+    "showLineNumbers": true,
+    "truncateBase64": true,
+    "topFilesLength": 10,
+    "git": {
+      "sortByChanges": false,
+      "includeDiffs": false,
+      "includeLogs": false
+    }
+  },
+  "ignore": {
+    "useGitignore": true,
+    "useDotIgnore": true,
+    "useDefaultPatterns": true,
+    "customPatterns": [
+      ".worktrees/**",
+      ".runtime/**",
+      "assets/**",
+      "bin/**",
+      "internal/webui/dist/**",
+      "web/node_modules/**",
+      "web/package-lock.json",
+      "go.sum",
+      "web/public/brand/**",
+      "**/*_gen.go",
+      "**/*.pb.go",
+      "**/*.svg",
+      "**/*.png",
+      "**/*.jpg",
+      "**/*.jpeg",
+      "**/*.ico",
+      "**/*.zip",
+      "coverage.out",
+      "coverage.html",
+      "*.db",
+      "*.db-shm",
+      "*.db-wal",
+      "*.sqlite",
+      "*.sqlite3",
+      ".DS_Store"
+    ]
+  },
+  "security": {
+    "enableSecurityCheck": true
+  },
+  "tokenCount": {
+    "encoding": "o200k_base"
+  }
+}
