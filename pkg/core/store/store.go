@@ -13,7 +13,6 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
-	"sync"
 	"sync/atomic"
 	"time"
 
@@ -80,7 +79,7 @@ type Store struct {
 	db       *sql.DB
 	path     string
 	readOnly bool
-	writeMu  sync.Mutex
+	writeSem chan struct{}
 	closed   atomic.Bool
 }
 
@@ -123,7 +122,7 @@ func OpenReadOnly(path string, opts ...Option) (*Store, error) {
 	if err != nil {
 		return nil, err
 	}
-	return &Store{db: db, path: absPath, readOnly: true}, nil
+	return &Store{db: db, path: absPath, readOnly: true, writeSem: make(chan struct{}, 1)}, nil
 }
 
 func openReadOnlySQLite(ctx context.Context, absPath string, busyTimeout time.Duration, maxOpenConns int, immutable bool) (*sql.DB, error) {
@@ -194,7 +193,7 @@ func Open(path string, opts ...Option) (*Store, error) {
 		_ = db.Close()
 		return nil, err
 	}
-	s := &Store{db: db, path: absPath}
+	s := &Store{db: db, path: absPath, writeSem: make(chan struct{}, 1)}
 	if err := s.applyMigrations(ctx, coreMigrationNamespace, coreMigrations); err != nil {
 		_ = s.Close()
 		return nil, err
@@ -268,8 +267,10 @@ func (s *Store) Close() error {
 	if s == nil {
 		return nil
 	}
-	s.writeMu.Lock()
-	defer s.writeMu.Unlock()
+	if s.writeSem != nil {
+		s.writeSem <- struct{}{}
+		defer func() { <-s.writeSem }()
+	}
 	if s.closed.Swap(true) || s.db == nil {
 		return nil
 	}
@@ -304,8 +305,10 @@ func (s *Store) WithTx(ctx context.Context, fn func(tx *sql.Tx) error) error {
 		return fmt.Errorf("%w: nil transaction callback", ErrInvalidInput)
 	}
 	ctx = ctxOrBG(ctx)
-	s.writeMu.Lock()
-	defer s.writeMu.Unlock()
+	if err := s.acquireWriteLock(ctx); err != nil {
+		return err
+	}
+	defer func() { <-s.writeSem }()
 	if s.closed.Load() {
 		return ErrClosed
 	}
@@ -327,6 +330,25 @@ func (s *Store) WithTx(ctx context.Context, fn func(tx *sql.Tx) error) error {
 	}
 	committed = true
 	return nil
+}
+
+func (s *Store) acquireWriteLock(ctx context.Context) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if s.writeSem == nil {
+		return ErrClosed
+	}
+	select {
+	case s.writeSem <- struct{}{}:
+		if err := ctx.Err(); err != nil {
+			<-s.writeSem
+			return err
+		}
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
 }
 
 // WithReadTx executes fn inside a concurrent read-only WAL transaction with PRAGMA query_only enforced.
