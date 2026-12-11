@@ -278,7 +278,7 @@ func validateMetadataObject(raw json.RawMessage) error {
 		return nil
 	}
 	trimmed := bytes.TrimSpace(raw)
-	if len(trimmed) == 0 || !json.Valid(trimmed) || trimmed[0] != '{' {
+	if len(trimmed) == 0 || trimmed[0] != '{' {
 		return newAPIError(http.StatusBadRequest, ErrCodeInvalidInput, "metadata must be a JSON object", map[string]any{"field": "metadata"})
 	}
 	return nil

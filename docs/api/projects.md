@@ -22,7 +22,7 @@
 
 ```json
 {
-  "id": "prj_019453c2a1b2c3d4e5f60708090a",
+  "id": "prj_019453c2a1b2c3d4e5f60708",
   "name": "Eri Core",
   "repo_ref": "wax0629/Eri",
   "metadata": {
@@ -72,7 +72,7 @@
   ```
   ```json
   {
-    "id": "prj_019453c2a1b2c3d4e5f60708090a",
+    "id": "prj_019453c2a1b2c3d4e5f60708",
     "name": "Eri Core",
     "repo_ref": "wax0629/Eri",
     "metadata": {
@@ -101,7 +101,7 @@
   {
     "items": [
       {
-        "id": "prj_019453c2a1b2c3d4e5f60708090a",
+        "id": "prj_019453c2a1b2c3d4e5f60708",
         "name": "Eri Core",
         "repo_ref": "wax0629/Eri",
         "metadata": {
@@ -111,7 +111,7 @@
         "updated_at": "2026-12-11T04:00:00.123456Z"
       }
     ],
-    "next_marker": "prj_019453c2a1b2c3d4e5f60708090a",
+    "next_marker": "prj_019453c2a1b2c3d4e5f60708",
     "has_more": true
   }
   ```
