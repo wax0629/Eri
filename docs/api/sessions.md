@@ -1,6 +1,8 @@
 # Eri Sessions API 契约
 
-本文定义会话（Session）CRUD、乐观版本锁（`version`）切模型与归档、历史消息游标分页以及精确分叉（Fork）接口；所有端点均遵循 [Eri HTTP / SSE API 通用契约](./README.md) 中的严格 JSON 解码（`1 MiB` 上限、未知字段返回 `400 invalid_input`）、统一错误信封、游标分页及前置 `X-Eri-Event-Instance` / `X-Eri-Snapshot-Seq` 水位线头规范。
+本文定义会话（Session）CRUD、乐观版本锁（`version`）切模型与归档、历史消息游标分页以及精确分叉（Fork）接口；所有端点均遵循 [Eri HTTP / SSE API 通用契约](./README.md) 中的严格 JSON 对象解码（`1 MiB` 上限、顶层 `null` / 未知字段返回 `400 invalid_input`）、统一错误信封、游标分页及前置 `X-Eri-Event-Instance` / `X-Eri-Snapshot-Seq` 水位线头规范。
+
+> **部署与事件广播说明**：V1 默认面向本地单用户回环（`127.0.0.1`）工作台，路由层不单独提供多租户鉴权；若通过反向代理或非回环监听对外暴露，必须在入口网关层执行访问控制。写操作以 SQLite 事务落盘为准：若事务已提交但 `EventBus` 恰好已关闭导致 `session.updated` 广播跳过，服务端仍忠实返回成功状态与已提交对象，避免调用方重试产生重复会话。
 
 ---
 
@@ -91,7 +93,7 @@
 ```
 
 * **`cost.cost_usd == null` 不变量（Issue `#5 §3.2 #6`）**：当单次调用缺少用量或任一非零 token 桶缺少单价时，`cost.status` 为 `"unknown"` 且 `cost.cost_usd` **严格保持 `null`**，绝不按 `0` 混算；仅当 `status` 为 `"exact"` 或 `"estimated"` 时 `cost.cost_usd` 为非负有限浮点数。
-* **溯源可选字段**：`run_id`、`provider`、`wire_api`、`model`、`thinking_level`、`stop_reason`、`error_message` 在为空时省略（`user` / `tool_result` 或被 `fork` 复制出的历史消息不包含 `run_id`）；`usage` 在无用量记录时为 `null`；`content` 永不为 `null`（空数组为 `[]`）。
+* **溯源可选字段**：`run_id`、`provider`、`wire_api`、`model`、`thinking_level`、`stop_reason`、`error_message` 仅在值为空时省略（例如通过 `AppendMessage` 独立写入或被 `fork` 复制出的历史消息不包含 `run_id`；通过 `CommitRunStep` 提交的 `user` / `assistant` / `tool_result` 消息均会保留 `run_id`）；`usage` 在无用量记录时为 `null`；`content` 永不为 `null`（空数组为 `[]`）。
 
 ---
 
@@ -277,7 +279,7 @@ X-Eri-Snapshot-Seq: 1
 | 字段 | 必填 | 类型 | 说明 |
 | :--- | :---: | :--- | :--- |
 | `run_id` | 条件必填 | `string` | 按步骤定位时的目标 `Run` ID（必须与 `step_no` 成对提供，且不能与 `up_to_seq` 同时传入） |
-| `step_no` | 条件必填 | `integer` | 非负步骤号（`>= 0`）；仅传 `step_no` 不传 `run_id` 或只传 `run_id` 不传 `step_no` 均返回 `400 invalid_input` |
+| `step_no` | 条件必填 | `integer` | 包含式步骤上界（`>= 0`，底层定位该 Run 中 `step_no <= ?` 的最大消息 `seq`）；仅传 `step_no` 不传 `run_id` 或只传 `run_id` 不传 `step_no` 均返回 `400 invalid_input` |
 | `up_to_seq` | 条件必填 | `integer` | 显式包含式截断序号（`>= 0`，传 `0` 表示仅继承元数据创建空历史子会话）；不可与 `run_id` 同时传入 |
 | `title` | 否 | `string` | 覆盖子会话标题；省略或 `""` 时继承源会话标题 |
 | `active_model` | 否 | `string` | 覆盖子会话模型；省略或 `""` 时继承源会话模型；非空时按第 3.1 节相同规则校验并归一化 |
@@ -315,7 +317,7 @@ X-Eri-Snapshot-Seq: 1
 | HTTP 状态 | `error.code` | 典型触发原因 |
 | :---: | :--- | :--- |
 | `400` | `invalid_input` | 畸形 JSON、未知字段、非法路径/分页参数、缺失或非法 `version`、空更新体、非法 `metadata`、不存在的 `project_id`、`active_model` 语法非法、非法 `fork` 参数组合 |
-| `404` | `not_found` | `session_id` 不存在、跨会话或不存在的 `run_id` / 目标步骤无消息、显式指定的 `active_model` 未在 `models.json` 配置 |
+| `404` | `not_found` | `session_id` 不存在、跨会话或不存在的 `run_id` / 该 Run 截至目标 `step_no` 没有消息、显式指定的 `active_model` 未在 `models.json` 配置 |
 | `405` | `method_not_allowed` | 路径匹配但 HTTP 方法不支持 |
 | `409` | `conflict` | `PATCH` 乐观锁 `version` 过期或并发写冲突；`POST /fork` 命中未收齐 `tool_result` 或切分 `tool_use`/`tool_result` 的半残步骤（`store.ErrIncompleteStep`）；裸模型名在多个 Provider 下歧义 |
 | `413` | `request_too_large` | 请求体超过 `1 MiB` |

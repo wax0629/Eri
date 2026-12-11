@@ -60,6 +60,31 @@ func decodeBodyJSON[T any](t *testing.T, rec *httptest.ResponseRecorder) T {
 	return out
 }
 
+func assertEmptyPageResponse(t *testing.T, rec *httptest.ResponseRecorder) {
+	t.Helper()
+	if rec.Code != http.StatusOK {
+		t.Fatalf("empty page status = %d, want 200 (body=%s)", rec.Code, rec.Body.String())
+	}
+	var top map[string]json.RawMessage
+	if err := json.Unmarshal(rec.Body.Bytes(), &top); err != nil {
+		t.Fatalf("unmarshal empty page top-level (%q) failed: %v", rec.Body.String(), err)
+	}
+	rawItems, ok := top["items"]
+	if !ok || strings.TrimSpace(string(rawItems)) != "[]" {
+		t.Fatalf("expected top-level items to be [], got present=%v raw=%q (body=%s)", ok, string(rawItems), rec.Body.String())
+	}
+	if _, ok := top["next_marker"]; !ok {
+		t.Fatalf("missing top-level next_marker in %s", rec.Body.String())
+	}
+	if _, ok := top["has_more"]; !ok {
+		t.Fatalf("missing top-level has_more in %s", rec.Body.String())
+	}
+	page := decodeBodyJSON[PageResponse[json.RawMessage]](t, rec)
+	if page.Items == nil || len(page.Items) != 0 || page.NextMarker != "" || page.HasMore {
+		t.Fatalf("unexpected empty page contract: %+v (body=%s)", page, rec.Body.String())
+	}
+}
+
 func seedTestModels(t *testing.T, rt *core.Runtime) {
 	t.Helper()
 	if err := rt.Models().UpsertProvider("openai", testkit.ProviderCfg(
@@ -172,6 +197,8 @@ func TestSessionCreateDefaultsAndValidation(t *testing.T) {
 		wantCode   string
 	}{
 		{"empty body", "", http.StatusBadRequest, ErrCodeInvalidInput},
+		{"top-level null", "null", http.StatusBadRequest, ErrCodeInvalidInput},
+		{"top-level array", "[]", http.StatusBadRequest, ErrCodeInvalidInput},
 		{"unknown field", `{"extra":true}`, http.StatusBadRequest, ErrCodeInvalidInput},
 		{"whitespace active_model", `{"active_model":"   "}`, http.StatusBadRequest, ErrCodeInvalidInput},
 		{"malformed active_model slash", `{"active_model":"openai/"}`, http.StatusBadRequest, ErrCodeInvalidInput},
@@ -188,6 +215,14 @@ func TestSessionCreateDefaultsAndValidation(t *testing.T) {
 			assertAPIError(t, errRec, tc.wantStatus, tc.wantCode)
 		})
 	}
+	// Verify rejected create requests (including top-level null) did not persist extra sessions.
+	listed, err := rt.Store().ListSessions(context.Background(), store.ListSessionsFilter{IncludeArchived: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(listed) != 2 {
+		t.Fatalf("expected 2 persisted sessions after rejected creates, got %d", len(listed))
+	}
 }
 
 func TestSessionListGetDeleteAndPagination(t *testing.T) {
@@ -197,14 +232,9 @@ func TestSessionListGetDeleteAndPagination(t *testing.T) {
 	ctx := context.Background()
 	sub := subscribeEvents(t, rt)
 
-	// Empty list returns non-nil empty slice.
+	// Empty list returns top-level non-null empty array and empty pagination metadata.
 	emptyRec := doAPIRequest(handler, http.MethodGet, "/api/sessions", "")
-	if emptyRec.Code != http.StatusOK {
-		t.Fatalf("GET /api/sessions empty status = %d", emptyRec.Code)
-	}
-	if !strings.Contains(emptyRec.Body.String(), `"items":[]`) {
-		t.Fatalf("expected non-null empty items array, got %s", emptyRec.Body.String())
-	}
+	assertEmptyPageResponse(t, emptyRec)
 
 	prjA, err := rt.Store().CreateProject(ctx, store.Project{Name: "Alpha"})
 	if err != nil {
@@ -417,6 +447,7 @@ func TestSessionPatchOptimisticLockAndConcurrencyInvariant8(t *testing.T) {
 		{"zero version", "/api/sessions/" + sess.ID, `{"version":0,"title":"X"}`, http.StatusBadRequest, ErrCodeInvalidInput},
 		{"no mutable fields", "/api/sessions/" + sess.ID, `{"version":4}`, http.StatusBadRequest, ErrCodeInvalidInput},
 		{"null title", "/api/sessions/" + sess.ID, `{"version":4,"title":null}`, http.StatusBadRequest, ErrCodeInvalidInput},
+		{"top-level null", "/api/sessions/" + sess.ID, "null", http.StatusBadRequest, ErrCodeInvalidInput},
 		{"null active_model", "/api/sessions/" + sess.ID, `{"version":4,"active_model":null}`, http.StatusBadRequest, ErrCodeInvalidInput},
 		{"null archived", "/api/sessions/" + sess.ID, `{"version":4,"archived":null}`, http.StatusBadRequest, ErrCodeInvalidInput},
 		{"null metadata", "/api/sessions/" + sess.ID, `{"version":4,"metadata":null}`, http.StatusBadRequest, ErrCodeInvalidInput},
@@ -489,9 +520,7 @@ func TestSessionMessagesPaginationAndUnknownCostInvariant6(t *testing.T) {
 		t.Fatal(err)
 	}
 	emptyRec := doAPIRequest(handler, http.MethodGet, "/api/sessions/"+sess.ID+"/messages", "")
-	if emptyRec.Code != http.StatusOK || !strings.Contains(emptyRec.Body.String(), `"items":[]`) {
-		t.Fatalf("empty messages = (%d, %s)", emptyRec.Code, emptyRec.Body.String())
-	}
+	assertEmptyPageResponse(t, emptyRec)
 
 	run, err := rt.Store().CreateRun(ctx, store.Run{SessionID: sess.ID, Status: store.RunStatusRunning})
 	if err != nil {
@@ -744,6 +773,7 @@ func TestSessionForkAndIncompleteStepContract(t *testing.T) {
 		wantCode   string
 	}{
 		{"empty json", sess.ID, `{}`, http.StatusBadRequest, ErrCodeInvalidInput},
+		{"top-level null", sess.ID, `null`, http.StatusBadRequest, ErrCodeInvalidInput},
 		{"both run_id and up_to_seq", sess.ID, `{"run_id":"` + run1.ID + `","step_no":1,"up_to_seq":3}`, http.StatusBadRequest, ErrCodeInvalidInput},
 		{"both run_id and up_to_seq zero", sess.ID, `{"run_id":"` + run1.ID + `","step_no":1,"up_to_seq":0}`, http.StatusBadRequest, ErrCodeInvalidInput},
 		{"step_no without run_id", sess.ID, `{"step_no":0}`, http.StatusBadRequest, ErrCodeInvalidInput},
@@ -793,5 +823,58 @@ func TestSessionEndpointsClosedRuntime(t *testing.T) {
 	for _, tc := range cases {
 		rec := doAPIRequest(handler, tc.method, tc.path, tc.body)
 		assertAPIError(t, rec, http.StatusServiceUnavailable, ErrCodeRuntimeClosed)
+	}
+}
+
+func TestSessionWritesSucceedWhenEventBusClosed(t *testing.T) {
+	t.Parallel()
+
+	bus := core.NewEventBus()
+	_, rt, handler := newSessionTestServer(t, core.WithEventBus(bus))
+	ctx := context.Background()
+	if err := bus.Close(); err != nil {
+		t.Fatalf("bus.Close() error: %v", err)
+	}
+
+	// Create commits to SQLite and returns 201 with the committed session even when EventBus is closed.
+	createRec := doAPIRequest(handler, http.MethodPost, "/api/sessions", `{"title":"BusClosed"}`)
+	if createRec.Code != http.StatusCreated {
+		t.Fatalf("POST /api/sessions with closed bus status = %d, want 201 (body=%s)", createRec.Code, createRec.Body.String())
+	}
+	created := decodeBodyJSON[sessionResponse](t, createRec)
+	if created.ID == "" || created.Title != "BusClosed" {
+		t.Fatalf("unexpected created session: %+v", created)
+	}
+
+	// Patch commits to SQLite and returns 200 with incremented version.
+	patchRec := doAPIRequest(handler, http.MethodPatch, "/api/sessions/"+created.ID, `{"version":1,"title":"Updated"}`)
+	if patchRec.Code != http.StatusOK {
+		t.Fatalf("PATCH /api/sessions with closed bus status = %d, want 200 (body=%s)", patchRec.Code, patchRec.Body.String())
+	}
+	patched := decodeBodyJSON[sessionResponse](t, patchRec)
+	if patched.Version != 2 || patched.Title != "Updated" {
+		t.Fatalf("unexpected patched session: %+v", patched)
+	}
+
+	// Fork commits child session to SQLite and returns 201 with the child session ID.
+	forkRec := doAPIRequest(handler, http.MethodPost, "/api/sessions/"+created.ID+"/fork", `{"up_to_seq":0,"title":"Forked"}`)
+	if forkRec.Code != http.StatusCreated {
+		t.Fatalf("POST /fork with closed bus status = %d, want 201 (body=%s)", forkRec.Code, forkRec.Body.String())
+	}
+	forked := decodeBodyJSON[sessionResponse](t, forkRec)
+	if forked.ID == "" || forked.ParentSessionID != created.ID || forked.Title != "Forked" {
+		t.Fatalf("unexpected forked session: %+v", forked)
+	}
+	if _, err := rt.Store().GetSession(ctx, forked.ID); err != nil {
+		t.Fatalf("forked child session not persisted: %v", err)
+	}
+
+	// Delete commits to SQLite and returns 204.
+	delRec := doAPIRequest(handler, http.MethodDelete, "/api/sessions/"+created.ID, "")
+	if delRec.Code != http.StatusNoContent {
+		t.Fatalf("DELETE /api/sessions with closed bus status = %d, want 204 (body=%s)", delRec.Code, delRec.Body.String())
+	}
+	if _, err := rt.Store().GetSession(ctx, created.ID); err == nil {
+		t.Fatalf("deleted session still exists in store")
 	}
 }

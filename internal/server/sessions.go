@@ -3,6 +3,7 @@ package server
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/url"
@@ -113,9 +114,22 @@ func (s *Server) registerSessionRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("POST /api/sessions/{session_id}/fork", s.handleForkSession)
 }
 
+func decodeJSONObject[T any](w http.ResponseWriter, r *http.Request) (T, error) {
+	var dst *T
+	if err := decodeJSONBody(w, r, &dst); err != nil {
+		var zero T
+		return zero, err
+	}
+	if dst == nil {
+		var zero T
+		return zero, newAPIError(http.StatusBadRequest, ErrCodeInvalidInput, "request body must be a JSON object", nil)
+	}
+	return *dst, nil
+}
+
 func (s *Server) handleCreateSession(w http.ResponseWriter, r *http.Request) {
-	var req createSessionRequest
-	if err := decodeJSONBody(w, r, &req); err != nil {
+	req, err := decodeJSONObject[createSessionRequest](w, r)
+	if err != nil {
 		writeAPIError(w, err)
 		return
 	}
@@ -135,7 +149,7 @@ func (s *Server) handleCreateSession(w http.ResponseWriter, r *http.Request) {
 		writeAPIError(w, err)
 		return
 	}
-	if err := s.publishSessionEvent("created", created); err != nil {
+	if err := s.publishSessionEvent("created", created); err != nil && !errors.Is(err, core.ErrEventBusClosed) {
 		writeAPIError(w, err)
 		return
 	}
@@ -158,16 +172,22 @@ func (s *Server) handleListSessions(w http.ResponseWriter, r *http.Request) {
 		writeAPIError(w, err)
 		return
 	}
-	dtos := make([]sessionResponse, len(sessions))
-	for i := range sessions {
-		dtos[i] = toSessionResponse(sessions[i])
-	}
-	page, err := paginateByKey(dtos, pageParams.Marker, pageParams.Limit, func(item sessionResponse) string { return item.ID })
+	rawPage, err := paginateByKey(sessions, pageParams.Marker, pageParams.Limit, func(item store.Session) string {
+		return item.ID
+	})
 	if err != nil {
 		writeAPIError(w, err)
 		return
 	}
-	writeJSON(w, http.StatusOK, page)
+	dtos := make([]sessionResponse, len(rawPage.Items))
+	for i := range rawPage.Items {
+		dtos[i] = toSessionResponse(rawPage.Items[i])
+	}
+	writeJSON(w, http.StatusOK, PageResponse[sessionResponse]{
+		Items:      dtos,
+		NextMarker: rawPage.NextMarker,
+		HasMore:    rawPage.HasMore,
+	})
 }
 
 func (s *Server) handleGetSession(w http.ResponseWriter, r *http.Request) {
@@ -190,8 +210,8 @@ func (s *Server) handlePatchSession(w http.ResponseWriter, r *http.Request) {
 		writeAPIError(w, err)
 		return
 	}
-	var req patchSessionRequest
-	if err := decodeJSONBody(w, r, &req); err != nil {
+	req, err := decodeJSONObject[patchSessionRequest](w, r)
+	if err != nil {
 		writeAPIError(w, err)
 		return
 	}
@@ -218,7 +238,7 @@ func (s *Server) handlePatchSession(w http.ResponseWriter, r *http.Request) {
 		writeAPIError(w, err)
 		return
 	}
-	if err := s.publishSessionEvent("updated", updated); err != nil {
+	if err := s.publishSessionEvent("updated", updated); err != nil && !errors.Is(err, core.ErrEventBusClosed) {
 		writeAPIError(w, err)
 		return
 	}
@@ -235,7 +255,7 @@ func (s *Server) handleDeleteSession(w http.ResponseWriter, r *http.Request) {
 		writeAPIError(w, err)
 		return
 	}
-	if err := s.publishSessionEvent("deleted", store.Session{ID: sessionID}); err != nil {
+	if err := s.publishSessionEvent("deleted", store.Session{ID: sessionID}); err != nil && !errors.Is(err, core.ErrEventBusClosed) {
 		writeAPIError(w, err)
 		return
 	}
@@ -263,18 +283,22 @@ func (s *Server) handleListSessionMessages(w http.ResponseWriter, r *http.Reques
 		writeAPIError(w, err)
 		return
 	}
-	dtos := make([]messageResponse, len(msgs))
-	for i := range msgs {
-		dtos[i] = toMessageResponse(msgs[i])
-	}
-	page, err := paginateByKey(dtos, pageParams.Marker, pageParams.Limit, func(item messageResponse) string {
+	rawPage, err := paginateByKey(msgs, pageParams.Marker, pageParams.Limit, func(item store.StoredMessage) string {
 		return strconv.FormatInt(item.Seq, 10)
 	})
 	if err != nil {
 		writeAPIError(w, err)
 		return
 	}
-	writeJSON(w, http.StatusOK, page)
+	dtos := make([]messageResponse, len(rawPage.Items))
+	for i := range rawPage.Items {
+		dtos[i] = toMessageResponse(rawPage.Items[i])
+	}
+	writeJSON(w, http.StatusOK, PageResponse[messageResponse]{
+		Items:      dtos,
+		NextMarker: rawPage.NextMarker,
+		HasMore:    rawPage.HasMore,
+	})
 }
 
 func (s *Server) handleForkSession(w http.ResponseWriter, r *http.Request) {
@@ -283,8 +307,8 @@ func (s *Server) handleForkSession(w http.ResponseWriter, r *http.Request) {
 		writeAPIError(w, err)
 		return
 	}
-	var req forkSessionRequest
-	if err := decodeJSONBody(w, r, &req); err != nil {
+	req, err := decodeJSONObject[forkSessionRequest](w, r)
+	if err != nil {
 		writeAPIError(w, err)
 		return
 	}
@@ -295,8 +319,10 @@ func (s *Server) handleForkSession(w http.ResponseWriter, r *http.Request) {
 	}
 	forked, err := s.runtime.ForkSession(r.Context(), forkReq)
 	if err != nil {
-		writeAPIError(w, err)
-		return
+		if forked.ID == "" || !errors.Is(err, core.ErrEventBusClosed) {
+			writeAPIError(w, err)
+			return
+		}
 	}
 	writeJSON(w, http.StatusCreated, toSessionResponse(forked))
 }
