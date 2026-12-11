@@ -77,6 +77,28 @@ func (p *blockingStreamProvider) Stream(ctx context.Context, _ *model.GenerateRe
 	return ch, nil
 }
 
+type cancelOnDoneProvider struct {
+	name   string
+	events []model.StreamEvent
+	onDone func()
+}
+
+func (p *cancelOnDoneProvider) Name() string { return p.name }
+
+func (p *cancelOnDoneProvider) Stream(_ context.Context, _ *model.GenerateRequest) (<-chan model.StreamEvent, error) {
+	ch := make(chan model.StreamEvent)
+	go func() {
+		defer close(ch)
+		for _, ev := range p.events {
+			ch <- ev.Clone()
+		}
+		if p.onDone != nil {
+			p.onDone()
+		}
+	}()
+	return ch, nil
+}
+
 type countTool struct {
 	name       string
 	sideEffect tool.SideEffect
@@ -644,25 +666,63 @@ func TestExecuteRun_ToolUseLoopAndRecoverableOutputs(t *testing.T) {
 
 	t.Run("toolUse_invalid_cases_fail_cleanly", func(t *testing.T) {
 		t.Parallel()
-		provNoBlocks := model.NewReplayProvider([]model.ReplayTurn{
-			turnEvents(model.StopReasonToolUse, nil, testkit.TextBlock("no tool here")),
-		})
-		rt1 := newTestRuntime(t, core.WithDefaultModel("p/m"), core.WithProvider("p", provNoBlocks))
-		_, run1 := seedLoopSessionAndRun(t, rt1, "", store.RunStatusRunning, "go")
-		out1, err := rt1.ExecuteRun(context.Background(), run1, core.RunExecOptions{})
-		if err != nil || out1.Status != store.RunStatusFailed || out1.StopReason != model.StopReasonError {
-			t.Fatalf("empty toolUse run = (%+v, %v), want failed/error", out1, err)
-		}
+		pricedSpec := testkit.Spec("p", model.WireAPIOpenAICompletions, "m")
+		pricedSpec.Pricing = testkit.Pricing(model.PricingSourceConfigured, 3.0, 0.3, 3.75, 15.0)
+		uStep := testkit.UsageWithCache(100_000, 0, 0, 10_000, 0) // $0.30 + $0.15 = $0.45
 
-		// Malformed tool_use missing ToolName fails PrepareStepActions cleanly.
-		provBadTool := model.NewReplayProvider([]model.ReplayTurn{
-			turnEvents(model.StopReasonToolUse, nil, testkit.ToolUseBlock("c_bad", "", `{}`)),
+		provNoBlocks := model.NewReplayProvider([]model.ReplayTurn{
+			turnEvents(model.StopReasonToolUse, uStep, testkit.TextBlock("no tool here")),
 		})
-		rt2 := newTestRuntime(t, core.WithDefaultModel("p/m"), core.WithProvider("p", provBadTool))
-		_, run2 := seedLoopSessionAndRun(t, rt2, "", store.RunStatusRunning, "go")
+		rt1 := newTestRuntime(t,
+			core.WithDefaultModel("p/m"),
+			core.WithModelSpec("p/m", pricedSpec),
+			core.WithProvider("p", provNoBlocks),
+		)
+		sess1, run1 := seedLoopSessionAndRun(t, rt1, "", store.RunStatusRunning, "go")
+		out1, err := rt1.ExecuteRun(context.Background(), run1, core.RunExecOptions{})
+		if err != nil || out1.Status != store.RunStatusFailed || out1.StopReason != model.StopReasonError || out1.CurrentStep != 1 {
+			t.Fatalf("empty toolUse run = (%+v, %v), want failed/error at step 1", out1, err)
+		}
+		msgs1, err := rt1.Store().ListMessages(context.Background(), sess1.ID)
+		if err != nil || len(msgs1) != 2 || msgs1[1].Cost.CostUSD == nil {
+			t.Fatalf("empty toolUse messages = (%+v, %v), want billed assistant message", msgs1, err)
+		}
+		assertFiniteNear(t, *msgs1[1].Cost.CostUSD, 0.45, 1e-9)
+
+		// Malformed tool_use missing ToolName fails PrepareStepActions cleanly while preserving
+		// step billing in the message ledger and paired error tool_result so ForkSession stays valid.
+		provBadTool := model.NewReplayProvider([]model.ReplayTurn{
+			turnEvents(model.StopReasonToolUse, uStep, testkit.ToolUseBlock("c_bad", "", `{}`)),
+		})
+		rt2 := newTestRuntime(t,
+			core.WithDefaultModel("p/m"),
+			core.WithModelSpec("p/m", pricedSpec),
+			core.WithProvider("p", provBadTool),
+		)
+		sess2, run2 := seedLoopSessionAndRun(t, rt2, "", store.RunStatusRunning, "go")
 		out2, err := rt2.ExecuteRun(context.Background(), run2, core.RunExecOptions{})
-		if err != nil || out2.Status != store.RunStatusFailed || !strings.Contains(out2.ErrorMessage, "prepare step actions") {
-			t.Fatalf("malformed toolUse run = (%+v, %v), want failed/prepare step actions", out2, err)
+		if err != nil || out2.Status != store.RunStatusFailed || out2.CurrentStep != 1 || !strings.Contains(out2.ErrorMessage, "prepare step actions") {
+			t.Fatalf("malformed toolUse run = (%+v, %v), want failed/prepare step actions at step 1", out2, err)
+		}
+		if out2.UsageTotal.Cost.CostUSD == nil {
+			t.Fatalf("expected billed UsageTotal on malformed toolUse failure: %+v", out2.UsageTotal.Cost)
+		}
+		assertFiniteNear(t, *out2.UsageTotal.Cost.CostUSD, 0.45, 1e-9)
+		msgs2, err := rt2.Store().ListMessages(context.Background(), sess2.ID)
+		if err != nil || len(msgs2) != 3 {
+			t.Fatalf("malformed toolUse messages len = %d err=%v, want 3 (user + assistant + tool_result)", len(msgs2), err)
+		}
+		if msgs2[1].Role != model.RoleAssistant || msgs2[1].Cost.CostUSD == nil {
+			t.Fatalf("assistant ledger message missing cost: %+v", msgs2[1])
+		}
+		assertFiniteNear(t, *msgs2[1].Cost.CostUSD, 0.45, 1e-9)
+		if msgs2[2].Role != model.RoleToolResult || len(msgs2[2].Content) != 1 || !msgs2[2].Content[0].IsError || msgs2[2].Content[0].ToolUseID != "c_bad" {
+			t.Fatalf("unexpected paired error tool_result: %+v", msgs2[2])
+		}
+		if _, err := rt2.ForkSession(context.Background(), core.ForkRequest{
+			SourceSessionID: sess2.ID, RunID: out2.ID, StepNo: 1,
+		}); err != nil {
+			t.Fatalf("ForkSession after malformed toolUse failure must succeed: %v", err)
 		}
 	})
 }
@@ -720,21 +780,30 @@ func TestExecuteRun_TerminalBranchesCostAndEpochFence(t *testing.T) {
 			t.Fatalf("persisted run2 = (%+v, %v), want aborted", persisted2, err)
 		}
 
-		// 3. Context canceled mid-tool execution.
-		toolStarted := make(chan struct{})
-		slowTool := &countTool{
-			name: "slow_tool", sideEffect: tool.SideEffectMutating,
+		// 3. Context canceled mid-tool execution:
+		// 3a. Mutating tool interrupted mid-run after a clean step 1 transitions to UNKNOWN (never ACCEPTED,
+		//     never re-executed); paired error tool_result is persisted; ForkSession rejects crossing the UNKNOWN
+		//     step while still succeeding at the valid prior step 1 boundary.
+		mutStarted := make(chan struct{})
+		step1Tool := &countTool{name: "step1_ok", sideEffect: tool.SideEffectReadOnly}
+		slowMutTool := &countTool{
+			name: "slow_mut", sideEffect: tool.SideEffectMutating,
 			execFn: func(ctx context.Context, _ tool.Call) (tool.Result, error) {
-				close(toolStarted)
+				close(mutStarted)
 				<-ctx.Done()
 				return tool.Result{}, ctx.Err()
 			},
 		}
+		pendingAfterMut := &countTool{name: "after_mut", sideEffect: tool.SideEffectMutating}
 		prov3 := model.NewReplayProvider([]model.ReplayTurn{
-			turnEvents(model.StopReasonToolUse, nil, testkit.ToolUseBlock("c1", "slow_tool", `{}`)),
+			turnEvents(model.StopReasonToolUse, nil, testkit.ToolUseBlock("s1", "step1_ok", `{}`)),
+			turnEvents(model.StopReasonToolUse, nil,
+				testkit.ToolUseBlock("c1", "slow_mut", `{}`),
+				testkit.ToolUseBlock("c2", "after_mut", `{}`),
+			),
 		})
-		rt3 := newTestRuntime(t, core.WithDefaultModel("p/m"), core.WithProvider("p", prov3), core.WithTools(slowTool))
-		_, run3 := seedLoopSessionAndRun(t, rt3, "", store.RunStatusRunning, "run slow")
+		rt3 := newTestRuntime(t, core.WithDefaultModel("p/m"), core.WithProvider("p", prov3), core.WithTools(step1Tool, slowMutTool, pendingAfterMut))
+		sess3, run3 := seedLoopSessionAndRun(t, rt3, "", store.RunStatusRunning, "run slow")
 		ctx3, cancel3 := context.WithCancel(context.Background())
 		defer cancel3()
 
@@ -746,11 +815,97 @@ func TestExecuteRun_TerminalBranchesCostAndEpochFence(t *testing.T) {
 			}
 			done3 <- out
 		}()
-		<-toolStarted
+		<-mutStarted
 		cancel3()
 		out3 := <-done3
 		if out3.Status != store.RunStatusAborted || out3.StopReason != model.StopReasonAborted {
 			t.Fatalf("mid-tool cancel run = %+v, want aborted", out3)
+		}
+		if slowMutTool.calls.Load() != 1 || pendingAfterMut.calls.Load() != 0 {
+			t.Fatalf("tool calls = (slow_mut=%d, after_mut=%d), want (1, 0)", slowMutTool.calls.Load(), pendingAfterMut.calls.Load())
+		}
+		acts3, err := rt3.Store().ListActionsByRun(context.Background(), out3.ID)
+		if err != nil || len(acts3) != 3 {
+			t.Fatalf("actions3 = (%+v, %v), want 3", acts3, err)
+		}
+		if acts3[0].State != store.ActionStateAccepted || acts3[1].State != store.ActionStateUnknown || acts3[2].State != store.ActionStateBlocked {
+			t.Fatalf("action states = (%s, %s, %s), want (ACCEPTED, UNKNOWN, BLOCKED)", acts3[0].State, acts3[1].State, acts3[2].State)
+		}
+		if _, err := rt3.ForkSession(context.Background(), core.ForkRequest{
+			SourceSessionID: sess3.ID, RunID: out3.ID, StepNo: 2,
+		}); !errors.Is(err, store.ErrIncompleteStep) {
+			t.Fatalf("ForkSession across UNKNOWN side-effect action = %v, want ErrIncompleteStep", err)
+		}
+		if _, err := rt3.ForkSession(context.Background(), core.ForkRequest{
+			SourceSessionID: sess3.ID, RunID: out3.ID, StepNo: 1,
+		}); err != nil {
+			t.Fatalf("ForkSession at valid prior step 1 boundary failed: %v", err)
+		}
+
+		// 3b. Serial step where action 0 (mutating) already ACCEPTED, action 1 (read-only) is running when canceled,
+		//     and action 2 is still pending -> action 0 keeps its full output, actions 1 & 2 become BLOCKED,
+		//     paired RoleToolResult is persisted, and ForkSession succeeds across the aborted step.
+		roStarted := make(chan struct{})
+		firstDone := &countTool{
+			name: "first_mut", sideEffect: tool.SideEffectMutating,
+			execFn: func(_ context.Context, _ tool.Call) (tool.Result, error) {
+				return tool.Result{Output: "first-accepted-result"}, nil
+			},
+		}
+		slowRO := &countTool{
+			name: "slow_ro", sideEffect: tool.SideEffectReadOnly,
+			execFn: func(ctx context.Context, _ tool.Call) (tool.Result, error) {
+				close(roStarted)
+				<-ctx.Done()
+				return tool.Result{}, ctx.Err()
+			},
+		}
+		thirdPending := &countTool{name: "third_ro", sideEffect: tool.SideEffectReadOnly}
+		prov3b := model.NewReplayProvider([]model.ReplayTurn{
+			turnEvents(model.StopReasonToolUse, nil,
+				testkit.ToolUseBlock("a0", "first_mut", `{}`),
+				testkit.ToolUseBlock("a1", "slow_ro", `{}`),
+				testkit.ToolUseBlock("a2", "third_ro", `{}`),
+			),
+		})
+		rt3b := newTestRuntime(t, core.WithDefaultModel("p/m"), core.WithProvider("p", prov3b), core.WithTools(firstDone, slowRO, thirdPending))
+		sess3b, run3b := seedLoopSessionAndRun(t, rt3b, "", store.RunStatusRunning, "mixed cancel")
+		ctx3b, cancel3b := context.WithCancel(context.Background())
+		defer cancel3b()
+
+		done3b := make(chan store.Run, 1)
+		go func() {
+			out, execErr := rt3b.ExecuteRun(ctx3b, run3b, core.RunExecOptions{})
+			if execErr != nil {
+				t.Errorf("ExecuteRun mixed mid-tool cancel err: %v", execErr)
+			}
+			done3b <- out
+		}()
+		<-roStarted
+		cancel3b()
+		out3b := <-done3b
+		if out3b.Status != store.RunStatusAborted {
+			t.Fatalf("mixed cancel run = %+v, want aborted", out3b)
+		}
+		acts3b, err := rt3b.Store().ListActionsByRun(context.Background(), out3b.ID)
+		if err != nil || len(acts3b) != 3 {
+			t.Fatalf("actions3b = (%+v, %v), want 3", acts3b, err)
+		}
+		if acts3b[0].State != store.ActionStateAccepted || acts3b[1].State != store.ActionStateBlocked || acts3b[2].State != store.ActionStateBlocked {
+			t.Fatalf("mixed action states = (%s, %s, %s), want (ACCEPTED, BLOCKED, BLOCKED)", acts3b[0].State, acts3b[1].State, acts3b[2].State)
+		}
+		forked3b, err := rt3b.ForkSession(context.Background(), core.ForkRequest{
+			SourceSessionID: sess3b.ID, RunID: out3b.ID, StepNo: 1,
+		})
+		if err != nil {
+			t.Fatalf("ForkSession across reconciled read-only/pending aborted step failed: %v", err)
+		}
+		forkMsgs3b, err := rt3b.Store().ListMessages(context.Background(), forked3b.ID)
+		if err != nil || len(forkMsgs3b) != 3 || forkMsgs3b[2].Role != model.RoleToolResult {
+			t.Fatalf("forked3b messages = (%+v, %v), want user + assistant + tool_result", forkMsgs3b, err)
+		}
+		if len(forkMsgs3b[2].Content) != 3 || forkMsgs3b[2].Content[0].ToolOutput != "first-accepted-result" || !forkMsgs3b[2].Content[1].IsError || !forkMsgs3b[2].Content[2].IsError {
+			t.Fatalf("reconciled tool_result blocks = %+v", forkMsgs3b[2].Content)
 		}
 	})
 
@@ -845,8 +1000,15 @@ func TestExecuteRun_TerminalBranchesCostAndEpochFence(t *testing.T) {
 				t.Fatal(err)
 			}
 			if decoded["role"] == string(model.RoleAssistant) {
-				costObj := decoded["cost"].(map[string]any)
-				if costObj["cost_usd"] == nil && costObj["status"] == string(model.CostStatusUnknown) {
+				costObj, ok := decoded["cost"].(map[string]any)
+				if !ok {
+					t.Fatalf("decoded cost is not a JSON object: %#v", decoded["cost"])
+				}
+				costUSD, exists := costObj["cost_usd"]
+				if !exists {
+					t.Fatalf("expected explicit cost_usd key in JSON payload, got %#v", costObj)
+				}
+				if costUSD == nil && costObj["status"] == string(model.CostStatusUnknown) {
 					sawNullCostEvent = true
 				}
 			}
@@ -855,38 +1017,55 @@ func TestExecuteRun_TerminalBranchesCostAndEpochFence(t *testing.T) {
 			t.Fatal("expected EventMessageAppended JSON with cost_usd: null")
 		}
 
-		// 2. Configured 5-bucket pricing across toolUse + stop accumulates exact USD & hit rate.
+		// 2. Configured 5-bucket pricing across toolUse + stop with unequal input weights and non-zero
+		//    cache_write accumulates exact USD & weighted cache hit rate independent of step ordering.
 		pricedSpec := testkit.Spec("anthropic", model.WireAPIAnthropicMessages, "claude-sonnet-4-5")
 		pricedSpec.Pricing = testkit.WithReasoningRate(
 			testkit.Pricing(model.PricingSourceConfigured, 3.0, 0.3, 3.75, 15.0),
 			20.0,
 		)
-		u1 := testkit.UsageWithCache(100_000, 900_000, 0, 10_000, 5_000) // $0.30 + $0.27 + $0.15 + $0.10 = $0.82
-		u2 := testkit.UsageWithCache(200_000, 800_000, 0, 20_000, 0)     // $0.60 + $0.24 + $0.30 = $1.14 -> total $1.96
-		pingTool := &countTool{name: "ping", sideEffect: tool.SideEffectReadOnly}
-		provPriced := model.NewReplayProvider([]model.ReplayTurn{
-			turnEvents(model.StopReasonToolUse, u1, testkit.ToolUseBlock("p1", "ping", `{}`)),
-			turnEvents(model.StopReasonStop, u2, testkit.TextBlock("done")),
-		})
-		rt2 := newTestRuntime(t,
-			core.WithDefaultModel("anthropic/claude-sonnet-4-5"),
-			core.WithModelSpec("anthropic/claude-sonnet-4-5", pricedSpec),
-			core.WithProvider("anthropic", provPriced),
-			core.WithTools(pingTool),
-		)
-		_, run2 := seedLoopSessionAndRun(t, rt2, "", store.RunStatusRunning, "cost test")
-		out2, err := rt2.ExecuteRun(context.Background(), run2, core.RunExecOptions{})
-		if err != nil {
-			t.Fatalf("ExecuteRun(priced): %v", err)
+		// Step A: total input = 1,000,000 (100k uncached + 800k cache_read + 100k cache_write);
+		//         cost = $0.30 + $0.24 + $0.375 + $0.15 + $0.10 = $1.165
+		uA := testkit.UsageWithCache(100_000, 800_000, 100_000, 10_000, 5_000)
+		// Step B: total input = 3,000,000 (2,400k uncached + 600k cache_read + 0 cache_write);
+		//         cost = $7.20 + $0.18 + $0 + $0.30 + $0 = $7.68
+		// Combined: total cost = $8.845; weighted hit rate = (800k + 600k) / (1M + 3M) = 1.4M / 4M = 0.35
+		//           (unweighted average of 0.80 and 0.20 would be 0.50, catching average bugs).
+		uB := testkit.UsageWithCache(2_400_000, 600_000, 0, 20_000, 0)
+
+		for _, tc := range []struct {
+			name   string
+			first  *model.Usage
+			second *model.Usage
+		}{
+			{name: "A_then_B", first: uA, second: uB},
+			{name: "B_then_A", first: uB, second: uA},
+		} {
+			pingTool := &countTool{name: "ping", sideEffect: tool.SideEffectReadOnly}
+			provPriced := model.NewReplayProvider([]model.ReplayTurn{
+				turnEvents(model.StopReasonToolUse, tc.first, testkit.ToolUseBlock("p1", "ping", `{}`)),
+				turnEvents(model.StopReasonStop, tc.second, testkit.TextBlock("done")),
+			})
+			rt2 := newTestRuntime(t,
+				core.WithDefaultModel("anthropic/claude-sonnet-4-5"),
+				core.WithModelSpec("anthropic/claude-sonnet-4-5", pricedSpec),
+				core.WithProvider("anthropic", provPriced),
+				core.WithTools(pingTool),
+			)
+			_, run2 := seedLoopSessionAndRun(t, rt2, "", store.RunStatusRunning, "cost test")
+			out2, err := rt2.ExecuteRun(context.Background(), run2, core.RunExecOptions{})
+			if err != nil {
+				t.Fatalf("ExecuteRun(%s): %v", tc.name, err)
+			}
+			if out2.UsageTotal.Cost.Status != model.CostStatusExact || out2.UsageTotal.Cost.CostUSD == nil {
+				t.Fatalf("%s UsageTotal.Cost = %+v, want exact", tc.name, out2.UsageTotal.Cost)
+			}
+			assertFiniteNear(t, *out2.UsageTotal.Cost.CostUSD, 8.845, 1e-9)
+			if out2.UsageTotal.MainCacheHitRate == nil {
+				t.Fatalf("%s expected non-nil MainCacheHitRate", tc.name)
+			}
+			assertFiniteNear(t, *out2.UsageTotal.MainCacheHitRate, 0.35, 1e-9)
 		}
-		if out2.UsageTotal.Cost.Status != model.CostStatusExact || out2.UsageTotal.Cost.CostUSD == nil {
-			t.Fatalf("UsageTotal.Cost = %+v, want exact", out2.UsageTotal.Cost)
-		}
-		assertFiniteNear(t, *out2.UsageTotal.Cost.CostUSD, 1.96, 1e-9)
-		if out2.UsageTotal.MainCacheHitRate == nil {
-			t.Fatal("expected non-nil MainCacheHitRate")
-		}
-		assertFiniteNear(t, *out2.UsageTotal.MainCacheHitRate, 0.85, 1e-9)
 	})
 
 	t.Run("stale_epoch_stops_immediately_without_overwriting_db", func(t *testing.T) {
@@ -985,6 +1164,182 @@ func TestExecuteRun_TerminalBranchesCostAndEpochFence(t *testing.T) {
 		}
 		if _, err := rt.ExecuteRun(context.Background(), store.Run{ID: "r1", SessionID: "s1", Status: store.RunStatusQueued}, core.RunExecOptions{}); !errors.Is(err, core.ErrRuntimeClosed) {
 			t.Fatalf("closed runtime ExecuteRun = %v, want ErrRuntimeClosed", err)
+		}
+	})
+
+	t.Run("review_regressions_entry_lease_cancel_preservation_and_inbox_events", func(t *testing.T) {
+		t.Parallel()
+
+		// 1. Stale running snapshot rejected at entry before emitting step events or invoking provider.
+		provUnused := model.NewReplayProvider([]model.ReplayTurn{
+			turnEvents(model.StopReasonStop, nil, testkit.TextBlock("should not run")),
+		})
+		rtEntry := newTestRuntime(t, core.WithDefaultModel("p/m"), core.WithProvider("p", provUnused))
+		sessEntry, runEntry := seedLoopSessionAndRun(t, rtEntry, "", store.RunStatusRunning, "hi")
+		if _, err := rtEntry.Store().AcquireRunLease(context.Background(), runEntry.ID, runEntry.Epoch); err != nil {
+			t.Fatal(err)
+		}
+		subEntry, err := rtEntry.Events().Subscribe(context.Background(), core.SubscribeOptions{SessionID: sessEntry.ID})
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = subEntry.Close() })
+
+		if _, err := rtEntry.ExecuteRun(context.Background(), runEntry, core.RunExecOptions{}); !errors.Is(err, store.ErrStaleEpoch) {
+			t.Fatalf("ExecuteRun(stale running snapshot) = %v, want ErrStaleEpoch", err)
+		}
+		if got := len(provUnused.Calls()); got != 0 {
+			t.Fatalf("provider called %d times for stale running snapshot, want 0", got)
+		}
+		if evs := drainSubEvents(subEntry); len(evs) != 0 {
+			t.Fatalf("unexpected events emitted for stale running snapshot: %+v", evs)
+		}
+
+		// 2. Queued run canceled while waiting for AcquireRunLease preserves original run ID and persists aborted.
+		rtQueued := newTestRuntime(t, core.WithDefaultModel("p/m"))
+		_, queuedRun := seedLoopSessionAndRun(t, rtQueued, "", store.RunStatusQueued, "queued")
+		locked := make(chan struct{})
+		release := make(chan struct{})
+		holdDone := make(chan error, 1)
+		go func() {
+			holdDone <- rtQueued.Store().WithTx(context.Background(), func(_ *sql.Tx) error {
+				close(locked)
+				<-release
+				return nil
+			})
+		}()
+		<-locked
+
+		qCtx, qCancel := context.WithCancel(context.Background())
+		execDone := make(chan struct {
+			run store.Run
+			err error
+		}, 1)
+		go func() {
+			out, execErr := rtQueued.ExecuteRun(qCtx, queuedRun, core.RunExecOptions{})
+			execDone <- struct {
+				run store.Run
+				err error
+			}{run: out, err: execErr}
+		}()
+		// Cancel while AcquireRunLease is waiting on Store write lock, then release the lock so abortRun commits.
+		qCancel()
+		close(release)
+		if err := <-holdDone; err != nil {
+			t.Fatal(err)
+		}
+		qRes := <-execDone
+		if qRes.err != nil || qRes.run.ID != queuedRun.ID || qRes.run.Status != store.RunStatusAborted {
+			t.Fatalf("queued cancel during lease = (%+v, %v), want aborted with original ID %s", qRes.run, qRes.err, queuedRun.ID)
+		}
+		persistedQueued, err := rtQueued.Store().GetRun(context.Background(), queuedRun.ID)
+		if err != nil || persistedQueued.Status != store.RunStatusAborted {
+			t.Fatalf("persisted queued run = (%+v, %v), want aborted", persistedQueued, err)
+		}
+
+		// 3. Cancellation right after Done(stop/length/toolUse) preserves already-received assistant reply & billing.
+		pricedSpec := testkit.Spec("p", model.WireAPIOpenAICompletions, "m")
+		pricedSpec.Pricing = testkit.Pricing(model.PricingSourceConfigured, 3.0, 0.3, 3.75, 15.0)
+		uDone := testkit.UsageWithCache(100_000, 0, 0, 10_000, 0) // $0.45
+
+		for _, tc := range []struct {
+			name         string
+			stopReason   model.StopReason
+			blocks       []model.ContentBlock
+			wantMsgCount int // includes seed user msg
+		}{
+			{name: "stop_commit_canceled", stopReason: model.StopReasonStop, blocks: []model.ContentBlock{testkit.TextBlock("already delivered")}, wantMsgCount: 2},
+			{name: "length_text_commit_canceled", stopReason: model.StopReasonLength, blocks: []model.ContentBlock{testkit.TextBlock("partial text")}, wantMsgCount: 2},
+			{name: "toolUse_before_commit_canceled", stopReason: model.StopReasonToolUse, blocks: []model.ContentBlock{testkit.ToolUseBlock("tu_abort", "never_run", `{}`)}, wantMsgCount: 3},
+		} {
+			neverRun := &countTool{name: "never_run", sideEffect: tool.SideEffectMutating}
+			cCtx, cCancel := context.WithCancel(context.Background())
+			provDone := &cancelOnDoneProvider{
+				name:   "p",
+				events: turnEvents(tc.stopReason, uDone, tc.blocks...).Events,
+				onDone: cCancel,
+			}
+			rtCancel := newTestRuntime(t,
+				core.WithDefaultModel("p/m"),
+				core.WithModelSpec("p/m", pricedSpec),
+				core.WithProvider("p", provDone),
+				core.WithTools(neverRun),
+			)
+			sessC, runC := seedLoopSessionAndRun(t, rtCancel, "", store.RunStatusRunning, "seed")
+			outC, err := rtCancel.ExecuteRun(cCtx, runC, core.RunExecOptions{})
+			if err != nil || outC.Status != store.RunStatusAborted || outC.CurrentStep != 1 {
+				t.Fatalf("%s run = (%+v, %v), want aborted at step 1", tc.name, outC, err)
+			}
+			if neverRun.calls.Load() != 0 {
+				t.Fatalf("%s executed tool %d times on canceled path, want 0", tc.name, neverRun.calls.Load())
+			}
+			if outC.UsageTotal.Cost.CostUSD == nil {
+				t.Fatalf("%s missing run UsageTotal cost", tc.name)
+			}
+			assertFiniteNear(t, *outC.UsageTotal.Cost.CostUSD, 0.45, 1e-9)
+			msgsC, err := rtCancel.Store().ListMessages(context.Background(), sessC.ID)
+			if err != nil || len(msgsC) != tc.wantMsgCount {
+				t.Fatalf("%s messages = (%d, %v), want %d", tc.name, len(msgsC), err, tc.wantMsgCount)
+			}
+			if msgsC[1].Role != model.RoleAssistant || msgsC[1].Cost.CostUSD == nil {
+				t.Fatalf("%s assistant message missing preserved cost: %+v", tc.name, msgsC[1])
+			}
+			assertFiniteNear(t, *msgsC[1].Cost.CostUSD, 0.45, 1e-9)
+			if _, err := rtCancel.ForkSession(context.Background(), core.ForkRequest{
+				SourceSessionID: sessC.ID, RunID: outC.ID, StepNo: 1,
+			}); err != nil {
+				t.Fatalf("%s ForkSession failed: %v", tc.name, err)
+			}
+		}
+
+		// 4. TryBeginFinalize returning a non-empty event-only steering with ok=true claims the inbox row,
+		//    publishes EventInboxUpdated(status=claimed), and continues to the next step.
+		provGate := model.NewReplayProvider([]model.ReplayTurn{
+			turnEvents(model.StopReasonStop, nil, testkit.TextBlock("step1")),
+			turnEvents(model.StopReasonStop, nil, testkit.TextBlock("step2")),
+		})
+		rtGate := newTestRuntime(t, core.WithDefaultModel("p/m"), core.WithProvider("p", provGate))
+		sessGate, runGate := seedLoopSessionAndRun(t, rtGate, "", store.RunStatusRunning, "seed")
+		inboxEv, _, err := rtGate.Store().EnqueueEvent(context.Background(), store.InboxEvent{
+			IdempotencyKey: "event-only-steer", SessionID: sessGate.ID, Type: "steer", Payload: []byte(`{}`),
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		subGate, err := rtGate.Events().Subscribe(context.Background(), core.SubscribeOptions{SessionID: sessGate.ID})
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = subGate.Close() })
+
+		gateCalls := 0
+		outGate, err := rtGate.ExecuteRun(context.Background(), runGate, core.RunExecOptions{
+			TryBeginFinalize: func() ([]core.SteerInput, bool) {
+				gateCalls++
+				if gateCalls == 1 {
+					return []core.SteerInput{{EventID: inboxEv.ID}}, true
+				}
+				return nil, true
+			},
+		})
+		if err != nil || outGate.Status != store.RunStatusCompleted || outGate.CurrentStep != 2 {
+			t.Fatalf("event-only TryBeginFinalize run = (%+v, %v), want completed at step 2", outGate, err)
+		}
+		var sawInboxClaimed bool
+		for _, ev := range drainSubEvents(subGate) {
+			if ev.Type != core.EventInboxUpdated {
+				continue
+			}
+			var payload core.InboxEventData
+			if err := json.Unmarshal(ev.Data, &payload); err != nil {
+				t.Fatal(err)
+			}
+			if payload.EventID == inboxEv.ID && payload.Status == store.InboxEventStatusClaimed && payload.RunID == outGate.ID {
+				sawInboxClaimed = true
+			}
+		}
+		if !sawInboxClaimed {
+			t.Fatal("expected EventInboxUpdated(claimed) after claiming event-only steering")
 		}
 	})
 }

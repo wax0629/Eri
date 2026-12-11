@@ -2,6 +2,7 @@ package core
 
 import (
 	"context"
+	"database/sql"
 	"errors"
 	"sync/atomic"
 	"testing"
@@ -143,5 +144,141 @@ func TestForkSessionDeterministicShutdownInterleaving(t *testing.T) {
 	}
 	if _, err := rt.Store().GetSession(ctx, sess.ID); !errors.Is(err, store.ErrClosed) {
 		t.Fatalf("owned Store not closed after Shutdown completed: %v", err)
+	}
+}
+
+func TestExecuteRunTerminalPersistRespectsWriteLockDeadline(t *testing.T) {
+	t.Parallel()
+
+	rt, err := New(WithHome(t.TempDir()), WithDefaultModel("p/m"))
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	rt.terminalPersistTimeout = 40 * time.Millisecond
+	t.Cleanup(func() { _ = rt.Close() })
+
+	ctx := context.Background()
+	sess, err := rt.Store().CreateSession(ctx, store.Session{Title: "LockContention"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	run, err := rt.Store().CreateRun(ctx, store.Run{
+		SessionID: sess.ID, ToolProfile: "full", Status: store.RunStatusRunning,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Hold the Store write lock longer than terminalPersistTimeout.
+	locked := make(chan struct{})
+	release := make(chan struct{})
+	holderDone := make(chan error, 1)
+	go func() {
+		holderDone <- rt.Store().WithTx(ctx, func(_ *sql.Tx) error {
+			close(locked)
+			<-release
+			return nil
+		})
+	}()
+	<-locked
+
+	canceledCtx, cancel := context.WithCancel(ctx)
+	cancel()
+
+	start := time.Now()
+	_, execErr := rt.ExecuteRun(canceledCtx, run, RunExecOptions{})
+	elapsed := time.Since(start)
+	if !errors.Is(execErr, context.DeadlineExceeded) {
+		t.Fatalf("ExecuteRun under held write lock = %v, want context.DeadlineExceeded", execErr)
+	}
+	if elapsed > 2*time.Second {
+		t.Fatalf("ExecuteRun blocked %v waiting for write lock, want prompt timeout", elapsed)
+	}
+
+	// Release lock and verify no background transaction committed aborted after timeout.
+	close(release)
+	if err := <-holderDone; err != nil {
+		t.Fatalf("holder WithTx failed: %v", err)
+	}
+	persisted, err := rt.Store().GetRun(ctx, run.ID)
+	if err != nil {
+		t.Fatalf("GetRun: %v", err)
+	}
+	if persisted.Status != store.RunStatusRunning {
+		t.Fatalf("run status after timed-out abort = %s, want running (no background commit)", persisted.Status)
+	}
+}
+
+func TestReconcileCommittedToolStepPreservesAcceptedResultsOnCancel(t *testing.T) {
+	t.Parallel()
+
+	rt, err := New(WithHome(t.TempDir()), WithDefaultModel("p/m"))
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	t.Cleanup(func() { _ = rt.Close() })
+
+	ctx := context.Background()
+	sess, err := rt.Store().CreateSession(ctx, store.Session{Title: "AcceptedThenCanceled"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	run, err := rt.Store().CreateRun(ctx, store.Run{
+		SessionID: sess.ID, ToolProfile: "full", Status: store.RunStatusRunning,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, actions, err := rt.Store().CommitAssistantStepActions(ctx, store.CommitStepActionsParams{
+		RunID: run.ID, ExpectedEpoch: run.Epoch, StepNo: 1,
+		Message: store.StoredMessage{
+			SessionID: sess.ID, RunID: run.ID, StepNo: 1, Role: model.RoleAssistant,
+			Content:    []model.ContentBlock{testkit.ToolUseBlock("tu1", "echo", `{}`)},
+			StopReason: model.StopReasonToolUse,
+		},
+		Actions: []store.Action{{
+			RunID: run.ID, SessionID: sess.ID, StepNo: 1, ActionIndex: 0,
+			ToolUseID: "tu1", ToolName: "echo", ArgsJSON: []byte(`{}`),
+			SideEffect: false, State: store.ActionStatePending,
+		}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := rt.Store().TransitionActionState(ctx, store.TransitionActionParams{
+		ActionID: actions[0].ID, ExpectedEpoch: run.Epoch, ToState: store.ActionStateRunning,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := rt.Store().TransitionActionState(ctx, store.TransitionActionParams{
+		ActionID: actions[0].ID, ExpectedEpoch: run.Epoch, ToState: store.ActionStateAccepted,
+		ResultSummary: "done", ResultContent: "accepted-full-output",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	run.CurrentStep = 1
+
+	// Simulate ctx cancellation right when persisting the RoleToolResult message after all actions ACCEPTED.
+	canceledCtx, cancel := context.WithCancel(ctx)
+	cancel()
+	completedBlocks := []model.ContentBlock{{
+		Type: model.BlockTypeToolResult, ToolUseID: "tu1", ToolName: "echo", ToolOutput: "accepted-full-output",
+	}}
+	out, err := rt.reconcileCommittedToolStepAndTerminate(canceledCtx, run, 1, completedBlocks, context.Canceled)
+	if err != nil {
+		t.Fatalf("reconcileCommittedToolStepAndTerminate: %v", err)
+	}
+	if out.Status != store.RunStatusAborted || out.StopReason != model.StopReasonAborted {
+		t.Fatalf("reconciled run = %+v, want aborted", out)
+	}
+
+	// ForkSession across step 1 must succeed because both ACCEPTED action and paired tool_result were durably saved.
+	forked, err := rt.ForkSession(ctx, ForkRequest{SourceSessionID: sess.ID, RunID: run.ID, StepNo: 1})
+	if err != nil {
+		t.Fatalf("ForkSession after accepted-then-canceled tool_result commit: %v", err)
+	}
+	forkMsgs, err := rt.Store().ListMessages(ctx, forked.ID)
+	if err != nil || len(forkMsgs) != 2 || forkMsgs[1].Role != model.RoleToolResult || forkMsgs[1].Content[0].ToolOutput != "accepted-full-output" {
+		t.Fatalf("forked messages = (%+v, %v), want assistant + accepted tool_result", forkMsgs, err)
 	}
 }

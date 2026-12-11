@@ -253,8 +253,9 @@ func WithProvider(key string, p model.Provider) Option {
 	}
 }
 
-// WithModelSpec registers a programmatic ModelSpec override keyed by model reference
-// (such as "anthropic/claude-sonnet-4-5" or "my-model").
+// WithModelSpec registers a fallback programmatic ModelSpec keyed by model reference
+// (such as "anthropic/claude-sonnet-4-5" or "my-model") used when the model registry does not match.
+// Entries loaded from models.json take precedence over WithModelSpec; see ProviderRouter.Resolve.
 func WithModelSpec(key string, spec model.ModelSpec) Option {
 	return func(c *Config) error {
 		if _, _, _, valid := splitModelRef(key); !valid {

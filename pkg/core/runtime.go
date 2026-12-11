@@ -75,9 +75,9 @@ type Runtime struct {
 	closeErr  error
 	opWG      sync.WaitGroup
 
-	// Test-only synchronization hook (nil in production) used by internal concurrency tests
-	// to deterministically pause an in-flight ForkSession after beginOp.
-	beforeForkStore func()
+	// Test-only hooks (nil/zero in production) used by internal concurrency tests.
+	beforeForkStore        func()
+	terminalPersistTimeout time.Duration
 }
 
 // New constructs a core Runtime with the provided functional options.

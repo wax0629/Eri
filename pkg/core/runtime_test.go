@@ -13,6 +13,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/wax0629/eri/internal/testkit"
 	"github.com/wax0629/eri/pkg/core"
 	"github.com/wax0629/eri/pkg/core/model"
 	"github.com/wax0629/eri/pkg/core/store"
@@ -494,6 +495,72 @@ func TestRuntimeShutdownEdgeCases(t *testing.T) {
 		}
 		if err := zeroRT.Shutdown(context.Background()); err != nil {
 			t.Fatalf("zero Runtime.Shutdown() = %v", err)
+		}
+	})
+
+	t.Run("with_model_spec_is_registry_fallback_not_override", func(t *testing.T) {
+		t.Parallel()
+
+		home := t.TempDir()
+		regPath := filepath.Join(home, "models.json")
+		reg, err := model.OpenModelRegistry(regPath)
+		if err != nil {
+			t.Fatalf("OpenModelRegistry: %v", err)
+		}
+		if err := reg.UpsertProvider("p", model.ProviderConfig{
+			WireAPI: model.WireAPIOpenAICompletions,
+			BaseURL: "https://example.invalid/v1",
+			Models: []model.ModelConfig{{
+				ID:            "m",
+				ContextWindow: 128000,
+				Pricing:       testkit.Pricing(model.PricingSourceConfigured, 1.5, 0.15, 1.8, 6.0),
+			}},
+		}); err != nil {
+			t.Fatalf("UpsertProvider: %v", err)
+		}
+
+		fallbackSame := model.ModelSpec{
+			Provider:      "p",
+			WireAPI:       model.WireAPIOpenAICompletions,
+			Model:         "m",
+			ContextWindow: 4096,
+			Pricing:       testkit.Pricing(model.PricingSourceConfigured, 99.0, 9.9, 120.0, 199.0),
+		}
+		fallbackOnly := model.ModelSpec{
+			Provider:      "p",
+			WireAPI:       model.WireAPIOpenAICompletions,
+			Model:         "extra",
+			ContextWindow: 64000,
+		}
+		prov := model.NewReplayProvider(nil)
+		rt, err := core.New(
+			core.WithHome(home),
+			core.WithModelRegistry(reg),
+			core.WithProvider("p", prov),
+			core.WithModelSpec("p/m", fallbackSame),
+			core.WithModelSpec("p/extra", fallbackOnly),
+		)
+		if err != nil {
+			t.Fatalf("core.New: %v", err)
+		}
+		t.Cleanup(func() { _ = rt.Close() })
+
+		// Registry entry wins over WithModelSpec when both define "p/m".
+		gotReg, _, err := rt.ResolveProvider("p/m")
+		if err != nil {
+			t.Fatalf("ResolveProvider(p/m): %v", err)
+		}
+		if gotReg.ContextWindow != 128000 || gotReg.Pricing == nil || gotReg.Pricing.InputUncachedPer1M == nil || *gotReg.Pricing.InputUncachedPer1M != 1.5 {
+			t.Fatalf("ResolveProvider(p/m) = %+v, want registry spec (ctx=128000, input=1.5)", gotReg)
+		}
+
+		// WithModelSpec supplies fallback metadata when registry does not contain the model.
+		gotFallback, _, err := rt.ResolveProvider("p/extra")
+		if err != nil {
+			t.Fatalf("ResolveProvider(p/extra): %v", err)
+		}
+		if gotFallback.ContextWindow != 64000 || gotFallback.Model != "extra" {
+			t.Fatalf("ResolveProvider(p/extra) = %+v, want fallback spec (ctx=64000)", gotFallback)
 		}
 	})
 }

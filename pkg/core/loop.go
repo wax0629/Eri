@@ -14,9 +14,9 @@ import (
 )
 
 const (
-	terminalPersistTimeout   = 5 * time.Second
-	truncatedToolUseFeedback = "Output truncated due to max_tokens limit before tool execution completed; tools were not executed. Please retry with shorter or fewer tool calls."
-	truncatedTextContinue    = "Your previous response was truncated due to the token limit. Please continue cleanly from where you left off."
+	defaultTerminalPersistTimeout = 5 * time.Second
+	truncatedToolUseFeedback      = "Output truncated due to max_tokens limit before tool execution completed; tools were not executed. Please retry with shorter or fewer tool calls."
+	truncatedTextContinue         = "Your previous response was truncated due to the token limit. Please continue cleanly from where you left off."
 )
 
 // SteerInput carries a steering input injected at a step or run-end boundary.
@@ -40,6 +40,14 @@ type RunExecOptions struct {
 	// Returning non-empty steers or ok == false persists any returned steers and continues the loop;
 	// nil defaults to allowing completion.
 	TryBeginFinalize func() ([]SteerInput, bool)
+}
+
+// InboxEventData is the JSON payload emitted in EventInboxUpdated events.
+type InboxEventData struct {
+	EventID   string                 `json:"event_id"`
+	SessionID string                 `json:"session_id"`
+	RunID     string                 `json:"run_id,omitempty"`
+	Status    store.InboxEventStatus `json:"status"`
 }
 
 // RunEventData is the JSON payload emitted in EventRunStarted and EventRunFinished events.
@@ -101,15 +109,24 @@ func (r *Runtime) ExecuteRun(ctx context.Context, run store.Run, opts RunExecOpt
 		if ctx.Err() != nil {
 			return r.abortRun(ctx, run, nil, nil, "")
 		}
-		var err error
-		run, err = r.store.AcquireRunLease(ctx, run.ID, run.Epoch)
+		leased, err := r.store.AcquireRunLease(ctx, run.ID, run.Epoch)
 		if err != nil {
 			if ctx.Err() != nil && isContextErr(err) {
 				return r.abortRun(ctx, run, nil, nil, "")
 			}
 			return store.Run{}, err
 		}
+		run = leased
 		r.publishRunEvent(EventRunStarted, run)
+	} else {
+		current, err := r.verifyRunningLease(ctx, run)
+		if err != nil {
+			if ctx.Err() != nil && isContextErr(err) {
+				return r.abortRun(ctx, run, nil, nil, "")
+			}
+			return store.Run{}, err
+		}
+		run = current
 	}
 
 	maxSteps := r.maxSteps
@@ -223,6 +240,26 @@ func validateExecutableRun(run store.Run) error {
 	return nil
 }
 
+func (r *Runtime) verifyRunningLease(ctx context.Context, run store.Run) (store.Run, error) {
+	if err := ctx.Err(); err != nil {
+		return store.Run{}, err
+	}
+	current, err := r.store.GetRun(ctx, run.ID)
+	if err != nil {
+		return store.Run{}, err
+	}
+	if current.SessionID != run.SessionID {
+		return store.Run{}, fmt.Errorf("%w: run %s belongs to session %s, got %s", store.ErrInvalidInput, run.ID, current.SessionID, run.SessionID)
+	}
+	if current.Epoch != run.Epoch {
+		return store.Run{}, fmt.Errorf("%w: got %d, current %d", store.ErrStaleEpoch, run.Epoch, current.Epoch)
+	}
+	if current.Status != store.RunStatusRunning {
+		return store.Run{}, fmt.Errorf("%w: run %s status is %s, expected %s", store.ErrInvalidTransition, run.ID, current.Status, store.RunStatusRunning)
+	}
+	return current, nil
+}
+
 func (r *Runtime) runBeforeStepHooks(ctx context.Context, sess store.Session, run store.Run, stepNo, maxSteps int) ([]string, store.Run, bool, error) {
 	if len(r.loopHooks) == 0 {
 		return nil, store.Run{}, false, nil
@@ -266,7 +303,7 @@ func (r *Runtime) handleStopBranch(
 		UsageTotal: &run.UsageTotal, Messages: []store.StoredMessage{msg},
 	})
 	if err != nil {
-		out, cerr := r.abortOrFail(ctx, run, "", nil, nil, err)
+		out, cerr := r.abortOrFail(ctx, run, "", &stepNo, []store.StoredMessage{msg}, err)
 		return out, false, cerr
 	}
 	run = commitRes.Run
@@ -294,15 +331,13 @@ func (r *Runtime) handleStopBranch(
 	if opts.TryBeginFinalize != nil {
 		steers, ok := opts.TryBeginFinalize()
 		if len(steers) > 0 {
-			var appended bool
-			if run, appended, err = r.commitSteerMessages(ctx, run, nextStep, steers); err != nil {
+			if run, _, err = r.commitSteerMessages(ctx, run, nextStep, steers); err != nil {
 				out, cerr := r.abortOrFail(ctx, run, "", nil, nil, err)
 				return out, false, cerr
 			}
-			if appended || !ok {
-				return run, true, nil
-			}
-		} else if !ok {
+			return run, true, nil
+		}
+		if !ok {
 			return run, true, nil
 		}
 	}
@@ -369,20 +404,17 @@ func (r *Runtime) handleLengthBranch(ctx context.Context, run store.Run, stepNo,
 	toolUses := extractToolUseBlocks(msg.Content)
 	reachedLimit := stepNo >= maxSteps
 
-	msgs := make([]store.StoredMessage, 0, 2)
-	msgs = append(msgs, msg)
+	durableMsgs := make([]store.StoredMessage, 0, 2)
+	durableMsgs = append(durableMsgs, msg)
 	if len(toolUses) > 0 {
 		// Invariant #1: never execute truncated tool_use blocks; append ordered synthetic error tool_result.
-		errBlocks := make([]model.ContentBlock, len(toolUses))
-		for i, blk := range toolUses {
-			errBlocks[i] = model.ContentBlock{
-				Type: model.BlockTypeToolResult, ToolUseID: blk.ToolUseID, ToolName: blk.ToolName,
-				ToolOutput: truncatedToolUseFeedback, IsError: true,
-			}
+		if resMsg, ok := syntheticToolResultMsg(stepNo, toolUses, truncatedToolUseFeedback); ok {
+			durableMsgs = append(durableMsgs, resMsg)
 		}
-		msgs = append(msgs, store.StoredMessage{StepNo: stepNo, Role: model.RoleToolResult, Content: errBlocks})
-	} else if !reachedLimit {
-		msgs = append(msgs, store.StoredMessage{
+	}
+	stepMsgs := durableMsgs
+	if len(toolUses) == 0 && !reachedLimit {
+		stepMsgs = append(append([]store.StoredMessage(nil), durableMsgs...), store.StoredMessage{
 			StepNo: stepNo + 1, Role: model.RoleUser,
 			Content: []model.ContentBlock{{Type: model.BlockTypeText, Text: truncatedTextContinue}},
 		})
@@ -390,7 +422,7 @@ func (r *Runtime) handleLengthBranch(ctx context.Context, run store.Run, stepNo,
 
 	params := store.CommitRunStepParams{
 		RunID: run.ID, ExpectedEpoch: run.Epoch, StepNo: &stepNo,
-		UsageTotal: &run.UsageTotal, Messages: msgs,
+		UsageTotal: &run.UsageTotal, Messages: stepMsgs,
 	}
 	if reachedLimit {
 		params.ToStatus = store.RunStatusFailed
@@ -401,7 +433,7 @@ func (r *Runtime) handleLengthBranch(ctx context.Context, run store.Run, stepNo,
 
 	commitRes, err := r.commitRunStepAndPublish(ctx, params)
 	if err != nil {
-		out, cerr := r.abortOrFail(ctx, run, "", nil, nil, err)
+		out, cerr := r.abortOrFail(ctx, run, "", &stepNo, durableMsgs, err)
 		return out, false, cerr
 	}
 	return commitRes.Run, !reachedLimit, nil
@@ -410,13 +442,14 @@ func (r *Runtime) handleLengthBranch(ctx context.Context, run store.Run, stepNo,
 func (r *Runtime) handleToolUseBranch(ctx context.Context, run store.Run, stepNo int, msg store.StoredMessage) (store.Run, bool, error) {
 	toolUses := extractToolUseBlocks(msg.Content)
 	if len(toolUses) == 0 {
-		out, err := r.failRun(ctx, run, model.StopReasonError, "model returned toolUse stop reason without tool_use blocks", nil, nil)
+		out, err := r.failRun(ctx, run, model.StopReasonError, "model returned toolUse stop reason without tool_use blocks", &stepNo, []store.StoredMessage{msg})
 		return out, false, err
 	}
 
 	prepared, err := r.executor.PrepareStepActions(ctx, run, stepNo, toolUses)
 	if err != nil {
-		out, ferr := r.abortOrFail(ctx, run, model.StopReasonError, nil, nil, fmt.Errorf("prepare step actions: %w", err))
+		reason := unexecutedToolReason(ctx, err, "prepare step actions")
+		out, ferr := r.abortOrFail(ctx, run, model.StopReasonError, &stepNo, unexecutedToolStepMessages(stepNo, msg, toolUses, reason), fmt.Errorf("prepare step actions: %w", err))
 		return out, false, ferr
 	}
 
@@ -425,7 +458,8 @@ func (r *Runtime) handleToolUseBranch(ctx context.Context, run store.Run, stepNo
 		Message: msg, Actions: prepared, UsageTotal: &run.UsageTotal,
 	})
 	if err != nil {
-		out, cerr := r.abortOrFail(ctx, run, "", nil, nil, err)
+		reason := unexecutedToolReason(ctx, err, "commit assistant step actions")
+		out, cerr := r.abortOrFail(ctx, run, "", &stepNo, unexecutedToolStepMessages(stepNo, msg, toolUses, reason), err)
 		return out, false, cerr
 	}
 	run.CurrentStep = stepNo
@@ -436,7 +470,7 @@ func (r *Runtime) handleToolUseBranch(ctx context.Context, run store.Run, stepNo
 
 	resultBlocks, err := r.executor.ExecuteStepActions(ctx, run, committedActions)
 	if err != nil {
-		out, ferr := r.abortOrFail(ctx, run, model.StopReasonError, nil, nil, fmt.Errorf("execute step actions: %w", err))
+		out, ferr := r.reconcileCommittedToolStepAndTerminate(ctx, run, stepNo, nil, fmt.Errorf("execute step actions: %w", err))
 		return out, false, ferr
 	}
 
@@ -445,10 +479,198 @@ func (r *Runtime) handleToolUseBranch(ctx context.Context, run store.Run, stepNo
 		Messages: []store.StoredMessage{{StepNo: stepNo, Role: model.RoleToolResult, Content: resultBlocks}},
 	})
 	if err != nil {
-		out, cerr := r.abortOrFail(ctx, run, "", nil, nil, err)
+		out, cerr := r.reconcileCommittedToolStepAndTerminate(ctx, run, stepNo, resultBlocks, err)
 		return out, false, cerr
 	}
 	return commitRes.Run, true, nil
+}
+
+func (r *Runtime) reconcileCommittedToolStepAndTerminate(
+	ctx context.Context,
+	run store.Run,
+	stepNo int,
+	completedBlocks []model.ContentBlock,
+	cause error,
+) (store.Run, error) {
+	if errors.Is(cause, store.ErrStaleEpoch) || errors.Is(cause, store.ErrClosed) {
+		return run, cause
+	}
+	isAbort := ctx.Err() != nil || isContextErr(cause)
+	out, err := r.persistReconciledToolStep(ctx, run, stepNo, completedBlocks, cause, isAbort)
+	if err != nil && !isAbort && (ctx.Err() != nil || isContextErr(err)) && !errors.Is(err, store.ErrStaleEpoch) && !errors.Is(err, store.ErrClosed) {
+		return r.persistReconciledToolStep(ctx, run, stepNo, completedBlocks, ctx.Err(), true)
+	}
+	return out, err
+}
+
+func (r *Runtime) persistReconciledToolStep(
+	ctx context.Context,
+	run store.Run,
+	stepNo int,
+	completedBlocks []model.ContentBlock,
+	cause error,
+	isAbort bool,
+) (store.Run, error) {
+	writeCtx := ctx
+	toStatus := store.RunStatusFailed
+	stopReason := model.StopReasonError
+	errMsg := errString(cause)
+	if isAbort {
+		toStatus = store.RunStatusAborted
+		stopReason = model.StopReasonAborted
+		errMsg = cmp.Or(strings.TrimSpace(errString(cause)), errString(ctx.Err()), context.Canceled.Error())
+		var cancel context.CancelFunc
+		writeCtx, cancel = context.WithTimeout(context.WithoutCancel(ctx), r.abortPersistTimeout())
+		defer cancel()
+	}
+
+	resultBlocks := completedBlocks
+	if resultBlocks == nil {
+		var err error
+		resultBlocks, err = r.reconcileStepActions(writeCtx, run, stepNo, isAbort, errMsg)
+		if err != nil {
+			return run, err
+		}
+	}
+
+	var msgs []store.StoredMessage
+	if len(resultBlocks) > 0 {
+		msgs = []store.StoredMessage{{StepNo: stepNo, Role: model.RoleToolResult, Content: resultBlocks}}
+	}
+	res, err := r.commitRunStepAndPublish(writeCtx, store.CommitRunStepParams{
+		RunID: run.ID, ExpectedEpoch: run.Epoch, StepNo: &stepNo, UsageTotal: &run.UsageTotal,
+		Messages: msgs, ToStatus: toStatus, StopReason: stopReason, ErrorMessage: errMsg,
+		DiscardPendingSteer: true,
+	})
+	if err != nil {
+		return run, err
+	}
+	return res.Run, nil
+}
+
+func (r *Runtime) reconcileStepActions(ctx context.Context, run store.Run, stepNo int, isAbort bool, errMsg string) ([]model.ContentBlock, error) {
+	allActions, err := r.store.ListActionsByRun(ctx, run.ID)
+	if err != nil {
+		return nil, err
+	}
+	var stepActions []store.Action
+	for _, act := range allActions {
+		if act.StepNo == stepNo {
+			stepActions = append(stepActions, act)
+		}
+	}
+	blocks := make([]model.ContentBlock, 0, len(stepActions))
+	for _, act := range stepActions {
+		blk, err := r.reconcileOneAction(ctx, run, act, isAbort, errMsg)
+		if err != nil {
+			return nil, err
+		}
+		blocks = append(blocks, blk)
+	}
+	return blocks, nil
+}
+
+func (r *Runtime) reconcileOneAction(ctx context.Context, run store.Run, act store.Action, isAbort bool, errMsg string) (model.ContentBlock, error) {
+	switch act.State {
+	case store.ActionStateAccepted, store.ActionStateBlocked:
+		blk, err := RebuildToolResultBlock(act, r.executor.blobsDir)
+		if err != nil {
+			fallback := cmp.Or(act.ErrorMessage, act.ResultSummary, "action result unavailable after recovery")
+			return model.ContentBlock{
+				Type: model.BlockTypeToolResult, ToolUseID: act.ToolUseID, ToolName: act.ToolName,
+				ToolOutput: fallback, IsError: true,
+			}, nil
+		}
+		return blk, nil
+	case store.ActionStatePending:
+		reason := interruptedActionReason("before dispatch", false, isAbort, errMsg)
+		return r.transitionReconciledAction(ctx, run, act, store.ActionStateBlocked, reason)
+	case store.ActionStateRunning:
+		// Invariant #5 §3.2 #2: interrupted side-effect actions must transition to UNKNOWN (never ACCEPTED or re-run).
+		toState := store.ActionStateBlocked
+		if act.SideEffect {
+			toState = store.ActionStateUnknown
+		}
+		reason := interruptedActionReason("while running", act.SideEffect, isAbort, errMsg)
+		return r.transitionReconciledAction(ctx, run, act, toState, reason)
+	case store.ActionStateUnknown:
+		reason := cmp.Or(act.ResultContent, act.ErrorMessage, "tool execution outcome unknown")
+		return model.ContentBlock{
+			Type: model.BlockTypeToolResult, ToolUseID: act.ToolUseID, ToolName: act.ToolName,
+			ToolOutput: reason, IsError: true,
+		}, nil
+	default:
+		return model.ContentBlock{
+			Type: model.BlockTypeToolResult, ToolUseID: act.ToolUseID, ToolName: act.ToolName,
+			ToolOutput: cmp.Or(act.ErrorMessage, "tool execution interrupted"), IsError: true,
+		}, nil
+	}
+}
+
+func (r *Runtime) transitionReconciledAction(ctx context.Context, run store.Run, act store.Action, toState store.ActionState, reason string) (model.ContentBlock, error) {
+	updated, err := r.store.TransitionActionState(ctx, store.TransitionActionParams{
+		ActionID:      act.ID,
+		ExpectedEpoch: run.Epoch,
+		ToState:       toState,
+		ErrorMessage:  summarizeOutput(reason),
+		ResultContent: reason,
+		ResultIsError: true,
+	})
+	if err != nil {
+		return model.ContentBlock{}, err
+	}
+	r.executor.publishActionUpdated(updated)
+	return model.ContentBlock{
+		Type: model.BlockTypeToolResult, ToolUseID: act.ToolUseID, ToolName: act.ToolName,
+		ToolOutput: reason, IsError: true,
+	}, nil
+}
+
+func interruptedActionReason(phase string, sideEffectUnknown, isAbort bool, errMsg string) string {
+	verb := "halted"
+	if isAbort {
+		verb = "aborted"
+	}
+	suffix := ""
+	if sideEffectUnknown {
+		suffix = "; side effect unknown"
+	}
+	if !isAbort && strings.TrimSpace(errMsg) != "" {
+		return fmt.Sprintf("tool execution %s %s%s: %s", verb, phase, suffix, strings.TrimSpace(errMsg))
+	}
+	return fmt.Sprintf("tool execution %s %s%s", verb, phase, suffix)
+}
+
+func unexecutedToolReason(ctx context.Context, err error, stage string) string {
+	if ctx.Err() != nil || isContextErr(err) {
+		return "tool execution aborted before dispatch"
+	}
+	return fmt.Sprintf("tool call not executed (%s failed: %s)", stage, errString(err))
+}
+
+func unexecutedToolStepMessages(stepNo int, msg store.StoredMessage, toolUses []model.ContentBlock, reason string) []store.StoredMessage {
+	msgs := []store.StoredMessage{msg}
+	if resMsg, ok := syntheticToolResultMsg(stepNo, toolUses, reason); ok {
+		msgs = append(msgs, resMsg)
+	}
+	return msgs
+}
+
+func syntheticToolResultMsg(stepNo int, toolUses []model.ContentBlock, reason string) (store.StoredMessage, bool) {
+	blocks := make([]model.ContentBlock, 0, len(toolUses))
+	for _, blk := range toolUses {
+		if blk.ToolUseID == "" {
+			continue
+		}
+		blocks = append(blocks, model.ContentBlock{
+			Type: model.BlockTypeToolResult, ToolUseID: blk.ToolUseID, ToolName: blk.ToolName,
+			ToolOutput: reason, IsError: true,
+		})
+	}
+	if len(blocks) == 0 {
+		return store.StoredMessage{}, false
+	}
+	return store.StoredMessage{StepNo: stepNo, Role: model.RoleToolResult, Content: blocks}, true
 }
 
 func (r *Runtime) commitSteerMessages(ctx context.Context, run store.Run, stepNo int, steers []SteerInput) (store.Run, bool, error) {
@@ -509,7 +731,7 @@ func (r *Runtime) finishTerminal(
 	writeCtx := ctx
 	var cancel context.CancelFunc
 	if toStatus == store.RunStatusAborted {
-		writeCtx, cancel = context.WithTimeout(context.WithoutCancel(ctx), terminalPersistTimeout)
+		writeCtx, cancel = context.WithTimeout(context.WithoutCancel(ctx), r.abortPersistTimeout())
 		defer cancel()
 	}
 
@@ -539,6 +761,14 @@ func (r *Runtime) commitRunStepAndPublish(ctx context.Context, p store.CommitRun
 	res, err := r.store.CommitRunStep(ctx, p)
 	if err != nil {
 		return store.CommitRunStepResult{}, err
+	}
+	for _, evID := range p.ConsumeEventIDs {
+		r.publishJSON(EventInboxUpdated, res.Run.SessionID, res.Run.ID, 0, InboxEventData{
+			EventID:   evID,
+			SessionID: res.Run.SessionID,
+			RunID:     res.Run.ID,
+			Status:    store.InboxEventStatusClaimed,
+		})
 	}
 	for i := range res.Messages {
 		r.publishMessageAppended(res.Messages[i])
@@ -631,6 +861,13 @@ func extractToolUseBlocks(blocks []model.ContentBlock) []model.ContentBlock {
 		}
 	}
 	return uses
+}
+
+func (r *Runtime) abortPersistTimeout() time.Duration {
+	if r != nil && r.terminalPersistTimeout > 0 {
+		return r.terminalPersistTimeout
+	}
+	return defaultTerminalPersistTimeout
 }
 
 func errString(err error) string {
