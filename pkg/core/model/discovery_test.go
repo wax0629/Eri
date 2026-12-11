@@ -625,3 +625,339 @@ func TestDiscoverAndMergeRejectsStaleProviderRevision(t *testing.T) {
 		t.Fatal("stale model from replaced endpoint was committed to new provider")
 	}
 }
+
+func TestDiscoverModelsRejectsCleartextCredentialsToNonLoopbackHTTP(t *testing.T) {
+	t.Parallel()
+
+	var dialed atomic.Int32
+	failOnDialClient := &http.Client{
+		Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			dialed.Add(1)
+			t.Errorf("unexpected outbound request to %s", r.URL.String())
+			return nil, errors.New("unexpected network call")
+		}),
+	}
+
+	cases := []struct {
+		name    string
+		baseURL string
+		auth    model.AuthProvider
+		headers map[string]string
+	}{
+		{
+			name:    "bearer auth over non-loopback http",
+			baseURL: "http://provider.example/v1",
+			auth:    model.NewBearerAuthProvider("sk-cleartext-canary"),
+		},
+		{
+			name:    "compat authorization header over non-loopback http",
+			baseURL: "http://provider.example/v1",
+			headers: map[string]string{"Authorization": "Bearer sk-header-canary"},
+		},
+		{
+			name:    "compat x-api-key header over non-loopback http",
+			baseURL: "http://192.0.2.10:8080/v1",
+			headers: map[string]string{"X-API-Key": "sk-apikey-canary"},
+		},
+		{
+			name:    "sensitive query key over non-loopback http",
+			baseURL: "http://provider.example/v1?api_key=sk-query-canary",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			_, err := model.DiscoverModels(context.Background(), model.DiscoverRequest{
+				WireAPI:    model.WireAPIOpenAIResponses,
+				BaseURL:    tc.baseURL,
+				Auth:       tc.auth,
+				Headers:    tc.headers,
+				HTTPClient: failOnDialClient,
+			})
+			if !errors.Is(err, model.ErrDiscoveryInvalidInput) {
+				t.Fatalf("DiscoverModels(%s) err = %v, want ErrDiscoveryInvalidInput", tc.name, err)
+			}
+		})
+	}
+	if dialed.Load() != 0 {
+		t.Fatalf("expected 0 outbound HTTP calls, got %d", dialed.Load())
+	}
+
+	// Explicit AllowInsecureHTTP override permits outbound call.
+	t.Run("AllowInsecureHTTP override succeeds", func(t *testing.T) {
+		t.Parallel()
+		okClient := &http.Client{
+			Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+				if got := r.Header.Get("Authorization"); got != "Bearer sk-override" {
+					t.Errorf("Authorization = %q, want Bearer sk-override", got)
+				}
+				rec := httptest.NewRecorder()
+				rec.Header().Set("Content-Type", "application/json")
+				_, _ = rec.WriteString(`{"data":[{"id":"gpt-5"}]}`)
+				return rec.Result(), nil
+			}),
+		}
+		res, err := model.DiscoverModels(context.Background(), model.DiscoverRequest{
+			WireAPI:           model.WireAPIOpenAIResponses,
+			BaseURL:           "http://provider.example/v1",
+			Auth:              model.NewBearerAuthProvider("sk-override"),
+			HTTPClient:        okClient,
+			AllowInsecureHTTP: true,
+		})
+		if err != nil || len(res.Models) != 1 || res.Models[0].RawID != "gpt-5" {
+			t.Fatalf("DiscoverModels with AllowInsecureHTTP = (%+v, %v)", res, err)
+		}
+	})
+
+	// Unauthenticated non-loopback HTTP (e.g. LAN Ollama without key) remains allowed.
+	t.Run("unauthenticated non-loopback http allowed", func(t *testing.T) {
+		t.Parallel()
+		okClient := &http.Client{
+			Transport: roundTripFunc(func(_ *http.Request) (*http.Response, error) {
+				rec := httptest.NewRecorder()
+				rec.Header().Set("Content-Type", "application/json")
+				_, _ = rec.WriteString(`{"data":[{"id":"llama3"}]}`)
+				return rec.Result(), nil
+			}),
+		}
+		res, err := model.DiscoverModels(context.Background(), model.DiscoverRequest{
+			WireAPI:    model.WireAPIOpenAICompletions,
+			BaseURL:    "http://192.0.2.10:11434/v1",
+			HTTPClient: okClient,
+		})
+		if err != nil || len(res.Models) != 1 || res.Models[0].RawID != "llama3" {
+			t.Fatalf("DiscoverModels unauthenticated http = (%+v, %v)", res, err)
+		}
+	})
+}
+
+func TestDiscoverAndMergeRejectsConcurrentSingleModelMutation(t *testing.T) {
+	t.Parallel()
+
+	mutations := []struct {
+		name   string
+		mutate func(reg *model.ModelRegistry) error
+		verify func(t *testing.T, reg *model.ModelRegistry)
+	}{
+		{
+			name: "concurrent DeleteModel prevents re-insertion",
+			mutate: func(reg *model.ModelRegistry) error {
+				return reg.DeleteModel("relay", "gpt-5.2")
+			},
+			verify: func(t *testing.T, reg *model.ModelRegistry) {
+				t.Helper()
+				if _, ok := reg.Model("relay", "gpt-5.2"); ok {
+					t.Fatal("deleted model gpt-5.2 was re-inserted by stale discovery merge")
+				}
+			},
+		},
+		{
+			name: "concurrent UpsertModel rejects stale merge",
+			mutate: func(reg *model.ModelRegistry) error {
+				m := testkit.ModelCfg("gpt-5.2")
+				m.DisplayName = "Custom Name"
+				return reg.UpsertModel("relay", m)
+			},
+			verify: func(t *testing.T, reg *model.ModelRegistry) {
+				t.Helper()
+				if _, ok := reg.Model("relay", "new-discovered"); ok {
+					t.Fatal("stale discovered model persisted after concurrent UpsertModel")
+				}
+			},
+		},
+		{
+			name: "concurrent SetThinkingLevelMap rejects stale merge",
+			mutate: func(reg *model.ModelRegistry) error {
+				v := "high"
+				return reg.SetThinkingLevelMap("relay", "gpt-5.2", map[model.ThinkingLevel]*string{
+					model.ThinkingLevelHigh: &v,
+				})
+			},
+			verify: func(t *testing.T, reg *model.ModelRegistry) {
+				t.Helper()
+				if _, ok := reg.Model("relay", "new-discovered"); ok {
+					t.Fatal("stale discovered model persisted after concurrent SetThinkingLevelMap")
+				}
+			},
+		},
+	}
+
+	for _, tc := range mutations {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			reg, err := model.OpenModelRegistry(filepath.Join(t.TempDir(), "models.json"))
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			reqStarted := make(chan struct{})
+			allowReply := make(chan struct{})
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				close(reqStarted)
+				<-allowReply
+				_, _ = w.Write([]byte(`{"data":[{"id":"gpt-5.2"},{"id":"new-discovered"}]}`))
+			}))
+			defer srv.Close()
+
+			if err := reg.UpsertProvider("relay", testkit.ProviderCfg("Relay", model.WireAPIOpenAIResponses, srv.URL+"/v1",
+				testkit.ModelCfg("gpt-5.2"),
+			)); err != nil {
+				t.Fatal(err)
+			}
+
+			errCh := make(chan error, 1)
+			go func() {
+				_, discErr := reg.DiscoverAndMerge(context.Background(), "relay",
+					model.WithDiscoveryHTTPClient(srv.Client()),
+				)
+				errCh <- discErr
+			}()
+
+			<-reqStarted
+			if err := tc.mutate(reg); err != nil {
+				close(allowReply)
+				t.Fatalf("concurrent mutation failed: %v", err)
+			}
+			close(allowReply)
+
+			if err := <-errCh; !errors.Is(err, model.ErrProviderModified) {
+				t.Fatalf("DiscoverAndMerge err = %v, want ErrProviderModified", err)
+			}
+			tc.verify(t, reg)
+		})
+	}
+}
+
+type queryParamAuthProvider struct {
+	param string
+	value string
+}
+
+func (queryParamAuthProvider) Type() string { return string(model.AuthTypeAPIKey) }
+
+func (a queryParamAuthProvider) Apply(_ context.Context, req *http.Request) error {
+	q := req.URL.Query()
+	q.Set(a.param, a.value)
+	req.URL.RawQuery = q.Encode()
+	return nil
+}
+
+func (queryParamAuthProvider) Refresh(context.Context) error { return nil }
+
+func TestDiscoveryErrorRedactsQueryCredentialsAndValidatesHeaders(t *testing.T) {
+	t.Parallel()
+
+	const (
+		baseQueryCanary     = "canary-query-secret-9988"
+		baseQueryChunk      = "query-secret-9988"
+		expandedQueryCanary = "canary-expanded-query-7766"
+		expandedQueryChunk  = "expanded-query-7766"
+	)
+
+	var dialed atomic.Int32
+	failOnDial := &http.Client{
+		Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			dialed.Add(1)
+			return nil, errors.New("unexpected dial to " + r.URL.String())
+		}),
+	}
+
+	// 1. Non-loopback http:// with non-sk query secret: blocked before dial, err.Error() must redact query secret.
+	_, err := model.DiscoverModels(context.Background(), model.DiscoverRequest{
+		WireAPI:    model.WireAPIOpenAIResponses,
+		BaseURL:    "http://provider.example/v1?api_key=" + baseQueryCanary,
+		HTTPClient: failOnDial,
+	})
+	if !errors.Is(err, model.ErrDiscoveryInvalidInput) {
+		t.Fatalf("non-loopback http query secret err = %v, want ErrDiscoveryInvalidInput", err)
+	}
+	if dialed.Load() != 0 {
+		t.Fatalf("expected 0 dials, got %d", dialed.Load())
+	}
+	if strings.Contains(err.Error(), baseQueryCanary) || strings.Contains(err.Error(), baseQueryChunk) {
+		t.Fatalf("DiscoveryError.Error() leaked query secret: %s", err.Error())
+	}
+
+	// 2. AuthProvider writing ?key=<secret> when client.Do fails with *url.Error (wrapping context.Canceled):
+	//    error text must redact URL query secret while preserving errors.Is(err, context.Canceled).
+	cancelClient := &http.Client{
+		Transport: roundTripFunc(func(_ *http.Request) (*http.Response, error) {
+			return nil, context.Canceled
+		}),
+	}
+	_, transportErr := model.DiscoverModels(context.Background(), model.DiscoverRequest{
+		WireAPI:    model.WireAPIGoogleGemini,
+		BaseURL:    "https://127.0.0.1:1/v1",
+		Auth:       queryParamAuthProvider{param: "key", value: expandedQueryCanary},
+		HTTPClient: cancelClient,
+	})
+	if !errors.Is(transportErr, model.ErrDiscoveryNetwork) || !errors.Is(transportErr, context.Canceled) {
+		t.Fatalf("transport err = %v, want ErrDiscoveryNetwork wrapping context.Canceled", transportErr)
+	}
+	if strings.Contains(transportErr.Error(), expandedQueryCanary) || strings.Contains(transportErr.Error(), expandedQueryChunk) {
+		t.Fatalf("transport DiscoveryError.Error() leaked query secret: %s", transportErr.Error())
+	}
+
+	// 3. Upstream 404 / 500 with query secret in URL must redact URL in DiscoveryError.
+	for _, status := range []int{http.StatusNotFound, http.StatusInternalServerError} {
+		errSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			http.Error(w, `{"error":{"message":"upstream failed"}}`, status)
+		}))
+		defer errSrv.Close()
+
+		_, statusErr := model.DiscoverModels(context.Background(), model.DiscoverRequest{
+			WireAPI:    model.WireAPIOpenAIResponses,
+			BaseURL:    errSrv.URL + "/v1?api_key=" + baseQueryCanary,
+			HTTPClient: errSrv.Client(),
+		})
+		if statusErr == nil {
+			t.Fatalf("status %d expected error, got nil", status)
+		}
+		if strings.Contains(statusErr.Error(), baseQueryCanary) || strings.Contains(statusErr.Error(), baseQueryChunk) {
+			t.Fatalf("status %d DiscoveryError.Error() leaked query secret: %s", status, statusErr.Error())
+		}
+	}
+
+	// 4. Invalid req.Headers in SDK DiscoverModels rejected before dial with ErrDiscoveryInvalidInput.
+	for _, hdr := range []map[string]string{
+		{"Bad Header": "v"},
+		{"X-Test": "v1\r\nX-Injected: v2"},
+	} {
+		_, hdrErr := model.DiscoverModels(context.Background(), model.DiscoverRequest{
+			WireAPI:    model.WireAPIOpenAIResponses,
+			BaseURL:    "https://api.example.com/v1",
+			Headers:    hdr,
+			HTTPClient: failOnDial,
+		})
+		if !errors.Is(hdrErr, model.ErrDiscoveryInvalidInput) {
+			t.Fatalf("invalid header %v err = %v, want ErrDiscoveryInvalidInput", hdr, hdrErr)
+		}
+	}
+	if dialed.Load() != 0 {
+		t.Fatalf("expected 0 dials for invalid headers, got %d", dialed.Load())
+	}
+
+	// 5. DiscoverAndMerge does not write models.json when ctx is canceled before merge.
+	reg, err := model.OpenModelRegistry(filepath.Join(t.TempDir(), "models.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	cancelOnRespSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"data":[{"id":"should-not-persist"}]}`))
+		cancel()
+	}))
+	defer cancelOnRespSrv.Close()
+
+	if err := reg.UpsertProvider("cancelprov", testkit.ProviderCfg("CancelProv", model.WireAPIOpenAIResponses, cancelOnRespSrv.URL+"/v1")); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := reg.DiscoverAndMerge(ctx, "cancelprov", model.WithDiscoveryHTTPClient(cancelOnRespSrv.Client())); !errors.Is(err, context.Canceled) {
+		t.Fatalf("DiscoverAndMerge with canceled ctx err = %v, want context.Canceled", err)
+	}
+	if _, ok := reg.Model("cancelprov", "should-not-persist"); ok {
+		t.Fatal("DiscoverAndMerge persisted models despite canceled context")
+	}
+}

@@ -38,7 +38,7 @@ func newSessionTestServer(t *testing.T, opts ...core.Option) (*Server, *core.Run
 	return srv, rt, srv.Handler()
 }
 
-func doAPIRequest(handler http.Handler, method, target, body string) *httptest.ResponseRecorder {
+func doSessionRequest(handler http.Handler, method, target, body string) *httptest.ResponseRecorder {
 	reqBody := http.NoBody
 	var req *http.Request
 	if body != "" || method == http.MethodPost || method == http.MethodPatch || method == http.MethodPut {
@@ -161,7 +161,7 @@ func TestSessionCreateDefaultsAndValidation(t *testing.T) {
 	}
 
 	// Default creation falls back to rt.DefaultModel() and emits EventSessionUpdated.
-	rec := doAPIRequest(handler, http.MethodPost, "/api/sessions", `{}`)
+	rec := doSessionRequest(handler, http.MethodPost, "/api/sessions", `{}`)
 	if rec.Code != http.StatusCreated {
 		t.Fatalf("POST /api/sessions {} status = %d, want 201 (body=%s)", rec.Code, rec.Body.String())
 	}
@@ -179,7 +179,7 @@ func TestSessionCreateDefaultsAndValidation(t *testing.T) {
 	}
 
 	// Explicit creation with project_id, title, bare unique model normalization, and metadata.
-	rec2 := doAPIRequest(handler, http.MethodPost, "/api/sessions",
+	rec2 := doSessionRequest(handler, http.MethodPost, "/api/sessions",
 		`{"project_id":"`+proj.ID+`","title":"Design Review","active_model":"gpt-5","metadata":{"env":"dev"}}`)
 	if rec2.Code != http.StatusCreated {
 		t.Fatalf("POST /api/sessions explicit status = %d, want 201 (body=%s)", rec2.Code, rec2.Body.String())
@@ -217,7 +217,7 @@ func TestSessionCreateDefaultsAndValidation(t *testing.T) {
 	}
 	for _, tc := range errCases {
 		t.Run(tc.name, func(t *testing.T) {
-			errRec := doAPIRequest(handler, http.MethodPost, "/api/sessions", tc.body)
+			errRec := doSessionRequest(handler, http.MethodPost, "/api/sessions", tc.body)
 			assertAPIError(t, errRec, tc.wantStatus, tc.wantCode)
 		})
 	}
@@ -239,7 +239,7 @@ func TestSessionListGetDeleteAndPagination(t *testing.T) {
 	sub := subscribeEvents(t, rt)
 
 	// Empty list returns top-level non-null empty array and empty pagination metadata.
-	emptyRec := doAPIRequest(handler, http.MethodGet, "/api/sessions", "")
+	emptyRec := doSessionRequest(handler, http.MethodGet, "/api/sessions", "")
 	assertEmptyPageResponse(t, emptyRec)
 
 	prjA, err := rt.Store().CreateProject(ctx, store.Project{Name: "Alpha"})
@@ -286,7 +286,7 @@ func TestSessionListGetDeleteAndPagination(t *testing.T) {
 		if marker != "" {
 			target += "&marker=" + marker
 		}
-		pageRec := doAPIRequest(handler, http.MethodGet, target, "")
+		pageRec := doSessionRequest(handler, http.MethodGet, target, "")
 		if pageRec.Code != http.StatusOK {
 			t.Fatalf("GET %s status = %d (body=%s)", target, pageRec.Code, pageRec.Body.String())
 		}
@@ -307,7 +307,7 @@ func TestSessionListGetDeleteAndPagination(t *testing.T) {
 	}
 
 	// include_archived=true surfaces sArch.
-	archRec := doAPIRequest(handler, http.MethodGet, "/api/sessions?project_id="+prjA.ID+"&include_archived=true", "")
+	archRec := doSessionRequest(handler, http.MethodGet, "/api/sessions?project_id="+prjA.ID+"&include_archived=true", "")
 	if archRec.Code != http.StatusOK {
 		t.Fatalf("GET include_archived=true status = %d", archRec.Code)
 	}
@@ -338,26 +338,26 @@ func TestSessionListGetDeleteAndPagination(t *testing.T) {
 		"/api/sessions/ses%201",
 		"/api/sessions?project_id=%20",
 	} {
-		badRec := doAPIRequest(handler, http.MethodGet, badTarget, "")
+		badRec := doSessionRequest(handler, http.MethodGet, badTarget, "")
 		assertAPIError(t, badRec, http.StatusBadRequest, ErrCodeInvalidInput)
 	}
 
 	// GET single session: hit and miss.
-	getRec := doAPIRequest(handler, http.MethodGet, "/api/sessions/"+sOther.ID, "")
+	getRec := doSessionRequest(handler, http.MethodGet, "/api/sessions/"+sOther.ID, "")
 	if getRec.Code != http.StatusOK {
 		t.Fatalf("GET /api/sessions/{id} status = %d", getRec.Code)
 	}
 	if got := decodeBodyJSON[sessionResponse](t, getRec); got.ID != sOther.ID || got.ProjectID != prjB.ID {
 		t.Fatalf("GET /api/sessions/{id} = %+v", got)
 	}
-	assertAPIError(t, doAPIRequest(handler, http.MethodGet, "/api/sessions/missing-session", ""), http.StatusNotFound, ErrCodeNotFound)
+	assertAPIError(t, doSessionRequest(handler, http.MethodGet, "/api/sessions/missing-session", ""), http.StatusNotFound, ErrCodeNotFound)
 
 	// DELETE removes session, emits deleted event, preserves forked child, and returns 404 thereafter.
 	child, err := rt.Store().ForkSession(ctx, store.ForkSessionParams{SourceSessionID: s1.ID, UpToSeq: 0})
 	if err != nil {
 		t.Fatal(err)
 	}
-	delRec := doAPIRequest(handler, http.MethodDelete, "/api/sessions/"+s1.ID, "")
+	delRec := doSessionRequest(handler, http.MethodDelete, "/api/sessions/"+s1.ID, "")
 	if delRec.Code != http.StatusNoContent || delRec.Body.Len() != 0 {
 		t.Fatalf("DELETE status=%d body=%q, want 204 empty body", delRec.Code, delRec.Body.String())
 	}
@@ -365,10 +365,10 @@ func TestSessionListGetDeleteAndPagination(t *testing.T) {
 	if ev.Type != core.EventSessionUpdated || ev.SessionID != s1.ID || data.Action != "deleted" {
 		t.Fatalf("unexpected delete event: ev=%+v data=%+v", ev, data)
 	}
-	assertAPIError(t, doAPIRequest(handler, http.MethodGet, "/api/sessions/"+s1.ID, ""), http.StatusNotFound, ErrCodeNotFound)
-	assertAPIError(t, doAPIRequest(handler, http.MethodDelete, "/api/sessions/"+s1.ID, ""), http.StatusNotFound, ErrCodeNotFound)
+	assertAPIError(t, doSessionRequest(handler, http.MethodGet, "/api/sessions/"+s1.ID, ""), http.StatusNotFound, ErrCodeNotFound)
+	assertAPIError(t, doSessionRequest(handler, http.MethodDelete, "/api/sessions/"+s1.ID, ""), http.StatusNotFound, ErrCodeNotFound)
 
-	childRec := doAPIRequest(handler, http.MethodGet, "/api/sessions/"+child.ID, "")
+	childRec := doSessionRequest(handler, http.MethodGet, "/api/sessions/"+child.ID, "")
 	if childRec.Code != http.StatusOK {
 		t.Fatalf("GET surviving child status = %d", childRec.Code)
 	}
@@ -401,7 +401,7 @@ func TestSessionPatchOptimisticLockAndConcurrencyInvariant8(t *testing.T) {
 	}
 
 	// Partial update of title only preserves project_id, active_model, paused, metadata and increments version.
-	recV2 := doAPIRequest(handler, http.MethodPatch, "/api/sessions/"+sess.ID, `{"version":1,"title":"Renamed"}`)
+	recV2 := doSessionRequest(handler, http.MethodPatch, "/api/sessions/"+sess.ID, `{"version":1,"title":"Renamed"}`)
 	if recV2.Code != http.StatusOK {
 		t.Fatalf("PATCH v1->v2 status = %d (body=%s)", recV2.Code, recV2.Body.String())
 	}
@@ -416,7 +416,7 @@ func TestSessionPatchOptimisticLockAndConcurrencyInvariant8(t *testing.T) {
 	}
 
 	// Switch model (with bare ref normalization) + archive + update metadata.
-	recV3 := doAPIRequest(handler, http.MethodPatch, "/api/sessions/"+sess.ID,
+	recV3 := doSessionRequest(handler, http.MethodPatch, "/api/sessions/"+sess.ID,
 		`{"version":2,"active_model":"gpt-5","archived":true,"metadata":{"k":"v2"}}`)
 	if recV3.Code != http.StatusOK {
 		t.Fatalf("PATCH v2->v3 status = %d (body=%s)", recV3.Code, recV3.Body.String())
@@ -428,7 +428,7 @@ func TestSessionPatchOptimisticLockAndConcurrencyInvariant8(t *testing.T) {
 	_, _ = readSessionEvent(t, sub)
 
 	// Unarchive + unlink project_id (null) + clear active_model ("").
-	recV4 := doAPIRequest(handler, http.MethodPatch, "/api/sessions/"+sess.ID,
+	recV4 := doSessionRequest(handler, http.MethodPatch, "/api/sessions/"+sess.ID,
 		`{"version":3,"archived":false,"project_id":null,"active_model":""}`)
 	if recV4.Code != http.StatusOK {
 		t.Fatalf("PATCH v3->v4 status = %d (body=%s)", recV4.Code, recV4.Body.String())
@@ -440,7 +440,7 @@ func TestSessionPatchOptimisticLockAndConcurrencyInvariant8(t *testing.T) {
 	_, _ = readSessionEvent(t, sub)
 
 	// Sequential stale version fails with 409 conflict without clobbering v4.
-	staleRec := doAPIRequest(handler, http.MethodPatch, "/api/sessions/"+sess.ID, `{"version":2,"title":"StaleOverwrite"}`)
+	staleRec := doSessionRequest(handler, http.MethodPatch, "/api/sessions/"+sess.ID, `{"version":2,"title":"StaleOverwrite"}`)
 	assertAPIError(t, staleRec, http.StatusConflict, ErrCodeConflict)
 
 	// Validation & error cases.
@@ -470,11 +470,11 @@ func TestSessionPatchOptimisticLockAndConcurrencyInvariant8(t *testing.T) {
 	}
 	for _, tc := range badPatches {
 		t.Run(tc.name, func(t *testing.T) {
-			errRec := doAPIRequest(handler, http.MethodPatch, tc.path, tc.body)
+			errRec := doSessionRequest(handler, http.MethodPatch, tc.path, tc.body)
 			assertAPIError(t, errRec, tc.wantStatus, tc.wantCode)
 		})
 	}
-	assertAPIError(t, doAPIRequest(handler, http.MethodPut, "/api/sessions/"+sess.ID, `{}`), http.StatusMethodNotAllowed, ErrCodeMethodNotAllowed)
+	assertAPIError(t, doSessionRequest(handler, http.MethodPut, "/api/sessions/"+sess.ID, `{}`), http.StatusMethodNotAllowed, ErrCodeMethodNotAllowed)
 
 	// Concurrent PATCH race on version 4 (12 goroutines -> exactly 1 wins 200, 11 get 409 conflict).
 	const workers = 12
@@ -490,7 +490,7 @@ func TestSessionPatchOptimisticLockAndConcurrencyInvariant8(t *testing.T) {
 			defer wg.Done()
 			<-start
 			title := "RaceWinner-" + string(rune('A'+idx))
-			raceRec := doAPIRequest(handler, http.MethodPatch, "/api/sessions/"+sess.ID,
+			raceRec := doSessionRequest(handler, http.MethodPatch, "/api/sessions/"+sess.ID,
 				`{"version":4,"title":"`+title+`"}`)
 			switch raceRec.Code {
 			case http.StatusOK:
@@ -524,13 +524,13 @@ func TestSessionMessagesPaginationAndUnknownCostInvariant6(t *testing.T) {
 	_, rt, handler := newSessionTestServer(t)
 	ctx := context.Background()
 
-	assertAPIError(t, doAPIRequest(handler, http.MethodGet, "/api/sessions/missing/messages", ""), http.StatusNotFound, ErrCodeNotFound)
+	assertAPIError(t, doSessionRequest(handler, http.MethodGet, "/api/sessions/missing/messages", ""), http.StatusNotFound, ErrCodeNotFound)
 
 	sess, err := rt.Store().CreateSession(ctx, store.Session{Title: "History"})
 	if err != nil {
 		t.Fatal(err)
 	}
-	emptyRec := doAPIRequest(handler, http.MethodGet, "/api/sessions/"+sess.ID+"/messages", "")
+	emptyRec := doSessionRequest(handler, http.MethodGet, "/api/sessions/"+sess.ID+"/messages", "")
 	assertEmptyPageResponse(t, emptyRec)
 
 	run, err := rt.Store().CreateRun(ctx, store.Run{SessionID: sess.ID, Status: store.RunStatusRunning})
@@ -594,7 +594,7 @@ func TestSessionMessagesPaginationAndUnknownCostInvariant6(t *testing.T) {
 		if marker != "" {
 			target += "&marker=" + marker
 		}
-		rec := doAPIRequest(handler, http.MethodGet, target, "")
+		rec := doSessionRequest(handler, http.MethodGet, target, "")
 		if rec.Code != http.StatusOK {
 			t.Fatalf("GET %s status = %d (body=%s)", target, rec.Code, rec.Body.String())
 		}
@@ -645,8 +645,8 @@ func TestSessionMessagesPaginationAndUnknownCostInvariant6(t *testing.T) {
 	}
 
 	// Invalid marker / limit return 400 invalid_input.
-	assertAPIError(t, doAPIRequest(handler, http.MethodGet, "/api/sessions/"+sess.ID+"/messages?marker=999", ""), http.StatusBadRequest, ErrCodeInvalidInput)
-	assertAPIError(t, doAPIRequest(handler, http.MethodGet, "/api/sessions/"+sess.ID+"/messages?limit=0", ""), http.StatusBadRequest, ErrCodeInvalidInput)
+	assertAPIError(t, doSessionRequest(handler, http.MethodGet, "/api/sessions/"+sess.ID+"/messages?marker=999", ""), http.StatusBadRequest, ErrCodeInvalidInput)
+	assertAPIError(t, doSessionRequest(handler, http.MethodGet, "/api/sessions/"+sess.ID+"/messages?limit=0", ""), http.StatusBadRequest, ErrCodeInvalidInput)
 }
 
 func TestSessionForkAndIncompleteStepContract(t *testing.T) {
@@ -696,13 +696,13 @@ func TestSessionForkAndIncompleteStepContract(t *testing.T) {
 	}
 
 	// #89 resolution: incomplete step via (run_id, step_no) or explicit up_to_seq returns 409 conflict.
-	assertAPIError(t, doAPIRequest(handler, http.MethodPost, "/api/sessions/"+sess.ID+"/fork",
+	assertAPIError(t, doSessionRequest(handler, http.MethodPost, "/api/sessions/"+sess.ID+"/fork",
 		`{"run_id":"`+run1.ID+`","step_no":1}`), http.StatusConflict, ErrCodeConflict)
-	assertAPIError(t, doAPIRequest(handler, http.MethodPost, "/api/sessions/"+sess.ID+"/fork",
+	assertAPIError(t, doSessionRequest(handler, http.MethodPost, "/api/sessions/"+sess.ID+"/fork",
 		`{"up_to_seq":2}`), http.StatusConflict, ErrCodeConflict)
 
 	// Earlier complete step (step_no: 0 -> seq 1) succeeds even while step 1 is incomplete.
-	recStep0 := doAPIRequest(handler, http.MethodPost, "/api/sessions/"+sess.ID+"/fork",
+	recStep0 := doSessionRequest(handler, http.MethodPost, "/api/sessions/"+sess.ID+"/fork",
 		`{"run_id":"`+run1.ID+`","step_no":0,"title":"Step0 Fork"}`)
 	if recStep0.Code != http.StatusCreated {
 		t.Fatalf("fork step0 status = %d (body=%s)", recStep0.Code, recStep0.Body.String())
@@ -741,10 +741,10 @@ func TestSessionForkAndIncompleteStepContract(t *testing.T) {
 	}
 
 	// Now (run1, step_no=1) resolves to seq 3 and succeeds, while explicit up_to_seq=2 still splits pair -> 409 conflict!
-	assertAPIError(t, doAPIRequest(handler, http.MethodPost, "/api/sessions/"+sess.ID+"/fork",
+	assertAPIError(t, doSessionRequest(handler, http.MethodPost, "/api/sessions/"+sess.ID+"/fork",
 		`{"up_to_seq":2}`), http.StatusConflict, ErrCodeConflict)
 
-	recStep1 := doAPIRequest(handler, http.MethodPost, "/api/sessions/"+sess.ID+"/fork",
+	recStep1 := doSessionRequest(handler, http.MethodPost, "/api/sessions/"+sess.ID+"/fork",
 		`{"run_id":"`+run1.ID+`","step_no":1,"active_model":"gpt-5"}`)
 	if recStep1.Code != http.StatusCreated {
 		t.Fatalf("fork complete step1 status = %d (body=%s)", recStep1.Code, recStep1.Body.String())
@@ -756,7 +756,7 @@ func TestSessionForkAndIncompleteStepContract(t *testing.T) {
 	_, _ = readSessionEvent(t, sub)
 
 	// Verify forked child messages preserve seq 1..3 and cost_usd == null invariant.
-	msgsRec := doAPIRequest(handler, http.MethodGet, "/api/sessions/"+fork1.ID+"/messages", "")
+	msgsRec := doSessionRequest(handler, http.MethodGet, "/api/sessions/"+fork1.ID+"/messages", "")
 	if msgsRec.Code != http.StatusOK {
 		t.Fatalf("GET forked messages status = %d", msgsRec.Code)
 	}
@@ -775,7 +775,7 @@ func TestSessionForkAndIncompleteStepContract(t *testing.T) {
 		{upToSeq: 3, wantMsgs: 3},
 		{upToSeq: 999, wantMsgs: 3},
 	} {
-		recSeq := doAPIRequest(handler, http.MethodPost, "/api/sessions/"+sess.ID+"/fork",
+		recSeq := doSessionRequest(handler, http.MethodPost, "/api/sessions/"+sess.ID+"/fork",
 			`{"up_to_seq":`+strconv.FormatInt(tc.upToSeq, 10)+`}`)
 		if recSeq.Code != http.StatusCreated {
 			t.Fatalf("fork up_to_seq=%d status = %d (body=%s)", tc.upToSeq, recSeq.Code, recSeq.Body.String())
@@ -785,7 +785,7 @@ func TestSessionForkAndIncompleteStepContract(t *testing.T) {
 			t.Fatalf("fork up_to_seq=%d got ForkedUpToSeq=%d", tc.upToSeq, child.ForkedUpToSeq)
 		}
 		_, _ = readSessionEvent(t, sub)
-		childMsgsRec := doAPIRequest(handler, http.MethodGet, "/api/sessions/"+child.ID+"/messages", "")
+		childMsgsRec := doSessionRequest(handler, http.MethodGet, "/api/sessions/"+child.ID+"/messages", "")
 		if childMsgsRec.Code != http.StatusOK {
 			t.Fatalf("GET child messages status = %d", childMsgsRec.Code)
 		}
@@ -801,7 +801,7 @@ func TestSessionForkAndIncompleteStepContract(t *testing.T) {
 	}
 
 	// Explicit up_to_seq=0 forks empty history cleanly.
-	recZero := doAPIRequest(handler, http.MethodPost, "/api/sessions/"+sess.ID+"/fork", `{"up_to_seq":0}`)
+	recZero := doSessionRequest(handler, http.MethodPost, "/api/sessions/"+sess.ID+"/fork", `{"up_to_seq":0}`)
 	if recZero.Code != http.StatusCreated {
 		t.Fatalf("fork up_to_seq=0 status = %d (body=%s)", recZero.Code, recZero.Body.String())
 	}
@@ -838,7 +838,7 @@ func TestSessionForkAndIncompleteStepContract(t *testing.T) {
 	}
 	for _, tc := range forkErrCases {
 		t.Run(tc.name, func(t *testing.T) {
-			errRec := doAPIRequest(handler, http.MethodPost, "/api/sessions/"+tc.sessionID+"/fork", tc.body)
+			errRec := doSessionRequest(handler, http.MethodPost, "/api/sessions/"+tc.sessionID+"/fork", tc.body)
 			assertAPIError(t, errRec, tc.wantStatus, tc.wantCode)
 		})
 	}
@@ -870,7 +870,7 @@ func TestSessionEndpointsClosedRuntime(t *testing.T) {
 		{http.MethodPost, "/api/sessions/" + sess.ID + "/fork", `{"up_to_seq":0}`},
 	}
 	for _, tc := range cases {
-		rec := doAPIRequest(handler, tc.method, tc.path, tc.body)
+		rec := doSessionRequest(handler, tc.method, tc.path, tc.body)
 		assertAPIError(t, rec, http.StatusServiceUnavailable, ErrCodeRuntimeClosed)
 	}
 }
@@ -886,7 +886,7 @@ func TestSessionWritesSucceedWhenEventBusClosed(t *testing.T) {
 	}
 
 	// Create commits to SQLite and returns 201 with the committed session even when EventBus is closed.
-	createRec := doAPIRequest(handler, http.MethodPost, "/api/sessions", `{"title":"BusClosed"}`)
+	createRec := doSessionRequest(handler, http.MethodPost, "/api/sessions", `{"title":"BusClosed"}`)
 	if createRec.Code != http.StatusCreated {
 		t.Fatalf("POST /api/sessions with closed bus status = %d, want 201 (body=%s)", createRec.Code, createRec.Body.String())
 	}
@@ -896,7 +896,7 @@ func TestSessionWritesSucceedWhenEventBusClosed(t *testing.T) {
 	}
 
 	// Patch commits to SQLite and returns 200 with incremented version.
-	patchRec := doAPIRequest(handler, http.MethodPatch, "/api/sessions/"+created.ID, `{"version":1,"title":"Updated"}`)
+	patchRec := doSessionRequest(handler, http.MethodPatch, "/api/sessions/"+created.ID, `{"version":1,"title":"Updated"}`)
 	if patchRec.Code != http.StatusOK {
 		t.Fatalf("PATCH /api/sessions with closed bus status = %d, want 200 (body=%s)", patchRec.Code, patchRec.Body.String())
 	}
@@ -906,7 +906,7 @@ func TestSessionWritesSucceedWhenEventBusClosed(t *testing.T) {
 	}
 
 	// Fork commits child session to SQLite and returns 201 with the child session ID.
-	forkRec := doAPIRequest(handler, http.MethodPost, "/api/sessions/"+created.ID+"/fork", `{"up_to_seq":0,"title":"Forked"}`)
+	forkRec := doSessionRequest(handler, http.MethodPost, "/api/sessions/"+created.ID+"/fork", `{"up_to_seq":0,"title":"Forked"}`)
 	if forkRec.Code != http.StatusCreated {
 		t.Fatalf("POST /fork with closed bus status = %d, want 201 (body=%s)", forkRec.Code, forkRec.Body.String())
 	}
@@ -919,7 +919,7 @@ func TestSessionWritesSucceedWhenEventBusClosed(t *testing.T) {
 	}
 
 	// Delete commits to SQLite and returns 204.
-	delRec := doAPIRequest(handler, http.MethodDelete, "/api/sessions/"+created.ID, "")
+	delRec := doSessionRequest(handler, http.MethodDelete, "/api/sessions/"+created.ID, "")
 	if delRec.Code != http.StatusNoContent {
 		t.Fatalf("DELETE /api/sessions with closed bus status = %d, want 204 (body=%s)", delRec.Code, delRec.Body.String())
 	}
@@ -952,20 +952,20 @@ func TestSessionUpdatedEventPayloadClearsFieldsAndPreservesForkLink(t *testing.T
 	}
 
 	// Fork child at up_to_seq=1, then archive it (version 1 -> 2), then clear all nullable/clearable fields (version 2 -> 3).
-	forkRec := doAPIRequest(handler, http.MethodPost, "/api/sessions/"+parent.ID+"/fork", `{"up_to_seq":1}`)
+	forkRec := doSessionRequest(handler, http.MethodPost, "/api/sessions/"+parent.ID+"/fork", `{"up_to_seq":1}`)
 	if forkRec.Code != http.StatusCreated {
 		t.Fatalf("POST /fork status = %d (body=%s)", forkRec.Code, forkRec.Body.String())
 	}
 	child := decodeBodyJSON[sessionResponse](t, forkRec)
 	_, _ = readSessionEvent(t, sub)
 
-	archRec := doAPIRequest(handler, http.MethodPatch, "/api/sessions/"+child.ID, `{"version":1,"archived":true}`)
+	archRec := doSessionRequest(handler, http.MethodPatch, "/api/sessions/"+child.ID, `{"version":1,"archived":true}`)
 	if archRec.Code != http.StatusOK {
 		t.Fatalf("PATCH archive status = %d (body=%s)", archRec.Code, archRec.Body.String())
 	}
 	_, _ = readSessionEvent(t, sub)
 
-	clearRec := doAPIRequest(handler, http.MethodPatch, "/api/sessions/"+child.ID,
+	clearRec := doSessionRequest(handler, http.MethodPatch, "/api/sessions/"+child.ID,
 		`{"version":2,"archived":false,"project_id":null,"active_model":"","title":""}`)
 	if clearRec.Code != http.StatusOK {
 		t.Fatalf("PATCH clear status = %d (body=%s)", clearRec.Code, clearRec.Body.String())
@@ -992,7 +992,7 @@ func TestSessionUpdatedEventPayloadClearsFieldsAndPreservesForkLink(t *testing.T
 	}
 
 	// Deleted event only contains action and session_id.
-	delRec := doAPIRequest(handler, http.MethodDelete, "/api/sessions/"+child.ID, "")
+	delRec := doSessionRequest(handler, http.MethodDelete, "/api/sessions/"+child.ID, "")
 	if delRec.Code != http.StatusNoContent {
 		t.Fatalf("DELETE child status = %d", delRec.Code)
 	}
@@ -1043,7 +1043,7 @@ func TestSessionEndpointsClosedRuntimeWithExternalStore(t *testing.T) {
 		{http.MethodPost, "/api/sessions/" + sess.ID + "/fork", `{"up_to_seq":0}`},
 	}
 	for _, tc := range cases {
-		rec := doAPIRequest(handler, tc.method, tc.path, tc.body)
+		rec := doSessionRequest(handler, tc.method, tc.path, tc.body)
 		assertAPIError(t, rec, http.StatusServiceUnavailable, ErrCodeRuntimeClosed)
 	}
 

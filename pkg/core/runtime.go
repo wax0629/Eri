@@ -247,17 +247,17 @@ func (r *Runtime) HomeDir() string {
 	return r.homeDir
 }
 
+// IsClosed reports whether the runtime is nil or has begun shutting down.
+func (r *Runtime) IsClosed() bool {
+	return r == nil || r.closed.Load()
+}
+
 // ResolveProvider resolves modelRef into a ModelSpec and streaming Provider via ProviderRouter.
 func (r *Runtime) ResolveProvider(modelRef string) (model.ModelSpec, model.Provider, error) {
 	if r == nil {
 		return model.ModelSpec{}, nil, fmt.Errorf("%w: runtime is nil", ErrInvalidProviderRouterConfig)
 	}
 	return r.router.Resolve(modelRef)
-}
-
-// IsClosed reports whether the runtime has started shutting down or is already closed.
-func (r *Runtime) IsClosed() bool {
-	return r == nil || r.closed.Load()
 }
 
 func (r *Runtime) beginOp() error {
