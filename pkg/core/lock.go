@@ -37,6 +37,7 @@ type SchedulerLock struct {
 	path     string
 	file     *os.File
 	released bool
+	borrowed bool
 }
 
 // AcquireSchedulerLock acquires the non-blocking exclusive scheduler lock at <homeDir>/runtime.lock.
@@ -46,11 +47,15 @@ func AcquireSchedulerLock(homeDir string) (*SchedulerLock, error) {
 	if trimmed == "" {
 		return nil, fmt.Errorf("%w: empty home directory", ErrInvalidHome)
 	}
-	cleanHome := filepath.Clean(trimmed)
+	cleanHome, err := filepath.Abs(filepath.Clean(trimmed))
+	if err != nil {
+		return nil, fmt.Errorf("%w: resolve home directory: %w", ErrInvalidHome, err)
+	}
 	if err := os.MkdirAll(cleanHome, schedulerDirPerm); err != nil {
 		return nil, fmt.Errorf("create home directory %s: %w", cleanHome, err)
 	}
 	lockPath := filepath.Join(cleanHome, SchedulerLockFileName)
+	//nolint:gosec // lockPath is always constructed internally as <cleanHome>/runtime.lock.
 	f, err := os.OpenFile(lockPath, os.O_CREATE|os.O_RDWR, schedulerFilePerm)
 	if err != nil {
 		return nil, fmt.Errorf("open scheduler lock %s: %w", lockPath, err)
@@ -108,6 +113,7 @@ func (l *SchedulerLock) Release() error {
 		return nil
 	}
 	l.released = true
+	l.borrowed = false
 	unlockErr := unlockFile(l.file)
 	closeErr := l.file.Close()
 	l.file = nil
@@ -115,6 +121,59 @@ func (l *SchedulerLock) Release() error {
 		return unlockErr
 	}
 	return closeErr
+}
+
+// matchesHomeDir validates under l.mu that l holds an active open file handle pointing
+// to the same underlying lock file as <homeDir>/runtime.lock.
+func (l *SchedulerLock) matchesHomeDir(homeDir string) error {
+	if l == nil {
+		return nil
+	}
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if l.released || l.file == nil {
+		return fmt.Errorf("%w: injected scheduler lock has already been released", ErrInvalidConfig)
+	}
+	openInfo, err := l.file.Stat()
+	if err != nil {
+		return fmt.Errorf("%w: stat injected scheduler lock handle: %w", ErrInvalidConfig, err)
+	}
+	expectedPath := filepath.Join(homeDir, SchedulerLockFileName)
+	targetInfo, err := os.Stat(expectedPath)
+	if err != nil {
+		return fmt.Errorf("%w: scheduler lock does not belong to home %q: %w", ErrInvalidConfig, homeDir, err)
+	}
+	if !os.SameFile(openInfo, targetInfo) {
+		return fmt.Errorf("%w: scheduler lock %q does not match home %q", ErrInvalidConfig, l.path, homeDir)
+	}
+	return nil
+}
+
+// borrow atomically claims exclusive runtime usage of an externally owned SchedulerLock.
+func (l *SchedulerLock) borrow() error {
+	if l == nil {
+		return fmt.Errorf("%w: injected scheduler lock is nil", ErrSchedulerLocked)
+	}
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if l.released || l.file == nil {
+		return fmt.Errorf("%w: injected scheduler lock has been released", ErrSchedulerLocked)
+	}
+	if l.borrowed {
+		return fmt.Errorf("%w: injected scheduler lock is already in use by another active runtime", ErrSchedulerLocked)
+	}
+	l.borrowed = true
+	return nil
+}
+
+// releaseBorrow ends exclusive runtime usage without releasing the caller's underlying file lock.
+func (l *SchedulerLock) releaseBorrow() {
+	if l == nil {
+		return
+	}
+	l.mu.Lock()
+	l.borrowed = false
+	l.mu.Unlock()
 }
 
 // ServerEndpoint describes a running local eri serve instance persisted in <homeDir>/server.json.
@@ -141,7 +200,10 @@ func WriteServerEndpoint(homeDir string, ep ServerEndpoint) error {
 		ep.StartedAt = ep.StartedAt.UTC()
 	}
 
-	cleanHome := filepath.Clean(trimmed)
+	cleanHome, err := filepath.Abs(filepath.Clean(trimmed))
+	if err != nil {
+		return fmt.Errorf("%w: resolve home directory: %w", ErrInvalidHome, err)
+	}
 	if err := os.MkdirAll(cleanHome, schedulerDirPerm); err != nil {
 		return fmt.Errorf("create home directory %s: %w", cleanHome, err)
 	}

@@ -282,3 +282,197 @@ func TestReconcileCommittedToolStepPreservesAcceptedResultsOnCancel(t *testing.T
 		t.Fatalf("forked messages = (%+v, %v), want assistant + accepted tool_result", forkMsgs, err)
 	}
 }
+
+func TestPauseSessionOptimisticConflictAndSlotHandoff(t *testing.T) {
+	t.Parallel()
+
+	rt, err := New(WithHome(t.TempDir()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = rt.Close() })
+
+	ctx := context.Background()
+	sess, err := rt.Store().CreateSession(ctx, store.Session{Title: "RacePause"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	sub, err := rt.Events().Subscribe(ctx, SubscribeOptions{SessionID: sess.ID, BufferSize: 8})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = sub.Close() })
+
+	// Simulate another writer bumping Session.Version between GetSession and UpdateSession.
+	rt.beforeSessionUpdate = func() {
+		latest, getErr := rt.Store().GetSession(ctx, sess.ID)
+		if getErr != nil {
+			t.Errorf("GetSession in hook: %v", getErr)
+			return
+		}
+		latest.Title = "UpdatedConcurrently"
+		if _, upErr := rt.Store().UpdateSession(ctx, latest); upErr != nil {
+			t.Errorf("UpdateSession in hook: %v", upErr)
+		}
+	}
+
+	if _, err := rt.PauseSession(ctx, sess.ID); !errors.Is(err, store.ErrConflict) {
+		t.Fatalf("PauseSession under concurrent update = %v, want store.ErrConflict", err)
+	}
+	select {
+	case ev := <-sub.Events():
+		t.Fatalf("unexpected event published on optimistic conflict: %+v", ev)
+	default:
+	}
+
+	// Verify registerActiveSlot waits cleanly for previous slot release instead of overwriting.
+	slot1 := &activeSessionSlot{sessionID: sess.ID, runID: "run_1", releasedCh: make(chan struct{})}
+	slot2 := &activeSessionSlot{sessionID: sess.ID, runID: "run_2", releasedCh: make(chan struct{})}
+	rt.registerActiveSlot(slot1)
+
+	waitingForSlot1 := make(chan struct{}, 1)
+	rt.onActiveSlotWait = func() {
+		select {
+		case waitingForSlot1 <- struct{}{}:
+		default:
+		}
+	}
+
+	registered2 := make(chan struct{})
+	go func() {
+		rt.registerActiveSlot(slot2)
+		close(registered2)
+	}()
+
+	select {
+	case <-waitingForSlot1:
+	case <-registered2:
+		t.Fatal("slot2 registered before observing slot1")
+	case <-time.After(2 * time.Second):
+		t.Fatal("slot2 did not enter wait branch for slot1")
+	}
+	select {
+	case <-registered2:
+		t.Fatal("slot2 registered before slot1 released")
+	default:
+	}
+
+	rt.unregisterActiveSlot(sess.ID, slot1)
+	select {
+	case <-registered2:
+	case <-time.After(2 * time.Second):
+		t.Fatal("slot2 did not register after slot1 released")
+	}
+	rt.unregisterActiveSlot(sess.ID, slot2)
+}
+
+func TestSchedulerInternalResumeWakeupAndStrandedRunFinalizer(t *testing.T) {
+	t.Parallel()
+
+	ctx := context.Background()
+	prov := model.NewReplayProvider([]model.ReplayTurn{
+		{Events: []model.StreamEvent{
+			{Type: model.StreamEventTextDelta, Delta: "woken"},
+			{Type: model.StreamEventDone, StopReason: model.StopReasonStop},
+		}},
+	})
+	rt, err := New(
+		WithHome(t.TempDir()),
+		WithDefaultModel("anthropic/claude-sonnet-4-5"),
+		WithModelSpec("anthropic/claude-sonnet-4-5", model.ModelSpec{
+			Provider: "anthropic", WireAPI: model.WireAPIAnthropicMessages, Model: "claude-sonnet-4-5", ContextWindow: 128000,
+		}),
+		WithProvider("anthropic", prov),
+		WithWorkerCount(1),
+		WithPollInterval(30*time.Second),
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = rt.Close() })
+
+	idleCh := make(chan struct{}, 8)
+	rt.onWorkerIdle = func() {
+		select {
+		case idleCh <- struct{}{}:
+		default:
+		}
+	}
+
+	sess, err := rt.Store().CreateSession(ctx, store.Session{Title: "DeterministicWakeup", Paused: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, inserted, err := rt.SendUserMessage(ctx, SendUserMessageRequest{
+		IdempotencyKey: "wake-1", SessionID: sess.ID, Text: "wake me immediately",
+	}); err != nil || !inserted {
+		t.Fatalf("SendUserMessage = (%v, %v)", inserted, err)
+	}
+	if err := rt.Start(ctx); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+
+	// Confirm the single worker observed the paused queue and entered idle sleep (30s poll).
+	select {
+	case <-idleCh:
+	case <-time.After(2 * time.Second):
+		t.Fatal("worker did not enter idle wait state")
+	}
+
+	// Single ResumeSession must wake the sleeping worker well below the 30s PollInterval.
+	resumed, err := rt.ResumeSession(ctx, sess.ID)
+	if err != nil || resumed.Paused {
+		t.Fatalf("ResumeSession = (%+v, %v)", resumed, err)
+	}
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		runs, err := rt.Store().ListRuns(ctx, sess.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(runs) == 1 && runs[0].Status == store.RunStatusCompleted {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("ResumeSession did not wake worker before poll interval; runs=%+v", runs)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+
+	// Verify finalizeStrandedRun: closes a still-owned running Run, but never overwrites
+	// a run taken over by a newer epoch or an already terminal run.
+	strandedSess, err := rt.Store().CreateSession(ctx, store.Session{Title: "Stranded"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ownedRun, err := rt.Store().CreateRun(ctx, store.Run{SessionID: strandedSess.ID, Status: store.RunStatusRunning})
+	if err != nil {
+		t.Fatal(err)
+	}
+	rt.finalizeStrandedRun(ctx, ownedRun, errors.New("transient verifyRunningLease error"))
+	afterOwned, err := rt.Store().GetRun(ctx, ownedRun.ID)
+	if err != nil || afterOwned.Status != store.RunStatusFailed {
+		t.Fatalf("stranded owned run = (%+v, %v), want failed", afterOwned, err)
+	}
+
+	// Already terminal run must remain completed.
+	rt.finalizeStrandedRun(ctx, afterOwned, errors.New("should not overwrite terminal"))
+	if stillFailed, err := rt.Store().GetRun(ctx, ownedRun.ID); err != nil || stillFailed.Status != store.RunStatusFailed || stillFailed.ErrorMessage != afterOwned.ErrorMessage {
+		t.Fatalf("terminal run overwritten: %+v (err=%v)", stillFailed, err)
+	}
+
+	// Run whose epoch was incremented by a newer owner must not be touched by stale worker.
+	stolenRun, err := rt.Store().CreateRun(ctx, store.Run{SessionID: strandedSess.ID, Status: store.RunStatusRunning})
+	if err != nil {
+		t.Fatal(err)
+	}
+	newerOwner, err := rt.Store().AcquireRunLease(ctx, stolenRun.ID, stolenRun.Epoch)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rt.finalizeStrandedRun(ctx, stolenRun, errors.New("stale worker error"))
+	currentStolen, err := rt.Store().GetRun(ctx, stolenRun.ID)
+	if err != nil || currentStolen.Status != store.RunStatusRunning || currentStolen.Epoch != newerOwner.Epoch {
+		t.Fatalf("stale finalizer touched newer epoch run: %+v (err=%v)", currentStolen, err)
+	}
+}

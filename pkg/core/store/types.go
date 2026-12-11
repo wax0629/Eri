@@ -268,3 +268,19 @@ type ClaimedSessionRun struct {
 	Run   Run
 	Event InboxEvent
 }
+
+// ClaimSessionBatchParams configures atomic single-transaction session claim, event coalescing,
+// and optional initial message persistence.
+type ClaimSessionBatchParams struct {
+	ToolProfile   string
+	CoalesceLimit int
+	BuildMessage  func(InboxEvent) (StoredMessage, error)
+}
+
+// ClaimedSessionBatch pairs a newly created running Run with all atomically claimed
+// inbox events and any initial messages persisted in the same transaction.
+type ClaimedSessionBatch struct {
+	Run      Run
+	Events   []InboxEvent
+	Messages []StoredMessage
+}

@@ -99,6 +99,11 @@ func (r *Runtime) ExecuteRun(ctx context.Context, run store.Run, opts RunExecOpt
 	}
 	defer r.opWG.Done()
 
+	return r.executeRun(ctx, run, opts)
+}
+
+func (r *Runtime) executeRun(ctx context.Context, run store.Run, opts RunExecOptions) (store.Run, error) {
+
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -762,13 +767,17 @@ func (r *Runtime) commitRunStepAndPublish(ctx context.Context, p store.CommitRun
 	if err != nil {
 		return store.CommitRunStepResult{}, err
 	}
-	for _, evID := range p.ConsumeEventIDs {
-		r.publishJSON(EventInboxUpdated, res.Run.SessionID, res.Run.ID, 0, InboxEventData{
-			EventID:   evID,
-			SessionID: res.Run.SessionID,
-			RunID:     res.Run.ID,
-			Status:    store.InboxEventStatusClaimed,
-		})
+	if len(p.ConsumeEventIDs) > 0 {
+		r.inboxOrderMu.Lock()
+		for _, evID := range p.ConsumeEventIDs {
+			r.publishJSON(EventInboxUpdated, res.Run.SessionID, res.Run.ID, 0, InboxEventData{
+				EventID:   evID,
+				SessionID: res.Run.SessionID,
+				RunID:     res.Run.ID,
+				Status:    store.InboxEventStatusClaimed,
+			})
+		}
+		r.inboxOrderMu.Unlock()
 	}
 	for i := range res.Messages {
 		r.publishMessageAppended(res.Messages[i])
