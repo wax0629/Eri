@@ -7,7 +7,6 @@ import (
 	"fmt"
 	"net/http"
 	"net/url"
-	"strconv"
 	"strings"
 	"time"
 	"unicode"
@@ -190,13 +189,9 @@ func (s *Server) handleListSessions(w http.ResponseWriter, r *http.Request) {
 		writeAPIError(w, err)
 		return
 	}
-	sessions, err := st.ListSessions(r.Context(), filter)
-	if err != nil {
-		writeAPIError(w, err)
-		return
-	}
-	rawPage, err := paginateByKey(sessions, pageParams.Marker, pageParams.Limit, func(item store.Session) string {
-		return item.ID
+	rawPage, err := st.ListSessionsPage(r.Context(), filter, store.PageParams{
+		Marker: pageParams.Marker,
+		Limit:  pageParams.Limit,
 	})
 	if err != nil {
 		writeAPIError(w, err)
@@ -310,17 +305,9 @@ func (s *Server) handleListSessionMessages(w http.ResponseWriter, r *http.Reques
 		writeAPIError(w, err)
 		return
 	}
-	if _, err := st.GetSession(r.Context(), sessionID); err != nil {
-		writeAPIError(w, err)
-		return
-	}
-	msgs, err := st.ListMessages(r.Context(), sessionID)
-	if err != nil {
-		writeAPIError(w, err)
-		return
-	}
-	rawPage, err := paginateByKey(msgs, pageParams.Marker, pageParams.Limit, func(item store.StoredMessage) string {
-		return strconv.FormatInt(item.Seq, 10)
+	rawPage, err := st.ListMessagesPage(r.Context(), sessionID, store.PageParams{
+		Marker: pageParams.Marker,
+		Limit:  pageParams.Limit,
 	})
 	if err != nil {
 		writeAPIError(w, err)

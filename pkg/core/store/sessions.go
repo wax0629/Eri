@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"strings"
 	"time"
@@ -48,6 +49,41 @@ func (s *Store) GetProject(ctx context.Context, id string) (Project, error) {
 // ListProjects returns all persisted projects ordered deterministically.
 func (s *Store) ListProjects(ctx context.Context) ([]Project, error) {
 	return readList(ctx, s, `SELECT `+projectCols+` FROM projects ORDER BY created_at ASC, id ASC`, scanProject)
+}
+
+// ListProjectsPage returns a keyset-paginated slice of projects ordered by created_at ASC, id ASC.
+// When page.Marker is non-empty, it must match an existing project ID or ErrInvalidMarker (wrapping ErrInvalidInput) is returned.
+func (s *Store) ListProjectsPage(ctx context.Context, page PageParams) (PageResult[Project], error) {
+	limit, err := resolvePageLimit(page.Limit)
+	if err != nil {
+		return PageResult[Project]{}, err
+	}
+	c := ctxOrBG(ctx)
+	var rows []Project
+	err = s.WithReadTx(c, func(tx *sql.Tx) error {
+		query := `SELECT ` + projectCols + ` FROM projects`
+		var args []any
+		if page.Marker != "" {
+			var anchorCreatedAt string
+			if err := tx.QueryRowContext(c, `SELECT created_at FROM projects WHERE id = ?`, page.Marker).Scan(&anchorCreatedAt); err != nil {
+				if errors.Is(err, sql.ErrNoRows) {
+					return ErrInvalidMarker
+				}
+				return err
+			}
+			query += ` WHERE (created_at > ? OR (created_at = ? AND id > ?))`
+			args = append(args, anchorCreatedAt, anchorCreatedAt, page.Marker)
+		}
+		query += ` ORDER BY created_at ASC, id ASC LIMIT ?`
+		args = append(args, limit+1)
+		var qErr error
+		rows, qErr = listRows(c, tx, query, scanProject, args...)
+		return qErr
+	})
+	if err != nil {
+		return PageResult[Project]{}, err
+	}
+	return buildPageResult(rows, limit, func(p Project) string { return p.ID }), nil
 }
 
 // UpdateProject updates a project's mutable fields, returning ErrNotFound when absent.
@@ -122,9 +158,7 @@ func (s *Store) GetSession(ctx context.Context, id string) (Session, error) {
 	return readOne(ctx, s, `SELECT `+sessionCols+` FROM sessions WHERE id = ?`, scanSession, id)
 }
 
-// ListSessions lists sessions ordered by most recently updated first.
-// By default archived sessions are excluded unless filter.IncludeArchived is true.
-func (s *Store) ListSessions(ctx context.Context, filter ListSessionsFilter) ([]Session, error) {
+func sessionFilterClauses(filter ListSessionsFilter) ([]string, []any) {
 	var conds []string
 	var args []any
 	if filter.ProjectID != "" {
@@ -134,12 +168,61 @@ func (s *Store) ListSessions(ctx context.Context, filter ListSessionsFilter) ([]
 	if !filter.IncludeArchived {
 		conds = append(conds, `archived_at IS NULL`)
 	}
+	return conds, args
+}
+
+// ListSessions lists sessions ordered by most recently updated first.
+// By default archived sessions are excluded unless filter.IncludeArchived is true.
+func (s *Store) ListSessions(ctx context.Context, filter ListSessionsFilter) ([]Session, error) {
+	conds, args := sessionFilterClauses(filter)
 	query := `SELECT ` + sessionCols + ` FROM sessions`
 	if len(conds) > 0 {
 		query += ` WHERE ` + strings.Join(conds, ` AND `)
 	}
 	query += ` ORDER BY updated_at DESC, id DESC`
 	return readList(ctx, s, query, scanSession, args...)
+}
+
+// ListSessionsPage returns a keyset-paginated slice of sessions ordered by updated_at DESC, id DESC.
+// When page.Marker is non-empty, it must match an existing session within the same filter scope or
+// ErrInvalidMarker (wrapping ErrInvalidInput) is returned.
+func (s *Store) ListSessionsPage(ctx context.Context, filter ListSessionsFilter, page PageParams) (PageResult[Session], error) {
+	limit, err := resolvePageLimit(page.Limit)
+	if err != nil {
+		return PageResult[Session]{}, err
+	}
+	c := ctxOrBG(ctx)
+	var rows []Session
+	err = s.WithReadTx(c, func(tx *sql.Tx) error {
+		conds, args := sessionFilterClauses(filter)
+		if page.Marker != "" {
+			anchorConds := append([]string{`id = ?`}, conds...)
+			anchorArgs := append([]any{page.Marker}, args...)
+			anchorQuery := `SELECT updated_at FROM sessions WHERE ` + strings.Join(anchorConds, ` AND `)
+			var anchorUpdatedAt string
+			if err := tx.QueryRowContext(c, anchorQuery, anchorArgs...).Scan(&anchorUpdatedAt); err != nil {
+				if errors.Is(err, sql.ErrNoRows) {
+					return ErrInvalidMarker
+				}
+				return err
+			}
+			conds = append(conds, `(updated_at < ? OR (updated_at = ? AND id < ?))`)
+			args = append(args, anchorUpdatedAt, anchorUpdatedAt, page.Marker)
+		}
+		query := `SELECT ` + sessionCols + ` FROM sessions`
+		if len(conds) > 0 {
+			query += ` WHERE ` + strings.Join(conds, ` AND `)
+		}
+		query += ` ORDER BY updated_at DESC, id DESC LIMIT ?`
+		args = append(args, limit+1)
+		var qErr error
+		rows, qErr = listRows(c, tx, query, scanSession, args...)
+		return qErr
+	})
+	if err != nil {
+		return PageResult[Session]{}, err
+	}
+	return buildPageResult(rows, limit, func(sess Session) string { return sess.ID }), nil
 }
 
 // UpdateSession performs an optimistic-locked update on mutable session fields.

@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"strconv"
 	"time"
 
 	"github.com/wax0629/eri/pkg/core/model"
@@ -337,6 +338,64 @@ func (s *Store) GetMessage(ctx context.Context, id string) (StoredMessage, error
 // ListMessages returns all messages in a session ordered by linear seq ASC.
 func (s *Store) ListMessages(ctx context.Context, sessionID string) ([]StoredMessage, error) {
 	return readList(ctx, s, `SELECT `+messageCols+` FROM messages WHERE session_id = ? ORDER BY seq ASC`, scanMessage, sessionID)
+}
+
+// ListMessagesPage returns a keyset-paginated slice of messages in a session ordered by seq ASC.
+// Returns ErrNotFound if sessionID does not exist, and ErrInvalidMarker (wrapping ErrInvalidInput)
+// if a non-empty page.Marker is malformed or does not match an existing message seq in that session.
+func (s *Store) ListMessagesPage(ctx context.Context, sessionID string, page PageParams) (PageResult[StoredMessage], error) {
+	if sessionID == "" {
+		return PageResult[StoredMessage]{}, fmt.Errorf("%w: session id is required", ErrInvalidInput)
+	}
+	limit, err := resolvePageLimit(page.Limit)
+	if err != nil {
+		return PageResult[StoredMessage]{}, err
+	}
+	c := ctxOrBG(ctx)
+	var rows []StoredMessage
+	err = s.WithReadTx(c, func(tx *sql.Tx) error {
+		var sessExists int
+		if err := tx.QueryRowContext(c, `SELECT 1 FROM sessions WHERE id = ?`, sessionID).Scan(&sessExists); err != nil {
+			if errors.Is(err, sql.ErrNoRows) {
+				return ErrNotFound
+			}
+			return err
+		}
+		query := `SELECT ` + messageCols + ` FROM messages WHERE session_id = ?`
+		args := []any{sessionID}
+		if page.Marker != "" {
+			anchorSeq, ok := parseMessageMarker(page.Marker)
+			if !ok {
+				return ErrInvalidMarker
+			}
+			var msgExists int
+			if err := tx.QueryRowContext(c, `SELECT 1 FROM messages WHERE session_id = ? AND seq = ?`, sessionID, anchorSeq).Scan(&msgExists); err != nil {
+				if errors.Is(err, sql.ErrNoRows) {
+					return ErrInvalidMarker
+				}
+				return err
+			}
+			query += ` AND seq > ?`
+			args = append(args, anchorSeq)
+		}
+		query += ` ORDER BY seq ASC LIMIT ?`
+		args = append(args, limit+1)
+		var qErr error
+		rows, qErr = listRows(c, tx, query, scanMessage, args...)
+		return qErr
+	})
+	if err != nil {
+		return PageResult[StoredMessage]{}, err
+	}
+	return buildPageResult(rows, limit, func(m StoredMessage) string { return strconv.FormatInt(m.Seq, 10) }), nil
+}
+
+func parseMessageMarker(marker string) (int64, bool) {
+	seq, err := strconv.ParseInt(marker, 10, 64)
+	if err != nil || seq <= 0 || strconv.FormatInt(seq, 10) != marker {
+		return 0, false
+	}
+	return seq, true
 }
 
 // ResolveForkSeq resolves (runID, stepNo) to the inclusive message sequence boundary up_to_seq.

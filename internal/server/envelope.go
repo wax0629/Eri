@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"mime"
 	"net/http"
 	"net/url"
 	"strconv"
@@ -24,9 +25,9 @@ const (
 	// MaxJSONBodyBytes limits JSON request bodies accepted by API endpoints (1 MiB).
 	MaxJSONBodyBytes int64 = 1 << 20
 	// DefaultPageLimit is the default page size when the limit query parameter is omitted.
-	DefaultPageLimit = 50
+	DefaultPageLimit = store.DefaultPageLimit
 	// MaxPageLimit is the maximum page size accepted by paginated list endpoints.
-	MaxPageLimit = 200
+	MaxPageLimit = store.MaxPageLimit
 
 	contentTypeJSON           = "application/json; charset=utf-8"
 	fallbackInternalErrorJSON = `{"error":{"code":"internal_error","message":"internal server error"}}`
@@ -34,18 +35,20 @@ const (
 
 // Stable machine-readable API error codes documented in docs/api/README.md.
 const (
-	ErrCodeInvalidInput      = "invalid_input"
-	ErrCodeNotFound          = "not_found"
-	ErrCodeMethodNotAllowed  = "method_not_allowed"
-	ErrCodeConflict          = "conflict"
-	ErrCodeStaleEpoch        = "stale_epoch"
-	ErrCodeInvalidTransition = "invalid_transition"
-	ErrCodeRequestTooLarge   = "request_too_large"
-	ErrCodeAuthNotConfigured = "auth_not_configured"
-	ErrCodeRateLimited       = "rate_limited"
-	ErrCodeUpstreamError     = "upstream_error"
-	ErrCodeRuntimeClosed     = "runtime_closed"
-	ErrCodeInternalError     = "internal_error"
+	ErrCodeInvalidInput         = "invalid_input"
+	ErrCodeForbidden            = "forbidden"
+	ErrCodeNotFound             = "not_found"
+	ErrCodeMethodNotAllowed     = "method_not_allowed"
+	ErrCodeConflict             = "conflict"
+	ErrCodeStaleEpoch           = "stale_epoch"
+	ErrCodeInvalidTransition    = "invalid_transition"
+	ErrCodeRequestTooLarge      = "request_too_large"
+	ErrCodeUnsupportedMediaType = "unsupported_media_type"
+	ErrCodeAuthNotConfigured    = "auth_not_configured"
+	ErrCodeRateLimited          = "rate_limited"
+	ErrCodeUpstreamError        = "upstream_error"
+	ErrCodeRuntimeClosed        = "runtime_closed"
+	ErrCodeInternalError        = "internal_error"
 )
 
 // ErrorEnvelope is the canonical JSON error response returned by all /api/* endpoints.
@@ -163,6 +166,14 @@ func mapDomainError(err error) APIError {
 	var maxBytesErr *http.MaxBytesError
 	if errors.As(err, &maxBytesErr) {
 		return *requestTooLargeError(maxBytesErr.Limit)
+	}
+	if errors.Is(err, store.ErrInvalidMarker) {
+		return APIError{
+			Status:  http.StatusBadRequest,
+			Code:    ErrCodeInvalidInput,
+			Message: "invalid or expired pagination marker",
+			Details: map[string]any{"field": "marker"},
+		}
 	}
 	for _, r := range domainErrorRules {
 		if errors.Is(err, r.target) {
@@ -404,8 +415,76 @@ func (s *Server) withSnapshotSeqHeader(next http.Handler) http.Handler {
 	})
 }
 
+func isSafeHTTPMethod(method string) bool {
+	return method == http.MethodGet || method == http.MethodHead || method == http.MethodOptions
+}
+
+func validateAPIWriteRequest(r *http.Request) error {
+	if r == nil || isSafeHTTPMethod(r.Method) {
+		return nil
+	}
+	if err := validateWriteOrigin(r); err != nil {
+		return err
+	}
+	return validateWriteContentType(r)
+}
+
+func validateWriteOrigin(r *http.Request) error {
+	fetchSiteVals := r.Header.Values("Sec-Fetch-Site")
+	if len(fetchSiteVals) > 1 {
+		return newAPIError(http.StatusForbidden, ErrCodeForbidden, "cross-site write request rejected", nil)
+	}
+	if len(fetchSiteVals) == 1 && fetchSiteVals[0] != "" {
+		switch strings.ToLower(strings.TrimSpace(fetchSiteVals[0])) {
+		case "same-origin", "none":
+			return nil
+		default:
+			return newAPIError(http.StatusForbidden, ErrCodeForbidden, "cross-site write request rejected", nil)
+		}
+	}
+
+	originVals := r.Header.Values("Origin")
+	if len(originVals) > 1 {
+		return newAPIError(http.StatusForbidden, ErrCodeForbidden, "cross-site write request rejected", nil)
+	}
+	if len(originVals) == 0 || originVals[0] == "" {
+		return nil
+	}
+	u, err := url.Parse(originVals[0])
+	if err != nil || u.Host == "" || r.Host == "" ||
+		(u.Scheme != "http" && u.Scheme != "https") ||
+		u.User != nil || u.Path != "" || u.RawQuery != "" || u.Fragment != "" ||
+		u.Host != r.Host {
+		return newAPIError(http.StatusForbidden, ErrCodeForbidden, "cross-origin write request rejected", nil)
+	}
+	return nil
+}
+
+func validateWriteContentType(r *http.Request) error {
+	ctVals := r.Header.Values("Content-Type")
+	if len(ctVals) > 1 {
+		return newAPIError(http.StatusUnsupportedMediaType, ErrCodeUnsupportedMediaType, "Content-Type must be application/json", nil)
+	}
+	if len(ctVals) == 0 || ctVals[0] == "" {
+		return nil
+	}
+	mediaType, _, err := mime.ParseMediaType(ctVals[0])
+	if err != nil || mediaType != "application/json" {
+		return newAPIError(http.StatusUnsupportedMediaType, ErrCodeUnsupportedMediaType, "Content-Type must be application/json", nil)
+	}
+	return nil
+}
+
 func (s *Server) withAPIEnvelope(apiMux *http.ServeMux) http.Handler {
 	return s.withSnapshotSeqHeader(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if err := validateAPIWriteRequest(r); err != nil {
+			writeAPIError(w, err)
+			return
+		}
+		if s == nil || s.runtime == nil || s.runtime.IsClosed() {
+			writeAPIError(w, core.ErrRuntimeClosed)
+			return
+		}
 		h, pattern := apiMux.Handler(r)
 		if pattern != "" {
 			// Dispatch via ServeMux so Go 1.24 populates r.PathValue(...) and passes

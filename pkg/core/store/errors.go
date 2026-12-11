@@ -11,6 +11,8 @@ import (
 var (
 	// ErrInvalidInput indicates a missing, malformed, or out-of-range store argument.
 	ErrInvalidInput = errors.New("store invalid input")
+	// ErrInvalidMarker indicates a malformed, expired, or out-of-scope pagination marker.
+	ErrInvalidMarker = fmt.Errorf("%w: invalid pagination marker", ErrInvalidInput)
 	// ErrNotFound indicates the requested entity does not exist.
 	ErrNotFound = errors.New("store record not found")
 	// ErrConflict indicates a uniqueness violation, optimistic version mismatch, or immutability violation.
