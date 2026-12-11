@@ -10,6 +10,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"unicode"
 )
 
 const (
@@ -116,6 +117,9 @@ func (p ProviderConfig) Validate(providerID string) error {
 			return fmt.Errorf("%w: provider %q base_url: %w", ErrInvalidModelConfig, providerID, err)
 		}
 	}
+	if err := validateCompatConfig(p.Compat); err != nil {
+		return fmt.Errorf("provider %q compat: %w", providerID, err)
+	}
 	seen := make(map[string]struct{}, len(p.Models))
 	for i := range p.Models {
 		m := p.Models[i]
@@ -163,8 +167,8 @@ func (m ModelConfig) Clone() ModelConfig {
 
 // Validate checks a single ModelConfig entry.
 func (m ModelConfig) Validate() error {
-	if m.ID == "" || strings.TrimSpace(m.ID) != m.ID {
-		return fmt.Errorf("%w: model id %q must not be empty or have leading/trailing whitespace", ErrInvalidModelConfig, m.ID)
+	if err := validateModelID(m.ID); err != nil {
+		return err
 	}
 	if m.WireAPI != "" && !m.WireAPI.IsValid() {
 		return fmt.Errorf("%w: model %q has invalid wire_api %q", ErrInvalidModelConfig, m.ID, m.WireAPI)
@@ -190,6 +194,9 @@ func (m ModelConfig) Validate() error {
 		if err := validatePricing(m.Pricing); err != nil {
 			return fmt.Errorf("model %q pricing: %w", m.ID, err)
 		}
+	}
+	if err := validateCompatConfig(m.Compat); err != nil {
+		return fmt.Errorf("model %q compat: %w", m.ID, err)
 	}
 	return nil
 }
@@ -417,8 +424,7 @@ func (r *ModelRegistry) UpsertProvider(providerID string, cfg ProviderConfig) er
 		next.Providers[providerID] = prov
 		return nil
 	}, func() {
-		r.revSeq++
-		r.providerRevs[providerID] = r.revSeq
+		r.bumpProviderRevLocked(providerID)
 	})
 }
 
@@ -463,7 +469,7 @@ func (r *ModelRegistry) UpsertModel(providerID string, modelCfg ModelConfig) err
 	}
 	m := modelCfg.Clone()
 
-	return r.mutate(func(next *ModelsConfig) error {
+	return r.mutateWithPostCommit(func(next *ModelsConfig) error {
 		prov, exists := next.Providers[providerID]
 		if !exists {
 			return fmt.Errorf("%w: %s", ErrProviderNotFound, providerID)
@@ -481,6 +487,8 @@ func (r *ModelRegistry) UpsertModel(providerID string, modelCfg ModelConfig) err
 		}
 		next.Providers[providerID] = prov
 		return nil
+	}, func() {
+		r.bumpProviderRevLocked(providerID)
 	})
 }
 
@@ -489,11 +497,11 @@ func (r *ModelRegistry) DeleteModel(providerID, modelID string) error {
 	if err := validateProviderID(providerID); err != nil {
 		return err
 	}
-	if modelID == "" || strings.TrimSpace(modelID) != modelID {
-		return fmt.Errorf("%w: invalid model id %q", ErrInvalidModelConfig, modelID)
+	if err := validateModelID(modelID); err != nil {
+		return err
 	}
 
-	return r.mutate(func(next *ModelsConfig) error {
+	return r.mutateWithPostCommit(func(next *ModelsConfig) error {
 		prov, exists := next.Providers[providerID]
 		if !exists {
 			return fmt.Errorf("%w: %s", ErrProviderNotFound, providerID)
@@ -530,6 +538,8 @@ func (r *ModelRegistry) DeleteModel(providerID, modelID string) error {
 		next.Providers[providerID] = prov
 		next.Favorites = filtered
 		return nil
+	}, func() {
+		r.bumpProviderRevLocked(providerID)
 	})
 }
 
@@ -539,11 +549,11 @@ func (r *ModelRegistry) SetThinkingLevelMap(providerID, modelID string, levelMap
 	if err := validateProviderID(providerID); err != nil {
 		return err
 	}
-	if modelID == "" || strings.TrimSpace(modelID) != modelID {
-		return fmt.Errorf("%w: invalid model id %q", ErrInvalidModelConfig, modelID)
+	if err := validateModelID(modelID); err != nil {
+		return err
 	}
 
-	return r.mutate(func(next *ModelsConfig) error {
+	return r.mutateWithPostCommit(func(next *ModelsConfig) error {
 		prov, exists := next.Providers[providerID]
 		if !exists {
 			return fmt.Errorf("%w: %s", ErrProviderNotFound, providerID)
@@ -564,6 +574,8 @@ func (r *ModelRegistry) SetThinkingLevelMap(providerID, modelID string, levelMap
 		prov.Models[idx] = m
 		next.Providers[providerID] = prov
 		return nil
+	}, func() {
+		r.bumpProviderRevLocked(providerID)
 	})
 }
 
@@ -594,7 +606,7 @@ func (r *ModelRegistry) mergeDiscoveredModels(providerID string, expectedRev uin
 		return err
 	}
 
-	return r.mutate(func(next *ModelsConfig) error {
+	return r.mutateWithPostCommit(func(next *ModelsConfig) error {
 		prov, exists := next.Providers[providerID]
 		if !exists {
 			return fmt.Errorf("%w: %s", ErrProviderNotFound, providerID)
@@ -617,7 +629,21 @@ func (r *ModelRegistry) mergeDiscoveredModels(providerID string, expectedRev uin
 		}
 		next.Providers[providerID] = prov
 		return nil
+	}, func() {
+		r.bumpProviderRevLocked(providerID)
 	})
+}
+
+func (r *ModelRegistry) bumpProviderRevLocked(providerID string) {
+	r.revSeq++
+	r.providerRevs[providerID] = r.revSeq
+}
+
+func validateModelID(modelID string) error {
+	if modelID == "" || strings.TrimSpace(modelID) != modelID || strings.ContainsFunc(modelID, unicode.IsControl) {
+		return fmt.Errorf("%w: model id %q must not be empty, contain control characters, or have leading/trailing whitespace", ErrInvalidModelConfig, modelID)
+	}
+	return nil
 }
 
 func (r *ModelRegistry) bumpAllProviderRevsLocked() {
@@ -1210,8 +1236,20 @@ func readAndValidateModelsFile(path string) (ModelsConfig, error) {
 }
 
 func validateProviderID(id string) error {
-	if id == "" || strings.TrimSpace(id) != id || strings.ContainsAny(id, "/ \t\r\n") {
+	if id == "" || strings.TrimSpace(id) != id || strings.ContainsAny(id, "/ \t\r\n") || strings.ContainsFunc(id, unicode.IsControl) {
 		return fmt.Errorf("%w: invalid provider id %q", ErrInvalidModelConfig, id)
+	}
+	return nil
+}
+
+func validateCompatConfig(c *CompatConfig) error {
+	if c == nil {
+		return nil
+	}
+	for k, v := range c.Headers {
+		if !isValidHTTPHeaderName(k) || strings.ContainsAny(v, "\r\n") {
+			return fmt.Errorf("%w: invalid compat header %q", ErrInvalidModelConfig, k)
+		}
 	}
 	return nil
 }

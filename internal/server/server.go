@@ -128,6 +128,7 @@ func (s *Server) registerCoreRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("GET /api/capabilities", s.handleCapabilities)
 	s.registerEventRoutes(mux)
 	s.registerProjectRoutes(mux)
+	s.registerModelAndAuthRoutes(mux)
 }
 
 func (s *Server) handleHealthz(w http.ResponseWriter, _ *http.Request) {
