@@ -76,8 +76,7 @@ function MessageTurnView({ message }: { message: Message }) {
           <button
             type="button"
             onClick={() => forkSessionFromStep(message.stepNumber)}
-            className="inline-flex items-center gap-1 text-[12px] transition-colors hover:underline"
-            style={{ color: 'var(--text-muted)' }}
+            className="eri-text-action inline-flex items-center gap-1 text-[12px]"
           >
             <GitFork size={11} />
             <span>从此处 Fork</span>
@@ -118,8 +117,7 @@ function MessageTurnView({ message }: { message: Message }) {
           <button
             type="button"
             onClick={() => forkSessionFromStep(message.stepNumber)}
-            className="inline-flex items-center gap-1 transition-colors hover:underline"
-            style={{ color: 'var(--text-secondary)' }}
+            className="eri-text-action inline-flex items-center gap-1"
           >
             <GitFork size={11.5} />
             <span>从此处 Fork</span>
@@ -240,38 +238,49 @@ export function DialogueView() {
         </div>
       )}
 
-      {/* 主对话阅读流（scrollbarGutter: 'stable' 与底部 ComposerBar 像素级对齐） */}
-      <div
-        ref={scrollContainerRef}
-        className={`flex-1 min-h-0 overflow-y-auto ${
-          isDocked ? 'px-4 py-6' : 'px-6 py-8'
-        }`}
-        style={{ scrollbarGutter: 'stable' }}
-      >
+      {/* 主对话阅读流（scrollbarGutter: 'stable' 与底部 ComposerBar 像素级对齐，上下边缘极淡实色渐隐） */}
+      <div className="relative flex-1 min-h-0 flex flex-col overflow-hidden">
         <div
-          className={
-            isDocked
-              ? 'w-full space-y-6'
-              : 'mx-auto w-full max-w-[720px] space-y-8'
-          }
+          aria-hidden="true"
+          className="eri-scroll-edge-top pointer-events-none absolute inset-x-0 top-0 z-10 h-3.5"
+        />
+        <div
+          ref={scrollContainerRef}
+          className={`flex-1 min-h-0 overflow-y-auto ${
+            isDocked ? 'px-4 py-6' : 'px-6 py-8'
+          }`}
+          style={{ scrollbarGutter: 'stable' }}
         >
-          {activeMessages.length === 0 ? (
-            <div className="flex flex-col items-center justify-center py-16 text-center space-y-3">
-              <img
-                src={emptyMarkSrc}
-                alt="Eri"
-                className="h-12 w-12 object-contain bg-transparent opacity-90 select-none"
-              />
-              <p className="text-[14px]" style={{ color: 'var(--text-secondary)' }}>
-                开始新的对话或分析任务
-              </p>
-            </div>
-          ) : (
-            activeMessages.map((msg) => (
-              <MessageTurnView key={msg.id} message={msg} />
-            ))
-          )}
+          <div
+            data-flip-stage="true"
+            className={
+              isDocked
+                ? 'w-full space-y-6'
+                : 'mx-auto w-full max-w-[720px] space-y-8'
+            }
+          >
+            {activeMessages.length === 0 ? (
+              <div className="flex flex-col items-center justify-center py-16 text-center space-y-3">
+                <img
+                  src={emptyMarkSrc}
+                  alt="Eri"
+                  className="h-12 w-12 object-contain bg-transparent opacity-90 select-none"
+                />
+                <p className="text-[14px]" style={{ color: 'var(--text-secondary)' }}>
+                  开始新的对话或分析任务
+                </p>
+              </div>
+            ) : (
+              activeMessages.map((msg) => (
+                <MessageTurnView key={msg.id} message={msg} />
+              ))
+            )}
+          </div>
         </div>
+        <div
+          aria-hidden="true"
+          className="eri-scroll-edge-bottom pointer-events-none absolute inset-x-0 bottom-0 z-10 h-4"
+        />
       </div>
 
       {/* 底部输入区 */}

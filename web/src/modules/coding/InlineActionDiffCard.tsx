@@ -51,9 +51,14 @@ function BlockedWriteRow({ action }: { action: ActionItem }) {
         className="flex w-full min-w-0 items-center gap-1.5 py-1 text-left"
         aria-expanded={open}
       >
-        <span className="shrink-0" style={{ color: 'var(--text-muted)' }}>
-          {open ? <ChevronDown size={13.5} /> : <ChevronRight size={13.5} />}
-        </span>
+        <ChevronRight
+          size={13.5}
+          className="eri-chevron shrink-0"
+          style={{
+            color: 'var(--text-muted)',
+            transform: open ? 'rotate(90deg)' : 'rotate(0deg)',
+          }}
+        />
         <ShieldAlert
           size={13.5}
           className="shrink-0"
@@ -75,7 +80,7 @@ function BlockedWriteRow({ action }: { action: ActionItem }) {
       </button>
       {open && action.policyReason && (
         <p
-          className="ml-[7px] mt-1 border-l pl-4 text-[12.5px] leading-relaxed"
+          className="eri-disclosure-enter ml-[7px] mt-1 border-l pl-4 text-[12.5px] leading-relaxed"
           style={{ borderColor: 'var(--border-default)', color: 'var(--text-secondary)' }}
         >
           {action.policyReason}
@@ -242,14 +247,18 @@ export function InlineActionDiffCard({ action }: InlineActionDiffCardProps) {
         <button
           type="button"
           onClick={() => setExpanded((v) => !v)}
-          className="flex w-full items-center justify-center gap-1 py-1.5 text-[12px] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-secondary)]"
+          className="eri-pressable flex w-full items-center justify-center gap-1 py-1.5 text-[12px] hover:bg-[var(--bg-hover)] hover:text-[var(--text-secondary)]"
           style={{
             color: 'var(--text-muted)',
             borderTop: '1px solid var(--border-subtle)',
           }}
           aria-expanded={expanded}
         >
-          {expanded ? <ChevronDown size={12.5} className="rotate-180" /> : <ChevronDown size={12.5} />}
+          <ChevronDown
+            size={12.5}
+            className="eri-chevron"
+            style={{ transform: expanded ? 'rotate(180deg)' : 'rotate(0deg)' }}
+          />
           <span>{expanded ? '收起' : expandLabel}</span>
         </button>
       )}

@@ -1,27 +1,59 @@
-import { useState } from 'react';
-import { ChevronDown, ChevronRight, Plus, SlidersHorizontal } from 'lucide-react';
+import { useLayoutEffect, useRef, useState, type MutableRefObject } from 'react';
+import { ChevronRight, Plus, SlidersHorizontal } from 'lucide-react';
 import { useWorkbench, type Session } from '../types/eri';
 
-export function LeftNav() {
+export interface LeftNavProps {
+  collapsedProjects?: Record<string, boolean>;
+  animatedProjects?: Record<string, boolean>;
+  onToggleProject?: (projectId: string) => void;
+  scrollTopRef?: MutableRefObject<number>;
+  isOverlay?: boolean;
+}
+
+export function LeftNav({
+  collapsedProjects: controlledCollapsed,
+  animatedProjects: controlledAnimated,
+  onToggleProject,
+  scrollTopRef,
+  isOverlay = false,
+}: LeftNavProps = {}) {
   const {
     theme,
     projects,
     sessions,
     activeSessionId,
     selectSession,
-    isRunActive,
+    runStateBySession,
+    inboxPausedBySession,
     openSettings,
     notify,
   } = useWorkbench();
 
-  const [collapsedProjects, setCollapsedProjects] = useState<Record<string, boolean>>({});
+  const [localCollapsed, setLocalCollapsed] = useState<Record<string, boolean>>({});
+  const [localAnimated, setLocalAnimated] = useState<Record<string, boolean>>({});
+  const scrollContainerRef = useRef<HTMLDivElement | null>(null);
+
+  const collapsedProjects = controlledCollapsed ?? localCollapsed;
+  const animatedProjects = isOverlay ? {} : (controlledAnimated ?? localAnimated);
+
+  useLayoutEffect(() => {
+    if (scrollTopRef && scrollContainerRef.current) {
+      scrollContainerRef.current.scrollTop = scrollTopRef.current;
+    }
+  }, [scrollTopRef]);
 
   const toggleProject = (projectId: string) => {
-    setCollapsedProjects((prev) => ({ ...prev, [projectId]: !prev[projectId] }));
+    if (onToggleProject) {
+      onToggleProject(projectId);
+      return;
+    }
+    setLocalAnimated((prev) => (prev[projectId] ? prev : { ...prev, [projectId]: true }));
+    setLocalCollapsed((prev) => ({ ...prev, [projectId]: !prev[projectId] }));
   };
 
-  const renderStatusDot = (session: Session, isActive: boolean) => {
-    if ((isActive && isRunActive) || session.status === 'running') {
+  const renderStatusDot = (session: Session) => {
+    const runState = runStateBySession[session.id] ?? 'idle';
+    if (runState === 'running') {
       return (
         <span
           className="inline-block h-1.5 w-1.5 rounded-full eri-pulse shrink-0"
@@ -39,12 +71,12 @@ export function LeftNav() {
         />
       );
     }
-    if (session.status === 'paused') {
+    if (runState === 'paused' || inboxPausedBySession[session.id]) {
       return (
         <span
           className="inline-block h-1.5 w-1.5 rounded-full shrink-0"
           style={{ backgroundColor: 'var(--text-faint)' }}
-          title="会话已暂停"
+          title={runState === 'paused' ? '执行已暂停' : '会话后台接收已暂停'}
         />
       );
     }
@@ -77,13 +109,7 @@ export function LeftNav() {
         <button
           type="button"
           onClick={() => notify('已创建新会话（默认不绑定本机目录，可随时按需关联）')}
-          className="flex w-full items-center gap-[8px] rounded-lg px-[10px] py-[7px] text-[13px] font-medium transition-colors hover:bg-[var(--bg-hover)]"
-          style={{
-            backgroundColor: theme === 'dark' ? 'var(--bg-subtle)' : 'var(--bg-elevated)',
-            color: 'var(--text-primary)',
-            border: '1px solid var(--border-subtle)',
-            boxShadow: theme === 'dark' ? 'none' : '0 1px 2px rgba(15, 23, 42, 0.03)',
-          }}
+          className="eri-pressable eri-btn-new-chat flex w-full items-center gap-[8px] rounded-lg px-[10px] py-[7px] text-[13px] font-medium"
         >
           <Plus size={14} className="shrink-0" style={{ color: 'var(--text-secondary)' }} />
           <span>新建会话</span>
@@ -91,7 +117,15 @@ export function LeftNav() {
       </div>
 
       {/* 单行纯净项目与会话树（项目文本 x=44px，会话文本严格对齐 x=44px，0.0px 偏差） */}
-      <div className="flex-1 overflow-y-auto px-[12px] py-1 space-y-4">
+      <div
+        ref={scrollContainerRef}
+        onScroll={(e) => {
+          if (!isOverlay && scrollTopRef) {
+            scrollTopRef.current = e.currentTarget.scrollTop;
+          }
+        }}
+        className="flex-1 overflow-y-auto px-[12px] py-1 space-y-4"
+      >
         {projects.map((project) => {
           const isCollapsed = !!collapsedProjects[project.id];
           const projectSessions = sessions.filter((s) => s.projectId === project.id);
@@ -101,23 +135,19 @@ export function LeftNav() {
               <button
                 type="button"
                 onClick={() => toggleProject(project.id)}
-                className="flex w-full items-center gap-[8px] rounded-md px-[10px] py-[5px] text-left transition-colors hover:bg-[var(--bg-hover)]"
+                aria-expanded={!isCollapsed}
+                className="eri-pressable flex w-full items-center gap-[8px] rounded-md px-[10px] py-[5px] text-left hover:bg-[var(--bg-hover)]"
               >
-                {isCollapsed ? (
-                  <ChevronRight
-                    size={14}
-                    className="shrink-0"
-                    style={{ color: 'var(--text-muted)' }}
-                  />
-                ) : (
-                  <ChevronDown
-                    size={14}
-                    className="shrink-0"
-                    style={{ color: 'var(--text-muted)' }}
-                  />
-                )}
+                <ChevronRight
+                  size={14}
+                  className="eri-chevron shrink-0"
+                  style={{
+                    color: 'var(--text-muted)',
+                    transform: isCollapsed ? 'rotate(0deg)' : 'rotate(90deg)',
+                  }}
+                />
                 <span
-                  className="truncate text-[12.5px] font-medium"
+                  className="truncate text-[12.5px] font-medium tracking-[0.005em]"
                   style={{ color: 'var(--text-muted)' }}
                 >
                   {project.name}
@@ -125,17 +155,21 @@ export function LeftNav() {
               </button>
 
               {!isCollapsed && (
-                <div className="space-y-0.5 pt-0.5">
+                <div
+                  className={`${
+                    animatedProjects[project.id] ? 'eri-disclosure-enter ' : ''
+                  }space-y-0.5 pt-0.5`}
+                >
                   {projectSessions.map((session) => {
                     const isActive = session.id === activeSessionId;
-                    const dot = renderStatusDot(session, isActive);
+                    const dot = renderStatusDot(session);
 
                     return (
                       <button
                         key={session.id}
                         type="button"
                         onClick={() => selectSession(session.id)}
-                        className="flex w-full items-center justify-between gap-2 rounded-lg pl-[32px] pr-[10px] py-[6px] text-left transition-colors hover:bg-[var(--bg-hover)]"
+                        className="eri-pressable flex w-full items-center justify-between gap-2 rounded-lg pl-[32px] pr-[10px] py-[6px] text-left hover:bg-[var(--bg-hover)]"
                         style={{
                           backgroundColor: isActive ? 'var(--bg-active)' : undefined,
                           color: isActive ? 'var(--text-primary)' : 'var(--text-secondary)',
@@ -163,7 +197,7 @@ export function LeftNav() {
         <button
           type="button"
           onClick={() => openSettings('models')}
-          className="flex w-full items-center gap-[8px] rounded-lg px-[10px] py-[6px] text-[12.5px] transition-colors hover:bg-[var(--bg-hover)]"
+          className="eri-pressable flex w-full items-center gap-[8px] rounded-lg px-[10px] py-[6px] text-[12.5px] hover:bg-[var(--bg-hover)]"
           style={{ color: 'var(--text-secondary)' }}
         >
           <SlidersHorizontal size={14} className="shrink-0" />

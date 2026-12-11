@@ -61,11 +61,11 @@ export function TopBar({
       }}
     >
       {/* 左侧：侧栏折叠、收起时的品牌小标、当前会话标题与 session-header 扩展槽位 */}
-      <div className="flex items-center gap-2.5 min-w-0 flex-1">
+      <div data-flip-left="true" className="flex items-center gap-2.5 min-w-0 flex-1">
         <button
           type="button"
           onClick={onToggleLeft}
-          className="inline-flex h-7 w-7 items-center justify-center rounded-md transition-colors hover:bg-[var(--bg-hover)] shrink-0"
+          className="eri-pressable-icon inline-flex h-7 w-7 items-center justify-center rounded-md hover:bg-[var(--bg-hover)] shrink-0"
           style={{ color: 'var(--text-secondary)' }}
           title={leftCollapsed ? '展开项目侧栏' : '收起项目侧栏'}
           aria-label="切换项目侧栏"
@@ -79,13 +79,13 @@ export function TopBar({
             alt="Eri"
             width={24}
             height={24}
-            className="w-[24px] h-[24px] object-contain bg-transparent shrink-0"
+            className="eri-mark-enter w-[24px] h-[24px] object-contain bg-transparent shrink-0"
             draggable={false}
           />
         )}
 
         <h1
-          className="text-[14px] font-medium truncate"
+          className="text-[14px] font-medium tracking-[-0.014em] truncate"
           style={{ color: 'var(--text-primary)' }}
           title={activeSession.title}
         >
@@ -115,13 +115,7 @@ export function TopBar({
               role="tab"
               aria-selected={activeStageMode === 'dialogue'}
               onClick={() => setActiveStageMode('dialogue')}
-              className="rounded-md px-2.5 py-1 text-[12.5px] font-medium transition-colors"
-              style={{
-                backgroundColor:
-                  activeStageMode === 'dialogue' ? 'var(--bg-elevated)' : 'transparent',
-                color:
-                  activeStageMode === 'dialogue' ? 'var(--text-primary)' : 'var(--text-secondary)',
-              }}
+              className="eri-pressable eri-segment-btn rounded-md px-2.5 py-1 text-[12.5px] font-medium"
             >
               对话
             </button>
@@ -134,11 +128,7 @@ export function TopBar({
                   role="tab"
                   aria-selected={selected}
                   onClick={() => setActiveStageMode(ws.id)}
-                  className="rounded-md px-2.5 py-1 text-[12.5px] font-medium transition-colors"
-                  style={{
-                    backgroundColor: selected ? 'var(--bg-elevated)' : 'transparent',
-                    color: selected ? 'var(--text-primary)' : 'var(--text-secondary)',
-                  }}
+                  className="eri-pressable eri-segment-btn rounded-md px-2.5 py-1 text-[12.5px] font-medium"
                 >
                   {ws.title}
                 </button>
@@ -153,7 +143,7 @@ export function TopBar({
               <button
                 type="button"
                 onClick={() => setRightSidebarCollapsed(false)}
-                className="inline-flex items-center gap-1.5 rounded-md px-2.5 py-1 text-[12.5px] transition-colors hover:bg-[var(--bg-hover)]"
+                className="eri-pressable inline-flex items-center gap-1.5 rounded-md px-2.5 py-1 text-[12.5px] hover:bg-[var(--bg-hover)]"
                 style={{ color: 'var(--text-secondary)' }}
                 title="展开右侧面板"
               >
@@ -171,7 +161,7 @@ export function TopBar({
         <button
           type="button"
           onClick={toggleTheme}
-          className="inline-flex h-7 w-7 items-center justify-center rounded-md transition-colors hover:bg-[var(--bg-hover)]"
+          className="eri-pressable-icon inline-flex h-7 w-7 items-center justify-center rounded-md hover:bg-[var(--bg-hover)]"
           style={{ color: 'var(--text-secondary)' }}
           title={theme === 'dark' ? '切换为冷瓷白浅色外观' : '切换为曜石黑深色外观'}
           aria-label={theme === 'dark' ? '切换为浅色外观' : '切换为深色外观'}
@@ -182,7 +172,7 @@ export function TopBar({
         <button
           type="button"
           onClick={() => openSettings('models')}
-          className="inline-flex h-7 w-7 items-center justify-center rounded-md transition-colors hover:bg-[var(--bg-hover)]"
+          className="eri-pressable-icon inline-flex h-7 w-7 items-center justify-center rounded-md hover:bg-[var(--bg-hover)]"
           style={{ color: 'var(--text-secondary)' }}
           title="工作台设置"
           aria-label="打开工作台设置"

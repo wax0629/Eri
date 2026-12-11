@@ -36,12 +36,11 @@ export function ThinkingBlock({
         type="button"
         onClick={() => setExpanded((v) => !v)}
         aria-expanded={expanded}
-        className="inline-flex items-center gap-1.5 py-0.5 text-[13px] transition-colors hover:opacity-85"
-        style={{ color: 'var(--text-muted)' }}
+        className="eri-disclosure-trigger-muted inline-flex items-center gap-1.5 py-0.5 text-[13px]"
       >
         <ChevronRight
           size={13}
-          className="transition-transform duration-150"
+          className="eri-chevron"
           style={{
             transform: expanded ? 'rotate(90deg)' : 'rotate(0deg)',
           }}
@@ -61,7 +60,7 @@ export function ThinkingBlock({
 
       {expanded && (
         <div
-          className="mt-1.5 ml-1.5 pl-3.5 py-0.5 text-[13.5px] leading-[1.7]"
+          className="eri-disclosure-enter mt-1.5 ml-1.5 pl-3.5 py-0.5 text-[13.5px] leading-[1.7]"
           style={{
             borderLeft: '1px solid var(--border-default)',
             color: 'var(--text-secondary)',
@@ -154,18 +153,16 @@ export function ReadOnlyActionGroup({ items }: { items: ActionItem[] }) {
         type="button"
         onClick={() => setExpanded((v) => !v)}
         aria-expanded={expanded}
-        className="group inline-flex items-center gap-1.5 py-0.5 text-left text-[13.5px] transition-colors"
-        style={{ color: 'var(--text-secondary)' }}
+        className="eri-disclosure-trigger group inline-flex items-center gap-1.5 py-0.5 text-left text-[13.5px]"
       >
         <ChevronRight
           size={13}
-          className="shrink-0 transition-transform duration-150"
+          className="eri-chevron shrink-0 opacity-70 group-hover:opacity-100"
           style={{
             transform: expanded ? 'rotate(90deg)' : 'rotate(0deg)',
-            color: 'var(--text-muted)',
           }}
         />
-        <span className="group-hover:underline underline-offset-4">{headline}</span>
+        <span>{headline}</span>
         <span
           className="font-mono text-[12px] tabular-nums opacity-0 transition-opacity group-hover:opacity-100"
           style={{ color: 'var(--text-muted)' }}
@@ -176,7 +173,7 @@ export function ReadOnlyActionGroup({ items }: { items: ActionItem[] }) {
 
       {expanded && (
         <div
-          className="mt-1.5 ml-1.5 pl-3.5 space-y-1.5 py-0.5"
+          className="eri-disclosure-enter mt-1.5 ml-1.5 pl-3.5 space-y-1.5 py-0.5"
           style={{ borderLeft: '1px solid var(--border-subtle)' }}
         >
           {items.map((act) => (
@@ -335,7 +332,7 @@ export function GenericActionCard({
                 onClick={() =>
                   resolveUnknownAction(session.id, action.id, 'discard_blocked')
                 }
-                className="inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-[12.5px] font-medium transition-colors hover:bg-[var(--bg-hover)]"
+                className="eri-pressable inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-[12.5px] font-medium hover:bg-[var(--bg-hover)]"
                 style={{
                   border: '1px solid var(--border-default)',
                   color: 'var(--text-secondary)',
@@ -349,12 +346,11 @@ export function GenericActionCard({
               type="button"
               onClick={() => setShowUnknownArgs((v) => !v)}
               aria-expanded={showUnknownArgs}
-              className="inline-flex items-center gap-1 text-[12px] transition-colors hover:underline"
-              style={{ color: 'var(--text-muted)' }}
+              className="eri-disclosure-trigger-muted inline-flex items-center gap-1 text-[12px]"
             >
               <ChevronRight
                 size={12}
-                className="transition-transform duration-150"
+                className="eri-chevron"
                 style={{
                   transform: showUnknownArgs ? 'rotate(90deg)' : 'rotate(0deg)',
                 }}
@@ -365,7 +361,7 @@ export function GenericActionCard({
 
           {showUnknownArgs && (
             <pre
-              className="m-0 overflow-x-auto pt-2.5 font-mono text-[12px] leading-[1.55]"
+              className="eri-disclosure-enter m-0 overflow-x-auto pt-2.5 font-mono text-[12px] leading-[1.55]"
               style={{
                 borderTop: '1px solid var(--status-warning-border)',
                 color: 'var(--text-secondary)',
@@ -421,25 +417,24 @@ export function GenericActionCard({
         type="button"
         onClick={() => setExpanded((v) => !v)}
         aria-expanded={expanded}
-        className="group inline-flex max-w-full items-center gap-1.5 py-0.5 text-left text-[13.5px] transition-colors"
-        style={{
-          color: isBlocked
-            ? 'var(--status-danger-text)'
+        className={`group inline-flex max-w-full items-center gap-1.5 py-0.5 text-left text-[13.5px] ${
+          isBlocked
+            ? 'transition-opacity hover:opacity-80'
             : isPending
-            ? 'var(--text-muted)'
-            : 'var(--text-secondary)',
-        }}
+              ? 'eri-disclosure-trigger-muted'
+              : 'eri-disclosure-trigger'
+        }`}
+        style={isBlocked ? { color: 'var(--status-danger-text)' } : undefined}
       >
         <ChevronRight
           size={13}
-          className="shrink-0 transition-transform duration-150"
+          className="eri-chevron shrink-0 opacity-70 group-hover:opacity-100"
           style={{
             transform: expanded ? 'rotate(90deg)' : 'rotate(0deg)',
-            color: 'var(--text-muted)',
           }}
         />
         {stateIcon}
-        <span className="truncate group-hover:underline underline-offset-4">
+        <span className="truncate">
           {formatQuietActionLabel(action)}
         </span>
 
@@ -468,7 +463,7 @@ export function GenericActionCard({
 
       {expanded && (
         <div
-          className="mt-1.5 ml-1.5 pl-3.5 py-1 space-y-2 text-[12.5px]"
+          className="eri-disclosure-enter mt-1.5 ml-1.5 pl-3.5 py-1 space-y-2 text-[12.5px]"
           style={{
             borderLeft: `1px solid ${
               isBlocked ? 'var(--status-danger-border)' : 'var(--border-default)'

@@ -4,7 +4,7 @@ import remarkGfm from 'remark-gfm';
 import { Check, Copy } from 'lucide-react';
 
 /* ============================================================================
- * 零闪烁轻量语法着色（完全遵循「暖宣纸 × 松烟墨」矿物语义色令牌）
+ * 零闪烁轻量语法着色（完全遵循「冷瓷白 × 雾银灰 / 曜石黑 × 冷石墨」矿物语义色令牌）
  * ============================================================================ */
 
 const KEYWORDS = new Set([
@@ -173,7 +173,7 @@ export function EditorialCodeBlock({ code, language }: CodeBlockProps) {
         <button
           type="button"
           onClick={handleCopy}
-          className="inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-[12px] transition-colors hover:bg-[var(--bg-hover)]"
+          className="eri-pressable inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-[12px] hover:bg-[var(--bg-hover)]"
           style={{
             color: copied ? 'var(--status-success-text)' : 'var(--text-muted)',
           }}

@@ -1,7 +1,7 @@
 import { useEffect, useMemo, useState } from 'react';
 import ReactMarkdown from 'react-markdown';
 import remarkGfm from 'remark-gfm';
-import { ArrowUpRight, ChevronDown, ChevronRight } from 'lucide-react';
+import { ArrowUpRight, ChevronRight } from 'lucide-react';
 import {
   useWorkbench,
   type ContextDynamicTailEntry,
@@ -21,7 +21,7 @@ function formatBytes(bytes: number): string {
 }
 
 export function ContextPanel() {
-  const { activeSession, activeMessages, inspectActionInFiles } = useWorkbench();
+  const { activeSession, activeMessages, queuedSteers, inspectActionInFiles } = useWorkbench();
 
   const [selectedCallId, setSelectedCallId] = useState<string>(() => {
     const match = MOCK_CONTEXT_MANIFESTS.find((m) => m.sessionId === activeSession.id);
@@ -48,17 +48,26 @@ export function ContextPanel() {
     3: true,
     4: true,
   });
+  const [animatedLayers, setAnimatedLayers] = useState<Record<number, boolean>>({});
 
   const [expandedSegmentName, setExpandedSegmentName] = useState<string | null>(null);
   const [expandedBlobId, setExpandedBlobId] = useState<string | null>(null);
 
   const toggleLayer = (layer: number) => {
+    setAnimatedLayers((prev) => (prev[layer] ? prev : { ...prev, [layer]: true }));
     setOpenLayers((prev) => ({ ...prev, [layer]: !prev[layer] }));
   };
 
-  // 动态捕获主对话中实时注入的 Steer 插话
+  // 动态捕获主对话中已注入及排队待注入的 Steer 插话
   const liveSteerEntries: ContextDynamicTailEntry[] = useMemo(() => {
-    return activeMessages
+    const queued: ContextDynamicTailEntry[] = queuedSteers.map((st) => ({
+      key: `queued_${st.id}`,
+      label: '待注入 Steer 插话',
+      value: st.content,
+      source: 'steer' as const,
+    }));
+
+    const injected: ContextDynamicTailEntry[] = activeMessages
       .filter(
         (m) =>
           m.content.startsWith('[插话引导]') ||
@@ -75,7 +84,9 @@ export function ContextPanel() {
           .trim(),
         source: 'steer' as const,
       }));
-  }, [activeMessages]);
+
+    return [...injected, ...queued];
+  }, [activeMessages, queuedSteers]);
 
   const tailEntries = useMemo(
     () => [...manifest.layer4DynamicTail.entries, ...liveSteerEntries],
@@ -119,12 +130,7 @@ export function ContextPanel() {
                 role="tab"
                 aria-selected={selected}
                 onClick={() => setSelectedCallId(item.callId)}
-                className="rounded-md px-2.5 py-1.5 text-[12.5px] font-medium transition-all truncate"
-                style={{
-                  backgroundColor: selected ? 'var(--bg-elevated)' : 'transparent',
-                  color: selected ? 'var(--text-primary)' : 'var(--text-secondary)',
-                  boxShadow: selected ? '0 1px 2px rgba(15, 23, 42, 0.06)' : undefined,
-                }}
+                className="eri-pressable eri-segment-btn rounded-md px-2.5 py-1.5 text-[12.5px] font-medium truncate"
               >
                 {item.modelLabel}
               </button>
@@ -247,14 +253,18 @@ export function ContextPanel() {
           <button
             type="button"
             onClick={() => toggleLayer(1)}
-            className="flex w-full items-center justify-between gap-2 px-4 py-3 text-left transition-colors hover:bg-[var(--bg-hover)]"
+            aria-expanded={openLayers[1]}
+            className="eri-pressable flex w-full items-center justify-between gap-2 px-4 py-3 text-left hover:bg-[var(--bg-hover)]"
           >
             <div className="flex items-center gap-2 min-w-0">
-              {openLayers[1] ? (
-                <ChevronDown size={14} style={{ color: 'var(--text-muted)' }} />
-              ) : (
-                <ChevronRight size={14} style={{ color: 'var(--text-muted)' }} />
-              )}
+              <ChevronRight
+                size={14}
+                className="eri-chevron shrink-0"
+                style={{
+                  color: 'var(--text-muted)',
+                  transform: openLayers[1] ? 'rotate(90deg)' : 'rotate(0deg)',
+                }}
+              />
               <span
                 className="h-2 w-2 rounded-full shrink-0"
                 style={{ backgroundColor: 'var(--token-cache-read)' }}
@@ -284,7 +294,11 @@ export function ContextPanel() {
           </button>
 
           {openLayers[1] && (
-            <div className="px-4 pb-3.5 space-y-1">
+            <div
+              className={`${
+                animatedLayers[1] ? 'eri-disclosure-enter ' : ''
+              }px-4 pb-3.5 space-y-1`}
+            >
               {manifest.layer1StaticPrefix.segments.map((seg) => {
                 const isExpanded = expandedSegmentName === seg.name;
                 return (
@@ -292,7 +306,7 @@ export function ContextPanel() {
                     <button
                       type="button"
                       onClick={() => setExpandedSegmentName(isExpanded ? null : seg.name)}
-                      className="-mx-2 flex w-[calc(100%+16px)] items-center justify-between gap-3 rounded-md px-2 py-1.5 text-left transition-colors hover:bg-[var(--bg-hover)]"
+                      className="eri-pressable -mx-2 flex w-[calc(100%+16px)] items-center justify-between gap-3 rounded-md px-2 py-1.5 text-left hover:bg-[var(--bg-hover)]"
                     >
                       <span
                         className="text-[12.5px] truncate"
@@ -309,7 +323,7 @@ export function ContextPanel() {
                     </button>
                     {isExpanded && (
                       <div
-                        className="px-2 pb-1.5 text-[12px] leading-relaxed"
+                        className="eri-disclosure-enter px-2 pb-1.5 text-[12px] leading-relaxed"
                         style={{ color: 'var(--text-muted)' }}
                       >
                         <div>{seg.preview}</div>
@@ -328,14 +342,18 @@ export function ContextPanel() {
           <button
             type="button"
             onClick={() => toggleLayer(2)}
-            className="flex w-full items-center justify-between gap-2 px-4 py-3 text-left transition-colors hover:bg-[var(--bg-hover)]"
+            aria-expanded={openLayers[2]}
+            className="eri-pressable flex w-full items-center justify-between gap-2 px-4 py-3 text-left hover:bg-[var(--bg-hover)]"
           >
             <div className="flex items-center gap-2 min-w-0">
-              {openLayers[2] ? (
-                <ChevronDown size={14} style={{ color: 'var(--text-muted)' }} />
-              ) : (
-                <ChevronRight size={14} style={{ color: 'var(--text-muted)' }} />
-              )}
+              <ChevronRight
+                size={14}
+                className="eri-chevron shrink-0"
+                style={{
+                  color: 'var(--text-muted)',
+                  transform: openLayers[2] ? 'rotate(90deg)' : 'rotate(0deg)',
+                }}
+              />
               <span
                 className="h-2 w-2 rounded-full shrink-0"
                 style={{ backgroundColor: 'var(--token-cache-write)' }}
@@ -357,7 +375,11 @@ export function ContextPanel() {
           </button>
 
           {openLayers[2] && (
-            <div className="px-4 pb-3.5 space-y-2">
+            <div
+              className={`${
+                animatedLayers[2] ? 'eri-disclosure-enter ' : ''
+              }px-4 pb-3.5 space-y-2`}
+            >
               <div className="text-[11.5px]" style={{ color: 'var(--text-muted)' }}>
                 {manifest.layer2CompactionSummary.triggeredBy}
               </div>
@@ -378,14 +400,18 @@ export function ContextPanel() {
           <button
             type="button"
             onClick={() => toggleLayer(3)}
-            className="flex w-full items-center justify-between gap-2 px-4 py-3 text-left transition-colors hover:bg-[var(--bg-hover)]"
+            aria-expanded={openLayers[3]}
+            className="eri-pressable flex w-full items-center justify-between gap-2 px-4 py-3 text-left hover:bg-[var(--bg-hover)]"
           >
             <div className="flex items-center gap-2 min-w-0">
-              {openLayers[3] ? (
-                <ChevronDown size={14} style={{ color: 'var(--text-muted)' }} />
-              ) : (
-                <ChevronRight size={14} style={{ color: 'var(--text-muted)' }} />
-              )}
+              <ChevronRight
+                size={14}
+                className="eri-chevron shrink-0"
+                style={{
+                  color: 'var(--text-muted)',
+                  transform: openLayers[3] ? 'rotate(90deg)' : 'rotate(0deg)',
+                }}
+              />
               <span
                 className="h-2 w-2 rounded-full shrink-0"
                 style={{ backgroundColor: 'var(--token-uncached)' }}
@@ -407,7 +433,11 @@ export function ContextPanel() {
           </button>
 
           {openLayers[3] && (
-            <div className="px-4 pb-3.5 space-y-3">
+            <div
+              className={`${
+                animatedLayers[3] ? 'eri-disclosure-enter ' : ''
+              }px-4 pb-3.5 space-y-3`}
+            >
               {manifest.layer3ActiveHistory.items.map((item) => {
                 const ptr = item.blobPointer;
                 const isExpanded = ptr && expandedBlobId === ptr.blobId;
@@ -437,8 +467,7 @@ export function ContextPanel() {
                             onClick={() =>
                               setExpandedBlobId(isExpanded ? null : ptr.blobId)
                             }
-                            className="font-mono text-[11.5px] transition-colors hover:underline text-left"
-                            style={{ color: 'var(--accent-text)' }}
+                            className="eri-text-action-accent font-mono text-[11.5px] text-left"
                           >
                             [{ptr.blobId} -&gt; {ptr.retrievalTool}]（原{' '}
                             {formatBytes(ptr.originalBytes)}）
@@ -450,8 +479,7 @@ export function ContextPanel() {
                               onClick={() =>
                                 inspectActionInFiles('act_04', 'pkg/core/loop/runner.go')
                               }
-                              className="inline-flex items-center gap-0.5 text-[11.5px] transition-colors hover:underline shrink-0"
-                              style={{ color: 'var(--text-secondary)' }}
+                              className="eri-text-action inline-flex items-center gap-0.5 text-[11.5px] shrink-0"
                             >
                               <span>打开 Files Diff</span>
                               <ArrowUpRight size={11.5} />
@@ -461,7 +489,7 @@ export function ContextPanel() {
 
                         {isExpanded && (
                           <div
-                            className="text-[12px] leading-relaxed"
+                            className="eri-disclosure-enter text-[12px] leading-relaxed"
                             style={{ color: 'var(--text-muted)' }}
                           >
                             保留摘要：{ptr.summary}
@@ -488,14 +516,18 @@ export function ContextPanel() {
           <button
             type="button"
             onClick={() => toggleLayer(4)}
-            className="flex w-full items-center justify-between gap-2 px-4 py-3 text-left transition-colors hover:bg-[var(--bg-hover)]"
+            aria-expanded={openLayers[4]}
+            className="eri-pressable flex w-full items-center justify-between gap-2 px-4 py-3 text-left hover:bg-[var(--bg-hover)]"
           >
             <div className="flex items-center gap-2 min-w-0">
-              {openLayers[4] ? (
-                <ChevronDown size={14} style={{ color: 'var(--text-muted)' }} />
-              ) : (
-                <ChevronRight size={14} style={{ color: 'var(--text-muted)' }} />
-              )}
+              <ChevronRight
+                size={14}
+                className="eri-chevron shrink-0"
+                style={{
+                  color: 'var(--text-muted)',
+                  transform: openLayers[4] ? 'rotate(90deg)' : 'rotate(0deg)',
+                }}
+              />
               <span
                 className="h-2 w-2 rounded-full shrink-0"
                 style={{ backgroundColor: 'var(--token-output)' }}
@@ -517,7 +549,11 @@ export function ContextPanel() {
           </button>
 
           {openLayers[4] && (
-            <div className="px-4 pb-4 space-y-2.5">
+            <div
+              className={`${
+                animatedLayers[4] ? 'eri-disclosure-enter ' : ''
+              }px-4 pb-4 space-y-2.5`}
+            >
               {tailEntries.map((entry) => (
                 <div key={entry.key} className="space-y-0.5">
                   <div
