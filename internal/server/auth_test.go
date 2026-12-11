@@ -1,6 +1,7 @@
 package server
 
 import (
+	"bytes"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
@@ -33,7 +34,32 @@ func assertNoSecretLeak(t *testing.T, contextLabel, payload string, forbidden ..
 	t.Helper()
 	for _, secret := range forbidden {
 		if secret != "" && strings.Contains(payload, secret) {
-			t.Fatalf("%s leaked sensitive substring %q in:\n%s", contextLabel, secret, payload)
+			t.Fatalf("%s leaked sensitive substring %q in raw payload:\n%s", contextLabel, secret, payload)
+		}
+	}
+	var decoded any
+	if err := json.Unmarshal([]byte(payload), &decoded); err == nil {
+		assertNoSecretLeakInValue(t, contextLabel, decoded, forbidden...)
+	}
+}
+
+func assertNoSecretLeakInValue(t *testing.T, contextLabel string, v any, forbidden ...string) {
+	t.Helper()
+	switch x := v.(type) {
+	case string:
+		for _, secret := range forbidden {
+			if secret != "" && strings.Contains(x, secret) {
+				t.Fatalf("%s leaked sensitive substring %q in decoded JSON string %q", contextLabel, secret, x)
+			}
+		}
+	case []any:
+		for _, item := range x {
+			assertNoSecretLeakInValue(t, contextLabel, item, forbidden...)
+		}
+	case map[string]any:
+		for k, val := range x {
+			assertNoSecretLeakInValue(t, contextLabel, k, forbidden...)
+			assertNoSecretLeakInValue(t, contextLabel, val, forbidden...)
 		}
 	}
 }
@@ -123,6 +149,8 @@ func TestAuthCanaryRedactionInvariant(t *testing.T) {
 	const (
 		plaintextCanary = "sk-canary-plaintext-secret-9988776655-z1y2"
 		plaintextChunk  = "canary-plaintext-secret-9988776655"
+		escapedCanary   = "sk-canary-<&>-escaped-secret-554433-e9f0"
+		escapedChunk    = "<&>-escaped-secret-554433"
 		shortCanary     = "tiny-canary-99"
 		envVarName      = "ERI_CANARY_KEY"
 		envCanary       = "sk-canary-env-expanded-4433221100-x7w8"
@@ -155,6 +183,12 @@ func TestAuthCanaryRedactionInvariant(t *testing.T) {
 			body:      `{"type":"bearer","token":"` + plaintextCanary + `"}`,
 			wantMask:  "sk-****z1y2",
 			forbidden: []string{plaintextCanary, plaintextChunk},
+		},
+		{
+			provider:  "escaped",
+			body:      `{"type":"bearer","token":"` + escapedCanary + `"}`,
+			wantMask:  "sk-****e9f0",
+			forbidden: []string{escapedCanary, escapedChunk},
 		},
 		{
 			provider:  "short",
@@ -190,7 +224,7 @@ func TestAuthCanaryRedactionInvariant(t *testing.T) {
 	listRec := doAPIRequest(t, h, http.MethodGet, "/api/auth", nil)
 	_ = decodeAPIJSON[authListResponse](t, listRec, http.StatusOK)
 	assertNoSecretLeak(t, "GET /api/auth", listRec.Body.String(),
-		plaintextCanary, plaintextChunk, shortCanary, envCanary, envCanaryChunk)
+		plaintextCanary, plaintextChunk, escapedCanary, escapedChunk, shortCanary, envCanary, envCanaryChunk)
 
 	diskBytes, err := os.ReadFile(authPath)
 	if err != nil {
@@ -240,6 +274,7 @@ func TestAuthCanaryRedactionInvariant(t *testing.T) {
 		{"wrong field type", http.MethodPut, "/api/auth/openai", `{"type":123,"token":"` + plaintextCanary + `"}`, http.StatusBadRequest, ErrCodeInvalidInput},
 		{"trailing token", http.MethodPut, "/api/auth/openai", `{"type":"bearer","token":"` + plaintextCanary + `"}{}`, http.StatusBadRequest, ErrCodeInvalidInput},
 		{"invalid auth type", http.MethodPut, "/api/auth/openai", `{"type":"oauth","token":"` + plaintextCanary + `"}`, http.StatusBadRequest, ErrCodeInvalidInput},
+		{"escaped canary in invalid auth type", http.MethodPut, "/api/auth/escaped", `{"type":"oauth","token":"` + escapedCanary + `"}`, http.StatusBadRequest, ErrCodeInvalidInput},
 		{"conflicting key and token", http.MethodPut, "/api/auth/openai", `{"type":"api_key","key":"` + plaintextCanary + `","token":"` + envCanary + `"}`, http.StatusBadRequest, ErrCodeInvalidInput},
 		{"invalid header", http.MethodPut, "/api/auth/openai", `{"type":"api_key","key":"` + plaintextCanary + `","header":"Bad Header"}`, http.StatusBadRequest, ErrCodeInvalidInput},
 		{"invalid prefix", http.MethodPut, "/api/auth/openai", "{\"type\":\"api_key\",\"key\":\"" + plaintextCanary + "\",\"prefix\":\"Bearer\\nX\"}", http.StatusBadRequest, ErrCodeInvalidInput},
@@ -255,7 +290,7 @@ func TestAuthCanaryRedactionInvariant(t *testing.T) {
 		rec := doAPIRequest(t, h, tc.method, tc.target, strings.NewReader(tc.body))
 		assertAPIError(t, rec, tc.wantStatus, tc.wantCode)
 		assertNoSecretLeak(t, "error case "+tc.name, rec.Body.String(),
-			plaintextCanary, plaintextChunk, envCanary, envCanaryChunk, shortCanary)
+			plaintextCanary, plaintextChunk, escapedCanary, escapedChunk, envCanary, envCanaryChunk, shortCanary)
 	}
 
 	// 6. Insecure auth.json symlink rejection must return fixed 500 without leaking paths or secrets.
@@ -285,5 +320,33 @@ func TestAuthCanaryRedactionInvariant(t *testing.T) {
 			t.Fatalf("symlink error message = %q, want fixed safe message", env.Error.Message)
 		}
 		assertNoSecretLeak(t, "symlink auth.json error", symRec.Body.String(), plaintextCanary, plaintextChunk, symHome)
+	}
+}
+
+func TestAuthEndpointsClosedRuntimeReturns503WithoutWritingAuthFile(t *testing.T) {
+	t.Parallel()
+
+	srv, rt := newTestServer(t)
+	h := srv.Handler()
+	authPath := filepath.Join(rt.HomeDir(), "auth.json")
+	beforeBytes, err := os.ReadFile(authPath)
+	if err != nil {
+		t.Fatalf("ReadFile(%s): %v", authPath, err)
+	}
+	if err := rt.Close(); err != nil {
+		t.Fatalf("rt.Close: %v", err)
+	}
+
+	assertAPIError(t, doAPIRequest(t, h, http.MethodGet, "/api/auth", nil), http.StatusServiceUnavailable, ErrCodeRuntimeClosed)
+	assertAPIError(t, doAPIRequest(t, h, http.MethodPut, "/api/auth/openai", strings.NewReader(`{
+		"type":"bearer","token":"sk-closed-runtime-canary-123456"
+	}`)), http.StatusServiceUnavailable, ErrCodeRuntimeClosed)
+
+	afterBytes, err := os.ReadFile(authPath)
+	if err != nil {
+		t.Fatalf("ReadFile(%s) after close: %v", authPath, err)
+	}
+	if !bytes.Equal(beforeBytes, afterBytes) {
+		t.Fatalf("auth.json mutated after rt.Close():\nbefore: %s\nafter: %s", beforeBytes, afterBytes)
 	}
 }

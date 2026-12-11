@@ -10,6 +10,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"unicode"
 )
 
 const (
@@ -163,8 +164,8 @@ func (m ModelConfig) Clone() ModelConfig {
 
 // Validate checks a single ModelConfig entry.
 func (m ModelConfig) Validate() error {
-	if m.ID == "" || strings.TrimSpace(m.ID) != m.ID {
-		return fmt.Errorf("%w: model id %q must not be empty or have leading/trailing whitespace", ErrInvalidModelConfig, m.ID)
+	if err := validateModelID(m.ID); err != nil {
+		return err
 	}
 	if m.WireAPI != "" && !m.WireAPI.IsValid() {
 		return fmt.Errorf("%w: model %q has invalid wire_api %q", ErrInvalidModelConfig, m.ID, m.WireAPI)
@@ -417,8 +418,7 @@ func (r *ModelRegistry) UpsertProvider(providerID string, cfg ProviderConfig) er
 		next.Providers[providerID] = prov
 		return nil
 	}, func() {
-		r.revSeq++
-		r.providerRevs[providerID] = r.revSeq
+		r.bumpProviderRevLocked(providerID)
 	})
 }
 
@@ -463,7 +463,7 @@ func (r *ModelRegistry) UpsertModel(providerID string, modelCfg ModelConfig) err
 	}
 	m := modelCfg.Clone()
 
-	return r.mutate(func(next *ModelsConfig) error {
+	return r.mutateWithPostCommit(func(next *ModelsConfig) error {
 		prov, exists := next.Providers[providerID]
 		if !exists {
 			return fmt.Errorf("%w: %s", ErrProviderNotFound, providerID)
@@ -481,6 +481,8 @@ func (r *ModelRegistry) UpsertModel(providerID string, modelCfg ModelConfig) err
 		}
 		next.Providers[providerID] = prov
 		return nil
+	}, func() {
+		r.bumpProviderRevLocked(providerID)
 	})
 }
 
@@ -489,11 +491,11 @@ func (r *ModelRegistry) DeleteModel(providerID, modelID string) error {
 	if err := validateProviderID(providerID); err != nil {
 		return err
 	}
-	if modelID == "" || strings.TrimSpace(modelID) != modelID {
-		return fmt.Errorf("%w: invalid model id %q", ErrInvalidModelConfig, modelID)
+	if err := validateModelID(modelID); err != nil {
+		return err
 	}
 
-	return r.mutate(func(next *ModelsConfig) error {
+	return r.mutateWithPostCommit(func(next *ModelsConfig) error {
 		prov, exists := next.Providers[providerID]
 		if !exists {
 			return fmt.Errorf("%w: %s", ErrProviderNotFound, providerID)
@@ -530,6 +532,8 @@ func (r *ModelRegistry) DeleteModel(providerID, modelID string) error {
 		next.Providers[providerID] = prov
 		next.Favorites = filtered
 		return nil
+	}, func() {
+		r.bumpProviderRevLocked(providerID)
 	})
 }
 
@@ -539,11 +543,11 @@ func (r *ModelRegistry) SetThinkingLevelMap(providerID, modelID string, levelMap
 	if err := validateProviderID(providerID); err != nil {
 		return err
 	}
-	if modelID == "" || strings.TrimSpace(modelID) != modelID {
-		return fmt.Errorf("%w: invalid model id %q", ErrInvalidModelConfig, modelID)
+	if err := validateModelID(modelID); err != nil {
+		return err
 	}
 
-	return r.mutate(func(next *ModelsConfig) error {
+	return r.mutateWithPostCommit(func(next *ModelsConfig) error {
 		prov, exists := next.Providers[providerID]
 		if !exists {
 			return fmt.Errorf("%w: %s", ErrProviderNotFound, providerID)
@@ -564,6 +568,8 @@ func (r *ModelRegistry) SetThinkingLevelMap(providerID, modelID string, levelMap
 		prov.Models[idx] = m
 		next.Providers[providerID] = prov
 		return nil
+	}, func() {
+		r.bumpProviderRevLocked(providerID)
 	})
 }
 
@@ -594,7 +600,7 @@ func (r *ModelRegistry) mergeDiscoveredModels(providerID string, expectedRev uin
 		return err
 	}
 
-	return r.mutate(func(next *ModelsConfig) error {
+	return r.mutateWithPostCommit(func(next *ModelsConfig) error {
 		prov, exists := next.Providers[providerID]
 		if !exists {
 			return fmt.Errorf("%w: %s", ErrProviderNotFound, providerID)
@@ -617,7 +623,21 @@ func (r *ModelRegistry) mergeDiscoveredModels(providerID string, expectedRev uin
 		}
 		next.Providers[providerID] = prov
 		return nil
+	}, func() {
+		r.bumpProviderRevLocked(providerID)
 	})
+}
+
+func (r *ModelRegistry) bumpProviderRevLocked(providerID string) {
+	r.revSeq++
+	r.providerRevs[providerID] = r.revSeq
+}
+
+func validateModelID(modelID string) error {
+	if modelID == "" || strings.TrimSpace(modelID) != modelID || strings.ContainsFunc(modelID, unicode.IsControl) {
+		return fmt.Errorf("%w: model id %q must not be empty, contain control characters, or have leading/trailing whitespace", ErrInvalidModelConfig, modelID)
+	}
+	return nil
 }
 
 func (r *ModelRegistry) bumpAllProviderRevsLocked() {

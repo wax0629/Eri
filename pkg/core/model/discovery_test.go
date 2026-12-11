@@ -625,3 +625,206 @@ func TestDiscoverAndMergeRejectsStaleProviderRevision(t *testing.T) {
 		t.Fatal("stale model from replaced endpoint was committed to new provider")
 	}
 }
+
+func TestDiscoverModelsRejectsCleartextCredentialsToNonLoopbackHTTP(t *testing.T) {
+	t.Parallel()
+
+	var dialed atomic.Int32
+	failOnDialClient := &http.Client{
+		Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			dialed.Add(1)
+			t.Errorf("unexpected outbound request to %s", r.URL.String())
+			return nil, errors.New("unexpected network call")
+		}),
+	}
+
+	cases := []struct {
+		name    string
+		baseURL string
+		auth    model.AuthProvider
+		headers map[string]string
+	}{
+		{
+			name:    "bearer auth over non-loopback http",
+			baseURL: "http://provider.example/v1",
+			auth:    model.NewBearerAuthProvider("sk-cleartext-canary"),
+		},
+		{
+			name:    "compat authorization header over non-loopback http",
+			baseURL: "http://provider.example/v1",
+			headers: map[string]string{"Authorization": "Bearer sk-header-canary"},
+		},
+		{
+			name:    "compat x-api-key header over non-loopback http",
+			baseURL: "http://192.0.2.10:8080/v1",
+			headers: map[string]string{"X-API-Key": "sk-apikey-canary"},
+		},
+		{
+			name:    "sensitive query key over non-loopback http",
+			baseURL: "http://provider.example/v1?api_key=sk-query-canary",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			_, err := model.DiscoverModels(context.Background(), model.DiscoverRequest{
+				WireAPI:    model.WireAPIOpenAIResponses,
+				BaseURL:    tc.baseURL,
+				Auth:       tc.auth,
+				Headers:    tc.headers,
+				HTTPClient: failOnDialClient,
+			})
+			if !errors.Is(err, model.ErrDiscoveryInvalidInput) {
+				t.Fatalf("DiscoverModels(%s) err = %v, want ErrDiscoveryInvalidInput", tc.name, err)
+			}
+		})
+	}
+	if dialed.Load() != 0 {
+		t.Fatalf("expected 0 outbound HTTP calls, got %d", dialed.Load())
+	}
+
+	// Explicit AllowInsecureHTTP override permits outbound call.
+	t.Run("AllowInsecureHTTP override succeeds", func(t *testing.T) {
+		t.Parallel()
+		okClient := &http.Client{
+			Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+				if got := r.Header.Get("Authorization"); got != "Bearer sk-override" {
+					t.Errorf("Authorization = %q, want Bearer sk-override", got)
+				}
+				rec := httptest.NewRecorder()
+				rec.Header().Set("Content-Type", "application/json")
+				_, _ = rec.WriteString(`{"data":[{"id":"gpt-5"}]}`)
+				return rec.Result(), nil
+			}),
+		}
+		res, err := model.DiscoverModels(context.Background(), model.DiscoverRequest{
+			WireAPI:           model.WireAPIOpenAIResponses,
+			BaseURL:           "http://provider.example/v1",
+			Auth:              model.NewBearerAuthProvider("sk-override"),
+			HTTPClient:        okClient,
+			AllowInsecureHTTP: true,
+		})
+		if err != nil || len(res.Models) != 1 || res.Models[0].RawID != "gpt-5" {
+			t.Fatalf("DiscoverModels with AllowInsecureHTTP = (%+v, %v)", res, err)
+		}
+	})
+
+	// Unauthenticated non-loopback HTTP (e.g. LAN Ollama without key) remains allowed.
+	t.Run("unauthenticated non-loopback http allowed", func(t *testing.T) {
+		t.Parallel()
+		okClient := &http.Client{
+			Transport: roundTripFunc(func(_ *http.Request) (*http.Response, error) {
+				rec := httptest.NewRecorder()
+				rec.Header().Set("Content-Type", "application/json")
+				_, _ = rec.WriteString(`{"data":[{"id":"llama3"}]}`)
+				return rec.Result(), nil
+			}),
+		}
+		res, err := model.DiscoverModels(context.Background(), model.DiscoverRequest{
+			WireAPI:    model.WireAPIOpenAICompletions,
+			BaseURL:    "http://192.0.2.10:11434/v1",
+			HTTPClient: okClient,
+		})
+		if err != nil || len(res.Models) != 1 || res.Models[0].RawID != "llama3" {
+			t.Fatalf("DiscoverModels unauthenticated http = (%+v, %v)", res, err)
+		}
+	})
+}
+
+func TestDiscoverAndMergeRejectsConcurrentSingleModelMutation(t *testing.T) {
+	t.Parallel()
+
+	mutations := []struct {
+		name   string
+		mutate func(reg *model.ModelRegistry) error
+		verify func(t *testing.T, reg *model.ModelRegistry)
+	}{
+		{
+			name: "concurrent DeleteModel prevents re-insertion",
+			mutate: func(reg *model.ModelRegistry) error {
+				return reg.DeleteModel("relay", "gpt-5.2")
+			},
+			verify: func(t *testing.T, reg *model.ModelRegistry) {
+				t.Helper()
+				if _, ok := reg.Model("relay", "gpt-5.2"); ok {
+					t.Fatal("deleted model gpt-5.2 was re-inserted by stale discovery merge")
+				}
+			},
+		},
+		{
+			name: "concurrent UpsertModel rejects stale merge",
+			mutate: func(reg *model.ModelRegistry) error {
+				m := testkit.ModelCfg("gpt-5.2")
+				m.DisplayName = "Custom Name"
+				return reg.UpsertModel("relay", m)
+			},
+			verify: func(t *testing.T, reg *model.ModelRegistry) {
+				t.Helper()
+				if _, ok := reg.Model("relay", "new-discovered"); ok {
+					t.Fatal("stale discovered model persisted after concurrent UpsertModel")
+				}
+			},
+		},
+		{
+			name: "concurrent SetThinkingLevelMap rejects stale merge",
+			mutate: func(reg *model.ModelRegistry) error {
+				v := "high"
+				return reg.SetThinkingLevelMap("relay", "gpt-5.2", map[model.ThinkingLevel]*string{
+					model.ThinkingLevelHigh: &v,
+				})
+			},
+			verify: func(t *testing.T, reg *model.ModelRegistry) {
+				t.Helper()
+				if _, ok := reg.Model("relay", "new-discovered"); ok {
+					t.Fatal("stale discovered model persisted after concurrent SetThinkingLevelMap")
+				}
+			},
+		},
+	}
+
+	for _, tc := range mutations {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			reg, err := model.OpenModelRegistry(filepath.Join(t.TempDir(), "models.json"))
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			reqStarted := make(chan struct{})
+			allowReply := make(chan struct{})
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				close(reqStarted)
+				<-allowReply
+				_, _ = w.Write([]byte(`{"data":[{"id":"gpt-5.2"},{"id":"new-discovered"}]}`))
+			}))
+			defer srv.Close()
+
+			if err := reg.UpsertProvider("relay", testkit.ProviderCfg("Relay", model.WireAPIOpenAIResponses, srv.URL+"/v1",
+				testkit.ModelCfg("gpt-5.2"),
+			)); err != nil {
+				t.Fatal(err)
+			}
+
+			errCh := make(chan error, 1)
+			go func() {
+				_, discErr := reg.DiscoverAndMerge(context.Background(), "relay",
+					model.WithDiscoveryHTTPClient(srv.Client()),
+				)
+				errCh <- discErr
+			}()
+
+			<-reqStarted
+			if err := tc.mutate(reg); err != nil {
+				close(allowReply)
+				t.Fatalf("concurrent mutation failed: %v", err)
+			}
+			close(allowReply)
+
+			if err := <-errCh; !errors.Is(err, model.ErrProviderModified) {
+				t.Fatalf("DiscoverAndMerge err = %v, want ErrProviderModified", err)
+			}
+			tc.verify(t, reg)
+		})
+	}
+}

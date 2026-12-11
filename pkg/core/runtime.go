@@ -207,6 +207,11 @@ func (r *Runtime) HomeDir() string {
 	return r.homeDir
 }
 
+// IsClosed reports whether the runtime is nil or has begun shutting down.
+func (r *Runtime) IsClosed() bool {
+	return r == nil || r.closed.Load()
+}
+
 func (r *Runtime) beginOp() error {
 	if r == nil || r.store == nil {
 		return ErrRuntimeClosed

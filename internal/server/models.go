@@ -106,7 +106,7 @@ func (s *Server) registerModelRoutes(mux *http.ServeMux) {
 }
 
 func (s *Server) modelRegistry() (*model.ModelRegistry, error) {
-	if s == nil || s.runtime == nil || s.runtime.Models() == nil {
+	if s == nil || s.runtime == nil || s.runtime.IsClosed() || s.runtime.Models() == nil {
 		return nil, core.ErrRuntimeClosed
 	}
 	return s.runtime.Models(), nil
@@ -207,6 +207,12 @@ func (s *Server) handleUpsertProvider(w http.ResponseWriter, r *http.Request) {
 	if req.ProviderID != "" && req.ProviderID != providerID {
 		writeAPIError(w, newAPIError(http.StatusBadRequest, ErrCodeInvalidInput, "body provider_id must match path provider_id", map[string]any{"field": "provider_id"}))
 		return
+	}
+	for i := range req.Models {
+		if err := validateModelIDParam(req.Models[i].ID); err != nil {
+			writeAPIError(w, err)
+			return
+		}
 	}
 	err = reg.UpsertProvider(providerID, model.ProviderConfig{
 		Name:    req.Name,

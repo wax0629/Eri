@@ -366,14 +366,8 @@ func hasRequestCredentials(req HTTPStreamRequest, u *url.URL) bool {
 	if req.Auth != nil {
 		return true
 	}
-	for k, v := range req.Headers {
-		if strings.TrimSpace(v) == "" {
-			continue
-		}
-		switch strings.ToLower(strings.TrimSpace(k)) {
-		case "authorization", "proxy-authorization", "x-api-key", "x-goog-api-key", "api-key", "cookie":
-			return true
-		}
+	if hasSensitiveHeaders(req.Headers) {
+		return true
 	}
 	return u != nil && hasSensitiveQueryCredentials(u.RawQuery)
 }

@@ -118,12 +118,13 @@ func (e *DiscoveryError) Is(target error) bool {
 
 // DiscoverRequest configures a free GET /models metadata discovery call (never sends inference requests).
 type DiscoverRequest struct {
-	ProviderID string
-	WireAPI    WireAPI
-	BaseURL    string
-	Auth       AuthProvider
-	Headers    map[string]string
-	HTTPClient *http.Client
+	ProviderID        string
+	WireAPI           WireAPI
+	BaseURL           string
+	Auth              AuthProvider
+	Headers           map[string]string
+	HTTPClient        *http.Client
+	AllowInsecureHTTP bool
 }
 
 // DiscoveredModel pairs an upstream model ID with its auto-inferred ModelConfig defaults.
@@ -242,10 +243,11 @@ func DiscoverModels(ctx context.Context, req DiscoverRequest) (DiscoveryResult, 
 type DiscoveryOption func(*discoveryOptions)
 
 type discoveryOptions struct {
-	httpClient *http.Client
-	auth       AuthProvider
-	authStore  *AuthStore
-	headers    map[string]string
+	httpClient        *http.Client
+	auth              AuthProvider
+	authStore         *AuthStore
+	headers           map[string]string
+	allowInsecureHTTP bool
 }
 
 // WithDiscoveryHTTPClient sets a custom *http.Client for model discovery.
@@ -275,6 +277,14 @@ func WithDiscoveryHeaders(headers map[string]string) DiscoveryOption {
 		if len(headers) > 0 {
 			o.headers = cloneMap(headers)
 		}
+	}
+}
+
+// WithDiscoveryAllowInsecureHTTP permits sending discovery credentials over plaintext http://
+// to non-loopback hosts. Defaults to false.
+func WithDiscoveryAllowInsecureHTTP(allow bool) DiscoveryOption {
+	return func(o *discoveryOptions) {
+		o.allowInsecureHTTP = allow
 	}
 }
 
@@ -334,12 +344,13 @@ func discoverProviderModels(ctx context.Context, providerID string, prov Provide
 
 	headers := mergeHeaders(prov.Compat, optCfg.headers)
 	return DiscoverModels(ctx, DiscoverRequest{
-		ProviderID: providerID,
-		WireAPI:    prov.WireAPI,
-		BaseURL:    prov.BaseURL,
-		Auth:       auth,
-		Headers:    headers,
-		HTTPClient: optCfg.httpClient,
+		ProviderID:        providerID,
+		WireAPI:           prov.WireAPI,
+		BaseURL:           prov.BaseURL,
+		Auth:              auth,
+		Headers:           headers,
+		HTTPClient:        optCfg.httpClient,
+		AllowInsecureHTTP: optCfg.allowInsecureHTTP,
 	})
 }
 
@@ -471,6 +482,45 @@ func hasVersionPathSuffix(cleanPath string) bool {
 	return false
 }
 
+func validateDiscoveryTransportSafety(httpReq *http.Request, req DiscoverRequest, endpointURL string) error {
+	if httpReq == nil || httpReq.URL == nil {
+		return nil
+	}
+	if strings.EqualFold(httpReq.URL.Scheme, "http") &&
+		!req.AllowInsecureHTTP &&
+		hasDiscoveryCredentials(httpReq, req) &&
+		!isLoopbackHost(httpReq.URL.Hostname()) {
+		return &DiscoveryError{
+			Kind:    DiscoveryErrorInvalidInput,
+			URL:     endpointURL,
+			Message: "refusing to send credentials over plaintext http to non-loopback host (set AllowInsecureHTTP to override)",
+		}
+	}
+	return nil
+}
+
+func hasDiscoveryCredentials(httpReq *http.Request, req DiscoverRequest) bool {
+	if req.Auth != nil || hasSensitiveHeaders(req.Headers) {
+		return true
+	}
+	if httpReq != nil {
+		for k, vals := range httpReq.Header {
+			for _, v := range vals {
+				if strings.TrimSpace(v) == "" {
+					continue
+				}
+				if isSensitiveHeaderKey(k) || looksLikeSecretValue(v, nil) {
+					return true
+				}
+			}
+		}
+		if httpReq.URL != nil && hasSensitiveQueryCredentials(httpReq.URL.RawQuery) {
+			return true
+		}
+	}
+	return false
+}
+
 func fetchDiscoveryEndpoint(
 	ctx context.Context,
 	client *http.Client,
@@ -485,6 +535,9 @@ func fetchDiscoveryEndpoint(
 			Message: "build HTTP GET request",
 			Err:     err,
 		}
+	}
+	if err := validateDiscoveryTransportSafety(httpReq, req, endpointURL); err != nil {
+		return 0, nil, err
 	}
 	httpReq.Header.Set("Accept", "application/json")
 	for k, v := range req.Headers {
@@ -502,6 +555,9 @@ func fetchDiscoveryEndpoint(
 				Err:     err,
 			}
 		}
+	}
+	if err := validateDiscoveryTransportSafety(httpReq, req, endpointURL); err != nil {
+		return 0, nil, err
 	}
 
 	// #nosec G704 -- endpointURL is validated as an explicit user/provider http(s) base_url in buildDiscoveryURLs.

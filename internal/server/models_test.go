@@ -4,13 +4,16 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"path/filepath"
 	"reflect"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 
 	"github.com/wax0629/eri/internal/testkit"
@@ -65,15 +68,14 @@ func TestModelProviderFavoritesAndThinkingMapLifecycle(t *testing.T) {
 	h := srv.Handler()
 
 	// Empty state returns non-null [] arrays on both /api/models and /api/providers.
-	emptyModelsRec := doAPIRequest(t, h, http.MethodGet, "/api/models", nil)
-	if emptyModelsRec.Code != http.StatusOK ||
-		!strings.Contains(emptyModelsRec.Body.String(), `"favorites":[]`) ||
-		!strings.Contains(emptyModelsRec.Body.String(), `"providers":[]`) {
-		t.Fatalf("empty GET /api/models = (%d, %s)", emptyModelsRec.Code, emptyModelsRec.Body.String())
+	emptyModels := decodeAPIJSON[model.GroupedModels](t, doAPIRequest(t, h, http.MethodGet, "/api/models", nil), http.StatusOK)
+	if emptyModels.Favorites == nil || len(emptyModels.Favorites) != 0 ||
+		emptyModels.Providers == nil || len(emptyModels.Providers) != 0 {
+		t.Fatalf("empty GET /api/models = %+v, want non-nil empty favorites and providers", emptyModels)
 	}
-	emptyProvsRec := doAPIRequest(t, h, http.MethodGet, "/api/providers", nil)
-	if emptyProvsRec.Code != http.StatusOK || strings.TrimSpace(emptyProvsRec.Body.String()) != `{"providers":[]}` {
-		t.Fatalf("empty GET /api/providers = (%d, %s)", emptyProvsRec.Code, emptyProvsRec.Body.String())
+	emptyProvs := decodeAPIJSON[providersListResponse](t, doAPIRequest(t, h, http.MethodGet, "/api/providers", nil), http.StatusOK)
+	if emptyProvs.Providers == nil || len(emptyProvs.Providers) != 0 {
+		t.Fatalf("empty GET /api/providers = %+v, want non-nil empty providers", emptyProvs)
 	}
 
 	// Upsert providers out of alphabetical order and verify GET /api/providers sorts by provider_id.
@@ -187,6 +189,16 @@ func TestModelProviderFavoritesAndThinkingMapLifecycle(t *testing.T) {
 		t.Fatalf("favorites not cascaded on delete: %#v", got)
 	}
 	assertAPIError(t, doAPIRequest(t, h, http.MethodDelete, "/api/providers/openai", nil), http.StatusNotFound, ErrCodeNotFound)
+
+	// Bulk provider upsert accepts valid slashed model IDs.
+	bulkSlashed := decodeAPIJSON[providerResponse](t, doAPIRequest(t, h, http.MethodPut, "/api/providers/bulk-slashed", strings.NewReader(`{
+		"wire_api":"openai-completions",
+		"base_url":"https://openrouter.ai/api/v1",
+		"models":[{"id":"openai/gpt-4.1-mini"}]
+	}`)), http.StatusOK)
+	if len(bulkSlashed.Models) != 1 || bulkSlashed.Models[0].ID != "openai/gpt-4.1-mini" {
+		t.Fatalf("bulk slashed PUT provider = %+v", bulkSlashed)
+	}
 }
 
 func TestDiscoverModelsPreviewMergeAndErrorMapping(t *testing.T) {
@@ -393,6 +405,89 @@ func TestDiscoverAndMergeConcurrentProviderConflict(t *testing.T) {
 	if _, ok := rt.Models().Model("raceprov", "stale-model"); ok {
 		t.Fatal("stale discovered model persisted after concurrent provider modification")
 	}
+
+	// Concurrent single-model DELETE during DiscoverAndMerge must also return 409 and prevent re-insertion.
+	delStarted := make(chan struct{})
+	delAllowReply := make(chan struct{})
+	delUpstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		close(delStarted)
+		<-delAllowReply
+		_, _ = w.Write([]byte(`{"data":[{"id":"gpt-5.2"}]}`))
+	}))
+	defer delUpstream.Close()
+
+	if err := rt.Models().UpsertProvider("delrace", testkit.ProviderCfg("DelRace", model.WireAPIOpenAIResponses, delUpstream.URL+"/v1",
+		testkit.ModelCfg("gpt-5.2"),
+	)); err != nil {
+		t.Fatal(err)
+	}
+
+	delRecCh := make(chan *httptest.ResponseRecorder, 1)
+	go func() {
+		delRecCh <- doAPIRequest(t, h, http.MethodPost, "/api/providers/delrace/discover?merge=true", nil)
+	}()
+
+	<-delStarted
+	delModelRec := doAPIRequest(t, h, http.MethodDelete, "/api/providers/delrace/models/gpt-5.2", nil)
+	if delModelRec.Code != http.StatusOK {
+		close(delAllowReply)
+		t.Fatalf("concurrent DELETE model failed: %d %s", delModelRec.Code, delModelRec.Body.String())
+	}
+	close(delAllowReply)
+
+	assertAPIError(t, <-delRecCh, http.StatusConflict, ErrCodeConflict)
+	if _, ok := rt.Models().Model("delrace", "gpt-5.2"); ok {
+		t.Fatal("deleted model gpt-5.2 was re-inserted after concurrent discovery merge")
+	}
+}
+
+type failingRoundTripper struct {
+	called atomic.Int32
+}
+
+func (f *failingRoundTripper) RoundTrip(r *http.Request) (*http.Response, error) {
+	f.called.Add(1)
+	return nil, errors.New("unexpected outbound request to " + r.URL.String())
+}
+
+func TestDiscoverEndpointRejectsCleartextCredentialsToNonLoopbackHTTP(t *testing.T) {
+	t.Parallel()
+
+	srv, rt := newTestServer(t)
+	h := srv.Handler()
+
+	// Case 1: credentials in AuthStore + non-loopback http:// base_url.
+	if err := rt.Models().UpsertProvider("cleartext-auth", testkit.ProviderCfg("CleartextAuth", model.WireAPIOpenAIResponses, "http://provider.example/v1")); err != nil {
+		t.Fatal(err)
+	}
+	if err := rt.Auth().SetCredential("cleartext-auth", model.AuthCredential{
+		Type:  model.AuthTypeBearer,
+		Token: "sk-cleartext-auth-canary-9876",
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Case 2: credentials in compat.headers + non-loopback http:// base_url.
+	compatProv := testkit.ProviderCfg("CleartextCompat", model.WireAPIOpenAIResponses, "http://provider.example/v1")
+	compatProv.Compat = &model.CompatConfig{
+		Headers: map[string]string{"Authorization": "Bearer sk-cleartext-compat-canary-5432"},
+	}
+	if err := rt.Models().UpsertProvider("cleartext-compat", compatProv); err != nil {
+		t.Fatal(err)
+	}
+
+	rtTrip := &failingRoundTripper{}
+	ctx := withDiscoveryHTTPClient(context.Background(), &http.Client{Transport: rtTrip})
+	for _, providerID := range []string{"cleartext-auth", "cleartext-compat"} {
+		rec := doAPIRequestWithContext(ctx, t, h, http.MethodPost, "/api/providers/"+providerID+"/discover", nil)
+		assertAPIError(t, rec, http.StatusBadRequest, ErrCodeInvalidInput)
+		if strings.Contains(rec.Body.String(), "sk-cleartext-") {
+			t.Fatalf("cleartext rejection leaked secret: %s", rec.Body.String())
+		}
+	}
+	if got := rtTrip.called.Load(); got != 0 {
+		t.Fatalf("expected 0 outbound calls for cleartext non-loopback http, got %d", got)
+	}
 }
 
 func TestModelEndpointsValidationAndErrorPaths(t *testing.T) {
@@ -420,6 +515,7 @@ func TestModelEndpointsValidationAndErrorPaths(t *testing.T) {
 		{"invalid provider_id slash", http.MethodPut, "/api/providers/bad%2Fid", `{"wire_api":"openai-responses"}`, http.StatusBadRequest, ErrCodeInvalidInput},
 		{"invalid provider_id space", http.MethodDelete, "/api/providers/%20", "", http.StatusBadRequest, ErrCodeInvalidInput},
 		{"provider_id mismatch in body", http.MethodPut, "/api/providers/openai", `{"provider_id":"other","wire_api":"openai-responses"}`, http.StatusBadRequest, ErrCodeInvalidInput},
+		{"bulk provider model id with control char rejected", http.MethodPut, "/api/providers/openai", `{"wire_api":"openai-responses","models":[{"id":"a\u0001b"}]}`, http.StatusBadRequest, ErrCodeInvalidInput},
 		{"userinfo in base_url rejected", http.MethodPut, "/api/providers/openai", `{"wire_api":"openai-responses","base_url":"https://u:` + canaryPass + `@example.com/v1"}`, http.StatusBadRequest, ErrCodeInvalidInput},
 		{"invalid wire_api", http.MethodPut, "/api/providers/openai", `{"wire_api":"unknown"}`, http.StatusBadRequest, ErrCodeInvalidInput},
 		{"null JSON body rejected", http.MethodPut, "/api/providers/openai/models/gpt-5", `null`, http.StatusBadRequest, ErrCodeInvalidInput},
@@ -462,6 +558,31 @@ func TestModelEndpointsValidationAndErrorPaths(t *testing.T) {
 		closedHandler := (&Server{}).Handler()
 		for _, target := range []string{"/api/models", "/api/providers", "/api/auth"} {
 			assertAPIError(t, doAPIRequest(t, closedHandler, http.MethodGet, target, nil), http.StatusServiceUnavailable, ErrCodeRuntimeClosed)
+		}
+	})
+
+	t.Run("closed runtime rejects model reads and writes with 503 without mutating models.json", func(t *testing.T) {
+		t.Parallel()
+		closedSrv, closedRT := newTestServer(t)
+		retainedHandler := closedSrv.Handler()
+		modelsPath := filepath.Join(closedRT.HomeDir(), "models.json")
+		beforeBytes, err := os.ReadFile(modelsPath)
+		if err != nil {
+			t.Fatalf("ReadFile(%s): %v", modelsPath, err)
+		}
+		if err := closedRT.Close(); err != nil {
+			t.Fatalf("closedRT.Close: %v", err)
+		}
+
+		assertAPIError(t, doAPIRequest(t, retainedHandler, http.MethodGet, "/api/models", nil), http.StatusServiceUnavailable, ErrCodeRuntimeClosed)
+		assertAPIError(t, doAPIRequest(t, retainedHandler, http.MethodPut, "/api/models/favorites", strings.NewReader(`{"favorites":["openai/gpt-5"]}`)), http.StatusServiceUnavailable, ErrCodeRuntimeClosed)
+
+		afterBytes, err := os.ReadFile(modelsPath)
+		if err != nil {
+			t.Fatalf("ReadFile(%s) after close: %v", modelsPath, err)
+		}
+		if !bytes.Equal(beforeBytes, afterBytes) {
+			t.Fatalf("models.json mutated after rt.Close():\nbefore: %s\nafter: %s", beforeBytes, afterBytes)
 		}
 	})
 }

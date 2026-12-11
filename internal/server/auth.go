@@ -29,7 +29,7 @@ func (s *Server) registerAuthRoutes(mux *http.ServeMux) {
 }
 
 func (s *Server) authStore() (*model.AuthStore, error) {
-	if s == nil || s.runtime == nil || s.runtime.Auth() == nil {
+	if s == nil || s.runtime == nil || s.runtime.IsClosed() || s.runtime.Auth() == nil {
 		return nil, core.ErrRuntimeClosed
 	}
 	return s.runtime.Auth(), nil

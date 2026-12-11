@@ -274,8 +274,9 @@
 * **参数控制**：
   * 查询参数 `?merge=true|false` 或请求体 `{"merge": true|false}`（均可选，空请求体合法）。
   * 默认 `merge = false`（仅返回推断预览，不写 `models.json`）。
-  * `merge = true` 时执行带 Provider 版本校验的合并落盘（`DiscoverAndMerge`）：保留人工覆写字段与 `thinking_map_source = "user"` 锁定；若发现期间 Provider 配置被并发修改，返回 `409 conflict`。
+  * `merge = true` 时执行带 Provider 版本校验的合并落盘（`DiscoverAndMerge`）：保留人工覆写字段与 `thinking_map_source = "user"` 锁定；若发现期间 Provider 或其下模型配置被并发修改/删除，返回 `409 conflict`。
   * 若同时传入查询参数与请求体 `merge` 且值不一致，返回 `400 invalid_input`。
+  * **出站传输安全**：默认拒绝向非回环（non-loopback）明文 `http://` 地址发送凭据（含 `AuthStore`、`compat.headers` 中的敏感认证头或敏感查询参数），命中时在发包前直接返回 `400 invalid_input`；HTTPS 及 `localhost`/`127.0.0.1`/`::1` 本地发现不受影响。
 
 * **请求体（可选）**：
   ```json
