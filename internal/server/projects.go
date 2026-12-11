@@ -112,13 +112,9 @@ func (s *Server) handleListProjects(w http.ResponseWriter, r *http.Request) {
 		writeAPIError(w, err)
 		return
 	}
-	projects, err := s.runtime.Store().ListProjects(r.Context())
-	if err != nil {
-		writeAPIError(w, err)
-		return
-	}
-	page, err := paginateByKey(projects, pageParams.Marker, pageParams.Limit, func(p store.Project) string {
-		return p.ID
+	page, err := s.runtime.Store().ListProjectsPage(r.Context(), store.PageParams{
+		Marker: pageParams.Marker,
+		Limit:  pageParams.Limit,
 	})
 	if err != nil {
 		writeAPIError(w, err)

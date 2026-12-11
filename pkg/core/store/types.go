@@ -98,10 +98,31 @@ type Session struct {
 	CreatedAt, UpdatedAt           time.Time
 }
 
-// ListSessionsFilter filters sessions returned by ListSessions.
+// ListSessionsFilter filters sessions returned by ListSessions and ListSessionsPage.
 type ListSessionsFilter struct {
 	ProjectID       string
 	IncludeArchived bool
+}
+
+const (
+	// DefaultPageLimit is the default page size when PageParams.Limit is zero.
+	DefaultPageLimit = 50
+	// MaxPageLimit is the maximum page size accepted by paginated Store queries.
+	MaxPageLimit = 200
+)
+
+// PageParams configures keyset cursor pagination on Store list queries.
+// A zero Limit defaults to DefaultPageLimit; negative values or values above MaxPageLimit fail with ErrInvalidInput.
+type PageParams struct {
+	Marker string
+	Limit  int
+}
+
+// PageResult holds a single keyset-paginated slice of items and its continuation cursor.
+type PageResult[T any] struct {
+	Items      []T
+	NextMarker string
+	HasMore    bool
 }
 
 // ForkSessionParams specifies how to fork a Session up to an inclusive message boundary.

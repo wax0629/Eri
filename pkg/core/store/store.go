@@ -489,6 +489,35 @@ func readList[T any](ctx context.Context, s *Store, query string, scan func(rowS
 	return listRows(ctxOrBG(ctx), s.db, query, scan, args...)
 }
 
+func resolvePageLimit(limit int) (int, error) {
+	if limit == 0 {
+		return DefaultPageLimit, nil
+	}
+	if limit < 0 || limit > MaxPageLimit {
+		return 0, fmt.Errorf("%w: page limit must be between 1 and %d", ErrInvalidInput, MaxPageLimit)
+	}
+	return limit, nil
+}
+
+func buildPageResult[T any](rows []T, limit int, keyFn func(T) string) PageResult[T] {
+	hasMore := len(rows) > limit
+	if hasMore {
+		rows = rows[:limit]
+	}
+	if rows == nil {
+		rows = []T{}
+	}
+	nextMarker := ""
+	if hasMore {
+		nextMarker = keyFn(rows[len(rows)-1])
+	}
+	return PageResult[T]{
+		Items:      rows,
+		NextMarker: nextMarker,
+		HasMore:    hasMore,
+	}
+}
+
 func queryOne[T any](ctx context.Context, db dbRunner, query string, scan func(rowScanner) (T, error), args ...any) (T, error) {
 	v, err := scan(db.QueryRowContext(ctx, query, args...))
 	if errors.Is(err, sql.ErrNoRows) {

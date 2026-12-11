@@ -9,7 +9,9 @@
 | 维度 | 契约约定 |
 | :--- | :--- |
 | **路径前缀** | 业务与运行时 API 统一挂载在 `/api/*`；进程存活探针位于 `/healthz`（不属于 `/api/*`）。 |
-| **编码与头** | 所有 JSON 响应均返回 `Content-Type: application/json; charset=utf-8`；客户端提交 JSON 请求体建议设置 `Content-Type: application/json`。 |
+| **编码与头** | 所有 JSON 响应均返回 `Content-Type: application/json; charset=utf-8`；对 `/api/*` 非安全方法（非 `GET`/`HEAD`/`OPTIONS`），若携带非空 `Content-Type`，其媒体类型必须为 `application/json`（拒绝 `text/plain`、`application/x-www-form-urlencoded`、`multipart/form-data` 等浏览器简单请求类型，不符返回 `415 unsupported_media_type`）；未传 `Content-Type` 的无体写请求或本机 CLI 请求放行。 |
+| **跨站写防护** | 所有 `/api/*` 非安全方法前置执行跨站校验并附带水位线头：带 `Sec-Fetch-Site` 时仅放行 `same-origin` 与 `none`（兼容 `task dev` Vite 代理），其余值返回 `403 forbidden`；无 `Sec-Fetch-Site` 时，无 `Origin`（本机 CLI / `curl` / Go 客户端）放行，带 `Origin` 则解析 `http`/`https` URL 并要求其 `host` 严格等于 `Host` 请求头（不匹配或畸形返回 `403 forbidden`）。 |
+| **生命周期门控** | 所有 `/api/*` 请求在进入路由与业务 handler 前统一校验 `Runtime` 活性；当 `Runtime` 为空或已关闭（含注入外部 Store 场景）时统一返回 `503 runtime_closed`。 |
 | **时间格式** | 所有时间戳字段统一使用 **RFC 3339 UTC** 字符串（如 `2026-12-10T14:00:00Z`）。 |
 | **请求体上限** | JSON 请求体硬上限 **`1 MiB`（`1,048,576` 字节）**；超限统一返回 `413 request_too_large`。 |
 | **严格 JSON 解析** | 拒绝空请求体、畸形 JSON、未声明的未知字段（`DisallowUnknownFields`）以及单请求体内的尾随非空白 token，一律返回 `400 invalid_input`。 |
@@ -35,13 +37,15 @@
 
 | 错误码 (`error.code`) | HTTP 状态 | 典型触发场景与域错误映射 |
 | :--- | :---: | :--- |
-| `invalid_input` | `400` | 查询/路径参数非法、空/畸形 JSON、未知字段、尾随 token、非法或过期分页 `marker`/`limit`；`store.ErrInvalidInput`、`model.ErrInvalidModelConfig`、`model.ErrInvalidCredential`、`model.ErrInvalidEnvPlaceholder`、`model.ErrDiscoveryInvalidInput`、`core.ErrInvalidConfig`、`core.ErrModelRequired`、`core.ErrUnsupportedWireAPI`、`core.ErrInvalidEventType`、`core.ErrInvalidEventPayload` |
+| `invalid_input` | `400` | 查询/路径参数非法、空/畸形 JSON、未知字段、尾随 token、非法或过期分页 `marker`/`limit`；`store.ErrInvalidMarker`（`details.field = "marker"`）、`store.ErrInvalidInput`、`model.ErrInvalidModelConfig`、`model.ErrInvalidCredential`、`model.ErrInvalidEnvPlaceholder`、`model.ErrDiscoveryInvalidInput`、`core.ErrInvalidConfig`、`core.ErrModelRequired`、`core.ErrUnsupportedWireAPI`、`core.ErrInvalidEventType`、`core.ErrInvalidEventPayload` |
+| `forbidden` | `403` | 非安全请求未通过跨站来源校验（`Sec-Fetch-Site` 非 `same-origin`/`none`，或缺少 `Sec-Fetch-Site` 时 `Origin` 非法/与请求 `Host` 不一致） |
 | `not_found` | `404` | `/api/*` 路径不存在，或实体不存在：`store.ErrNotFound`、`model.ErrProviderNotFound`、`model.ErrModelNotFound`、`model.ErrAuthNotFound`、`model.ErrDiscoveryNotFound` |
 | `method_not_allowed` | `405` | 路径存在但 HTTP Method 不受支持（同时返回 `Allow` 响应头） |
 | `conflict` | `409` | 唯一约束/乐观锁版本冲突、未收齐步骤 Fork、歧义模型名或发现期间配置变更：`store.ErrConflict`、`store.ErrIncompleteStep`、`model.ErrAmbiguousModel`、`model.ErrProviderModified` |
 | `stale_epoch` | `409` | Run/Step 写入被单调租约 `epoch` 围栏拒绝：`store.ErrStaleEpoch`（**优先于 `store.ErrConflict` 匹配**） |
 | `invalid_transition` | `409` | 非法 Run 或 Action 状态转移：`store.ErrInvalidTransition` |
 | `request_too_large` | `413` | 请求体超过 `1 MiB` 限制（`details.max_bytes` 标明上限字节数） |
+| `unsupported_media_type` | `415` | 非安全请求携带非空 `Content-Type` 且媒体类型不是 `application/json`（如 `text/plain`、`application/x-www-form-urlencoded`、`multipart/form-data`） |
 | `auth_not_configured` | `422` | 本地 Provider 凭据为空或引用的 `${ENV_VAR}` 未设置：`model.ErrAuthNotConfigured`、`model.ErrMissingEnvVar` |
 | `rate_limited` | `429` | 上游模型供应商限流（HTTP 429）：`model.ErrDiscoveryRateLimited` |
 | `upstream_error` | `502` | 上游供应商鉴权失败、非 2xx 错误、网络故障或响应畸形：`model.ErrDiscoveryAuth`（不与本地 `401` 混淆）、`model.ErrDiscoveryUpstream`、`model.ErrDiscoveryNetwork`、`model.ErrDiscoveryInvalidResponse` |
@@ -49,7 +53,7 @@
 | `internal_error` | `500` | 未分类内部错误，固定返回安全消息 `"internal server error"` |
 
 ### 2.2 映射优先级与安全脱敏底线
-* **错误优先级**：`store.ErrStaleEpoch` 内部包装了 `store.ErrConflict`，服务端按 `stale_epoch` → `conflict` 顺序匹配；本地凭据错误（`ErrAuthNotConfigured` / `ErrMissingEnvVar` / `ErrInvalidCredential`）优先于上游 `ErrDiscoveryAuth` 匹配，避免将本地未配置误报为上游 502。
+* **错误优先级**：`store.ErrStaleEpoch` 内部包装了 `store.ErrConflict`，服务端按 `stale_epoch` → `conflict` 顺序匹配；`store.ErrInvalidMarker` 内部包装了 `store.ErrInvalidInput`，优先补充 `details.field = "marker"` 后返回 `400 invalid_input`；本地凭据错误（`ErrAuthNotConfigured` / `ErrMissingEnvVar` / `ErrInvalidCredential`）优先于上游 `ErrDiscoveryAuth` 匹配，避免将本地未配置误报为上游 502。
 * **零凭据与零内部细节泄露**：映射后的 `error.message` 均为受控安全文本，绝不回显明文 API Key / Token、原始 SQLite 约束文本、本机文件路径或堆栈帧。
 
 ---
