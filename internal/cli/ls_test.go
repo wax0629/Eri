@@ -188,7 +188,140 @@ func TestRunLSEmptyHome(t *testing.T) {
 			if got := strings.TrimSpace(runCLIOK(t, args...)); got != tc.wantOut {
 				t.Fatalf("stdout = %q, want %q", got, tc.wantOut)
 			}
+			if _, err := os.Stat(home); !errors.Is(err, os.ErrNotExist) {
+				t.Fatalf("expected ls on uninitialized home to leave disk untouched, stat(%q) err = %v", home, err)
+			}
 		})
+	}
+
+	t.Run("existing empty dir without state.db creates no files", func(t *testing.T) {
+		t.Parallel()
+		home := t.TempDir()
+		if got := strings.TrimSpace(runCLIOK(t, "ls", "--home", home, "--json")); got != "[]" {
+			t.Fatalf("stdout = %q, want []", got)
+		}
+		entries, err := os.ReadDir(home)
+		if err != nil {
+			t.Fatalf("ReadDir(%q): %v", home, err)
+		}
+		if len(entries) != 0 {
+			t.Fatalf("expected no files created in empty home, got %d entries", len(entries))
+		}
+	})
+}
+
+func TestRunLSDoesNotTouchConfigFiles(t *testing.T) {
+	t.Parallel()
+
+	home := t.TempDir()
+	st, err := store.Open(filepath.Join(home, "state.db"))
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	sess, err := st.CreateSession(context.Background(), store.Session{ID: "ses_000000000000000000000010", Title: "DB only"})
+	if err != nil {
+		t.Fatalf("CreateSession: %v", err)
+	}
+	if err := st.Close(); err != nil {
+		t.Fatalf("st.Close: %v", err)
+	}
+
+	items := decodeJSON[[]lsSessionJSON](t, runCLIOK(t, "ls", "--home", home, "--json"))
+	if len(items) != 1 || items[0].ID != sess.ID {
+		t.Fatalf("unexpected sessions without config files: %+v", items)
+	}
+	for _, name := range []string{"models.json", "auth.json"} {
+		if _, err := os.Stat(filepath.Join(home, name)); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("expected ls not to create %s, stat err = %v", name, err)
+		}
+	}
+
+	// Malformed config files must not block read-only ls queries or get overwritten.
+	modelsPath := filepath.Join(home, "models.json")
+	authPath := filepath.Join(home, "auth.json")
+	if err := os.WriteFile(modelsPath, []byte("{corrupt"), 0o600); err != nil {
+		t.Fatalf("write models.json: %v", err)
+	}
+	if err := os.WriteFile(authPath, []byte("{corrupt"), 0o600); err != nil {
+		t.Fatalf("write auth.json: %v", err)
+	}
+	items = decodeJSON[[]lsSessionJSON](t, runCLIOK(t, "ls", "--home", home, "--json"))
+	if len(items) != 1 || items[0].ID != sess.ID {
+		t.Fatalf("unexpected sessions with corrupt config files: %+v", items)
+	}
+	for _, path := range []string{modelsPath, authPath} {
+		raw, err := os.ReadFile(path)
+		if err != nil || string(raw) != "{corrupt" {
+			t.Fatalf("expected %s untouched, got %q (err=%v)", path, string(raw), err)
+		}
+	}
+}
+
+func TestRunLSSelectsLatestRunByParsedCreatedAt(t *testing.T) {
+	t.Parallel()
+
+	home := t.TempDir()
+	st, err := store.Open(filepath.Join(home, "state.db"))
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	defer func() { _ = st.Close() }()
+
+	ctx := context.Background()
+	sessFrac, err := st.CreateSession(ctx, store.Session{ID: "ses_000000000000000000000021", Title: "Same-second fraction"})
+	if err != nil {
+		t.Fatalf("CreateSession(frac): %v", err)
+	}
+	sessWhole, err := st.CreateSession(ctx, store.Session{ID: "ses_000000000000000000000022", Title: "Whole vs fractional second"})
+	if err != nil {
+		t.Fatalf("CreateSession(whole): %v", err)
+	}
+	sessTie, err := st.CreateSession(ctx, store.Session{ID: "ses_000000000000000000000023", Title: "Identical timestamp tie"})
+	if err != nil {
+		t.Fatalf("CreateSession(tie): %v", err)
+	}
+
+	rFracOld := seedRun(t, st, "run_000000000000000000000011", sessFrac.ID, store.RunStatusFailed, model.StopReasonError, "old", 1)
+	rFracNew := seedRun(t, st, "run_000000000000000000000012", sessFrac.ID, store.RunStatusCompleted, model.StopReasonStop, "", 3)
+	rWholeOld := seedRun(t, st, "run_000000000000000000000013", sessWhole.ID, store.RunStatusAborted, model.StopReasonAborted, "", 1)
+	rWholeNew := seedRun(t, st, "run_000000000000000000000014", sessWhole.ID, store.RunStatusCompleted, model.StopReasonStop, "", 4)
+	rTieLow := seedRun(t, st, "run_000000000000000000000015", sessTie.ID, store.RunStatusAborted, model.StopReasonAborted, "", 1)
+	rTieHigh := seedRun(t, st, "run_000000000000000000000016", sessTie.ID, store.RunStatusCompleted, model.StopReasonStop, "", 5)
+
+	// Reproduce RFC3339Nano TEXT ordering inversions (.51Z < .5Z and .1Z < 00Z).
+	updates := []struct {
+		id string
+		ts string
+	}{
+		{rFracOld.ID, "2026-12-11T01:00:00.5Z"},
+		{rFracNew.ID, "2026-12-11T01:00:00.51Z"},
+		{rWholeOld.ID, "2026-12-11T02:00:00Z"},
+		{rWholeNew.ID, "2026-12-11T02:00:00.1Z"},
+		{rTieLow.ID, "2026-12-11T03:00:00.25Z"},
+		{rTieHigh.ID, "2026-12-11T03:00:00.25Z"},
+	}
+	for _, u := range updates {
+		if _, err := st.DB().ExecContext(ctx, `UPDATE runs SET created_at = ? WHERE id = ?`, u.ts, u.id); err != nil {
+			t.Fatalf("update created_at(%s): %v", u.id, err)
+		}
+	}
+	if err := st.Close(); err != nil {
+		t.Fatalf("st.Close: %v", err)
+	}
+
+	items := decodeJSON[[]lsSessionJSON](t, runCLIOK(t, "ls", "--home", home, "--json"))
+	byID := make(map[string]lsSessionJSON, len(items))
+	for _, it := range items {
+		byID[it.ID] = it
+	}
+	if got := byID[sessFrac.ID].LastRun; got == nil || got.ID != rFracNew.ID || got.CurrentStep != 3 {
+		t.Fatalf("fraction ordering picked %+v, want %s (step=3)", got, rFracNew.ID)
+	}
+	if got := byID[sessWhole.ID].LastRun; got == nil || got.ID != rWholeNew.ID || got.CurrentStep != 4 {
+		t.Fatalf("whole-second ordering picked %+v, want %s (step=4)", got, rWholeNew.ID)
+	}
+	if got := byID[sessTie.ID].LastRun; got == nil || got.ID != rTieHigh.ID || got.CurrentStep != 5 {
+		t.Fatalf("equal-timestamp tie-break picked %+v, want %s (step=5)", got, rTieHigh.ID)
 	}
 }
 
@@ -318,6 +451,7 @@ func TestRunLSFlagOrderingAndInterleaving(t *testing.T) {
 		{name: "equals syntax interleaved", args: []string{"ls", "--home=" + fx.home, "--project=" + fx.projAlpha.ID, "sessions", "--json"}, wantCount: 2},
 		{name: "flag value named projects is not target", args: []string{"ls", "--home", fx.home, "--project", "projects", "--json"}, wantCount: 0},
 		{name: "double dash before projects target", args: []string{"ls", "--home", fx.home, "--json", "--", "projects"}, wantCount: 2, projects: true},
+		{name: "home accepts dash-prefixed path", args: []string{"ls", "--home", "-eri-nonexistent-dash-home", "--json"}, wantCount: 0},
 	}
 
 	for _, tc := range tests {
@@ -355,7 +489,12 @@ func TestRunLSArgsValidationAndHelp(t *testing.T) {
 		{name: "projects rejects all false", args: []string{"ls", "--all=false", "projects"}, wantCode: 2, wantErr: "flag --all is only supported for sessions"},
 		{name: "projects rejects project", args: []string{"ls", "projects", "--project", "prj_1"}, wantCode: 2, wantErr: "flag --project is only supported for sessions"},
 		{name: "missing project flag value", args: []string{"ls", "--project"}, wantCode: 2, wantErr: "flag needs an argument"},
+		{name: "project flag does not consume following flag", args: []string{"ls", "--project", "--json"}, wantCode: 2, wantErr: "flag needs an argument"},
+		{name: "project flag does not consume help flag", args: []string{"ls", "--project", "-h"}, wantCode: 2, wantErr: "flag needs an argument"},
+		{name: "project flag does not consume double dash", args: []string{"ls", "--project", "--"}, wantCode: 2, wantErr: "flag needs an argument"},
 		{name: "empty project flag value", args: []string{"ls", "--project", "   "}, wantCode: 2, wantErr: "non-empty project ID"},
+		{name: "empty home flag value", args: []string{"ls", "--home", ""}, wantCode: 2, wantErr: "non-empty directory path"},
+		{name: "whitespace home flag value on projects", args: []string{"ls", "projects", "--home", "   "}, wantCode: 2, wantErr: "non-empty directory path"},
 		{name: "flag-like arg after double dash", args: []string{"ls", "--", "--json"}, wantCode: 2, wantErr: "unknown ls target"},
 	}
 
@@ -384,8 +523,16 @@ func TestRunLSErrorPaths(t *testing.T) {
 	if err := os.WriteFile(fileHome, []byte("x"), 0o600); err != nil {
 		t.Fatalf("write fileHome: %v", err)
 	}
-	if code, _, errOut := runCLI(context.Background(), "ls", "--home", fileHome); code != 1 || !strings.Contains(errOut, "init runtime failed") {
+	if code, _, errOut := runCLI(context.Background(), "ls", "--home", fileHome); code != 1 || !strings.Contains(errOut, "open runtime store failed") {
 		t.Fatalf("invalid home: code=%d stderr=%q", code, errOut)
+	}
+
+	dirDBHome := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(dirDBHome, "state.db"), 0o700); err != nil {
+		t.Fatalf("mkdir state.db: %v", err)
+	}
+	if code, _, errOut := runCLI(context.Background(), "ls", "--home", dirDBHome); code != 1 || !strings.Contains(errOut, "open runtime store failed") {
+		t.Fatalf("directory state.db: code=%d stderr=%q", code, errOut)
 	}
 
 	canceledCtx, cancel := context.WithCancel(context.Background())

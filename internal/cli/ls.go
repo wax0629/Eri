@@ -7,6 +7,8 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"os"
+	"path/filepath"
 	"strings"
 	"text/tabwriter"
 	"time"
@@ -88,21 +90,56 @@ func runLS(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 		return 2
 	}
 
-	var coreOpts []core.Option
-	if opts.home != "" {
-		coreOpts = append(coreOpts, core.WithHome(opts.home))
-	}
-	rt, err := core.New(coreOpts...)
+	st, ok, err := openLSStore(opts.home)
 	if err != nil {
-		_, _ = fmt.Fprintf(stderr, "init runtime failed: %v\n", err)
+		_, _ = fmt.Fprintf(stderr, "open runtime store failed: %v\n", err)
 		return 1
 	}
-	defer func() { _ = rt.Close() }()
+	if !ok {
+		if opts.target == lsTargetProjects {
+			return emitLSOutput(stdout, stderr, opts.jsonOutput, []projectSummary{}, "No projects found.", "ID\tNAME\tREPO_REF\tCREATED_AT", nil)
+		}
+		return emitLSOutput(stdout, stderr, opts.jsonOutput, []sessionSummary{}, "No sessions found.", "ID\tTITLE\tPROJECT\tMODEL\tSTATE\tLAST_RUN\tUPDATED_AT", nil)
+	}
+	defer func() { _ = st.Close() }()
 
 	if opts.target == lsTargetProjects {
-		return runLSProjects(ctx, rt.Store(), opts.jsonOutput, stdout, stderr)
+		return runLSProjects(ctx, st, opts.jsonOutput, stdout, stderr)
 	}
-	return runLSSessions(ctx, rt.Store(), opts, stdout, stderr)
+	return runLSSessions(ctx, st, opts, stdout, stderr)
+}
+
+func openLSStore(explicitHome string) (*store.Store, bool, error) {
+	homeDir, err := core.ResolveHome(explicitHome)
+	if err != nil {
+		return nil, false, err
+	}
+	homeInfo, err := os.Stat(homeDir)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil, false, nil
+		}
+		return nil, false, fmt.Errorf("stat home directory %s: %w", homeDir, err)
+	}
+	if !homeInfo.IsDir() {
+		return nil, false, fmt.Errorf("%w: %s is not a directory", core.ErrInvalidHome, homeDir)
+	}
+	dbPath := filepath.Join(homeDir, "state.db")
+	dbInfo, err := os.Stat(dbPath)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil, false, nil
+		}
+		return nil, false, fmt.Errorf("stat database %s: %w", dbPath, err)
+	}
+	if dbInfo.IsDir() {
+		return nil, false, fmt.Errorf("database path %s is a directory", dbPath)
+	}
+	st, err := store.Open(dbPath)
+	if err != nil {
+		return nil, false, err
+	}
+	return st, true, nil
 }
 
 func parseLSArgs(args []string, stderr io.Writer) (lsOptions, bool, error) {
@@ -138,6 +175,11 @@ func parseLSArgs(args []string, stderr io.Writer) (lsOptions, bool, error) {
 
 	visited := make(map[string]bool, 4)
 	fs.Visit(func(f *flag.Flag) { visited[f.Name] = true })
+
+	opts.home = strings.TrimSpace(opts.home)
+	if visited["home"] && opts.home == "" {
+		return lsOptions{}, false, errors.New("flag --home requires a non-empty directory path")
+	}
 
 	if opts.target == lsTargetProjects {
 		for _, name := range []string{"project", "all"} {
@@ -176,7 +218,9 @@ func parseInterleavedFlags(fs *flag.FlagSet, args []string) ([]string, error) {
 			name := strings.TrimPrefix(strings.TrimPrefix(arg, "-"), "-")
 			if f := fs.Lookup(name); f != nil {
 				if bf, ok := f.Value.(boolFlag); (!ok || !bf.IsBoolFlag()) && len(args) >= 2 {
-					consume = 2
+					if name != "project" || !strings.HasPrefix(args[1], "-") {
+						consume = 2
+					}
 				}
 			}
 		}
@@ -226,7 +270,7 @@ func runLSSessions(ctx context.Context, st *store.Store, opts lsOptions, stdout,
 		}
 		lastRun := "-"
 		if len(runs) > 0 {
-			last := runs[len(runs)-1]
+			last := selectLatestRun(runs)
 			item.LastRun = &runSummary{
 				ID: last.ID, Status: last.Status, CurrentStep: last.CurrentStep, StopReason: last.StopReason,
 				ErrorMessage: last.ErrorMessage, StartedAt: last.StartedAt, FinishedAt: last.FinishedAt, UpdatedAt: last.UpdatedAt,
@@ -284,6 +328,16 @@ func sessionState(sess store.Session) string {
 	default:
 		return "active"
 	}
+}
+
+func selectLatestRun(runs []store.Run) store.Run {
+	latest := runs[0]
+	for _, r := range runs[1:] {
+		if r.CreatedAt.After(latest.CreatedAt) || (r.CreatedAt.Equal(latest.CreatedAt) && r.ID > latest.ID) {
+			latest = r
+		}
+	}
+	return latest
 }
 
 func displayCell(s string) string {
