@@ -314,14 +314,16 @@ func (r *Runtime) handleStopBranch(
 	run = commitRes.Run
 	nextStep := stepNo + 1
 
-	if steers := drainSteers(opts.DrainSteers); len(steers) > 0 {
-		var appended bool
-		if run, appended, err = r.commitSteerMessages(ctx, run, nextStep, steers); err != nil {
-			out, cerr := r.abortOrFail(ctx, run, "", nil, nil, err)
-			return out, false, cerr
-		}
-		if appended {
-			return run, true, nil
+	if nextStep <= maxSteps {
+		if steers := drainSteers(opts.DrainSteers); len(steers) > 0 {
+			var appended bool
+			if run, appended, err = r.commitSteerMessages(ctx, run, nextStep, steers); err != nil {
+				out, cerr := r.abortOrFail(ctx, run, "", nil, nil, err)
+				return out, false, cerr
+			}
+			if appended {
+				return run, true, nil
+			}
 		}
 	}
 
@@ -334,16 +336,30 @@ func (r *Runtime) handleStopBranch(
 		return out, false, err
 	}
 	if opts.TryBeginFinalize != nil {
-		steers, ok := opts.TryBeginFinalize()
-		if len(steers) > 0 {
-			if run, _, err = r.commitSteerMessages(ctx, run, nextStep, steers); err != nil {
-				out, cerr := r.abortOrFail(ctx, run, "", nil, nil, err)
-				return out, false, cerr
+		if nextStep > maxSteps {
+			// Run already reached maxSteps and converged naturally on StopReasonStop.
+			// Close it as completed without injecting another step so pending steers
+			// stay in event_inbox and seamlessly start the next Run with a fresh budget.
+			if !r.tryFinalizeAtMaxSteps(run.ID) && ctx.Err() != nil {
+				out, err := r.abortRun(ctx, run, nil, nil, "")
+				return out, false, err
 			}
-			return run, true, nil
-		}
-		if !ok {
-			return run, true, nil
+		} else {
+			steers, ok := opts.TryBeginFinalize()
+			if len(steers) > 0 {
+				if run, _, err = r.commitSteerMessages(ctx, run, nextStep, steers); err != nil {
+					out, cerr := r.abortOrFail(ctx, run, "", nil, nil, err)
+					return out, false, cerr
+				}
+				return run, true, nil
+			}
+			if !ok {
+				if ctx.Err() != nil {
+					out, err := r.abortRun(ctx, run, nil, nil, "")
+					return out, false, err
+				}
+				return run, true, nil
+			}
 		}
 	}
 
@@ -735,12 +751,12 @@ func (r *Runtime) finishTerminal(
 ) (store.Run, error) {
 	writeCtx := ctx
 	var cancel context.CancelFunc
-	if toStatus == store.RunStatusAborted {
+	if toStatus == store.RunStatusAborted || toStatus == store.RunStatusCompleted {
 		writeCtx, cancel = context.WithTimeout(context.WithoutCancel(ctx), r.abortPersistTimeout())
 		defer cancel()
 	}
 
-	if run.Status == store.RunStatusRunning && run.Epoch > 0 && len(msgs) > 0 {
+	if run.Status == store.RunStatusRunning && run.Epoch > 0 {
 		res, err := r.commitRunStepAndPublish(writeCtx, store.CommitRunStepParams{
 			RunID: run.ID, ExpectedEpoch: run.Epoch, StepNo: stepNo, UsageTotal: &run.UsageTotal,
 			Messages: msgs, ToStatus: toStatus, StopReason: stopReason, ErrorMessage: errMsg,
@@ -763,9 +779,20 @@ func (r *Runtime) finishTerminal(
 }
 
 func (r *Runtime) commitRunStepAndPublish(ctx context.Context, p store.CommitRunStepParams) (store.CommitRunStepResult, error) {
+	isTerminal := p.ToStatus.IsTerminal()
+	if isTerminal {
+		abortedOrFailed := p.ToStatus == store.RunStatusAborted || p.ToStatus == store.RunStatusFailed
+		r.markActiveSlotClosing(p.RunID, abortedOrFailed)
+	}
 	res, err := r.store.CommitRunStep(ctx, p)
 	if err != nil {
 		return store.CommitRunStepResult{}, err
+	}
+	if len(p.ConsumeEventIDs) > 0 {
+		r.clearInFlightSteers(p.RunID, p.ConsumeEventIDs)
+	}
+	if isTerminal {
+		r.markActiveSlotCommitted(p.RunID)
 	}
 	if len(p.ConsumeEventIDs) > 0 {
 		r.inboxOrderMu.Lock()
@@ -779,24 +806,50 @@ func (r *Runtime) commitRunStepAndPublish(ctx context.Context, p store.CommitRun
 		}
 		r.inboxOrderMu.Unlock()
 	}
+	r.publishDiscardedInboxEvents(res.Run.SessionID, res.Run.ID, res.DiscardedSteerEventIDs)
 	for i := range res.Messages {
 		r.publishMessageAppended(res.Messages[i])
 	}
-	if p.ToStatus.IsTerminal() {
+	if isTerminal {
 		r.publishRunEvent(EventRunFinished, res.Run)
 	}
 	return res, nil
 }
 
 func (r *Runtime) transitionRunAndPublish(ctx context.Context, p store.TransitionRunParams) (store.Run, error) {
-	updated, err := r.store.TransitionRunStatus(ctx, p)
+	isTerminal := p.ToStatus.IsTerminal()
+	if isTerminal {
+		abortedOrFailed := p.ToStatus == store.RunStatusAborted || p.ToStatus == store.RunStatusFailed
+		r.markActiveSlotClosing(p.RunID, abortedOrFailed)
+	}
+	res, err := r.store.TransitionRunStatusWithResult(ctx, p)
 	if err != nil {
 		return store.Run{}, err
 	}
-	if p.ToStatus.IsTerminal() {
-		r.publishRunEvent(EventRunFinished, updated)
+	if isTerminal {
+		r.markActiveSlotCommitted(p.RunID)
 	}
-	return updated, nil
+	r.publishDiscardedInboxEvents(res.Run.SessionID, res.Run.ID, res.DiscardedSteerEventIDs)
+	if isTerminal {
+		r.publishRunEvent(EventRunFinished, res.Run)
+	}
+	return res.Run, nil
+}
+
+func (r *Runtime) publishDiscardedInboxEvents(sessionID, runID string, eventIDs []string) {
+	if len(eventIDs) == 0 {
+		return
+	}
+	r.inboxOrderMu.Lock()
+	for _, evID := range eventIDs {
+		r.publishJSON(EventInboxUpdated, sessionID, runID, 0, InboxEventData{
+			EventID:   evID,
+			SessionID: sessionID,
+			RunID:     runID,
+			Status:    store.InboxEventStatusDiscarded,
+		})
+	}
+	r.inboxOrderMu.Unlock()
 }
 
 func (r *Runtime) publishRunEvent(evType EventType, run store.Run) {

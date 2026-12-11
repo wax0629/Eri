@@ -150,22 +150,32 @@ func (s *Store) UpdateRunProgress(ctx context.Context, runID string, expectedEpo
 
 // TransitionRunStatus validates and applies a 5-state RunStatus transition fenced by ExpectedEpoch.
 func (s *Store) TransitionRunStatus(ctx context.Context, p TransitionRunParams) (Run, error) {
+	res, err := s.TransitionRunStatusWithResult(ctx, p)
+	if err != nil {
+		return Run{}, err
+	}
+	return res.Run, nil
+}
+
+// TransitionRunStatusWithResult applies a 5-state RunStatus transition fenced by ExpectedEpoch
+// and returns the updated Run along with any pending steer event IDs discarded in the same transaction.
+func (s *Store) TransitionRunStatusWithResult(ctx context.Context, p TransitionRunParams) (TransitionRunResult, error) {
 	if p.RunID == "" || p.ExpectedEpoch < 0 || !p.ToStatus.IsValid() ||
 		(p.StopReason != "" && !p.StopReason.IsValid()) || (p.CurrentStep != nil && *p.CurrentStep < 0) {
-		return Run{}, fmt.Errorf("%w: invalid run transition arguments", ErrInvalidInput)
+		return TransitionRunResult{}, fmt.Errorf("%w: invalid run transition arguments", ErrInvalidInput)
 	}
-	return withTxVal(ctx, s, func(c context.Context, tx *sql.Tx) (Run, error) {
+	return withTxVal(ctx, s, func(c context.Context, tx *sql.Tx) (TransitionRunResult, error) {
 		cur, err := requireRunEpochTx(c, tx, p.RunID, p.ExpectedEpoch)
 		if err != nil {
-			return Run{}, err
+			return TransitionRunResult{}, err
 		}
 		if !canTransitionRun(cur.Status, p.ToStatus) {
-			return Run{}, fmt.Errorf("%w: run %s -> %s", ErrInvalidTransition, cur.Status, p.ToStatus)
+			return TransitionRunResult{}, fmt.Errorf("%w: run %s -> %s", ErrInvalidTransition, cur.Status, p.ToStatus)
 		}
 		nextStep := cur.CurrentStep
 		if p.CurrentStep != nil {
 			if *p.CurrentStep < cur.CurrentStep {
-				return Run{}, fmt.Errorf("%w: step %d < current %d", ErrInvalidInput, *p.CurrentStep, cur.CurrentStep)
+				return TransitionRunResult{}, fmt.Errorf("%w: step %d < current %d", ErrInvalidInput, *p.CurrentStep, cur.CurrentStep)
 			}
 			nextStep = *p.CurrentStep
 		}
@@ -175,7 +185,7 @@ func (s *Store) TransitionRunStatus(ctx context.Context, p TransitionRunParams) 
 		}
 		usageRaw, err := marshalJSONField("usage_total", usage)
 		if err != nil {
-			return Run{}, err
+			return TransitionRunResult{}, err
 		}
 		nowStr := formatTime(nowUTC())
 		startedAt := nullTime(cur.StartedAt)
@@ -192,14 +202,22 @@ func (s *Store) TransitionRunStatus(ctx context.Context, p TransitionRunParams) 
 			string(p.ToStatus), string(p.StopReason), p.ErrorMessage, nextStep,
 			usageRaw, startedAt, nowStr, finished, p.RunID, p.ExpectedEpoch,
 		); err != nil {
-			return Run{}, err
+			return TransitionRunResult{}, err
 		}
+		var discardedIDs []string
 		if p.ToStatus == RunStatusAborted || p.ToStatus == RunStatusFailed {
-			if _, err := discardPendingSteersTx(c, tx, cur.SessionID, cur.ID, nowStr); err != nil {
-				return Run{}, err
+			if discardedIDs, err = discardPendingSteersTx(c, tx, cur.SessionID, cur.ID, nowStr); err != nil {
+				return TransitionRunResult{}, err
 			}
 		}
-		return queryOne(c, tx, `SELECT `+runCols+` FROM runs WHERE id = ?`, scanRun, p.RunID)
+		updated, err := queryOne(c, tx, `SELECT `+runCols+` FROM runs WHERE id = ?`, scanRun, p.RunID)
+		if err != nil {
+			return TransitionRunResult{}, err
+		}
+		return TransitionRunResult{
+			Run:                    updated,
+			DiscardedSteerEventIDs: discardedIDs,
+		}, nil
 	})
 }
 
@@ -306,9 +324,9 @@ func (s *Store) CommitRunStep(ctx context.Context, p CommitRunStepParams) (Commi
 			return CommitRunStepResult{}, err
 		}
 
-		var discarded int64
+		var discardedIDs []string
 		if p.DiscardPendingSteer || nextStatus == RunStatusAborted || nextStatus == RunStatusFailed {
-			if discarded, err = discardPendingSteersTx(c, tx, cur.SessionID, cur.ID, nowStr); err != nil {
+			if discardedIDs, err = discardPendingSteersTx(c, tx, cur.SessionID, cur.ID, nowStr); err != nil {
 				return CommitRunStepResult{}, err
 			}
 		}
@@ -317,9 +335,10 @@ func (s *Store) CommitRunStep(ctx context.Context, p CommitRunStepParams) (Commi
 			return CommitRunStepResult{}, err
 		}
 		return CommitRunStepResult{
-			Run:                 updatedRun,
-			Messages:            appended,
-			DiscardedSteerCount: discarded,
+			Run:                    updatedRun,
+			Messages:               appended,
+			DiscardedSteerCount:    int64(len(discardedIDs)),
+			DiscardedSteerEventIDs: discardedIDs,
 		}, nil
 	})
 }

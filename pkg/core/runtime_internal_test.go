@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -474,5 +475,421 @@ func TestSchedulerInternalResumeWakeupAndStrandedRunFinalizer(t *testing.T) {
 	currentStolen, err := rt.Store().GetRun(ctx, stolenRun.ID)
 	if err != nil || currentStolen.Status != store.RunStatusRunning || currentStolen.Epoch != newerOwner.Epoch {
 		t.Fatalf("stale finalizer touched newer epoch run: %+v (err=%v)", currentStolen, err)
+	}
+}
+
+func TestSteerClosingSlotFallbackAndAbortReleaseHandoff(t *testing.T) {
+	t.Parallel()
+
+	prov := model.NewReplayProvider([]model.ReplayTurn{
+		{Events: []model.StreamEvent{
+			{Type: model.StreamEventTextDelta, Delta: "closing-next-ok"},
+			{Type: model.StreamEventDone, StopReason: model.StopReasonStop},
+		}},
+		{Events: []model.StreamEvent{
+			{Type: model.StreamEventTextDelta, Delta: "after-abort-ok"},
+			{Type: model.StreamEventDone, StopReason: model.StopReasonStop},
+		}},
+	})
+	rt, err := New(
+		WithHome(t.TempDir()),
+		WithDefaultModel("anthropic/claude-sonnet-4-5"),
+		WithModelSpec("anthropic/claude-sonnet-4-5", testkit.Spec("anthropic", model.WireAPIAnthropicMessages, "claude-sonnet-4-5")),
+		WithProvider("anthropic", prov),
+		WithWorkerCount(1),
+		// Long poll interval ensures only explicit slot-release wakeup can start the next Run quickly.
+		WithPollInterval(30*time.Second),
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = rt.Close() })
+
+	ctx := context.Background()
+	if err := rt.Start(ctx); err != nil {
+		t.Fatal(err)
+	}
+
+	sess, err := rt.Store().CreateSession(ctx, store.Session{Title: "ClosingFallback"})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. slotPhaseCompleting: Steer waits deterministically for slot release before persisting
+	//    so a failed completion/crash cannot discard a Steer already promised to the next Run,
+	//    and AbortSession returns (false, nil) once completion has won arbitration.
+	run1, err := rt.Store().CreateRun(ctx, store.Run{SessionID: sess.ID, Status: store.RunStatusRunning})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var cancel1Called atomic.Bool
+	slot1 := &activeSessionSlot{
+		sessionID:  sess.ID,
+		runID:      run1.ID,
+		runCancel:  func() { cancel1Called.Store(true) },
+		releasedCh: make(chan struct{}),
+		phase:      slotPhaseCompleting,
+	}
+	rt.registerActiveSlot(slot1)
+
+	if ok, err := rt.AbortSession(ctx, sess.ID); err != nil || ok || cancel1Called.Load() {
+		t.Fatalf("AbortSession on completing slot = (%v, %v, canceled=%v), want (false, nil, false)", ok, err, cancel1Called.Load())
+	}
+
+	type steerOut struct {
+		res SteerResult
+		err error
+	}
+	waitEntered := make(chan struct{}, 4)
+	rt.onSteerSlotWait = func() {
+		select {
+		case waitEntered <- struct{}{}:
+		default:
+		}
+	}
+
+	completingCtx, cancelCompleting := context.WithTimeout(ctx, 2*time.Second)
+	defer cancelCompleting()
+	out1Ch := make(chan steerOut, 1)
+	go func() {
+		r, sErr := rt.Steer(completingCtx, SteerRequest{
+			IdempotencyKey: "closing-fallback-1",
+			SessionID:      sess.ID,
+			Text:           "run after completed",
+		})
+		out1Ch <- steerOut{res: r, err: sErr}
+	}()
+
+	select {
+	case <-waitEntered:
+	case <-time.After(2 * time.Second):
+		t.Fatal("Steer did not enter wait branch for completing slot")
+	}
+	select {
+	case got := <-out1Ch:
+		t.Fatalf("Steer returned prematurely before completing slot released: %+v", got)
+	default:
+	}
+
+	if _, err := rt.Store().TransitionRunStatus(ctx, store.TransitionRunParams{
+		RunID: run1.ID, ExpectedEpoch: run1.Epoch, ToStatus: store.RunStatusCompleted, StopReason: model.StopReasonStop,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	rt.unregisterActiveSlot(sess.ID, slot1)
+	rt.signalWakeup()
+
+	select {
+	case got := <-out1Ch:
+		if got.err != nil || got.res.Disposition != SteerQueuedNextRun || got.res.EventID == "" || got.res.Duplicate {
+			t.Fatalf("Steer after completing slot release = (%+v, %v), want fresh SteerQueuedNextRun", got.res, got.err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for Steer after completing slot release")
+	}
+
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		runs, err := rt.Store().ListRuns(ctx, sess.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(runs) == 2 && runs[1].Status == store.RunStatusCompleted {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("next Run did not wake up before 30s poll interval; runs=%+v", runs)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+
+	// 2. slotPhaseAborting: Steer waits deterministically for slot release so
+	//    the aborting Run's discardPendingSteersTx cannot swallow a newly queued Steer,
+	//    and respects caller ctx cancellation while waiting.
+	runAborted, err := rt.Store().CreateRun(ctx, store.Run{SessionID: sess.ID, Status: store.RunStatusRunning})
+	if err != nil {
+		t.Fatal(err)
+	}
+	slot2 := &activeSessionSlot{
+		sessionID:  sess.ID,
+		runID:      runAborted.ID,
+		releasedCh: make(chan struct{}),
+		phase:      slotPhaseAborting,
+	}
+	rt.registerActiveSlot(slot2)
+
+	shortCtx, cancelShort := context.WithTimeout(ctx, 25*time.Millisecond)
+	defer cancelShort()
+	if _, err := rt.Steer(shortCtx, SteerRequest{
+		IdempotencyKey: "canceled-while-aborting",
+		SessionID:      sess.ID,
+		Text:           "should cancel cleanly",
+	}); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("Steer with short ctx on aborting slot = %v, want DeadlineExceeded", err)
+	}
+	// Drain any hook token emitted by the short-ctx wait above.
+	for len(waitEntered) > 0 {
+		<-waitEntered
+	}
+
+	// AbortSession on an already committed slot returns (false, nil).
+	slot2.mu.Lock()
+	slot2.phase = slotPhaseCommitted
+	slot2.mu.Unlock()
+	if ok, err := rt.AbortSession(ctx, sess.ID); err != nil || ok {
+		t.Fatalf("AbortSession on committed slot = (%v, %v), want (false, nil)", ok, err)
+	}
+	slot2.mu.Lock()
+	slot2.phase = slotPhaseAborting
+	slot2.mu.Unlock()
+
+	abortWaitCtx, cancelAbortWait := context.WithTimeout(ctx, 2*time.Second)
+	defer cancelAbortWait()
+	outCh := make(chan steerOut, 1)
+	go func() {
+		r, sErr := rt.Steer(abortWaitCtx, SteerRequest{
+			IdempotencyKey: "after-abort-release-1",
+			SessionID:      sess.ID,
+			Text:           "queued cleanly after abort commit",
+		})
+		outCh <- steerOut{res: r, err: sErr}
+	}()
+
+	select {
+	case <-waitEntered:
+	case <-time.After(2 * time.Second):
+		t.Fatal("Steer did not enter wait branch for aborting slot")
+	}
+	select {
+	case got := <-outCh:
+		t.Fatalf("Steer returned prematurely before aborting slot released: %+v", got)
+	default:
+	}
+
+	if _, err := rt.Store().TransitionRunStatus(ctx, store.TransitionRunParams{
+		RunID: runAborted.ID, ExpectedEpoch: runAborted.Epoch, ToStatus: store.RunStatusAborted, StopReason: model.StopReasonAborted,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	rt.unregisterActiveSlot(sess.ID, slot2)
+	rt.signalWakeup()
+
+	select {
+	case got := <-outCh:
+		if got.err != nil || got.res.Disposition != SteerQueuedNextRun || got.res.EventID == "" || got.res.Duplicate {
+			t.Fatalf("Steer after aborting slot release = (%+v, %v), want fresh SteerQueuedNextRun", got.res, got.err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for Steer after aborting slot release")
+	}
+	deadline = time.Now().Add(2 * time.Second)
+	for {
+		runs, err := rt.Store().ListRuns(ctx, sess.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(runs) == 4 && runs[3].Status == store.RunStatusCompleted {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("Run after abort handoff did not complete; runs=%+v", runs)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	rt.onSteerSlotWait = nil
+
+	// 3. In-flight steer retry (drained from queue, before CommitRunStep marks claimed)
+	//    must still report SteerMergedActiveRun + Duplicate=true without re-enqueuing,
+	//    and Abort winning arbitration must cancel runCtx before tryBeginFinalize sees it.
+	run3, err := rt.Store().CreateRun(ctx, store.Run{SessionID: sess.ID, Status: store.RunStatusRunning})
+	if err != nil {
+		t.Fatal(err)
+	}
+	run3Ctx, run3Cancel := context.WithCancel(ctx)
+	defer run3Cancel()
+	slot3 := &activeSessionSlot{
+		sessionID:  sess.ID,
+		runID:      run3.ID,
+		runCancel:  run3Cancel,
+		releasedCh: make(chan struct{}),
+		phase:      slotPhaseActive,
+	}
+	rt.registerActiveSlot(slot3)
+	resInFlight, err := rt.Steer(ctx, SteerRequest{
+		IdempotencyKey: "in-flight-dup-1",
+		SessionID:      sess.ID,
+		Text:           "in-flight steer",
+	})
+	if err != nil || resInFlight.Disposition != SteerMergedActiveRun || resInFlight.RunID != run3.ID || resInFlight.Duplicate {
+		t.Fatalf("initial active Steer = (%+v, %v)", resInFlight, err)
+	}
+	drained := slot3.drainSteers()
+	if len(drained) != 1 || drained[0].EventID != resInFlight.EventID {
+		t.Fatalf("drainSteers = %+v, want event %s", drained, resInFlight.EventID)
+	}
+	dupInFlight, err := rt.Steer(ctx, SteerRequest{
+		IdempotencyKey: "in-flight-dup-1",
+		SessionID:      sess.ID,
+		Text:           "retry before commit",
+	})
+	if err != nil || dupInFlight.Disposition != SteerMergedActiveRun || dupInFlight.RunID != run3.ID ||
+		!dupInFlight.Duplicate || dupInFlight.EventStatus != store.InboxEventStatusPending {
+		t.Fatalf("in-flight duplicate Steer = (%+v, %v), want SteerMergedActiveRun+Duplicate+pending", dupInFlight, err)
+	}
+	if len(slot3.steerQueue) != 0 {
+		t.Fatalf("duplicate retry must not re-enqueue steerQueue: %+v", slot3.steerQueue)
+	}
+	// Abort wins arbitration -> run3Ctx is canceled immediately under slot.mu and tryBeginFinalize refuses completion.
+	if ok, err := rt.AbortSession(ctx, sess.ID); err != nil || !ok {
+		t.Fatalf("AbortSession(active slot3) = (%v, %v), want (true, nil)", ok, err)
+	}
+	if run3Ctx.Err() == nil {
+		t.Fatal("AbortSession did not cancel runCtx before releasing slot.mu")
+	}
+	if steers, ok := slot3.tryBeginFinalize(); ok || len(steers) != 0 {
+		t.Fatalf("tryBeginFinalize after Abort = (%+v, %v), want (nil, false)", steers, ok)
+	}
+	if _, err := rt.Store().TransitionRunStatus(ctx, store.TransitionRunParams{
+		RunID: run3.ID, ExpectedEpoch: run3.Epoch, ToStatus: store.RunStatusAborted, StopReason: model.StopReasonAborted,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	rt.unregisterActiveSlot(sess.ID, slot3)
+}
+
+func TestSteerAtomicClaimToSlotHandoff(t *testing.T) {
+	t.Parallel()
+
+	prov := model.NewReplayProvider([]model.ReplayTurn{{
+		Events: []model.StreamEvent{
+			{Type: model.StreamEventTextDelta, Delta: "ack"},
+			{Type: model.StreamEventDone, StopReason: model.StopReasonStop},
+		},
+	}}, model.WithReplayLoop(true))
+	rt, err := New(
+		WithHome(t.TempDir()),
+		WithDefaultModel("anthropic/claude-sonnet-4-5"),
+		WithModelSpec("anthropic/claude-sonnet-4-5", testkit.Spec("anthropic", model.WireAPIAnthropicMessages, "claude-sonnet-4-5")),
+		WithProvider("anthropic", prov),
+		WithWorkerCount(1),
+		WithPollInterval(30*time.Second),
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = rt.Close() })
+	ctx := context.Background()
+	sess, err := rt.Store().CreateSession(ctx, store.Session{Title: "ClaimHandoff"})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	claimPaused := make(chan struct{})
+	releaseSlotReg := make(chan struct{})
+	var hookOnce sync.Once
+	rt.afterClaimBeforeSlot = func() {
+		hookOnce.Do(func() {
+			close(claimPaused)
+			<-releaseSlotReg
+		})
+	}
+	if err := rt.Start(ctx); err != nil {
+		t.Fatal(err)
+	}
+
+	if _, _, err := rt.SendUserMessage(ctx, SendUserMessageRequest{
+		IdempotencyKey: "handoff-seed-1",
+		SessionID:      sess.ID,
+		Text:           "seed",
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	select {
+	case <-claimPaused:
+	case <-time.After(2 * time.Second):
+		t.Fatal("worker did not reach afterClaimBeforeSlot")
+	}
+
+	// Launch a Steer while the worker has already committed Run B in SQLite but has not yet
+	// registered activeRuns[sess.ID]. claimMu must hold off Steer until slot registration
+	// completes, routing it directly into Run B as SteerMergedActiveRun.
+	type steerOut struct {
+		res SteerResult
+		err error
+	}
+	outCh := make(chan steerOut, 1)
+	steerCtx, cancelSteer := context.WithTimeout(ctx, 2*time.Second)
+	defer cancelSteer()
+	go func() {
+		res, sErr := rt.Steer(steerCtx, SteerRequest{
+			IdempotencyKey: "handoff-steer-1",
+			SessionID:      sess.ID,
+			Text:           "must merge into Run B",
+		})
+		outCh <- steerOut{res: res, err: sErr}
+	}()
+
+	time.Sleep(15 * time.Millisecond)
+	close(releaseSlotReg)
+
+	var got steerOut
+	select {
+	case got = <-outCh:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for Steer after claim handoff")
+	}
+	if got.err != nil || got.res.Disposition != SteerMergedActiveRun || got.res.RunID == "" {
+		t.Fatalf("Steer during claim->slot handoff = (%+v, %v), want SteerMergedActiveRun into claimed Run", got.res, got.err)
+	}
+
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		runs, err := rt.Store().ListRuns(ctx, sess.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(runs) == 1 && runs[0].Status == store.RunStatusCompleted {
+			if runs[0].ID != got.res.RunID {
+				t.Fatalf("Run ID = %s, want merged RunID %s", runs[0].ID, got.res.RunID)
+			}
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("expected single completed Run merging handoff steer; runs=%+v", runs)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	ev, err := rt.Store().GetEvent(ctx, "handoff-steer-1")
+	if err != nil || ev.Status != store.InboxEventStatusClaimed || ev.RunID != got.res.RunID {
+		t.Fatalf("handoff steer event = (%+v, %v), want claimed by %s", ev, err, got.res.RunID)
+	}
+}
+
+func TestFinishTerminalCompletedSurvivesCanceledRunCtx(t *testing.T) {
+	t.Parallel()
+
+	rt, err := New(WithHome(t.TempDir()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = rt.Close() })
+
+	ctx := context.Background()
+	sess, err := rt.Store().CreateSession(ctx, store.Session{Title: "CompletedWithoutCancel"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	run, err := rt.Store().CreateRun(ctx, store.Run{SessionID: sess.ID, Status: store.RunStatusRunning})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Simulate Runtime.Shutdown canceling workerRunCtx right after TryBeginFinalize approved completion.
+	canceledCtx, cancel := context.WithCancel(ctx)
+	cancel()
+
+	done, err := rt.finishTerminal(canceledCtx, run, store.RunStatusCompleted, model.StopReasonStop, "", &run.CurrentStep, nil)
+	if err != nil || done.Status != store.RunStatusCompleted || done.StopReason != model.StopReasonStop {
+		t.Fatalf("finishTerminal(completed, canceledCtx) = (%+v, %v), want completed", done, err)
 	}
 }

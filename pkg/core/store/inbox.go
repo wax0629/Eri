@@ -32,10 +32,19 @@ func (s *Store) EnqueueEvent(ctx context.Context, ev InboxEvent) (InboxEvent, bo
 		inserted bool
 	}
 	res, err := withTxVal(ctx, s, func(c context.Context, tx *sql.Tx) (enqueueOut, error) {
+		if ev.RunID != "" {
+			run, err := queryOne(c, tx, `SELECT `+runCols+` FROM runs WHERE id = ?`, scanRun, ev.RunID)
+			if err != nil {
+				return enqueueOut{}, err
+			}
+			if run.SessionID != ev.SessionID {
+				return enqueueOut{}, fmt.Errorf("%w: run %s does not belong to session %s", ErrInvalidInput, ev.RunID, ev.SessionID)
+			}
+		}
 		now := nowUTC()
 		r, err := tx.ExecContext(c,
-			`INSERT INTO event_inbox (`+inboxCols+`) VALUES (?, ?, ?, ?, ?, 'pending', NULL, NULL, NULL, ?) ON CONFLICT(idempotency_key) DO NOTHING`,
-			id, ev.IdempotencyKey, ev.SessionID, ev.Type, payloadRaw, formatTime(now),
+			`INSERT INTO event_inbox (`+inboxCols+`) VALUES (?, ?, ?, ?, ?, 'pending', ?, NULL, NULL, ?) ON CONFLICT(idempotency_key) DO NOTHING`,
+			id, ev.IdempotencyKey, ev.SessionID, ev.Type, payloadRaw, nullString(ev.RunID), formatTime(now),
 		)
 		if err != nil {
 			return enqueueOut{}, mapSQLiteErr(err)
@@ -48,7 +57,7 @@ func (s *Store) EnqueueEvent(ctx context.Context, ev InboxEvent) (InboxEvent, bo
 			return enqueueOut{
 				ev: InboxEvent{
 					ID: id, IdempotencyKey: ev.IdempotencyKey, SessionID: ev.SessionID, Type: ev.Type,
-					Payload: json.RawMessage(payloadRaw), Status: InboxEventStatusPending, CreatedAt: now,
+					Payload: json.RawMessage(payloadRaw), Status: InboxEventStatusPending, RunID: ev.RunID, CreatedAt: now,
 				},
 				inserted: true,
 			}, nil
@@ -298,16 +307,34 @@ func findOldestRunnableEventTx(ctx context.Context, tx *sql.Tx) (InboxEvent, boo
 	return ev, true, nil
 }
 
-func discardPendingSteersTx(ctx context.Context, tx *sql.Tx, sessionID, runID, nowStr string) (int64, error) {
-	res, err := tx.ExecContext(ctx,
-		`UPDATE event_inbox SET status = 'discarded', discarded_at = ?, run_id = ?
-		 WHERE session_id = ? AND type = 'steer' AND status = 'pending' AND claimed_at IS NULL`,
-		nowStr, nullString(runID), sessionID,
+func discardPendingSteersTx(ctx context.Context, tx *sql.Tx, sessionID, runID, nowStr string) ([]string, error) {
+	if runID == "" {
+		return nil, nil
+	}
+	ids, err := listRows(ctx, tx,
+		`SELECT id FROM event_inbox
+		 WHERE session_id = ? AND run_id = ? AND type = 'steer' AND status = 'pending' AND claimed_at IS NULL
+		 ORDER BY created_at ASC, rowid ASC`,
+		func(s rowScanner) (string, error) {
+			var id string
+			return id, s.Scan(&id)
+		},
+		sessionID, runID,
 	)
 	if err != nil {
-		return 0, mapSQLiteErr(err)
+		return nil, err
 	}
-	return res.RowsAffected()
+	if len(ids) == 0 {
+		return nil, nil
+	}
+	if _, err := tx.ExecContext(ctx,
+		`UPDATE event_inbox SET status = 'discarded', discarded_at = ?, run_id = ?
+		 WHERE session_id = ? AND run_id = ? AND type = 'steer' AND status = 'pending' AND claimed_at IS NULL`,
+		nowStr, nullString(runID), sessionID, runID,
+	); err != nil {
+		return nil, mapSQLiteErr(err)
+	}
+	return ids, nil
 }
 
 func scanInboxEvent(s rowScanner) (InboxEvent, error) {
