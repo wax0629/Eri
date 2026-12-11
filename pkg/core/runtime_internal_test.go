@@ -282,3 +282,70 @@ func TestReconcileCommittedToolStepPreservesAcceptedResultsOnCancel(t *testing.T
 		t.Fatalf("forked messages = (%+v, %v), want assistant + accepted tool_result", forkMsgs, err)
 	}
 }
+
+func TestPauseSessionOptimisticConflictAndSlotHandoff(t *testing.T) {
+	t.Parallel()
+
+	rt, err := New(WithHome(t.TempDir()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = rt.Close() })
+
+	ctx := context.Background()
+	sess, err := rt.Store().CreateSession(ctx, store.Session{Title: "RacePause"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	sub, err := rt.Events().Subscribe(ctx, SubscribeOptions{SessionID: sess.ID, BufferSize: 8})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = sub.Close() })
+
+	// Simulate another writer bumping Session.Version between GetSession and UpdateSession.
+	rt.beforeSessionUpdate = func() {
+		latest, getErr := rt.Store().GetSession(ctx, sess.ID)
+		if getErr != nil {
+			t.Errorf("GetSession in hook: %v", getErr)
+			return
+		}
+		latest.Title = "UpdatedConcurrently"
+		if _, upErr := rt.Store().UpdateSession(ctx, latest); upErr != nil {
+			t.Errorf("UpdateSession in hook: %v", upErr)
+		}
+	}
+
+	if _, err := rt.PauseSession(ctx, sess.ID); !errors.Is(err, store.ErrConflict) {
+		t.Fatalf("PauseSession under concurrent update = %v, want store.ErrConflict", err)
+	}
+	select {
+	case ev := <-sub.Events():
+		t.Fatalf("unexpected event published on optimistic conflict: %+v", ev)
+	default:
+	}
+
+	// Verify registerActiveSlot waits cleanly for previous slot release instead of overwriting.
+	slot1 := &activeSessionSlot{sessionID: sess.ID, runID: "run_1", releasedCh: make(chan struct{})}
+	slot2 := &activeSessionSlot{sessionID: sess.ID, runID: "run_2", releasedCh: make(chan struct{})}
+	rt.registerActiveSlot(slot1)
+
+	registered2 := make(chan struct{})
+	go func() {
+		rt.registerActiveSlot(slot2)
+		close(registered2)
+	}()
+
+	select {
+	case <-registered2:
+		t.Fatal("slot2 registered before slot1 released")
+	case <-time.After(20 * time.Millisecond):
+	}
+	rt.unregisterActiveSlot(sess.ID, slot1)
+	select {
+	case <-registered2:
+	case <-time.After(2 * time.Second):
+		t.Fatal("slot2 did not register after slot1 released")
+	}
+	rt.unregisterActiveSlot(sess.ID, slot2)
+}

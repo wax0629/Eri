@@ -58,16 +58,33 @@ type Runtime struct {
 	executor      *ActionExecutor
 	ctxBuilder    *ContextBuilder
 
-	defaultModel    string
-	systemPrompt    string
-	maxSteps        int
-	streamClientCfg model.StreamClientConfig
-	retryOpts       []model.RetryOption
+	defaultModel       string
+	systemPrompt       string
+	maxSteps           int
+	workerCount        int
+	pollInterval       time.Duration
+	coalesceLimit      int
+	defaultToolProfile tool.ToolProfile
+	extSchedLock       *SchedulerLock
+	ownedSchedLock     *SchedulerLock
+	streamClientCfg    model.StreamClientConfig
+	retryOpts          []model.RetryOption
 
 	loopHooks    []LoopHook
 	contextHooks []ContextHook
 	capabilities RuntimeCapabilities
 	closers      []capabilityCloser
+
+	schedStarted    bool
+	stopIntakeOnce  sync.Once
+	stopIntakeCh    chan struct{}
+	workerRunCtx    context.Context
+	workerRunCancel context.CancelFunc
+	wakeupCh        chan struct{}
+	workerWG        sync.WaitGroup
+
+	activeMu   sync.Mutex
+	activeRuns map[string]*activeSessionSlot
 
 	closeMu   sync.Mutex
 	closed    atomic.Bool
@@ -77,6 +94,7 @@ type Runtime struct {
 
 	// Test-only hooks (nil/zero in production) used by internal concurrency tests.
 	beforeForkStore        func()
+	beforeSessionUpdate    func()
 	terminalPersistTimeout time.Duration
 }
 
@@ -85,7 +103,11 @@ type Runtime struct {
 // if any later initialization step fails, resources opened by New itself are immediately closed.
 func New(opts ...Option) (*Runtime, error) {
 	cfg := &Config{
-		maxSteps: DefaultMaxSteps,
+		maxSteps:           DefaultMaxSteps,
+		workerCount:        DefaultWorkerCount,
+		pollInterval:       DefaultPollInterval,
+		coalesceLimit:      DefaultCoalesceLimit,
+		defaultToolProfile: DefaultToolProfile,
 	}
 	for _, opt := range opts {
 		if opt == nil {
@@ -108,6 +130,9 @@ func New(opts ...Option) (*Runtime, error) {
 	}
 	policies := tool.NewPolicyChain(cfg.policyHooks...)
 	caps, closers := buildCapabilities(cfg.capabilities)
+	if err := validateInjectedSchedulerLock(homeDir, cfg.schedulerLock); err != nil {
+		return nil, err
+	}
 
 	if err := os.MkdirAll(homeDir, privateDirPerm); err != nil {
 		return nil, fmt.Errorf("create home directory %s: %w", homeDir, err)
@@ -211,29 +236,36 @@ func New(opts ...Option) (*Runtime, error) {
 	}
 
 	rt := &Runtime{
-		homeDir:         homeDir,
-		store:           st,
-		ownedStore:      ownedStore,
-		models:          models,
-		auth:            auth,
-		tools:           toolsReg,
-		toolFilterOpt:   slices.Clone(cfg.toolFilterOpts),
-		policies:        policies,
-		events:          bus,
-		ownedEventBus:   ownedEventBus,
-		router:          router,
-		executor:        executor,
-		ctxBuilder:      ctxBuilder,
-		defaultModel:    cfg.defaultModel,
-		systemPrompt:    cfg.systemPrompt,
-		maxSteps:        cfg.maxSteps,
-		streamClientCfg: cfg.streamClientCfg,
-		retryOpts:       slices.Clone(cfg.retryOpts),
-		loopHooks:       slices.Clone(cfg.loopHooks),
-		contextHooks:    slices.Clone(cfg.contextHooks),
-		capabilities:    caps,
-		closers:         closers,
-		closeDone:       make(chan struct{}),
+		homeDir:            homeDir,
+		store:              st,
+		ownedStore:         ownedStore,
+		models:             models,
+		auth:               auth,
+		tools:              toolsReg,
+		toolFilterOpt:      slices.Clone(cfg.toolFilterOpts),
+		policies:           policies,
+		events:             bus,
+		ownedEventBus:      ownedEventBus,
+		router:             router,
+		executor:           executor,
+		ctxBuilder:         ctxBuilder,
+		defaultModel:       cfg.defaultModel,
+		systemPrompt:       cfg.systemPrompt,
+		maxSteps:           cfg.maxSteps,
+		workerCount:        cfg.workerCount,
+		pollInterval:       cfg.pollInterval,
+		coalesceLimit:      cfg.coalesceLimit,
+		defaultToolProfile: cfg.defaultToolProfile,
+		extSchedLock:       cfg.schedulerLock,
+		streamClientCfg:    cfg.streamClientCfg,
+		retryOpts:          slices.Clone(cfg.retryOpts),
+		loopHooks:          slices.Clone(cfg.loopHooks),
+		contextHooks:       slices.Clone(cfg.contextHooks),
+		capabilities:       caps,
+		closers:            closers,
+		wakeupCh:           make(chan struct{}, 1),
+		activeRuns:         make(map[string]*activeSessionSlot),
+		closeDone:          make(chan struct{}),
 	}
 	success = true
 	return rt, nil
@@ -308,6 +340,7 @@ func (r *Runtime) Shutdown(ctx context.Context) error {
 	done := r.closeDone
 	isFirst := !r.closed.Swap(true)
 	if isFirst {
+		r.stopSchedulerLocked()
 		go r.runShutdown(ctx, done)
 	}
 	r.closeMu.Unlock()
@@ -335,6 +368,7 @@ func (r *Runtime) Shutdown(ctx context.Context) error {
 func (r *Runtime) runShutdown(ctx context.Context, done chan struct{}) {
 	defer close(done)
 
+	r.workerWG.Wait()
 	r.opWG.Wait()
 
 	var errs []error
@@ -351,6 +385,11 @@ func (r *Runtime) runShutdown(ctx context.Context, done chan struct{}) {
 	if r.ownedStore && r.store != nil {
 		if err := r.store.Close(); err != nil {
 			errs = append(errs, fmt.Errorf("close store: %w", err))
+		}
+	}
+	if r.ownedSchedLock != nil {
+		if err := r.ownedSchedLock.Release(); err != nil {
+			errs = append(errs, fmt.Errorf("release scheduler lock: %w", err))
 		}
 	}
 	r.closeErr = errors.Join(errs...)

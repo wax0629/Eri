@@ -99,6 +99,11 @@ func (r *Runtime) ExecuteRun(ctx context.Context, run store.Run, opts RunExecOpt
 	}
 	defer r.opWG.Done()
 
+	return r.executeRun(ctx, run, opts)
+}
+
+func (r *Runtime) executeRun(ctx context.Context, run store.Run, opts RunExecOptions) (store.Run, error) {
+
 	if ctx == nil {
 		ctx = context.Background()
 	}

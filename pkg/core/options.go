@@ -6,6 +6,7 @@ import (
 	"reflect"
 	"slices"
 	"strings"
+	"time"
 
 	"github.com/wax0629/eri/pkg/core/model"
 	"github.com/wax0629/eri/pkg/core/store"
@@ -19,6 +20,14 @@ const (
 	DefaultHomeDirName = ".eri"
 	// DefaultMaxSteps is the default upper bound on inference/tool steps per Run.
 	DefaultMaxSteps = 32
+	// DefaultWorkerCount is the default number of concurrent scheduler workers.
+	DefaultWorkerCount = 4
+	// DefaultPollInterval is the fallback polling interval for idle scheduler workers.
+	DefaultPollInterval = 200 * time.Millisecond
+	// DefaultCoalesceLimit is the maximum number of adjacent inbox events coalesced at Run start.
+	DefaultCoalesceLimit = 32
+	// DefaultToolProfile is the default tool visibility profile for scheduler-claimed Runs.
+	DefaultToolProfile = tool.ToolProfileFull
 )
 
 var (
@@ -39,25 +48,30 @@ type storeMigration struct {
 type Config struct {
 	HomeDir string
 
-	store             *store.Store
-	storeMigrations   []storeMigration
-	models            *model.ModelRegistry
-	auth              *model.AuthStore
-	tools             []tool.Tool
-	toolFilterOpts    []tool.FilterOption
-	policyHooks       []tool.PolicyHook
-	eventBus          *EventBus
-	eventBusOpts      []EventBusOption
-	defaultModel      string
-	systemPrompt      string
-	maxSteps          int
-	streamClientCfg   model.StreamClientConfig
-	retryOpts         []model.RetryOption
-	providerOverrides map[string]model.Provider
-	modelSpecs        map[string]model.ModelSpec
-	loopHooks         []LoopHook
-	contextHooks      []ContextHook
-	capabilities      []CapabilityRegistration
+	store              *store.Store
+	storeMigrations    []storeMigration
+	models             *model.ModelRegistry
+	auth               *model.AuthStore
+	tools              []tool.Tool
+	toolFilterOpts     []tool.FilterOption
+	policyHooks        []tool.PolicyHook
+	eventBus           *EventBus
+	eventBusOpts       []EventBusOption
+	defaultModel       string
+	systemPrompt       string
+	maxSteps           int
+	workerCount        int
+	pollInterval       time.Duration
+	coalesceLimit      int
+	defaultToolProfile tool.ToolProfile
+	schedulerLock      *SchedulerLock
+	streamClientCfg    model.StreamClientConfig
+	retryOpts          []model.RetryOption
+	providerOverrides  map[string]model.Provider
+	modelSpecs         map[string]model.ModelSpec
+	loopHooks          []LoopHook
+	contextHooks       []ContextHook
+	capabilities       []CapabilityRegistration
 }
 
 // Option configures a core Runtime during construction.
@@ -210,6 +224,65 @@ func WithMaxSteps(n int) Option {
 			return fmt.Errorf("%w: max steps must be > 0, got %d", ErrInvalidConfig, n)
 		}
 		c.maxSteps = n
+		return nil
+	}
+}
+
+// WithWorkerCount sets the number of bounded scheduler worker goroutines (must be > 0; defaults to DefaultWorkerCount).
+func WithWorkerCount(n int) Option {
+	return func(c *Config) error {
+		if n <= 0 {
+			return fmt.Errorf("%w: worker count must be > 0, got %d", ErrInvalidConfig, n)
+		}
+		c.workerCount = n
+		return nil
+	}
+}
+
+// WithPollInterval sets the fallback idle polling interval for scheduler workers (must be > 0; defaults to DefaultPollInterval).
+func WithPollInterval(d time.Duration) Option {
+	return func(c *Config) error {
+		if d <= 0 {
+			return fmt.Errorf("%w: poll interval must be > 0, got %s", ErrInvalidConfig, d)
+		}
+		c.pollInterval = d
+		return nil
+	}
+}
+
+// WithCoalesceLimit sets the maximum number of queued same-session inbox events claimed together
+// when starting a Run (must be > 0; defaults to DefaultCoalesceLimit).
+func WithCoalesceLimit(n int) Option {
+	return func(c *Config) error {
+		if n <= 0 {
+			return fmt.Errorf("%w: coalesce limit must be > 0, got %d", ErrInvalidConfig, n)
+		}
+		c.coalesceLimit = n
+		return nil
+	}
+}
+
+// WithDefaultToolProfile sets the ToolProfile assigned to Runs claimed from event_inbox
+// (defaults to DefaultToolProfile).
+func WithDefaultToolProfile(p tool.ToolProfile) Option {
+	return func(c *Config) error {
+		if !p.IsValid() {
+			return fmt.Errorf("%w: %w %q", ErrInvalidConfig, tool.ErrInvalidProfile, p)
+		}
+		c.defaultToolProfile = p
+		return nil
+	}
+}
+
+// WithSchedulerLock injects an already-acquired *SchedulerLock owned by the caller
+// (for example eri serve) so Runtime.Start does not re-acquire <HomeDir>/runtime.lock.
+// Caller-injected locks are never released by Runtime.Close or Runtime.Shutdown.
+func WithSchedulerLock(lock *SchedulerLock) Option {
+	return func(c *Config) error {
+		if lock == nil {
+			return fmt.Errorf("%w: scheduler lock is nil", ErrInvalidConfig)
+		}
+		c.schedulerLock = lock
 		return nil
 	}
 }
