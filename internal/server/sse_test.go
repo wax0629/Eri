@@ -9,6 +9,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"strconv"
 	"strings"
 	"sync"
@@ -305,13 +306,14 @@ func TestSSEValidationAndErrorResponses(t *testing.T) {
 	t.Run("nil server or request defensive checks", func(t *testing.T) {
 		t.Parallel()
 		var nilSrv *Server
+		nilSrv.Close() // defensive no-op on nil receiver
 		rec := httptest.NewRecorder()
-		nilSrv.serveEvents(rec, httptest.NewRequest(http.MethodGet, "/api/events", http.NoBody), 0)
+		nilSrv.serveEvents(rec, httptest.NewRequest(http.MethodGet, "/api/events", http.NoBody), 0, 0)
 		assertAPIError(t, rec, http.StatusServiceUnavailable, ErrCodeRuntimeClosed)
 
 		srv, _ := newTestServer(t)
 		recNilReq := httptest.NewRecorder()
-		srv.serveEvents(recNilReq, nil, 0)
+		srv.serveEvents(recNilReq, nil, 0, 0)
 		assertAPIError(t, recNilReq, http.StatusBadRequest, ErrCodeInvalidInput)
 	})
 }
@@ -568,7 +570,7 @@ func TestSSEHeartbeatWriteTimeoutAndLifecycle(t *testing.T) {
 
 		mux := http.NewServeMux()
 		mux.HandleFunc("GET /api/events", func(w http.ResponseWriter, r *http.Request) {
-			srv.serveEvents(w, r, 15*time.Millisecond)
+			srv.serveEvents(w, r, 15*time.Millisecond, defaultSSEWriteTimeout)
 		})
 		ts := httptest.NewUnstartedServer(srv.withAPIEnvelope(mux))
 		ts.Config.WriteTimeout = 30 * time.Millisecond
@@ -628,6 +630,142 @@ func TestSSEHeartbeatWriteTimeoutAndLifecycle(t *testing.T) {
 			t.Fatalf("expected EOF on EventBus close, got (%+v, %v)", item, err)
 		}
 	})
+
+	t.Run("stalled write aborts within per-write deadline and clears deadline after healthy writes", func(t *testing.T) {
+		t.Parallel()
+		srv, rt := newTestServer(t)
+
+		const testWriteTimeout = 40 * time.Millisecond
+		handlerDone := make(chan struct{})
+		var (
+			mu         sync.Mutex
+			deadlines  []time.Time
+			flushCount int
+			sawTimeout bool
+		)
+		mux := http.NewServeMux()
+		mux.HandleFunc("GET /api/events", func(w http.ResponseWriter, r *http.Request) {
+			defer close(handlerDone)
+			dw := &deadlineTrackingWriter{
+				ResponseWriter: w,
+				onSetDeadline: func(d time.Time) {
+					mu.Lock()
+					deadlines = append(deadlines, d)
+					mu.Unlock()
+				},
+				onFlush: func(currentDeadline time.Time) error {
+					mu.Lock()
+					flushCount++
+					n := flushCount
+					mu.Unlock()
+					if n == 2 { // Flush 1 is ": connected"; Flush 2 stalls on seq=1 until per-write deadline.
+						if currentDeadline.IsZero() {
+							return errors.New("missing per-write deadline on SSE flush")
+						}
+						wait := time.Until(currentDeadline)
+						if wait > 0 {
+							time.Sleep(wait)
+						}
+						mu.Lock()
+						sawTimeout = true
+						mu.Unlock()
+						return os.ErrDeadlineExceeded
+					}
+					return nil
+				},
+			}
+			srv.serveEvents(dw, r, time.Hour, testWriteTimeout)
+		})
+		ts := httptest.NewServer(srv.withAPIEnvelope(mux))
+		t.Cleanup(ts.Close)
+
+		_, _, reader, closeStream := openSSEStream(t, ts.URL, "/api/events", "")
+		defer closeStream()
+		if first, err := reader.next(t); err != nil || first.Comment != "connected" {
+			t.Fatalf("first = (%+v, %v), want : connected", first, err)
+		}
+
+		start := time.Now()
+		mustPublishServerEvent(t, rt, core.Event{Type: core.EventRunStarted, SessionID: "s_stall"})
+
+		select {
+		case <-handlerDone:
+		case <-time.After(2 * time.Second):
+			t.Fatal("SSE handler did not exit after stalled write hit per-write deadline")
+		}
+		if elapsed := time.Since(start); elapsed > time.Second {
+			t.Fatalf("stalled write exit took %v, expected bounded exit near %v", elapsed, testWriteTimeout)
+		}
+
+		mu.Lock()
+		gotDeadlines := append([]time.Time(nil), deadlines...)
+		gotTimeout := sawTimeout
+		mu.Unlock()
+		if !gotTimeout {
+			t.Fatal("expected stalled flush to hit per-write deadline")
+		}
+		// Expect: [0] initial clear (zero), [1] :connected deadline (non-zero),
+		// [2] post-:connected clear (zero), [3] event deadline (non-zero).
+		if len(gotDeadlines) < 4 {
+			t.Fatalf("recorded deadlines = %v, want at least 4 transitions", gotDeadlines)
+		}
+		if !gotDeadlines[0].IsZero() || gotDeadlines[1].IsZero() || !gotDeadlines[2].IsZero() || gotDeadlines[3].IsZero() {
+			t.Fatalf("unexpected deadline lifecycle transitions: %v", gotDeadlines)
+		}
+	})
+
+	t.Run("Server.Close gracefully terminates active SSE streams and rejects new ones", func(t *testing.T) {
+		t.Parallel()
+		srv, _, ts := newSSEServer(t)
+
+		_, _, reader, closeStream := openSSEStream(t, ts.URL, "/api/events", "")
+		defer closeStream()
+		if first, err := reader.next(t); err != nil || first.Comment != "connected" {
+			t.Fatalf("first = (%+v, %v), want : connected", first, err)
+		}
+
+		// Close is idempotent and must unblock active SSE connections without closing Runtime.
+		srv.Close()
+		srv.Close()
+
+		if item, err := reader.next(t); !errors.Is(err, io.EOF) {
+			t.Fatalf("expected EOF on Server.Close, got (%+v, %v)", item, err)
+		}
+
+		assertHTTPErrorEnvelope(t, ts.Client(), http.MethodGet, ts.URL+"/api/events", "", http.StatusServiceUnavailable, ErrCodeRuntimeClosed)
+	})
+}
+
+type deadlineTrackingWriter struct {
+	http.ResponseWriter
+	mu            sync.Mutex
+	curDeadline   time.Time
+	onSetDeadline func(time.Time)
+	onFlush       func(time.Time) error
+}
+
+func (w *deadlineTrackingWriter) Unwrap() http.ResponseWriter { return w.ResponseWriter }
+
+func (w *deadlineTrackingWriter) SetWriteDeadline(d time.Time) error {
+	w.mu.Lock()
+	w.curDeadline = d
+	w.mu.Unlock()
+	if w.onSetDeadline != nil {
+		w.onSetDeadline(d)
+	}
+	return http.NewResponseController(w.ResponseWriter).SetWriteDeadline(d)
+}
+
+func (w *deadlineTrackingWriter) FlushError() error {
+	w.mu.Lock()
+	d := w.curDeadline
+	w.mu.Unlock()
+	if w.onFlush != nil {
+		if err := w.onFlush(d); err != nil {
+			return err
+		}
+	}
+	return http.NewResponseController(w.ResponseWriter).Flush()
 }
 
 func TestSSEConcurrentMultiClients(t *testing.T) {

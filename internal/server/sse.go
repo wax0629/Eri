@@ -17,6 +17,7 @@ import (
 const (
 	contentTypeSSE              = "text/event-stream; charset=utf-8"
 	defaultSSEHeartbeatInterval = 15 * time.Second
+	defaultSSEWriteTimeout      = 10 * time.Second
 )
 
 func (s *Server) registerEventRoutes(mux *http.ServeMux) {
@@ -24,11 +25,11 @@ func (s *Server) registerEventRoutes(mux *http.ServeMux) {
 }
 
 func (s *Server) handleEvents(w http.ResponseWriter, r *http.Request) {
-	s.serveEvents(w, r, defaultSSEHeartbeatInterval)
+	s.serveEvents(w, r, defaultSSEHeartbeatInterval, defaultSSEWriteTimeout)
 }
 
-func (s *Server) serveEvents(w http.ResponseWriter, r *http.Request, heartbeatInterval time.Duration) {
-	if s == nil || s.runtime == nil || s.runtime.Events() == nil {
+func (s *Server) serveEvents(w http.ResponseWriter, r *http.Request, heartbeatInterval, writeTimeout time.Duration) {
+	if s == nil || s.isClosed() || s.runtime == nil || s.runtime.Events() == nil {
 		writeAPIError(w, core.ErrRuntimeClosed)
 		return
 	}
@@ -61,13 +62,17 @@ func (s *Server) serveEvents(w http.ResponseWriter, r *http.Request, heartbeatIn
 	}
 
 	rc := http.NewResponseController(w)
-	if err := rc.SetWriteDeadline(time.Time{}); err != nil && !errors.Is(err, http.ErrNotSupported) {
+	if err := setSSEWriteDeadline(rc, time.Time{}); err != nil {
 		return
+	}
+
+	if writeTimeout <= 0 {
+		writeTimeout = defaultSSEWriteTimeout
 	}
 
 	writeSSEHeaders(w)
 	w.WriteHeader(http.StatusOK)
-	if err := writeSSEComment(w, rc, "connected"); err != nil {
+	if err := writeSSEComment(w, rc, writeTimeout, "connected"); err != nil {
 		return
 	}
 
@@ -80,17 +85,19 @@ func (s *Server) serveEvents(w http.ResponseWriter, r *http.Request, heartbeatIn
 	events := sub.Events()
 	instID := bus.InstanceID()
 	for {
-		if r.Context().Err() != nil {
+		if r.Context().Err() != nil || s.isClosed() {
 			return
 		}
 		select {
 		case <-r.Context().Done():
 			return
+		case <-s.closedCh:
+			return
 		case ev, ok := <-events:
 			if !ok {
 				return
 			}
-			if err := writeSSEEvent(w, rc, instID, ev); err != nil {
+			if err := writeSSEEvent(w, rc, writeTimeout, instID, ev); err != nil {
 				return
 			}
 			if ev.Type == core.EventResyncRequired {
@@ -98,7 +105,7 @@ func (s *Server) serveEvents(w http.ResponseWriter, r *http.Request, heartbeatIn
 			}
 			ticker.Reset(heartbeatInterval)
 		case <-ticker.C:
-			if err := writeSSEComment(w, rc, "keepalive"); err != nil {
+			if err := writeSSEComment(w, rc, writeTimeout, "keepalive"); err != nil {
 				return
 			}
 		}
@@ -151,14 +158,31 @@ func writeSSEHeaders(w http.ResponseWriter) {
 	h.Set("X-Accel-Buffering", "no")
 }
 
-func writeSSEComment(w http.ResponseWriter, rc *http.ResponseController, comment string) error {
-	if _, err := fmt.Fprintf(w, ": %s\n\n", comment); err != nil {
+func setSSEWriteDeadline(rc *http.ResponseController, deadline time.Time) error {
+	if err := rc.SetWriteDeadline(deadline); err != nil && !errors.Is(err, http.ErrNotSupported) {
 		return err
 	}
-	return rc.Flush()
+	return nil
 }
 
-func writeSSEEvent(w http.ResponseWriter, rc *http.ResponseController, busInstanceID string, ev core.Event) error {
+func writeAndFlushSSE(w http.ResponseWriter, rc *http.ResponseController, writeTimeout time.Duration, data []byte) error {
+	if err := setSSEWriteDeadline(rc, time.Now().Add(writeTimeout)); err != nil {
+		return err
+	}
+	if _, err := w.Write(data); err != nil {
+		return err
+	}
+	if err := rc.Flush(); err != nil {
+		return err
+	}
+	return setSSEWriteDeadline(rc, time.Time{})
+}
+
+func writeSSEComment(w http.ResponseWriter, rc *http.ResponseController, writeTimeout time.Duration, comment string) error {
+	return writeAndFlushSSE(w, rc, writeTimeout, fmt.Appendf(nil, ": %s\n\n", comment))
+}
+
+func writeSSEEvent(w http.ResponseWriter, rc *http.ResponseController, writeTimeout time.Duration, busInstanceID string, ev core.Event) error {
 	out := normalizeSSEEvent(busInstanceID, ev)
 	payload, err := json.Marshal(out)
 	if err != nil {
@@ -178,10 +202,7 @@ func writeSSEEvent(w http.ResponseWriter, rc *http.ResponseController, busInstan
 	buf.Write(payload)
 	buf.WriteString("\n\n")
 
-	if _, err := w.Write(buf.Bytes()); err != nil {
-		return err
-	}
-	return rc.Flush()
+	return writeAndFlushSSE(w, rc, writeTimeout, buf.Bytes())
 }
 
 func normalizeSSEEvent(busInstanceID string, ev core.Event) core.Event {

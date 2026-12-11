@@ -86,6 +86,7 @@ func runServe(ctx context.Context, args []string, stdout, stderr io.Writer) int 
 		_, _ = fmt.Fprintf(stderr, "init server failed: %v\n", err)
 		return 1
 	}
+	defer srv.Close()
 
 	var lc net.ListenConfig
 	ln, err := lc.Listen(ctx, "tcp", *addrFlag)
@@ -119,6 +120,9 @@ func runServe(ctx context.Context, args []string, stdout, stderr io.Writer) int 
 
 	select {
 	case <-ctx.Done():
+		// Signal long-lived SSE streams to exit before draining HTTP so httpServer.Shutdown
+		// completes promptly while in-flight short requests still enjoy the shutdown window.
+		srv.Close()
 		httpShutdownCtx, httpCancel := context.WithTimeout(context.Background(), shutdownTimeout)
 		defer httpCancel()
 		httpErr := httpServer.Shutdown(httpShutdownCtx)
