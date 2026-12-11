@@ -138,15 +138,31 @@ func TestCommitRunStepFenceAndSteerDiscardOnAbortIssue89(t *testing.T) {
 		t.Fatalf("messages after stale CommitRunStep = (%d, %v), want 0", len(msgs), err)
 	}
 
-	// Enqueue two steers: steer1 consumed in-run atomically, steer2 left pending when run aborts.
+	// Enqueue two steers bound to run + one queued steer (RunID empty) for the next run,
+	// and verify cross-session RunID binding is rejected.
+	otherSess, err := st.CreateSession(ctx, store.Session{ProjectID: sess.ProjectID, Title: "OtherSession"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _, err = st.EnqueueEvent(ctx, store.InboxEvent{
+		IdempotencyKey: "cross-sess-run-bind", SessionID: otherSess.ID, Type: "steer", RunID: run.ID, Payload: []byte(`{"text":"bad"}`),
+	})
+	assertErrIs(t, err, store.ErrInvalidInput)
+
 	steer1, _, err := st.EnqueueEvent(ctx, store.InboxEvent{
-		IdempotencyKey: "steer-1", SessionID: sess.ID, Type: "steer", Payload: []byte(`{"text":"keep tests"}`),
+		IdempotencyKey: "steer-1", SessionID: sess.ID, Type: "steer", RunID: run.ID, Payload: []byte(`{"text":"keep tests"}`),
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
 	steer2, _, err := st.EnqueueEvent(ctx, store.InboxEvent{
-		IdempotencyKey: "steer-2", SessionID: sess.ID, Type: "steer", Payload: []byte(`{"text":"aborted steer"}`),
+		IdempotencyKey: "steer-2", SessionID: sess.ID, Type: "steer", RunID: run.ID, Payload: []byte(`{"text":"aborted steer"}`),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	queuedNextSteer, _, err := st.EnqueueEvent(ctx, store.InboxEvent{
+		IdempotencyKey: "steer-queued-next", SessionID: sess.ID, Type: "steer", Payload: []byte(`{"text":"for next run"}`),
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -174,16 +190,31 @@ func TestCommitRunStepFenceAndSteerDiscardOnAbortIssue89(t *testing.T) {
 		t.Fatalf("CommitRunStep(abort) DiscardedSteerEventIDs = %v, want [%s]", res.DiscardedSteerEventIDs, steer2.ID)
 	}
 
-	// Verify TransitionRunStatusWithResult also returns discarded steer EventIDs in FIFO order.
+	// queuedNextSteer (RunID=NULL) must survive run's abort and be claimed cleanly by the next run!
+	gotQueued, err := st.GetEvent(ctx, queuedNextSteer.IdempotencyKey)
+	if err != nil || gotQueued.Status != store.InboxEventStatusPending || gotQueued.RunID != "" {
+		t.Fatalf("queuedNextSteer after run abort = (%+v, %v), want pending with empty RunID", gotQueued, err)
+	}
+	claimedQueued, err := st.ClaimNextRunnableSession(ctx, "full")
+	if err != nil || claimedQueued == nil || claimedQueued.Event.ID != queuedNextSteer.ID {
+		t.Fatalf("ClaimNextRunnableSession for queuedNextSteer = (%+v, %v), want %s", claimedQueued, err, queuedNextSteer.ID)
+	}
+	if _, err := st.TransitionRunStatus(ctx, store.TransitionRunParams{
+		RunID: claimedQueued.Run.ID, ExpectedEpoch: claimedQueued.Run.Epoch, ToStatus: store.RunStatusCompleted, StopReason: model.StopReasonStop,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Verify TransitionRunStatusWithResult returns run-scoped discarded steer EventIDs in FIFO order.
 	runDiscardTrans := seedActiveRun(t, st, sess.ID)
 	trSteerA, _, err := st.EnqueueEvent(ctx, store.InboxEvent{
-		IdempotencyKey: "trans-discard-a", SessionID: sess.ID, Type: "steer", Payload: []byte(`{"text":"a"}`),
+		IdempotencyKey: "trans-discard-a", SessionID: sess.ID, Type: "steer", RunID: runDiscardTrans.ID, Payload: []byte(`{"text":"a"}`),
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
 	trSteerB, _, err := st.EnqueueEvent(ctx, store.InboxEvent{
-		IdempotencyKey: "trans-discard-b", SessionID: sess.ID, Type: "steer", Payload: []byte(`{"text":"b"}`),
+		IdempotencyKey: "trans-discard-b", SessionID: sess.ID, Type: "steer", RunID: runDiscardTrans.ID, Payload: []byte(`{"text":"b"}`),
 	})
 	if err != nil {
 		t.Fatal(err)

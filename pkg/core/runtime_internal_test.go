@@ -865,3 +865,31 @@ func TestSteerAtomicClaimToSlotHandoff(t *testing.T) {
 		t.Fatalf("handoff steer event = (%+v, %v), want claimed by %s", ev, err, got.res.RunID)
 	}
 }
+
+func TestFinishTerminalCompletedSurvivesCanceledRunCtx(t *testing.T) {
+	t.Parallel()
+
+	rt, err := New(WithHome(t.TempDir()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = rt.Close() })
+
+	ctx := context.Background()
+	sess, err := rt.Store().CreateSession(ctx, store.Session{Title: "CompletedWithoutCancel"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	run, err := rt.Store().CreateRun(ctx, store.Run{SessionID: sess.ID, Status: store.RunStatusRunning})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Simulate Runtime.Shutdown canceling workerRunCtx right after TryBeginFinalize approved completion.
+	canceledCtx, cancel := context.WithCancel(ctx)
+	cancel()
+
+	done, err := rt.finishTerminal(canceledCtx, run, store.RunStatusCompleted, model.StopReasonStop, "", &run.CurrentStep, nil)
+	if err != nil || done.Status != store.RunStatusCompleted || done.StopReason != model.StopReasonStop {
+		t.Fatalf("finishTerminal(completed, canceledCtx) = (%+v, %v), want completed", done, err)
+	}
+}

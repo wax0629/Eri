@@ -188,9 +188,10 @@ func (r *Runtime) enqueueInboxEvent(ctx context.Context, in store.InboxEvent) (s
 	r.inboxOrderMu.RLock()
 	ev, inserted, err := r.store.EnqueueEvent(ctx, in)
 	if err == nil && inserted {
-		r.publishJSON(EventInboxUpdated, ev.SessionID, "", 0, InboxEventData{
+		r.publishJSON(EventInboxUpdated, ev.SessionID, ev.RunID, 0, InboxEventData{
 			EventID:   ev.ID,
 			SessionID: ev.SessionID,
+			RunID:     ev.RunID,
 			Status:    ev.Status,
 		})
 	}

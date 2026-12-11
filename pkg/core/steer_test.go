@@ -65,7 +65,7 @@ func TestSteerAndAbortGuardsValidationAndIdempotency(t *testing.T) {
 	t.Run("nil zero and closed runtime guards and disposition enum", func(t *testing.T) {
 		t.Parallel()
 		ctx := context.Background()
-		if !core.SteerMergedActiveRun.IsValid() || !core.SteerQueuedNextRun.IsValid() || core.SteerDisposition("other").IsValid() {
+		if !core.SteerMergedActiveRun.IsValid() || !core.SteerQueuedNextRun.IsValid() || !core.SteerDiscarded.IsValid() || core.SteerDisposition("other").IsValid() {
 			t.Fatal("SteerDisposition.IsValid mismatch")
 		}
 
@@ -164,14 +164,14 @@ func TestSteerAndAbortGuardsValidationAndIdempotency(t *testing.T) {
 		if err != nil || ev.Type != core.InboxEventTypeSteer || ev.Status != store.InboxEventStatusClaimed || ev.RunID != runs[0].ID {
 			t.Fatalf("persisted idle steer event = (%+v, %v), want claimed steer on %s", ev, err, runs[0].ID)
 		}
-		// Retrying an already-claimed steer reports Duplicate=true and EventStatus=claimed without relaunching.
+		// Retrying an already-claimed steer reports SteerMergedActiveRun + Duplicate=true + EventStatus=claimed without relaunching.
 		replayedClaimed, err := rt.Steer(ctx, core.SteerRequest{
 			IdempotencyKey: "idle-blocks-1",
 			SessionID:      sess.ID,
 			Text:           "late retry after completion",
 		})
-		if err != nil || !replayedClaimed.Duplicate || replayedClaimed.EventStatus != store.InboxEventStatusClaimed || replayedClaimed.RunID != runs[0].ID {
-			t.Fatalf("replayed claimed Steer = (%+v, %v), want Duplicate+claimed on %s", replayedClaimed, err, runs[0].ID)
+		if err != nil || replayedClaimed.Disposition != core.SteerMergedActiveRun || !replayedClaimed.Duplicate || replayedClaimed.EventStatus != store.InboxEventStatusClaimed || replayedClaimed.RunID != runs[0].ID {
+			t.Fatalf("replayed claimed Steer = (%+v, %v), want SteerMergedActiveRun+Duplicate+claimed on %s", replayedClaimed, err, runs[0].ID)
 		}
 		msgs, err := rt.Store().ListMessages(ctx, sess.ID)
 		if err != nil || len(msgs) != 2 || msgs[0].Content[0].Text != "block-steer" {
@@ -503,14 +503,14 @@ func TestSteerDiscardedOnAbortAndFailureWithoutRelaunchingRun(t *testing.T) {
 		}
 		assertDiscardedInboxEvent(t, sub, steerRes.EventID, runs[0].ID)
 
-		// Retrying the discarded Steer must report Duplicate=true and EventStatus=discarded without relaunching a Run.
+		// Retrying the discarded Steer must report SteerDiscarded + Duplicate=true + EventStatus=discarded without relaunching a Run.
 		retryDiscarded, err := rt.Steer(ctx, core.SteerRequest{
 			IdempotencyKey: "steer-before-abort",
 			SessionID:      sess.ID,
 			Text:           "retry discarded steer",
 		})
-		if err != nil || !retryDiscarded.Duplicate || retryDiscarded.EventStatus != store.InboxEventStatusDiscarded || retryDiscarded.EventID != steerRes.EventID {
-			t.Fatalf("retry discarded Steer = (%+v, %v), want Duplicate+discarded", retryDiscarded, err)
+		if err != nil || retryDiscarded.Disposition != core.SteerDiscarded || !retryDiscarded.Duplicate || retryDiscarded.EventStatus != store.InboxEventStatusDiscarded || retryDiscarded.EventID != steerRes.EventID {
+			t.Fatalf("retry discarded Steer = (%+v, %v), want SteerDiscarded+Duplicate+discarded", retryDiscarded, err)
 		}
 		if runs, err := rt.Store().ListRuns(ctx, sess.ID); err != nil || len(runs) != 1 {
 			t.Fatalf("session runs after abort = (%+v, %v), want strictly 1 (no auto-relaunch)", runs, err)
@@ -853,6 +853,168 @@ func TestAbortRunIsolationAndSlowToolCancellation(t *testing.T) {
 		lastInStep2 := calls[1].Request.Messages[len(calls[1].Request.Messages)-1]
 		if lastInStep2.Role != model.RoleUser || lastInStep2.Content[0].Text != "adjust step 2" {
 			t.Fatalf("step 2 tail message = %+v, want steer 'adjust step 2'", lastInStep2)
+		}
+	})
+}
+
+func TestSteerCoalesceBacklogIsolatedFromPriorRunFailureAndMaxStepsBoundary(t *testing.T) {
+	t.Parallel()
+
+	t.Run("backlog SteerQueuedNextRun survives prior run failure while in-run SteerMergedActiveRun is discarded", func(t *testing.T) {
+		t.Parallel()
+		ctx := context.Background()
+		run1Started := make(chan struct{})
+		releaseRun1Fail := make(chan struct{})
+		t.Cleanup(func() {
+			select {
+			case <-releaseRun1Fail:
+			default:
+				close(releaseRun1Fail)
+			}
+		})
+		var calls atomic.Int32
+		prov := &funcStreamProvider{
+			name: "coalesce-isolation",
+			streamFn: func(sCtx context.Context, _ *model.GenerateRequest) (<-chan model.StreamEvent, error) {
+				n := calls.Add(1)
+				ch := make(chan model.StreamEvent, 4)
+				go func() {
+					defer close(ch)
+					if n == 1 {
+						close(run1Started)
+						select {
+						case <-releaseRun1Fail:
+							ch <- model.StreamEvent{Type: model.StreamEventError, Error: "upstream 500"}
+							ch <- model.StreamEvent{Type: model.StreamEventDone, StopReason: model.StopReasonError}
+						case <-sCtx.Done():
+						}
+						return
+					}
+					ch <- model.StreamEvent{Type: model.StreamEventTextDelta, Delta: "run2-handled-backlog-steer"}
+					ch <- model.StreamEvent{Type: model.StreamEventDone, StopReason: model.StopReasonStop}
+				}()
+				return ch, nil
+			},
+		}
+
+		rt := newSchedulerTestRuntime(t, prov, core.WithWorkerCount(1), core.WithCoalesceLimit(1))
+		sess := mustCreateSession(t, rt, store.Session{Title: "CoalesceIsolation"})
+		sub, err := rt.Events().Subscribe(ctx, core.SubscribeOptions{SessionID: sess.ID, BufferSize: 256})
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = sub.Close() })
+		if _, err := rt.PauseSession(ctx, sess.ID); err != nil {
+			t.Fatal(err)
+		}
+		mustStartScheduler(t, rt)
+
+		// Enqueue m1 (claimed by Run 1 under CoalesceLimit=1) followed by s2 (queued for Run 2).
+		mustSendMsg(t, rt, sess.ID, "coalesce-m1", "m1")
+		s2Res, err := rt.Steer(ctx, core.SteerRequest{
+			IdempotencyKey: "coalesce-s2",
+			SessionID:      sess.ID,
+			Text:           "s2-for-run-2",
+		})
+		if err != nil || s2Res.Disposition != core.SteerQueuedNextRun || s2Res.RunID != "" {
+			t.Fatalf("paused Steer s2 = (%+v, %v), want SteerQueuedNextRun with empty RunID", s2Res, err)
+		}
+		if _, err := rt.ResumeSession(ctx, sess.ID); err != nil {
+			t.Fatal(err)
+		}
+
+		waitForChan(t, run1Started, "Run 1 start")
+		mergedRes, err := rt.Steer(ctx, core.SteerRequest{
+			IdempotencyKey: "coalesce-merged-in-run1",
+			SessionID:      sess.ID,
+			Text:           "discard-with-run-1",
+		})
+		if err != nil || mergedRes.Disposition != core.SteerMergedActiveRun || mergedRes.RunID == "" {
+			t.Fatalf("in-run Steer = (%+v, %v), want SteerMergedActiveRun", mergedRes, err)
+		}
+		close(releaseRun1Fail)
+
+		// Run 1 fails (discarding only mergedRes), while s2 remains pending and launches Run 2 -> completed!
+		waitForRunCount(t, rt, sess.ID, store.RunStatusFailed, 1)
+		waitForRunCount(t, rt, sess.ID, store.RunStatusCompleted, 1)
+
+		runs, err := rt.Store().ListRuns(ctx, sess.ID)
+		if err != nil || len(runs) != 2 || runs[0].Status != store.RunStatusFailed || runs[1].Status != store.RunStatusCompleted {
+			t.Fatalf("runs = (%+v, %v), want [failed, completed]", runs, err)
+		}
+		evMerged, err := rt.Store().GetEvent(ctx, "coalesce-merged-in-run1")
+		if err != nil || evMerged.Status != store.InboxEventStatusDiscarded || evMerged.RunID != runs[0].ID {
+			t.Fatalf("merged steer = (%+v, %v), want discarded by Run 1 %s", evMerged, err, runs[0].ID)
+		}
+		assertDiscardedInboxEvent(t, sub, mergedRes.EventID, runs[0].ID)
+
+		evS2, err := rt.Store().GetEvent(ctx, "coalesce-s2")
+		if err != nil || evS2.Status != store.InboxEventStatusClaimed || evS2.RunID != runs[1].ID {
+			t.Fatalf("backlog steer s2 = (%+v, %v), want claimed by Run 2 %s", evS2, err, runs[1].ID)
+		}
+	})
+
+	t.Run("steer arriving at stepNo==maxSteps natural StopReasonStop completes Run 1 and executes cleanly in Run 2", func(t *testing.T) {
+		t.Parallel()
+		ctx := context.Background()
+		inBeforeEnd := make(chan struct{})
+		releaseBeforeEnd := make(chan struct{})
+		t.Cleanup(func() {
+			select {
+			case <-releaseBeforeEnd:
+			default:
+				close(releaseBeforeEnd)
+			}
+		})
+		var hookOnce sync.Once
+		prov := model.NewReplayProvider([]model.ReplayTurn{
+			turnEvents(model.StopReasonStop, nil, testkit.TextBlock("run1-final-answer")),
+			turnEvents(model.StopReasonStop, nil, testkit.TextBlock("run2-steer-answer")),
+		})
+		rt := newSchedulerTestRuntime(t, prov,
+			core.WithWorkerCount(1),
+			core.WithMaxSteps(1),
+			core.WithPollInterval(10*time.Second),
+			core.WithLoopHooks(beforeRunEndHook(func(hCtx context.Context, _ core.RunEndHookContext) (core.LoopDecision, error) {
+				hookOnce.Do(func() {
+					close(inBeforeEnd)
+					select {
+					case <-releaseBeforeEnd:
+					case <-hCtx.Done():
+					}
+				})
+				return core.ProceedDecision(), nil
+			})),
+		)
+		sess := mustCreateSession(t, rt, store.Session{Title: "MaxStepsNaturalStop"})
+		mustStartScheduler(t, rt)
+		mustSendMsg(t, rt, sess.ID, "maxsteps-seed", "initial")
+		waitForChan(t, inBeforeEnd, "Run 1 BeforeRunEnd at maxSteps")
+
+		steerRes, err := rt.Steer(ctx, core.SteerRequest{
+			IdempotencyKey: "maxsteps-boundary-steer",
+			SessionID:      sess.ID,
+			Text:           "follow-up-in-run-2",
+		})
+		if err != nil || steerRes.EventID == "" {
+			t.Fatalf("Steer at maxSteps boundary = (%+v, %v)", steerRes, err)
+		}
+		close(releaseBeforeEnd)
+
+		runs := waitForRunCount(t, rt, sess.ID, store.RunStatusCompleted, 2)
+		if len(runs) != 2 || runs[0].Status != store.RunStatusCompleted || runs[1].Status != store.RunStatusCompleted {
+			t.Fatalf("runs = %+v, want 2 completed runs (no max steps failure)", runs)
+		}
+		ev, err := rt.Store().GetEvent(ctx, "maxsteps-boundary-steer")
+		if err != nil || ev.Status != store.InboxEventStatusClaimed || ev.RunID != runs[1].ID {
+			t.Fatalf("maxSteps steer event = (%+v, %v), want claimed by Run 2 %s", ev, err, runs[1].ID)
+		}
+		msgs, err := rt.Store().ListMessages(ctx, sess.ID)
+		if err != nil || len(msgs) != 4 {
+			t.Fatalf("messages = (%+v, %v), want 4 messages (user1, asst1, user2, asst2)", msgs, err)
+		}
+		if msgs[2].RunID != runs[1].ID || msgs[2].Content[0].Text != "follow-up-in-run-2" || msgs[3].Content[0].Text != "run2-steer-answer" {
+			t.Fatalf("Run 2 messages = %+v", msgs[2:])
 		}
 	})
 }

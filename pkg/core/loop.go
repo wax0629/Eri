@@ -314,14 +314,16 @@ func (r *Runtime) handleStopBranch(
 	run = commitRes.Run
 	nextStep := stepNo + 1
 
-	if steers := drainSteers(opts.DrainSteers); len(steers) > 0 {
-		var appended bool
-		if run, appended, err = r.commitSteerMessages(ctx, run, nextStep, steers); err != nil {
-			out, cerr := r.abortOrFail(ctx, run, "", nil, nil, err)
-			return out, false, cerr
-		}
-		if appended {
-			return run, true, nil
+	if nextStep <= maxSteps {
+		if steers := drainSteers(opts.DrainSteers); len(steers) > 0 {
+			var appended bool
+			if run, appended, err = r.commitSteerMessages(ctx, run, nextStep, steers); err != nil {
+				out, cerr := r.abortOrFail(ctx, run, "", nil, nil, err)
+				return out, false, cerr
+			}
+			if appended {
+				return run, true, nil
+			}
 		}
 	}
 
@@ -334,20 +336,30 @@ func (r *Runtime) handleStopBranch(
 		return out, false, err
 	}
 	if opts.TryBeginFinalize != nil {
-		steers, ok := opts.TryBeginFinalize()
-		if len(steers) > 0 {
-			if run, _, err = r.commitSteerMessages(ctx, run, nextStep, steers); err != nil {
-				out, cerr := r.abortOrFail(ctx, run, "", nil, nil, err)
-				return out, false, cerr
-			}
-			return run, true, nil
-		}
-		if !ok {
-			if ctx.Err() != nil {
+		if nextStep > maxSteps {
+			// Run already reached maxSteps and converged naturally on StopReasonStop.
+			// Close it as completed without injecting another step so pending steers
+			// stay in event_inbox and seamlessly start the next Run with a fresh budget.
+			if !r.tryFinalizeAtMaxSteps(run.ID) && ctx.Err() != nil {
 				out, err := r.abortRun(ctx, run, nil, nil, "")
 				return out, false, err
 			}
-			return run, true, nil
+		} else {
+			steers, ok := opts.TryBeginFinalize()
+			if len(steers) > 0 {
+				if run, _, err = r.commitSteerMessages(ctx, run, nextStep, steers); err != nil {
+					out, cerr := r.abortOrFail(ctx, run, "", nil, nil, err)
+					return out, false, cerr
+				}
+				return run, true, nil
+			}
+			if !ok {
+				if ctx.Err() != nil {
+					out, err := r.abortRun(ctx, run, nil, nil, "")
+					return out, false, err
+				}
+				return run, true, nil
+			}
 		}
 	}
 
@@ -739,7 +751,7 @@ func (r *Runtime) finishTerminal(
 ) (store.Run, error) {
 	writeCtx := ctx
 	var cancel context.CancelFunc
-	if toStatus == store.RunStatusAborted {
+	if toStatus == store.RunStatusAborted || toStatus == store.RunStatusCompleted {
 		writeCtx, cancel = context.WithTimeout(context.WithoutCancel(ctx), r.abortPersistTimeout())
 		defer cancel()
 	}

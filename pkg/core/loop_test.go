@@ -419,7 +419,7 @@ func TestExecuteRun_StopHooksAndBoundarySteers(t *testing.T) {
 				)
 				sess, run := seedLoopSessionAndRun(t, rt, "", store.RunStatusRunning, "go")
 				pendingSteer, _, err := rt.Store().EnqueueEvent(context.Background(), store.InboxEvent{
-					IdempotencyKey: "pending-steer-" + tc.name, SessionID: sess.ID, Type: "steer", Payload: []byte(`{"text":"ignored"}`),
+					IdempotencyKey: "pending-steer-" + tc.name, SessionID: sess.ID, Type: "steer", RunID: run.ID, Payload: []byte(`{"text":"ignored"}`),
 				})
 				if err != nil {
 					t.Fatal(err)
@@ -742,7 +742,7 @@ func TestExecuteRun_TerminalBranchesCostAndEpochFence(t *testing.T) {
 		rt1 := newTestRuntime(t, core.WithDefaultModel("p/m"), core.WithProvider("p", provAbort))
 		sess1, run1 := seedLoopSessionAndRun(t, rt1, "", store.RunStatusRunning, "go")
 		if _, _, err := rt1.Store().EnqueueEvent(context.Background(), store.InboxEvent{
-			IdempotencyKey: "discard-on-provider-abort", SessionID: sess1.ID, Type: "steer", Payload: []byte(`{"text":"stale"}`),
+			IdempotencyKey: "discard-on-provider-abort", SessionID: sess1.ID, Type: "steer", RunID: run1.ID, Payload: []byte(`{"text":"stale"}`),
 		}); err != nil {
 			t.Fatal(err)
 		}

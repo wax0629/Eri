@@ -1,6 +1,7 @@
 package core
 
 import (
+	"cmp"
 	"context"
 	"fmt"
 	"strings"
@@ -16,17 +17,19 @@ const InboxEventTypeSteer = "steer"
 type SteerDisposition string
 
 const (
-	// SteerMergedActiveRun indicates the steer was queued into the currently active Run
-	// before finalization and will be consumed atomically inside that Run.
+	// SteerMergedActiveRun indicates the steer was queued into (or already claimed by) an active/prior Run.
 	SteerMergedActiveRun SteerDisposition = "merged_active_run"
 	// SteerQueuedNextRun indicates no non-closing active Run could merge the steer, so it
 	// remains persisted in event_inbox to start or coalesce into the next Run.
 	SteerQueuedNextRun SteerDisposition = "queued_next_run"
+	// SteerDiscarded indicates an idempotent retry matched an existing steer event that was
+	// already discarded when its target Run aborted or failed; it will not launch a new Run.
+	SteerDiscarded SteerDisposition = "discarded"
 )
 
 // IsValid reports whether d is a supported SteerDisposition.
 func (d SteerDisposition) IsValid() bool {
-	return d == SteerMergedActiveRun || d == SteerQueuedNextRun
+	return d == SteerMergedActiveRun || d == SteerQueuedNextRun || d == SteerDiscarded
 }
 
 // SteerRequest describes an idempotent steering input targeting a session.
@@ -107,7 +110,11 @@ func (r *Runtime) Steer(ctx context.Context, req SteerRequest) (SteerResult, err
 		if slot.phase == slotPhaseActive {
 			// Hold slot.mu across EnqueueEvent so the active Run cannot enter finalization
 			// or commit terminal state while this steer is persisted and queued.
-			ev, inserted, err := r.enqueueInboxEvent(ctx, inboxIn)
+			// Binding RunID = slot.runID scopes abort/fail steer discard strictly to this Run
+			// so unrelated SteerQueuedNextRun backlog events (RunID = NULL) are never discarded.
+			activeInbox := inboxIn
+			activeInbox.RunID = slot.runID
+			ev, inserted, err := r.enqueueInboxEvent(ctx, activeInbox)
 			if err != nil {
 				slot.mu.Unlock()
 				return SteerResult{}, err
@@ -168,13 +175,7 @@ func (r *Runtime) submitQueuedSteer(ctx context.Context, inboxIn store.InboxEven
 		if err := verifySteerEventType(ev); err != nil {
 			return SteerResult{}, err
 		}
-		return SteerResult{
-			Disposition: SteerQueuedNextRun,
-			EventID:     ev.ID,
-			RunID:       ev.RunID,
-			Duplicate:   true,
-			EventStatus: ev.Status,
-		}, nil
+		return duplicateSteerResult(ev, nil), nil
 	}
 	r.signalWakeup()
 	return SteerResult{
@@ -197,23 +198,49 @@ func verifySteerEventType(ev store.InboxEvent) error {
 }
 
 func duplicateSteerResult(ev store.InboxEvent, slot *activeSessionSlot) SteerResult {
-	if slot != nil && (slot.hasSteerLocked(ev.ID) ||
-		slot.hasInFlightSteerLocked(ev.ID) ||
-		(ev.Status == store.InboxEventStatusClaimed && ev.RunID == slot.runID)) {
+	switch ev.Status {
+	case store.InboxEventStatusDiscarded:
 		return SteerResult{
-			Disposition: SteerMergedActiveRun,
+			Disposition: SteerDiscarded,
 			EventID:     ev.ID,
-			RunID:       slot.runID,
+			RunID:       ev.RunID,
 			Duplicate:   true,
 			EventStatus: ev.Status,
 		}
-	}
-	return SteerResult{
-		Disposition: SteerQueuedNextRun,
-		EventID:     ev.ID,
-		RunID:       ev.RunID,
-		Duplicate:   true,
-		EventStatus: ev.Status,
+	case store.InboxEventStatusClaimed:
+		return SteerResult{
+			Disposition: SteerMergedActiveRun,
+			EventID:     ev.ID,
+			RunID:       ev.RunID,
+			Duplicate:   true,
+			EventStatus: ev.Status,
+		}
+	default:
+		if ev.RunID != "" {
+			return SteerResult{
+				Disposition: SteerMergedActiveRun,
+				EventID:     ev.ID,
+				RunID:       ev.RunID,
+				Duplicate:   true,
+				EventStatus: ev.Status,
+			}
+		}
+		if slot != nil && (slot.hasSteerLocked(ev.ID) || slot.hasInFlightSteerLocked(ev.ID)) {
+			return SteerResult{
+				Disposition: SteerMergedActiveRun,
+				EventID:     ev.ID,
+				RunID:       cmp.Or(ev.RunID, slot.runID),
+				Duplicate:   true,
+				EventStatus: ev.Status,
+			}
+		}
+		return SteerResult{
+			Disposition: SteerQueuedNextRun,
+			EventID:     ev.ID,
+			RunID:       ev.RunID,
+			Duplicate:   true,
+			EventStatus: ev.Status,
+		}
 	}
 }
 
@@ -396,6 +423,22 @@ func (r *Runtime) findActiveSlotByRun(runID string) *activeSessionSlot {
 		}
 	}
 	return nil
+}
+
+func (r *Runtime) tryFinalizeAtMaxSteps(runID string) bool {
+	slot := r.findActiveSlotByRun(runID)
+	if slot == nil {
+		return true
+	}
+	slot.mu.Lock()
+	defer slot.mu.Unlock()
+	if slot.phase == slotPhaseAborting || slot.phase == slotPhaseCommitted {
+		return false
+	}
+	slot.steerQueue = nil
+	clear(slot.inFlightSteers)
+	slot.phase = slotPhaseCompleting
+	return true
 }
 
 func (r *Runtime) markActiveSlotClosing(runID string, abortedOrFailed bool) {
