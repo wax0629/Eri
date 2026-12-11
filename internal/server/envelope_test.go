@@ -158,6 +158,9 @@ func TestDecodeJSONBody(t *testing.T) {
 	exactLimitBody := `{"name":"` + strings.Repeat("a", int(MaxJSONBodyBytes)-11) + `"}`
 	overLimitBody := `{"name":"` + strings.Repeat("a", int(MaxJSONBodyBytes)-10) + `"}`
 	trailingOverLimit := `{"name":"ok"}` + strings.Repeat(" ", int(MaxJSONBodyBytes))
+	unknownFieldOverLimit := `{"extra":true}` + strings.Repeat(" ", int(MaxJSONBodyBytes))
+	malformedOverLimit := `{bad}` + strings.Repeat(" ", int(MaxJSONBodyBytes))
+	twoValuesOverLimit := `{"name":"ok"}{"name":"two"}` + strings.Repeat(" ", int(MaxJSONBodyBytes))
 
 	cases := []struct {
 		name       string
@@ -171,6 +174,9 @@ func TestDecodeJSONBody(t *testing.T) {
 		{name: "exact 1 MiB limit succeeds", body: exactLimitBody, wantName: strings.Repeat("a", int(MaxJSONBodyBytes)-11)},
 		{name: "over 1 MiB returns 413", body: overLimitBody, wantStatus: http.StatusRequestEntityTooLarge, wantCode: ErrCodeRequestTooLarge},
 		{name: "trailing whitespace over 1 MiB returns 413", body: trailingOverLimit, wantStatus: http.StatusRequestEntityTooLarge, wantCode: ErrCodeRequestTooLarge},
+		{name: "unknown field over 1 MiB returns 413", body: unknownFieldOverLimit, wantStatus: http.StatusRequestEntityTooLarge, wantCode: ErrCodeRequestTooLarge},
+		{name: "malformed JSON over 1 MiB returns 413", body: malformedOverLimit, wantStatus: http.StatusRequestEntityTooLarge, wantCode: ErrCodeRequestTooLarge},
+		{name: "two JSON values over 1 MiB returns 413", body: twoValuesOverLimit, wantStatus: http.StatusRequestEntityTooLarge, wantCode: ErrCodeRequestTooLarge},
 		{name: "unknown field", body: `{"name":"eri","extra":true}`, wantStatus: http.StatusBadRequest, wantCode: ErrCodeInvalidInput},
 		{name: "trailing second JSON value", body: `{"name":"eri"}{"name":"two"}`, wantStatus: http.StatusBadRequest, wantCode: ErrCodeInvalidInput},
 		{name: "trailing garbage", body: `{"name":"eri"} trailing`, wantStatus: http.StatusBadRequest, wantCode: ErrCodeInvalidInput},
@@ -206,8 +212,16 @@ func TestDecodeJSONBody(t *testing.T) {
 				}
 				return
 			}
+			if err == nil {
+				t.Fatalf("decodeJSONBody() err = nil, want %d %s", tc.wantStatus, tc.wantCode)
+			}
 			writeAPIError(rec, err)
-			assertAPIError(t, rec, tc.wantStatus, tc.wantCode)
+			env := assertAPIError(t, rec, tc.wantStatus, tc.wantCode)
+			if tc.wantStatus == http.StatusRequestEntityTooLarge {
+				if got, ok := env.Error.Details["max_bytes"].(float64); !ok || int64(got) != MaxJSONBodyBytes {
+					t.Fatalf("details.max_bytes = %#v, want %d", env.Error.Details["max_bytes"], MaxJSONBodyBytes)
+				}
+			}
 		})
 	}
 
@@ -215,7 +229,11 @@ func TestDecodeJSONBody(t *testing.T) {
 		t.Parallel()
 		req := httptest.NewRequest(http.MethodPost, "/api/test", strings.NewReader(`{"name":"eri"}`))
 		rec := httptest.NewRecorder()
-		writeAPIError(rec, decodeJSONBody(rec, req, sampleReq{}))
+		err := decodeJSONBody(rec, req, sampleReq{})
+		if err == nil {
+			t.Fatalf("decodeJSONBody(non-pointer) err = nil, want error")
+		}
+		writeAPIError(rec, err)
 		assertAPIError(t, rec, http.StatusInternalServerError, ErrCodeInternalError)
 	})
 }
@@ -239,6 +257,10 @@ func TestParsePageParams(t *testing.T) {
 		{"empty limit", "?limit=", PageParams{}, true},
 		{"duplicate limit", "?limit=10&limit=20", PageParams{}, true},
 		{"duplicate marker", "?marker=a&marker=b", PageParams{}, true},
+		{"malformed limit escape", "?limit=%ZZ", PageParams{}, true},
+		{"duplicate limit with malformed escape", "?limit=1&limit=%ZZ", PageParams{}, true},
+		{"malformed marker escape", "?marker=%ZZ", PageParams{}, true},
+		{"semicolon query separator", "?limit=1;marker=a", PageParams{}, true},
 	}
 
 	for _, tc := range cases {
@@ -247,6 +269,9 @@ func TestParsePageParams(t *testing.T) {
 			req := httptest.NewRequest(http.MethodGet, "/api/items"+tc.query, http.NoBody)
 			got, err := parsePageParams(req)
 			if tc.wantError {
+				if err == nil {
+					t.Fatalf("parsePageParams(%q) err = nil, want error", tc.query)
+				}
 				rec := httptest.NewRecorder()
 				writeAPIError(rec, err)
 				assertAPIError(t, rec, http.StatusBadRequest, ErrCodeInvalidInput)
@@ -339,6 +364,9 @@ func TestPaginateByKey(t *testing.T) {
 			t.Run(tc.name, func(t *testing.T) {
 				t.Parallel()
 				_, err := paginateByKey(tc.items, tc.marker, tc.limit, tc.keyFn)
+				if err == nil {
+					t.Fatalf("paginateByKey(%s) err = nil, want %d %s", tc.name, tc.wantStatus, tc.wantCode)
+				}
 				rec := httptest.NewRecorder()
 				writeAPIError(rec, err)
 				assertAPIError(t, rec, tc.wantStatus, tc.wantCode)

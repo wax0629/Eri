@@ -1,11 +1,13 @@
 package server
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"strconv"
 	"strings"
 
@@ -192,27 +194,27 @@ func decodeJSONBody(w http.ResponseWriter, r *http.Request, dst any) error {
 	if r == nil || r.Body == nil {
 		return newAPIError(http.StatusBadRequest, ErrCodeInvalidInput, "request body is required", nil)
 	}
-	dec := json.NewDecoder(http.MaxBytesReader(w, r.Body, MaxJSONBodyBytes))
+	raw, err := io.ReadAll(http.MaxBytesReader(w, r.Body, MaxJSONBodyBytes))
+	if err != nil {
+		var maxBytesErr *http.MaxBytesError
+		if errors.As(err, &maxBytesErr) {
+			return requestTooLargeError(maxBytesErr.Limit)
+		}
+		return newAPIError(http.StatusBadRequest, ErrCodeInvalidInput, "failed to read request body", nil)
+	}
+	dec := json.NewDecoder(bytes.NewReader(raw))
 	dec.DisallowUnknownFields()
 
 	if err := dec.Decode(dst); err != nil {
 		return classifyJSONDecodeError(err)
 	}
 	if _, err := dec.Token(); !errors.Is(err, io.EOF) {
-		var maxBytesErr *http.MaxBytesError
-		if errors.As(err, &maxBytesErr) {
-			return requestTooLargeError(maxBytesErr.Limit)
-		}
 		return newAPIError(http.StatusBadRequest, ErrCodeInvalidInput, "request body must contain a single JSON value", nil)
 	}
 	return nil
 }
 
 func classifyJSONDecodeError(err error) error {
-	var maxBytesErr *http.MaxBytesError
-	if errors.As(err, &maxBytesErr) {
-		return requestTooLargeError(maxBytesErr.Limit)
-	}
 	var invalidDstErr *json.InvalidUnmarshalError
 	if errors.As(err, &invalidDstErr) {
 		return err
@@ -254,7 +256,10 @@ func parsePageParams(r *http.Request) (PageParams, error) {
 	if r == nil || r.URL == nil {
 		return params, nil
 	}
-	q := r.URL.Query()
+	q, err := url.ParseQuery(r.URL.RawQuery)
+	if err != nil {
+		return PageParams{}, newAPIError(http.StatusBadRequest, ErrCodeInvalidInput, "invalid query string", nil)
+	}
 	if vals, ok := q["marker"]; ok {
 		if len(vals) > 1 {
 			return PageParams{}, newAPIError(http.StatusBadRequest, ErrCodeInvalidInput, "marker query parameter must not be repeated", map[string]any{"field": "marker"})
