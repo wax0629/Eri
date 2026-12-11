@@ -10,7 +10,7 @@ import (
 	"github.com/wax0629/eri/pkg/core/model"
 )
 
-const inboxCols = `id, idempotency_key, session_id, type, payload_json, run_id, claimed_at, created_at`
+const inboxCols = `id, idempotency_key, session_id, type, payload_json, status, run_id, claimed_at, discarded_at, created_at`
 
 // EnqueueEvent idempotently inserts an inbox event keyed by IdempotencyKey.
 // Returns (event, true, nil) on insert, (existing, false, nil) on duplicate IdempotencyKey within
@@ -34,7 +34,7 @@ func (s *Store) EnqueueEvent(ctx context.Context, ev InboxEvent) (InboxEvent, bo
 	res, err := withTxVal(ctx, s, func(c context.Context, tx *sql.Tx) (enqueueOut, error) {
 		now := nowUTC()
 		r, err := tx.ExecContext(c,
-			`INSERT INTO event_inbox (`+inboxCols+`) VALUES (?, ?, ?, ?, ?, NULL, NULL, ?) ON CONFLICT(idempotency_key) DO NOTHING`,
+			`INSERT INTO event_inbox (`+inboxCols+`) VALUES (?, ?, ?, ?, ?, 'pending', NULL, NULL, NULL, ?) ON CONFLICT(idempotency_key) DO NOTHING`,
 			id, ev.IdempotencyKey, ev.SessionID, ev.Type, payloadRaw, formatTime(now),
 		)
 		if err != nil {
@@ -48,7 +48,7 @@ func (s *Store) EnqueueEvent(ctx context.Context, ev InboxEvent) (InboxEvent, bo
 			return enqueueOut{
 				ev: InboxEvent{
 					ID: id, IdempotencyKey: ev.IdempotencyKey, SessionID: ev.SessionID, Type: ev.Type,
-					Payload: json.RawMessage(payloadRaw), CreatedAt: now,
+					Payload: json.RawMessage(payloadRaw), Status: InboxEventStatusPending, CreatedAt: now,
 				},
 				inserted: true,
 			}, nil
@@ -70,12 +70,12 @@ func (s *Store) GetEvent(ctx context.Context, idempotencyKey string) (InboxEvent
 	return readOne(ctx, s, `SELECT `+inboxCols+` FROM event_inbox WHERE idempotency_key = ?`, scanInboxEvent, idempotencyKey)
 }
 
-// ListPendingEvents returns unclaimed events in FIFO order, optionally filtered by sessionID.
+// ListPendingEvents returns unclaimed, undiscarded events in FIFO order, optionally filtered by sessionID.
 func (s *Store) ListPendingEvents(ctx context.Context, sessionID string) ([]InboxEvent, error) {
 	if sessionID == "" {
-		return readList(ctx, s, `SELECT `+inboxCols+` FROM event_inbox WHERE claimed_at IS NULL ORDER BY created_at ASC, rowid ASC`, scanInboxEvent)
+		return readList(ctx, s, `SELECT `+inboxCols+` FROM event_inbox WHERE status = 'pending' AND claimed_at IS NULL ORDER BY created_at ASC, rowid ASC`, scanInboxEvent)
 	}
-	return readList(ctx, s, `SELECT `+inboxCols+` FROM event_inbox WHERE session_id = ? AND claimed_at IS NULL ORDER BY created_at ASC, rowid ASC`, scanInboxEvent, sessionID)
+	return readList(ctx, s, `SELECT `+inboxCols+` FROM event_inbox WHERE session_id = ? AND status = 'pending' AND claimed_at IS NULL ORDER BY created_at ASC, rowid ASC`, scanInboxEvent, sessionID)
 }
 
 // ClaimSessionEvents atomically claims up to limit unclaimed events for sessionID onto runID.
@@ -105,7 +105,7 @@ func (s *Store) ClaimSessionEvents(ctx context.Context, sessionID, runID string,
 			return nil, fmt.Errorf("%w: run %s is terminal (%s)", ErrInvalidTransition, runID, run.Status)
 		}
 		pending, err := listRows(c, tx,
-			`SELECT `+inboxCols+` FROM event_inbox WHERE session_id = ? AND claimed_at IS NULL ORDER BY created_at ASC, rowid ASC LIMIT ?`,
+			`SELECT `+inboxCols+` FROM event_inbox WHERE session_id = ? AND status = 'pending' AND claimed_at IS NULL ORDER BY created_at ASC, rowid ASC LIMIT ?`,
 			scanInboxEvent, sessionID, limit,
 		)
 		if err != nil {
@@ -115,10 +115,10 @@ func (s *Store) ClaimSessionEvents(ctx context.Context, sessionID, runID string,
 		nowStr := formatTime(now)
 		claimed := make([]InboxEvent, 0, len(pending))
 		for _, ev := range pending {
-			if err := execAffected(c, tx, `UPDATE event_inbox SET run_id = ?, claimed_at = ? WHERE id = ? AND claimed_at IS NULL`, runID, nowStr, ev.ID); err != nil {
+			if err := execAffected(c, tx, `UPDATE event_inbox SET status = 'claimed', run_id = ?, claimed_at = ? WHERE id = ? AND status = 'pending' AND claimed_at IS NULL`, runID, nowStr, ev.ID); err != nil {
 				return nil, err
 			}
-			ev.RunID, ev.ClaimedAt = runID, &now
+			ev.Status, ev.RunID, ev.ClaimedAt = InboxEventStatusClaimed, runID, &now
 			claimed = append(claimed, ev)
 		}
 		return claimed, nil
@@ -133,9 +133,9 @@ func (s *Store) ClaimNextRunnableSession(ctx context.Context, toolProfile string
 	}
 	return withTxVal(ctx, s, func(c context.Context, tx *sql.Tx) (*ClaimedSessionRun, error) {
 		ev, err := queryOne(c, tx,
-			`SELECT e.id, e.idempotency_key, e.session_id, e.type, e.payload_json, e.run_id, e.claimed_at, e.created_at
+			`SELECT e.id, e.idempotency_key, e.session_id, e.type, e.payload_json, e.status, e.run_id, e.claimed_at, e.discarded_at, e.created_at
 			 FROM event_inbox e JOIN sessions s ON s.id = e.session_id
-			 WHERE e.claimed_at IS NULL AND s.paused = 0 AND s.archived_at IS NULL
+			 WHERE e.status = 'pending' AND e.claimed_at IS NULL AND s.paused = 0 AND s.archived_at IS NULL
 			   AND NOT EXISTS (SELECT 1 FROM runs r WHERE r.session_id = e.session_id AND r.status IN ('queued', 'running'))
 			 ORDER BY e.created_at ASC, e.rowid ASC LIMIT 1`,
 			scanInboxEvent,
@@ -164,10 +164,10 @@ func (s *Store) ClaimNextRunnableSession(ctx context.Context, toolProfile string
 		); err != nil {
 			return nil, err
 		}
-		if err := execAffected(c, tx, `UPDATE event_inbox SET run_id = ?, claimed_at = ? WHERE id = ? AND claimed_at IS NULL`, runID, nowStr, ev.ID); err != nil {
+		if err := execAffected(c, tx, `UPDATE event_inbox SET status = 'claimed', run_id = ?, claimed_at = ? WHERE id = ? AND status = 'pending' AND claimed_at IS NULL`, runID, nowStr, ev.ID); err != nil {
 			return nil, err
 		}
-		ev.RunID, ev.ClaimedAt = runID, &now
+		ev.Status, ev.RunID, ev.ClaimedAt = InboxEventStatusClaimed, runID, &now
 		return &ClaimedSessionRun{
 			Run: Run{
 				ID: runID, SessionID: ev.SessionID, ToolProfile: toolProfile, Status: RunStatusRunning,
@@ -179,16 +179,31 @@ func (s *Store) ClaimNextRunnableSession(ctx context.Context, toolProfile string
 	})
 }
 
+func discardPendingSteersTx(ctx context.Context, tx *sql.Tx, sessionID, runID, nowStr string) (int64, error) {
+	res, err := tx.ExecContext(ctx,
+		`UPDATE event_inbox SET status = 'discarded', discarded_at = ?, run_id = ?
+		 WHERE session_id = ? AND type = 'steer' AND status = 'pending' AND claimed_at IS NULL`,
+		nowStr, nullString(runID), sessionID,
+	)
+	if err != nil {
+		return 0, mapSQLiteErr(err)
+	}
+	return res.RowsAffected()
+}
+
 func scanInboxEvent(s rowScanner) (InboxEvent, error) {
 	var ev InboxEvent
-	var payloadRaw, created string
-	var runID, claimedAt sql.NullString
-	if err := s.Scan(&ev.ID, &ev.IdempotencyKey, &ev.SessionID, &ev.Type, &payloadRaw, &runID, &claimedAt, &created); err != nil {
+	var payloadRaw, statusStr, created string
+	var runID, claimedAt, discardedAt sql.NullString
+	if err := s.Scan(&ev.ID, &ev.IdempotencyKey, &ev.SessionID, &ev.Type, &payloadRaw, &statusStr, &runID, &claimedAt, &discardedAt, &created); err != nil {
 		return InboxEvent{}, err
 	}
-	ev.Payload, ev.RunID = json.RawMessage(payloadRaw), runID.String
+	ev.Payload, ev.Status, ev.RunID = json.RawMessage(payloadRaw), InboxEventStatus(statusStr), runID.String
 	var err error
 	if ev.ClaimedAt, err = parseTimePtr(claimedAt); err != nil {
+		return InboxEvent{}, err
+	}
+	if ev.DiscardedAt, err = parseTimePtr(discardedAt); err != nil {
 		return InboxEvent{}, err
 	}
 	ev.CreatedAt, err = parseTime(created)

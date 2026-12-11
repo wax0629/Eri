@@ -135,7 +135,7 @@ func openLSStore(explicitHome string) (*store.Store, bool, error) {
 	if dbInfo.IsDir() {
 		return nil, false, fmt.Errorf("database path %s is a directory", dbPath)
 	}
-	st, err := store.Open(dbPath)
+	st, err := store.OpenReadOnly(dbPath)
 	if err != nil {
 		return nil, false, err
 	}

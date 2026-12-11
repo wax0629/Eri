@@ -111,9 +111,13 @@ func TestProjectAndSessionCRUDAndForeignKeys(t *testing.T) {
 
 	// DeleteSession cascades to child runs/messages/inbox while keeping forked child sessions.
 	run := seedActiveRun(t, st, standalone.ID)
-	if _, err := st.AppendMessage(ctx, store.StoredMessage{
-		SessionID: standalone.ID, RunID: run.ID, Role: model.RoleUser,
-		Content: []model.ContentBlock{testkit.TextBlock("hi")},
+	if _, err := st.CommitRunStep(ctx, store.CommitRunStepParams{
+		RunID:         run.ID,
+		ExpectedEpoch: run.Epoch,
+		Messages: []store.StoredMessage{{
+			SessionID: standalone.ID, RunID: run.ID, Role: model.RoleUser,
+			Content: []model.ContentBlock{testkit.TextBlock("hi")},
+		}},
 	}); err != nil {
 		t.Fatal(err)
 	}
@@ -223,35 +227,39 @@ func TestForkSessionByRunAndStepBoundary(t *testing.T) {
 	spec := testkit.Spec("anthropic", model.WireAPIAnthropicMessages, "claude-sonnet-4-5")
 
 	// Append Run 1 step 0 and Run 1 step 1, complete Run 1, then run Run 2 step 0.
-	m1, err := st.AppendMessage(ctx, store.StoredMessage{
-		SessionID: sess.ID, RunID: run1.ID, StepNo: 0,
-		Role: model.RoleUser, Content: []model.ContentBlock{testkit.TextBlock("step0 prompt")},
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	_, err = st.AppendMessage(ctx, store.StoredMessage{
-		SessionID: sess.ID, RunID: run1.ID, StepNo: 1,
-		Role: model.RoleAssistant, Provider: spec.Provider, WireAPI: spec.WireAPI, Model: spec.Model,
+	res1, err := st.CommitRunStep(ctx, store.CommitRunStepParams{
+		RunID:         run1.ID,
+		ExpectedEpoch: run1.Epoch,
+		Messages: []store.StoredMessage{
+			{
+				SessionID: sess.ID, RunID: run1.ID, StepNo: 0,
+				Role: model.RoleUser, Content: []model.ContentBlock{testkit.TextBlock("step0 prompt")},
+			},
+			{
+				SessionID: sess.ID, RunID: run1.ID, StepNo: 1,
+				Role: model.RoleAssistant, Provider: spec.Provider, WireAPI: spec.WireAPI, Model: spec.Model,
+				StopReason: model.StopReasonStop,
+				Content:    []model.ContentBlock{testkit.ThinkingBlock("think", "sig_1"), testkit.TextBlock("step1 answer")},
+				Usage:      testkit.UsageWithCache(100, 200, 0, 50, 10),
+				Cost:       model.Cost{Status: model.CostStatusUnknown},
+			},
+		},
+		ToStatus:   store.RunStatusCompleted,
 		StopReason: model.StopReasonStop,
-		Content:    []model.ContentBlock{testkit.ThinkingBlock("think", "sig_1"), testkit.TextBlock("step1 answer")},
-		Usage:      testkit.UsageWithCache(100, 200, 0, 50, 10),
-		Cost:       model.Cost{Status: model.CostStatusUnknown},
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := st.TransitionRunStatus(ctx, store.TransitionRunParams{
-		RunID: run1.ID, ExpectedEpoch: run1.Epoch, ToStatus: store.RunStatusCompleted, StopReason: model.StopReasonStop,
-	}); err != nil {
-		t.Fatal(err)
-	}
+	m1 := res1.Messages[0]
 	run2 := seedActiveRun(t, st, sess.ID)
-	_, err = st.AppendMessage(ctx, store.StoredMessage{
-		SessionID: sess.ID, RunID: run2.ID, StepNo: 0,
-		Role: model.RoleUser, Content: []model.ContentBlock{testkit.TextBlock("run2 later msg")},
-	})
-	if err != nil {
+	if _, err := st.CommitRunStep(ctx, store.CommitRunStepParams{
+		RunID:         run2.ID,
+		ExpectedEpoch: run2.Epoch,
+		Messages: []store.StoredMessage{{
+			SessionID: sess.ID, RunID: run2.ID, StepNo: 0,
+			Role: model.RoleUser, Content: []model.ContentBlock{testkit.TextBlock("run2 later msg")},
+		}},
+	}); err != nil {
 		t.Fatal(err)
 	}
 

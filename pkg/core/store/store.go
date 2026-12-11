@@ -17,13 +17,16 @@ import (
 	"sync/atomic"
 	"time"
 
+	"modernc.org/sqlite"
 	_ "modernc.org/sqlite" // Register pure-Go SQLite database/sql driver.
+	sqlite3 "modernc.org/sqlite/lib"
 )
 
 const (
 	defaultBusyTimeout  = 5 * time.Second
 	defaultMaxOpenConns = 4
 	privateDirPerm      = 0o700
+	fixedRFC3339NanoUTC = "2006-01-02T15:04:05.000000000Z"
 )
 
 type openOptions struct {
@@ -74,10 +77,87 @@ func WithMigration(namespace string, sqls []string) Option {
 
 // Store owns the pure-Go SQLite WAL pool, core 6-table schema, transactions, and extension migrations.
 type Store struct {
-	db      *sql.DB
-	path    string
-	writeMu sync.Mutex
-	closed  atomic.Bool
+	db       *sql.DB
+	path     string
+	readOnly bool
+	writeMu  sync.Mutex
+	closed   atomic.Bool
+}
+
+// OpenReadOnly opens an existing SQLite database in strict read-only mode (?mode=ro and
+// PRAGMA query_only=ON) without creating directories, switching journal mode, or running migrations.
+func OpenReadOnly(path string, opts ...Option) (*Store, error) {
+	trimmed := strings.TrimSpace(path)
+	if trimmed == "" {
+		return nil, fmt.Errorf("%w: empty database path", ErrInvalidInput)
+	}
+	cfg := openOptions{busyTimeout: defaultBusyTimeout, maxOpenConns: defaultMaxOpenConns}
+	for _, opt := range opts {
+		if opt != nil {
+			if err := opt(&cfg); err != nil {
+				return nil, err
+			}
+		}
+	}
+	if len(cfg.migrations) > 0 {
+		return nil, fmt.Errorf("%w: migrations are not allowed on read-only store", ErrReadOnly)
+	}
+	absPath, err := filepath.Abs(filepath.Clean(trimmed))
+	if err != nil {
+		return nil, fmt.Errorf("%w: resolve path: %w", ErrInvalidInput, err)
+	}
+	info, err := os.Stat(absPath)
+	if err != nil {
+		return nil, fmt.Errorf("stat database %s: %w", absPath, err)
+	}
+	if info.IsDir() {
+		return nil, fmt.Errorf("%w: database path %s is a directory", ErrInvalidInput, absPath)
+	}
+	ctx := context.Background()
+	db, err := openReadOnlySQLite(ctx, absPath, cfg.busyTimeout, cfg.maxOpenConns, false)
+	if err != nil && isSQLiteReadOnlyOpenErr(err) {
+		// On read-only directories where SQLite WAL cannot create/map a -shm file,
+		// fall back to immutable=1 (safe because no writer can mutate a read-only dir).
+		db, err = openReadOnlySQLite(ctx, absPath, cfg.busyTimeout, cfg.maxOpenConns, true)
+	}
+	if err != nil {
+		return nil, err
+	}
+	return &Store{db: db, path: absPath, readOnly: true}, nil
+}
+
+func openReadOnlySQLite(ctx context.Context, absPath string, busyTimeout time.Duration, maxOpenConns int, immutable bool) (*sql.DB, error) {
+	db, err := sql.Open("sqlite", buildSQLiteReadOnlyDSN(absPath, busyTimeout, immutable))
+	if err != nil {
+		return nil, fmt.Errorf("open read-only sqlite: %w", err)
+	}
+	db.SetMaxOpenConns(maxOpenConns)
+	db.SetMaxIdleConns(maxOpenConns)
+	if err := initReadOnlyPragmas(ctx, db); err != nil {
+		_ = db.Close()
+		return nil, err
+	}
+	return db, nil
+}
+
+func isSQLiteReadOnlyOpenErr(err error) bool {
+	var se *sqlite.Error
+	if !errors.As(err, &se) {
+		return false
+	}
+	code := se.Code()
+	return code == sqlite3.SQLITE_READONLY ||
+		code == sqlite3.SQLITE_READONLY_DIRECTORY ||
+		code == sqlite3.SQLITE_READONLY_CANTINIT ||
+		code == sqlite3.SQLITE_CANTOPEN
+}
+
+// ReadOnly reports whether the Store was opened via OpenReadOnly.
+func (s *Store) ReadOnly() bool {
+	if s == nil {
+		return false
+	}
+	return s.readOnly
 }
 
 // Open initializes a SQLite WAL database at path, enforces pragmas, runs core migrations,
@@ -134,11 +214,38 @@ func buildSQLiteDSN(absPath string, busyTimeout time.Duration) string {
 	q.Add("_pragma", "foreign_keys(1)")
 	q.Add("_pragma", "synchronous(NORMAL)")
 	q.Set("_txlock", "immediate")
+	return buildFileURI(absPath, q)
+}
+
+func buildSQLiteReadOnlyDSN(absPath string, busyTimeout time.Duration, immutable bool) string {
+	q := url.Values{}
+	q.Set("mode", "ro")
+	if immutable {
+		q.Set("immutable", "1")
+	}
+	q.Add("_pragma", fmt.Sprintf("busy_timeout(%d)", max(busyTimeout.Milliseconds(), 1)))
+	q.Add("_pragma", "foreign_keys(1)")
+	q.Add("_pragma", "query_only(1)")
+	return buildFileURI(absPath, q)
+}
+
+func buildFileURI(absPath string, q url.Values) string {
 	slash := filepath.ToSlash(absPath)
 	if len(slash) >= 2 && slash[1] == ':' {
 		slash = "/" + slash
 	}
 	return (&url.URL{Scheme: "file", Path: slash, RawQuery: q.Encode()}).String()
+}
+
+func initReadOnlyPragmas(ctx context.Context, db *sql.DB) error {
+	if err := db.PingContext(ctx); err != nil {
+		return fmt.Errorf("ping read-only sqlite: %w", err)
+	}
+	var qo int
+	if err := db.QueryRowContext(ctx, "PRAGMA query_only;").Scan(&qo); err != nil || qo != 1 {
+		return fmt.Errorf("verify query_only=%d: %w", qo, err)
+	}
+	return nil
 }
 
 func initPragmas(ctx context.Context, db *sql.DB) error {
@@ -190,6 +297,9 @@ func (s *Store) WithTx(ctx context.Context, fn func(tx *sql.Tx) error) error {
 	if s == nil || s.closed.Load() {
 		return ErrClosed
 	}
+	if s.readOnly {
+		return ErrReadOnly
+	}
 	if fn == nil {
 		return fmt.Errorf("%w: nil transaction callback", ErrInvalidInput)
 	}
@@ -233,12 +343,14 @@ func (s *Store) WithReadTx(ctx context.Context, fn func(tx *sql.Tx) error) error
 		return mapSQLiteErr(err)
 	}
 	defer func() { _ = conn.Close() }()
-	if _, err := conn.ExecContext(ctx, "PRAGMA query_only = ON;"); err != nil {
-		return mapSQLiteErr(err)
+	if !s.readOnly {
+		if _, err := conn.ExecContext(ctx, "PRAGMA query_only = ON;"); err != nil {
+			return mapSQLiteErr(err)
+		}
+		defer func() {
+			_, _ = conn.ExecContext(context.Background(), "PRAGMA query_only = OFF;")
+		}()
 	}
-	defer func() {
-		_, _ = conn.ExecContext(context.Background(), "PRAGMA query_only = OFF;")
-	}()
 	tx, err := conn.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
 	if err != nil {
 		return mapSQLiteErr(err)
@@ -249,6 +361,12 @@ func (s *Store) WithReadTx(ctx context.Context, fn func(tx *sql.Tx) error) error
 
 // RegisterMigration idempotently applies versioned SQL migrations for an extension namespace.
 func (s *Store) RegisterMigration(namespace string, sqls []string) error {
+	if s == nil || s.closed.Load() {
+		return ErrClosed
+	}
+	if s.readOnly {
+		return ErrReadOnly
+	}
 	trimmed := strings.TrimSpace(namespace)
 	if trimmed == "" || trimmed != namespace {
 		return fmt.Errorf("%w: invalid migration namespace %q", ErrInvalidInput, namespace)
@@ -400,7 +518,7 @@ func sha256Hex(s string) string {
 }
 
 func nowUTC() time.Time             { return time.Now().UTC() }
-func formatTime(t time.Time) string { return t.UTC().Format(time.RFC3339Nano) }
+func formatTime(t time.Time) string { return t.UTC().Format(fixedRFC3339NanoUTC) }
 func ctxOrBG(ctx context.Context) context.Context {
 	if ctx == nil {
 		return context.Background()

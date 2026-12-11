@@ -19,6 +19,8 @@ import (
 const (
 	// SnapshotSeqHeader carries the EventBus watermark sampled before executing an /api/* handler.
 	SnapshotSeqHeader = "X-Eri-Snapshot-Seq"
+	// EventInstanceHeader carries the immutable EventBus startup InstanceID paired with SnapshotSeqHeader.
+	EventInstanceHeader = "X-Eri-Event-Instance"
 	// MaxJSONBodyBytes limits JSON request bodies accepted by API endpoints (1 MiB).
 	MaxJSONBodyBytes int64 = 1 << 20
 	// DefaultPageLimit is the default page size when the limit query parameter is omitted.
@@ -101,6 +103,7 @@ type domainErrorRule struct {
 // credential errors must precede model.ErrDiscoveryAuth.
 var domainErrorRules = []domainErrorRule{
 	{store.ErrStaleEpoch, http.StatusConflict, ErrCodeStaleEpoch, "run lease epoch is stale"},
+	{store.ErrIncompleteStep, http.StatusConflict, ErrCodeConflict, "cannot fork an incomplete step boundary"},
 	{store.ErrInvalidTransition, http.StatusConflict, ErrCodeInvalidTransition, "invalid state transition"},
 
 	{core.ErrRuntimeClosed, http.StatusServiceUnavailable, ErrCodeRuntimeClosed, "runtime is closed"},
@@ -324,11 +327,77 @@ func paginateByKey[T any](items []T, marker string, limit int, keyFn func(T) str
 	return PageResponse[T]{Items: page, NextMarker: nextMarker, HasMore: hasMore}, nil
 }
 
+// SSECursorParams holds parsed SSE reconnect cursor parameters (Last-Event-ID takes precedence
+// over query after_seq + instance_id per WHATWG EventSource semantics).
+type SSECursorParams struct {
+	AfterSeq             *uint64
+	InstanceID           string
+	RequireInstanceMatch bool
+	FromLastEventID      bool
+}
+
+// ParseSSECursor extracts reconnect cursor parameters from r.
+// When Last-Event-ID is present and non-empty, it takes strict precedence over query after_seq
+// and instance_id and must parse as "<instance_id>:<seq>".
+func ParseSSECursor(r *http.Request) (SSECursorParams, error) {
+	if r == nil {
+		return SSECursorParams{}, nil
+	}
+	if lastID := strings.TrimSpace(r.Header.Get("Last-Event-ID")); lastID != "" {
+		cur, err := core.ParseEventCursor(lastID)
+		if err != nil {
+			return SSECursorParams{}, newAPIError(http.StatusBadRequest, ErrCodeInvalidInput, "invalid Last-Event-ID cursor format", map[string]any{"field": "Last-Event-ID"})
+		}
+		seq := cur.Seq
+		return SSECursorParams{
+			AfterSeq:             &seq,
+			InstanceID:           cur.InstanceID,
+			RequireInstanceMatch: true,
+			FromLastEventID:      true,
+		}, nil
+	}
+	if r.URL == nil || r.URL.RawQuery == "" {
+		return SSECursorParams{}, nil
+	}
+	q, err := url.ParseQuery(r.URL.RawQuery)
+	if err != nil {
+		return SSECursorParams{}, newAPIError(http.StatusBadRequest, ErrCodeInvalidInput, "invalid query string", nil)
+	}
+	var out SSECursorParams
+	if vals, ok := q["after_seq"]; ok {
+		if len(vals) > 1 {
+			return SSECursorParams{}, newAPIError(http.StatusBadRequest, ErrCodeInvalidInput, "after_seq query parameter must not be repeated", map[string]any{"field": "after_seq"})
+		}
+		if vals[0] != "" {
+			seq, parseErr := strconv.ParseUint(vals[0], 10, 64)
+			if parseErr != nil {
+				return SSECursorParams{}, newAPIError(http.StatusBadRequest, ErrCodeInvalidInput, "after_seq must be an unsigned integer", map[string]any{"field": "after_seq"})
+			}
+			out.AfterSeq = &seq
+			out.RequireInstanceMatch = true
+		}
+	}
+	if vals, ok := q["instance_id"]; ok {
+		if len(vals) > 1 {
+			return SSECursorParams{}, newAPIError(http.StatusBadRequest, ErrCodeInvalidInput, "instance_id query parameter must not be repeated", map[string]any{"field": "instance_id"})
+		}
+		if vals[0] != "" {
+			if strings.ContainsAny(vals[0], " \t\r\n:") {
+				return SSECursorParams{}, newAPIError(http.StatusBadRequest, ErrCodeInvalidInput, "invalid instance_id format", map[string]any{"field": "instance_id"})
+			}
+			out.InstanceID = vals[0]
+		}
+	}
+	return out, nil
+}
+
 func (s *Server) withSnapshotSeqHeader(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if s != nil && s.runtime != nil {
 			if bus := s.runtime.Events(); bus != nil {
-				w.Header().Set(SnapshotSeqHeader, strconv.FormatUint(bus.SnapshotSeq(), 10))
+				cur := bus.SnapshotCursor()
+				w.Header().Set(EventInstanceHeader, cur.InstanceID)
+				w.Header().Set(SnapshotSeqHeader, strconv.FormatUint(cur.Seq, 10))
 			}
 		}
 		next.ServeHTTP(w, r)

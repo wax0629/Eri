@@ -2,6 +2,9 @@ package core
 
 import (
 	"encoding/json"
+	"fmt"
+	"strconv"
+	"strings"
 	"time"
 
 	"github.com/wax0629/eri/pkg/core/model"
@@ -71,12 +74,42 @@ func (r ResyncReason) IsValid() bool {
 	}
 }
 
-// ResyncPayload describes the sequence watermarks attached to an EventResyncRequired control frame.
+// EventCursor pairs an EventBus startup InstanceID with a monotonic global event sequence.
+// Its canonical wire representation for SSE `id:` / `Last-Event-ID` is "<instance_id>:<seq>".
+type EventCursor struct {
+	InstanceID string `json:"instance_id"`
+	Seq        uint64 `json:"seq"`
+}
+
+// String formats c as "<instance_id>:<seq>" (or decimal seq when InstanceID is empty).
+func (c EventCursor) String() string {
+	if c.InstanceID == "" {
+		return strconv.FormatUint(c.Seq, 10)
+	}
+	return c.InstanceID + ":" + strconv.FormatUint(c.Seq, 10)
+}
+
+// ParseEventCursor strictly parses a composite "<instance_id>:<seq>" SSE event cursor.
+func ParseEventCursor(raw string) (EventCursor, error) {
+	inst, seqStr, ok := strings.Cut(raw, ":")
+	if !ok || inst == "" || seqStr == "" || strings.ContainsAny(inst, " \t\r\n:") || strings.Contains(seqStr, ":") {
+		return EventCursor{}, fmt.Errorf("%w: invalid event cursor %q", ErrInvalidEventPayload, raw)
+	}
+	seq, err := strconv.ParseUint(seqStr, 10, 64)
+	if err != nil {
+		return EventCursor{}, fmt.Errorf("%w: invalid cursor sequence in %q", ErrInvalidEventPayload, raw)
+	}
+	return EventCursor{InstanceID: inst, Seq: seq}, nil
+}
+
+// ResyncPayload describes the sequence and instance watermarks attached to an EventResyncRequired control frame.
 type ResyncPayload struct {
-	Reason            ResyncReason `json:"reason"`
-	RequestedAfterSeq uint64       `json:"requested_after_seq"`
-	LatestSeq         uint64       `json:"latest_seq"`
-	OldestBufferedSeq uint64       `json:"oldest_buffered_seq"`
+	Reason             ResyncReason `json:"reason"`
+	RequestedAfterSeq  uint64       `json:"requested_after_seq"`
+	LatestSeq          uint64       `json:"latest_seq"`
+	OldestBufferedSeq  uint64       `json:"oldest_buffered_seq"`
+	ExpectedInstanceID string       `json:"expected_instance_id,omitempty"`
+	CurrentInstanceID  string       `json:"current_instance_id,omitempty"`
 }
 
 // Clone returns a deep copy of p, or nil if p is nil.
@@ -97,15 +130,16 @@ func (p *ResyncPayload) Clone() *ResyncPayload {
 // StepNo is 1-based for step-scoped run events; 0 denotes non-step events (such as
 // session.updated, inbox.updated, or resync_required) and is omitted in JSON.
 type Event struct {
-	Seq       uint64             `json:"seq"`
-	Type      EventType          `json:"type"`
-	Timestamp time.Time          `json:"timestamp"`
-	SessionID string             `json:"session_id,omitempty"`
-	RunID     string             `json:"run_id,omitempty"`
-	StepNo    int                `json:"step_no,omitempty"`
-	Stream    *model.StreamEvent `json:"stream,omitempty"`
-	Resync    *ResyncPayload     `json:"resync,omitempty"`
-	Data      json.RawMessage    `json:"data,omitempty"`
+	InstanceID string             `json:"instance_id,omitempty"`
+	Seq        uint64             `json:"seq"`
+	Type       EventType          `json:"type"`
+	Timestamp  time.Time          `json:"timestamp"`
+	SessionID  string             `json:"session_id,omitempty"`
+	RunID      string             `json:"run_id,omitempty"`
+	StepNo     int                `json:"step_no,omitempty"`
+	Stream     *model.StreamEvent `json:"stream,omitempty"`
+	Resync     *ResyncPayload     `json:"resync,omitempty"`
+	Data       json.RawMessage    `json:"data,omitempty"`
 }
 
 // Clone returns a deep copy of e with independent serializable payload buffers

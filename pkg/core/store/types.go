@@ -61,6 +61,23 @@ func (s ActionState) IsTerminal() bool {
 	return s == ActionStateAccepted || s == ActionStateBlocked
 }
 
+// InboxEventStatus identifies the processing lifecycle of an event_inbox row.
+type InboxEventStatus string
+
+const (
+	// InboxEventStatusPending marks an unclaimed event eligible for Worker pickup.
+	InboxEventStatusPending InboxEventStatus = "pending"
+	// InboxEventStatusClaimed marks an event claimed and associated with a Run.
+	InboxEventStatusClaimed InboxEventStatus = "claimed"
+	// InboxEventStatusDiscarded marks an unconsumed steer event invalidated when its Run aborted/failed.
+	InboxEventStatusDiscarded InboxEventStatus = "discarded"
+)
+
+// IsValid reports whether s is a supported InboxEventStatus.
+func (s InboxEventStatus) IsValid() bool {
+	return s == InboxEventStatusPending || s == InboxEventStatusClaimed || s == InboxEventStatusDiscarded
+}
+
 // Project represents a cross-device stable project identity.
 type Project struct {
 	ID, Name, RepoRef string
@@ -160,6 +177,10 @@ type Action struct {
 	SideEffect                      bool
 	State                           ActionState
 	ResultSummary, ErrorMessage     string
+	ResultContent                   string
+	ResultIsError                   bool
+	ResultMedia                     *model.Media
+	ResultMetadata                  map[string]string
 	BlobPath, EditDiffRef           string
 	StartedAt, FinishedAt           *time.Time
 	CreatedAt, UpdatedAt            time.Time
@@ -175,12 +196,38 @@ type CommitStepActionsParams struct {
 	UsageTotal    *model.UsageSummary
 }
 
+// CommitRunStepParams atomically persists run-scoped messages, step progress, inbox consumption,
+// and an optional terminal RunStatus transition under monotonic ExpectedEpoch fencing.
+type CommitRunStepParams struct {
+	RunID               string
+	ExpectedEpoch       int64
+	Messages            []StoredMessage
+	StepNo              *int
+	UsageTotal          *model.UsageSummary
+	ConsumeEventIDs     []string
+	ToStatus            RunStatus
+	StopReason          model.StopReason
+	ErrorMessage        string
+	DiscardPendingSteer bool
+}
+
+// CommitRunStepResult returns the updated Run, appended messages, and discarded pending steer count.
+type CommitRunStepResult struct {
+	Run                 Run
+	Messages            []StoredMessage
+	DiscardedSteerCount int64
+}
+
 // TransitionActionParams updates an Action's state while preserving its immutable execution snapshot.
 type TransitionActionParams struct {
 	ActionID                    string
 	ExpectedEpoch               int64
 	ToState                     ActionState
 	ResultSummary, ErrorMessage string
+	ResultContent               string
+	ResultIsError               bool
+	ResultMedia                 *model.Media
+	ResultMetadata              map[string]string
 	BlobPath, EditDiffRef       string
 }
 
@@ -188,8 +235,10 @@ type TransitionActionParams struct {
 type InboxEvent struct {
 	ID, IdempotencyKey, SessionID, Type string
 	Payload                             json.RawMessage
+	Status                              InboxEventStatus
 	RunID                               string
 	ClaimedAt                           *time.Time
+	DiscardedAt                         *time.Time
 	CreatedAt                           time.Time
 }
 

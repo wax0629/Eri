@@ -17,10 +17,14 @@ var (
 	ErrConflict = errors.New("store conflict")
 	// ErrStaleEpoch indicates a run or step mutation failed monotonic lease epoch fencing.
 	ErrStaleEpoch = fmt.Errorf("%w: stale run epoch", ErrConflict)
+	// ErrIncompleteStep indicates a fork boundary splits an unpaired tool_use or unfinished step actions.
+	ErrIncompleteStep = fmt.Errorf("%w: incomplete step boundary", ErrConflict)
 	// ErrInvalidTransition indicates a disallowed run or action state transition.
 	ErrInvalidTransition = errors.New("store invalid state transition")
 	// ErrMigrationConflict indicates an incompatible, altered, or non-monotonic extension migration.
 	ErrMigrationConflict = fmt.Errorf("%w: migration conflict", ErrConflict)
+	// ErrReadOnly indicates a write or migration was attempted on a read-only Store opened via OpenReadOnly.
+	ErrReadOnly = errors.New("store is read-only")
 	// ErrClosed indicates an operation was attempted after Store.Close.
 	ErrClosed = errors.New("store closed")
 )

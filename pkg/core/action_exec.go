@@ -7,6 +7,10 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
+	"maps"
+	"os"
+	"path/filepath"
 	"slices"
 	"strings"
 	"sync"
@@ -21,6 +25,12 @@ const (
 	invalidArgsSentinelKey = "__eri_invalid_args__"
 	maxInvalidArgsRawBytes = 4096
 	maxResultSummaryBytes  = 512
+
+	// DefaultInlineActionResultBytes is the max byte length stored inline in actions.result_content;
+	// larger outputs are atomically written to <HomeDir>/blobs/<action_id>.txt and referenced via blob_path.
+	DefaultInlineActionResultBytes = 64 << 10
+	blobDirPerm                    = 0o700
+	blobFilePerm                   = 0o600
 )
 
 var (
@@ -57,15 +67,23 @@ type ActionExecutorConfig struct {
 	Events *EventBus
 	// FilterOpts optionally configures the built-in tool.NewProfilePolicyHook guard.
 	FilterOpts []tool.FilterOption
+	// BlobsDir overrides the directory where oversized action outputs (> InlineResultLimit)
+	// are atomically written. Defaults to <dir(Store.Path())>/blobs when Store.Path() is set.
+	BlobsDir string
+	// InlineResultLimit sets the maximum byte length stored inline in actions.result_content.
+	// Values <= 0 default to DefaultInlineActionResultBytes (64 KiB).
+	InlineResultLimit int
 }
 
 // ActionExecutor prepares step actions, enforces pre-execution policy/profile/argument guards,
 // and schedules read-only concurrency versus conservative serial execution for side-effecting steps.
 type ActionExecutor struct {
-	store    *store.Store
-	tools    *tool.Registry
-	policies *tool.PolicyChain
-	events   *EventBus
+	store       *store.Store
+	tools       *tool.Registry
+	policies    *tool.PolicyChain
+	events      *EventBus
+	blobsDir    string
+	inlineLimit int
 }
 
 // NewActionExecutor validates cfg and constructs a concurrency-safe ActionExecutor.
@@ -77,7 +95,18 @@ func NewActionExecutor(cfg ActionExecutorConfig) (*ActionExecutor, error) {
 	if cfg.Policies != nil && cfg.Policies.Len() > 0 {
 		policies = policies.Append(cfg.Policies)
 	}
-	return &ActionExecutor{store: cfg.Store, tools: cfg.Tools, policies: policies, events: cfg.Events}, nil
+	blobsDir := strings.TrimSpace(cfg.BlobsDir)
+	if blobsDir == "" && cfg.Store.Path() != "" {
+		blobsDir = filepath.Join(filepath.Dir(cfg.Store.Path()), "blobs")
+	}
+	inlineLimit := cfg.InlineResultLimit
+	if inlineLimit <= 0 {
+		inlineLimit = DefaultInlineActionResultBytes
+	}
+	return &ActionExecutor{
+		store: cfg.Store, tools: cfg.Tools, policies: policies, events: cfg.Events,
+		blobsDir: blobsDir, inlineLimit: inlineLimit,
+	}, nil
 }
 
 // PrepareStepActions resolves conservative per-action metadata and normalizes arguments
@@ -310,15 +339,21 @@ func (e *ActionExecutor) evaluateAction(ctx context.Context, run store.Run, slot
 }
 
 func (e *ActionExecutor) blockAction(ctx context.Context, run store.Run, act store.Action, reason string) (model.ContentBlock, error) {
-	errMsg := cmp.Or(summarizeOutput(reason), "denied by policy")
-	updated, err := e.store.TransitionActionState(ctx, store.TransitionActionParams{
-		ActionID: act.ID, ExpectedEpoch: run.Epoch, ToState: store.ActionStateBlocked, ErrorMessage: errMsg,
-	})
+	fullReason := cmp.Or(reason, "denied by policy")
+	errMsg := cmp.Or(summarizeOutput(fullReason), "denied by policy")
+	params := store.TransitionActionParams{
+		ActionID: act.ID, ExpectedEpoch: run.Epoch, ToState: store.ActionStateBlocked,
+		ErrorMessage: errMsg, ResultIsError: true,
+	}
+	if err := e.attachRecoverableResult(&params, act.ID, fullReason); err != nil {
+		return model.ContentBlock{}, err
+	}
+	updated, err := e.store.TransitionActionState(ctx, params)
 	if err != nil {
 		return model.ContentBlock{}, err
 	}
 	e.publishActionUpdated(updated)
-	return tool.Result{Output: cmp.Or(reason, errMsg), IsError: true}.ToContentBlock(act.ToolUseID, act.ToolName), nil
+	return tool.Result{Output: fullReason, IsError: true}.ToContentBlock(act.ToolUseID, act.ToolName), nil
 }
 
 func (e *ActionExecutor) executeConcurrent(ctx context.Context, run store.Run, planned []plannedAction, results []model.ContentBlock) error {
@@ -378,12 +413,17 @@ func (e *ActionExecutor) executeOne(ctx context.Context, run store.Run, item pla
 	}
 
 	params := store.TransitionActionParams{
-		ActionID: item.action.ID, ExpectedEpoch: run.Epoch, ToState: store.ActionStateAccepted, EditDiffRef: res.EditDiffRef,
+		ActionID: item.action.ID, ExpectedEpoch: run.Epoch, ToState: store.ActionStateAccepted,
+		ResultIsError: res.IsError, ResultMedia: res.Media.Clone(),
+		ResultMetadata: maps.Clone(res.Metadata), EditDiffRef: res.EditDiffRef,
 	}
 	if res.IsError {
 		params.ErrorMessage = cmp.Or(summarizeOutput(res.Output), "tool returned error")
 	} else {
 		params.ResultSummary = summarizeOutput(res.Output)
+	}
+	if err := e.attachRecoverableResult(&params, item.action.ID, res.Output); err != nil {
+		return model.ContentBlock{}, err
 	}
 	acceptedAct, err := e.store.TransitionActionState(ctx, params)
 	if err != nil {
@@ -391,6 +431,119 @@ func (e *ActionExecutor) executeOne(ctx context.Context, run store.Run, item pla
 	}
 	e.publishActionUpdated(acceptedAct)
 	return res.ToContentBlock(item.action.ToolUseID, item.action.ToolName), nil
+}
+
+func (e *ActionExecutor) attachRecoverableResult(params *store.TransitionActionParams, actionID, output string) error {
+	if len(output) <= e.inlineLimit {
+		params.ResultContent = output
+		params.BlobPath = ""
+		return nil
+	}
+	if e.blobsDir == "" {
+		return fmt.Errorf("%w: blobs directory is required to persist oversized action output (%d bytes)", ErrInvalidActionConfig, len(output))
+	}
+	relPath, err := writeActionBlobAtomic(e.blobsDir, actionID, output)
+	if err != nil {
+		return err
+	}
+	params.ResultContent = ""
+	params.BlobPath = relPath
+	return nil
+}
+
+func writeActionBlobAtomic(blobsDir, actionID, content string) (string, error) {
+	if actionID == "" || strings.ContainsAny(actionID, `/\`) || actionID == "." || actionID == ".." {
+		return "", fmt.Errorf("%w: invalid action id %q for blob storage", ErrInvalidActionInput, actionID)
+	}
+	if err := os.MkdirAll(blobsDir, blobDirPerm); err != nil {
+		return "", fmt.Errorf("create blobs directory %s: %w", blobsDir, err)
+	}
+	fileName := actionID + ".txt"
+	finalPath := filepath.Join(blobsDir, fileName)
+	tmp, err := os.CreateTemp(blobsDir, ".blob-*.tmp")
+	if err != nil {
+		return "", fmt.Errorf("create temp blob file: %w", err)
+	}
+	tmpPath := tmp.Name()
+	renamed := false
+	defer func() {
+		if !renamed {
+			_ = os.Remove(tmpPath)
+		}
+	}()
+	if err := tmp.Chmod(blobFilePerm); err != nil {
+		_ = tmp.Close()
+		return "", fmt.Errorf("chmod temp blob file: %w", err)
+	}
+	if _, err := tmp.WriteString(content); err != nil {
+		_ = tmp.Close()
+		return "", fmt.Errorf("write temp blob file: %w", err)
+	}
+	if err := tmp.Sync(); err != nil {
+		_ = tmp.Close()
+		return "", fmt.Errorf("sync temp blob file: %w", err)
+	}
+	if err := tmp.Close(); err != nil {
+		return "", fmt.Errorf("close temp blob file: %w", err)
+	}
+	if err := os.Rename(tmpPath, finalPath); err != nil {
+		return "", fmt.Errorf("rename blob file %s: %w", finalPath, err)
+	}
+	renamed = true
+	return fileName, nil
+}
+
+// RebuildToolResultBlock reconstructs the canonical tool_result ContentBlock from a terminal
+// persisted Action (ACCEPTED or BLOCKED), reading externalized blobs from blobsDir when BlobPath is set.
+func RebuildToolResultBlock(act store.Action, blobsDir string) (model.ContentBlock, error) {
+	if !act.State.IsTerminal() {
+		return model.ContentBlock{}, fmt.Errorf("%w: cannot rebuild tool_result from non-terminal action %s (state=%q)", ErrInvalidActionInput, act.ID, act.State)
+	}
+	if act.ToolUseID == "" || act.ToolName == "" {
+		return model.ContentBlock{}, fmt.Errorf("%w: action %s missing tool identity", ErrInvalidActionInput, act.ID)
+	}
+	output := act.ResultContent
+	if act.BlobPath != "" {
+		if blobsDir == "" {
+			return model.ContentBlock{}, fmt.Errorf("%w: blobs directory is required to read blob %q", ErrInvalidActionInput, act.BlobPath)
+		}
+		if filepath.IsAbs(act.BlobPath) || filepath.Base(act.BlobPath) != act.BlobPath || act.BlobPath == "." || act.BlobPath == ".." {
+			return model.ContentBlock{}, fmt.Errorf("%w: unsafe action blob path %q", ErrInvalidActionInput, act.BlobPath)
+		}
+		raw, err := readActionBlob(blobsDir, act.BlobPath)
+		if err != nil {
+			return model.ContentBlock{}, fmt.Errorf("read action blob %q: %w", act.BlobPath, err)
+		}
+		output = string(raw)
+	} else if output == "" {
+		if act.ResultIsError {
+			output = act.ErrorMessage
+		} else {
+			output = act.ResultSummary
+		}
+	}
+	res := tool.Result{
+		Output:      output,
+		IsError:     act.ResultIsError || act.State == store.ActionStateBlocked,
+		EditDiffRef: act.EditDiffRef,
+		Media:       act.ResultMedia.Clone(),
+		Metadata:    maps.Clone(act.ResultMetadata),
+	}
+	return res.ToContentBlock(act.ToolUseID, act.ToolName), nil
+}
+
+func readActionBlob(blobsDir, relPath string) ([]byte, error) {
+	root, err := os.OpenRoot(blobsDir)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = root.Close() }()
+	f, err := root.Open(relPath)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = f.Close() }()
+	return io.ReadAll(f)
 }
 
 func (e *ActionExecutor) publishActionUpdated(act store.Action) {

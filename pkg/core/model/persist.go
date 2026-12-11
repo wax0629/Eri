@@ -54,6 +54,131 @@ func atomicWriteJSON(path string, payload any, perm os.FileMode, isPrivate bool)
 	return atomicWriteFile(path, raw, perm, isPrivate)
 }
 
+// createExclusiveJSON atomically creates path only if it does not yet exist.
+// It returns (true, nil) when this caller created the file, or (false, nil) when
+// another concurrent creator already published path (never overwriting existing data).
+func createExclusiveJSON(path string, payload any, perm os.FileMode, isPrivate bool) (bool, error) {
+	raw, err := json.MarshalIndent(payload, "", "  ")
+	if err != nil {
+		return false, fmt.Errorf("marshal %s: %w", filepath.Base(path), err)
+	}
+	raw = append(raw, '\n')
+	return createExclusiveFile(path, raw, perm, isPrivate)
+}
+
+func createExclusiveFile(path string, data []byte, perm os.FileMode, isPrivate bool) (bool, error) {
+	cleanPath := filepath.Clean(path)
+	dir := filepath.Dir(cleanPath)
+	if err := os.MkdirAll(dir, privateDirPerm); err != nil {
+		return false, fmt.Errorf("create directory %s: %w", dir, err)
+	}
+	if isPrivate {
+		if err := validateExistingPrivateTarget(cleanPath); err != nil {
+			return false, err
+		}
+	}
+
+	tmpPath, err := writeSyncedTempFile(dir, filepath.Base(cleanPath), data, perm)
+	if err != nil {
+		return false, err
+	}
+	defer func() { _ = os.Remove(tmpPath) }()
+
+	// Hard-linking a fully written temp file onto cleanPath is atomic and never overwrites
+	// an existing file (returns os.ErrExist when another creator won the race).
+	if err := os.Link(tmpPath, cleanPath); err == nil {
+		if isPrivate {
+			if err := verifyPrivateFilePerm(cleanPath); err != nil {
+				return false, err
+			}
+		}
+		return true, nil
+	} else if errors.Is(err, os.ErrExist) {
+		return false, nil
+	}
+
+	// Fallback for filesystems that disallow hard links: exclusive create with O_CREATE|O_EXCL.
+	f, err := os.OpenFile(cleanPath, os.O_CREATE|os.O_EXCL|os.O_WRONLY, perm)
+	if err != nil {
+		if errors.Is(err, os.ErrExist) {
+			return false, nil
+		}
+		return false, fmt.Errorf("exclusive create %s: %w", cleanPath, err)
+	}
+	if err := f.Chmod(perm); err != nil {
+		_ = f.Close()
+		return false, fmt.Errorf("chmod %s: %w", cleanPath, err)
+	}
+	if _, err := f.Write(data); err != nil {
+		_ = f.Close()
+		return false, fmt.Errorf("write %s: %w", cleanPath, err)
+	}
+	if err := f.Sync(); err != nil {
+		_ = f.Close()
+		return false, fmt.Errorf("sync %s: %w", cleanPath, err)
+	}
+	if err := f.Close(); err != nil {
+		return false, fmt.Errorf("close %s: %w", cleanPath, err)
+	}
+	if isPrivate {
+		if err := verifyPrivateFilePerm(cleanPath); err != nil {
+			return false, err
+		}
+	}
+	return true, nil
+}
+
+func validateExistingPrivateTarget(cleanPath string) error {
+	info, err := os.Lstat(cleanPath)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil
+		}
+		return fmt.Errorf("stat %s: %w", cleanPath, err)
+	}
+	if info.Mode()&os.ModeSymlink != 0 {
+		return fmt.Errorf("%w: %s must not be a symlink", ErrInsecureCredentialFile, cleanPath)
+	}
+	if info.IsDir() {
+		return fmt.Errorf("%w: %s is a directory", ErrInsecureCredentialFile, cleanPath)
+	}
+	if !info.Mode().IsRegular() {
+		return fmt.Errorf("%w: %s must be a regular file", ErrInsecureCredentialFile, cleanPath)
+	}
+	return nil
+}
+
+func writeSyncedTempFile(dir, baseName string, data []byte, perm os.FileMode) (string, error) {
+	tmp, err := os.CreateTemp(dir, "."+baseName+".*.tmp")
+	if err != nil {
+		return "", fmt.Errorf("create temp file in %s: %w", dir, err)
+	}
+	tmpPath := tmp.Name()
+	cleanup := true
+	defer func() {
+		if cleanup {
+			_ = os.Remove(tmpPath)
+		}
+	}()
+	if err := tmp.Chmod(perm); err != nil {
+		_ = tmp.Close()
+		return "", fmt.Errorf("chmod temp file %s: %w", tmpPath, err)
+	}
+	if _, err := tmp.Write(data); err != nil {
+		_ = tmp.Close()
+		return "", fmt.Errorf("write temp file %s: %w", tmpPath, err)
+	}
+	if err := tmp.Sync(); err != nil {
+		_ = tmp.Close()
+		return "", fmt.Errorf("sync temp file %s: %w", tmpPath, err)
+	}
+	if err := tmp.Close(); err != nil {
+		return "", fmt.Errorf("close temp file %s: %w", tmpPath, err)
+	}
+	cleanup = false
+	return tmpPath, nil
+}
+
 func atomicWriteFile(path string, data []byte, perm os.FileMode, isPrivate bool) (retErr error) {
 	cleanPath := filepath.Clean(path)
 	dir := filepath.Dir(cleanPath)
@@ -62,48 +187,21 @@ func atomicWriteFile(path string, data []byte, perm os.FileMode, isPrivate bool)
 	}
 
 	if isPrivate {
-		if info, err := os.Lstat(cleanPath); err == nil {
-			if info.Mode()&os.ModeSymlink != 0 {
-				return fmt.Errorf("%w: %s must not be a symlink", ErrInsecureCredentialFile, cleanPath)
-			}
-			if info.IsDir() {
-				return fmt.Errorf("%w: %s is a directory", ErrInsecureCredentialFile, cleanPath)
-			}
-			if !info.Mode().IsRegular() {
-				return fmt.Errorf("%w: %s must be a regular file", ErrInsecureCredentialFile, cleanPath)
-			}
-		} else if !errors.Is(err, os.ErrNotExist) {
-			return fmt.Errorf("stat %s: %w", cleanPath, err)
+		if err := validateExistingPrivateTarget(cleanPath); err != nil {
+			return err
 		}
 	}
 
-	tmp, err := os.CreateTemp(dir, "."+filepath.Base(cleanPath)+".*.tmp")
+	tmpPath, err := writeSyncedTempFile(dir, filepath.Base(cleanPath), data, perm)
 	if err != nil {
-		return fmt.Errorf("create temp file in %s: %w", dir, err)
+		return err
 	}
-	tmpPath := tmp.Name()
 	renamed := false
 	defer func() {
 		if !renamed {
 			_ = os.Remove(tmpPath)
 		}
 	}()
-
-	if err := tmp.Chmod(perm); err != nil {
-		_ = tmp.Close()
-		return fmt.Errorf("chmod temp file %s: %w", tmpPath, err)
-	}
-	if _, err := tmp.Write(data); err != nil {
-		_ = tmp.Close()
-		return fmt.Errorf("write temp file %s: %w", tmpPath, err)
-	}
-	if err := tmp.Sync(); err != nil {
-		_ = tmp.Close()
-		return fmt.Errorf("sync temp file %s: %w", tmpPath, err)
-	}
-	if err := tmp.Close(); err != nil {
-		return fmt.Errorf("close temp file %s: %w", tmpPath, err)
-	}
 	if err := os.Rename(tmpPath, cleanPath); err != nil {
 		return fmt.Errorf("rename %s to %s: %w", tmpPath, cleanPath, err)
 	}

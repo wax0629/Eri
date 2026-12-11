@@ -95,4 +95,11 @@ var coreMigrations = []string{
 	);
 	CREATE INDEX IF NOT EXISTS idx_event_inbox_pending ON event_inbox(session_id, claimed_at, created_at);
 	CREATE INDEX IF NOT EXISTS idx_event_inbox_unclaimed ON event_inbox(created_at) WHERE claimed_at IS NULL;`,
+	`ALTER TABLE actions ADD COLUMN result_content TEXT NOT NULL DEFAULT '';
+	ALTER TABLE actions ADD COLUMN result_is_error INTEGER NOT NULL DEFAULT 0 CHECK (result_is_error IN (0, 1));
+	ALTER TABLE actions ADD COLUMN result_media_json TEXT;
+	ALTER TABLE actions ADD COLUMN result_metadata_json TEXT NOT NULL DEFAULT '{}';
+	ALTER TABLE event_inbox ADD COLUMN status TEXT NOT NULL DEFAULT 'pending' CHECK (status IN ('pending', 'claimed', 'discarded'));
+	ALTER TABLE event_inbox ADD COLUMN discarded_at TEXT;
+	UPDATE event_inbox SET status = 'claimed' WHERE claimed_at IS NOT NULL;`,
 }
