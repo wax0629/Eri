@@ -65,13 +65,16 @@ func assertCostNear(t *testing.T, got model.Cost, wantStatus model.CostStatus, w
 	if got.Status != wantStatus {
 		t.Fatalf("Cost.Status = %q, want %q (cost=%+v)", got.Status, wantStatus, got)
 	}
+	if !got.IsValid() {
+		t.Fatalf("Cost is invalid: %+v", got)
+	}
 	if wantUSD == nil {
 		if got.CostUSD != nil {
 			t.Fatalf("Cost.CostUSD = %v, want nil", *got.CostUSD)
 		}
 		return
 	}
-	if got.CostUSD == nil || math.Abs(*got.CostUSD-*wantUSD) > 1e-9 {
+	if got.CostUSD == nil || math.IsNaN(*got.CostUSD) || math.IsInf(*got.CostUSD, 0) || math.Abs(*got.CostUSD-*wantUSD) > 1e-9 {
 		t.Fatalf("Cost.CostUSD = %v, want %.9f", got.CostUSD, *wantUSD)
 	}
 }
@@ -319,6 +322,60 @@ func TestStreamAccumulator_SignaturesToolsAndDirectFinalize(t *testing.T) {
 		}
 		if got := acc.Finalize().Message.Content; !reflect.DeepEqual(got, want) {
 			t.Fatalf("Content =\n%#v\nwant\n%#v", got, want)
+		}
+	})
+
+	t.Run("gemini_signature_boundaries_preserve_order_and_empty_text_parts", func(t *testing.T) {
+		t.Parallel()
+		spec := testkit.Spec("google", model.WireAPIGoogleGemini, "gemini-2.5-pro")
+		cases := []struct {
+			name   string
+			events []model.StreamEvent
+			want   []model.ContentBlock
+		}{
+			{
+				name: "thinking_signature_never_backfills_across_intervening_text",
+				events: []model.StreamEvent{
+					evThink("old"),
+					evText("answer"),
+					{Type: model.StreamEventThinkingSignature, ThoughtSignature: "gsig_tail"},
+					evDone(model.StopReasonStop, nil),
+				},
+				want: []model.ContentBlock{
+					testkit.ThinkingBlock("old", ""),
+					testkit.TextBlock("answer"),
+					testkit.GeminiThinkingBlock("", "gsig_tail"),
+				},
+			},
+			{
+				name: "empty_text_thought_signature_stays_separate_while_nonempty_continuation_merges",
+				events: []model.StreamEvent{
+					{Type: model.StreamEventTextDelta, Delta: "hi", ThoughtSignature: "sig_txt_1"},
+					evText("bye"),
+					{Type: model.StreamEventTextDelta, Delta: "", ThoughtSignature: "sig_txt_empty"},
+					evText("```go\n"),
+					{Type: model.StreamEventTextDelta, Delta: "ok\n```", ThoughtSignature: "sig_code_end"},
+					evDone(model.StopReasonStop, nil),
+				},
+				want: []model.ContentBlock{
+					testkit.WithSignatures(testkit.TextBlock("hi"), "", "sig_txt_1"),
+					testkit.TextBlock("bye"),
+					testkit.WithSignatures(testkit.TextBlock(""), "", "sig_txt_empty"),
+					testkit.WithSignatures(testkit.TextBlock("```go\nok\n```"), "", "sig_code_end"),
+				},
+			},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				t.Parallel()
+				acc := core.NewStreamAccumulator(newTestRequest(spec, "", nil))
+				for _, ev := range tc.events {
+					acc.Apply(ev)
+				}
+				if got := acc.Finalize().Message.Content; !reflect.DeepEqual(got, tc.want) {
+					t.Fatalf("Content =\n%#v\nwant\n%#v", got, tc.want)
+				}
+			})
 		}
 	})
 

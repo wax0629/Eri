@@ -80,7 +80,9 @@ func NewStreamAccumulator(req *model.GenerateRequest) *StreamAccumulator {
 // ConsumeProviderStream runs one Provider.Stream turn, broadcasts every StreamEvent to in.Events
 // in real time, aggregates ordered Canonical IR blocks and 5-bucket Usage/Cost, and converges
 // runtime failures, cancellation, or premature closure into StreamStepResult.
-// Only nil Provider or nil Request returns a non-nil error.
+// After a terminal event it drains until the provider closes its channel (so wrappers such as
+// RecordingProvider finish flushing) or ctx is done; callers needing a bounded tail wait should
+// pass a ctx with a deadline. Only nil Provider or nil Request returns a non-nil error.
 func ConsumeProviderStream(ctx context.Context, in StreamStepInput) (StreamStepResult, error) {
 	if isNilValue(in.Provider) || in.Request == nil {
 		return StreamStepResult{}, fmt.Errorf("%w: provider and request are required", ErrInvalidStreamInput)
@@ -233,7 +235,7 @@ func (a *StreamAccumulator) appendTextualDelta(kind model.BlockType, delta, thou
 	}
 	if a.activeIdx >= 0 {
 		if cur := &a.blocks[a.activeIdx]; cur.Type == kind && cur.Signature == "" &&
-			(cur.ThoughtSignature == "" || (thoughtSig != "" && cur.ThoughtSignature == thoughtSig)) {
+			(cur.ThoughtSignature == thoughtSig || (cur.ThoughtSignature == "" && delta != "")) {
 			a.activeBuf.WriteString(delta)
 			cur.ThoughtSignature = cmp.Or(thoughtSig, cur.ThoughtSignature)
 			return
@@ -249,19 +251,14 @@ func (a *StreamAccumulator) applyThinkingSignature(sig, thoughtSig string) {
 	if sig == "" && thoughtSig == "" {
 		return
 	}
-	for i := len(a.blocks) - 1; i >= 0; i-- {
-		if a.blocks[i].Type != model.BlockTypeThinking {
-			continue
+	if lastIdx := len(a.blocks) - 1; lastIdx >= 0 && a.blocks[lastIdx].Type == model.BlockTypeThinking &&
+		(sig == "" || a.blocks[lastIdx].Signature == "") && (thoughtSig == "" || a.blocks[lastIdx].ThoughtSignature == "") {
+		if a.activeIdx == lastIdx {
+			a.flushActiveBuf()
 		}
-		if (sig == "" || a.blocks[i].Signature == "") && (thoughtSig == "" || a.blocks[i].ThoughtSignature == "") {
-			if a.activeIdx == i {
-				a.flushActiveBuf()
-			}
-			a.blocks[i].Signature = cmp.Or(sig, a.blocks[i].Signature)
-			a.blocks[i].ThoughtSignature = cmp.Or(thoughtSig, a.blocks[i].ThoughtSignature)
-			return
-		}
-		break
+		a.blocks[lastIdx].Signature = cmp.Or(sig, a.blocks[lastIdx].Signature)
+		a.blocks[lastIdx].ThoughtSignature = cmp.Or(thoughtSig, a.blocks[lastIdx].ThoughtSignature)
+		return
 	}
 	a.flushActiveBuf()
 	a.blocks = append(a.blocks, model.ContentBlock{Type: model.BlockTypeThinking, Signature: sig, ThoughtSignature: thoughtSig})
