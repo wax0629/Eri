@@ -10,6 +10,7 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"os"
 	"time"
 
 	"github.com/wax0629/eri/internal/server"
@@ -61,12 +62,19 @@ func runServe(ctx context.Context, args []string, stdout, stderr io.Writer) int 
 		return 2
 	}
 
-	var opts []core.Option
-	if *homeFlag != "" {
-		opts = append(opts, core.WithHome(*homeFlag))
+	homeDir, err := core.ResolveHome(*homeFlag)
+	if err != nil {
+		_, _ = fmt.Fprintf(stderr, "resolve home directory failed: %v\n", err)
+		return 1
 	}
+	schedLock, err := core.AcquireSchedulerLock(homeDir)
+	if err != nil {
+		_, _ = fmt.Fprintf(stderr, "acquire scheduler lock failed: %v\n", err)
+		return 1
+	}
+	defer func() { _ = schedLock.Release() }()
 
-	rt, err := core.New(opts...)
+	rt, err := core.New(core.WithHome(homeDir))
 	if err != nil {
 		_, _ = fmt.Fprintf(stderr, "init runtime failed: %v\n", err)
 		return 1
@@ -85,6 +93,17 @@ func runServe(ctx context.Context, args []string, stdout, stderr io.Writer) int 
 		_, _ = fmt.Fprintf(stderr, "listen %s failed: %v\n", *addrFlag, err)
 		return 1
 	}
+	if err := core.WriteServerEndpoint(rt.HomeDir(), core.ServerEndpoint{
+		PID:        os.Getpid(),
+		Addr:       ln.Addr().String(),
+		InstanceID: rt.Events().InstanceID(),
+		StartedAt:  time.Now().UTC(),
+	}); err != nil {
+		_ = ln.Close()
+		_, _ = fmt.Fprintf(stderr, "write server endpoint failed: %v\n", err)
+		return 1
+	}
+	defer func() { _ = core.RemoveServerEndpoint(rt.HomeDir(), os.Getpid()) }()
 
 	httpServer := &http.Server{
 		Handler:           srv.Handler(),

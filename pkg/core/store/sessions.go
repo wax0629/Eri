@@ -205,6 +205,10 @@ func (s *Store) ForkSession(ctx context.Context, p ForkSessionParams) (Session, 
 			if upToSeq, err = resolveForkSeqTx(c, tx, src.ID, p.RunID, p.StepNo); err != nil {
 				return Session{}, err
 			}
+		} else if upToSeq > 0 {
+			if err := validateForkBoundaryTx(c, tx, src.ID, upToSeq); err != nil {
+				return Session{}, err
+			}
 		}
 		title, activeModel := src.Title, src.ActiveModel
 		if p.Title != "" {

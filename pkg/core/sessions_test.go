@@ -48,7 +48,22 @@ func readForkEvent(t *testing.T, sub *core.Subscription) (core.Event, forkEventP
 
 func appendSessionMsg(t *testing.T, st *store.Store, msg store.StoredMessage) {
 	t.Helper()
-	if _, err := st.AppendMessage(context.Background(), msg); err != nil {
+	ctx := context.Background()
+	if msg.RunID != "" {
+		run, err := st.GetRun(ctx, msg.RunID)
+		if err != nil {
+			t.Fatalf("GetRun(%s) error: %v", msg.RunID, err)
+		}
+		if _, err := st.CommitRunStep(ctx, store.CommitRunStepParams{
+			RunID:         run.ID,
+			ExpectedEpoch: run.Epoch,
+			Messages:      []store.StoredMessage{msg},
+		}); err != nil {
+			t.Fatalf("CommitRunStep(%s step=%d) error: %v", msg.Role, msg.StepNo, err)
+		}
+		return
+	}
+	if _, err := st.AppendMessage(ctx, msg); err != nil {
 		t.Fatalf("AppendMessage(%s step=%d) error: %v", msg.Role, msg.StepNo, err)
 	}
 }

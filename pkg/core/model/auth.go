@@ -158,11 +158,14 @@ func (s *AuthStore) loadOrInit() error {
 			Version:   CurrentAuthConfigVersion,
 			Providers: make(map[string]AuthCredential),
 		}
-		if err := atomicWriteJSON(s.path, initCfg, privateFilePerm, true); err != nil {
-			return err
+		created, createErr := createExclusiveJSON(s.path, initCfg, privateFilePerm, true)
+		if createErr != nil {
+			return createErr
 		}
-		s.cfg = initCfg
-		return nil
+		if created {
+			s.cfg = initCfg
+			return nil
+		}
 	} else if err != nil {
 		return fmt.Errorf("stat %s: %w", s.path, err)
 	}

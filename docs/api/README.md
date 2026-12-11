@@ -38,7 +38,7 @@
 | `invalid_input` | `400` | 查询/路径参数非法、空/畸形 JSON、未知字段、尾随 token、非法或过期分页 `marker`/`limit`；`store.ErrInvalidInput`、`model.ErrInvalidModelConfig`、`model.ErrInvalidCredential`、`model.ErrInvalidEnvPlaceholder`、`model.ErrDiscoveryInvalidInput`、`core.ErrInvalidConfig`、`core.ErrModelRequired`、`core.ErrUnsupportedWireAPI`、`core.ErrInvalidEventType`、`core.ErrInvalidEventPayload` |
 | `not_found` | `404` | `/api/*` 路径不存在，或实体不存在：`store.ErrNotFound`、`model.ErrProviderNotFound`、`model.ErrModelNotFound`、`model.ErrAuthNotFound`、`model.ErrDiscoveryNotFound` |
 | `method_not_allowed` | `405` | 路径存在但 HTTP Method 不受支持（同时返回 `Allow` 响应头） |
-| `conflict` | `409` | 唯一约束/乐观锁版本冲突、歧义模型名或发现期间配置变更：`store.ErrConflict`、`model.ErrAmbiguousModel`、`model.ErrProviderModified` |
+| `conflict` | `409` | 唯一约束/乐观锁版本冲突、未收齐步骤 Fork、歧义模型名或发现期间配置变更：`store.ErrConflict`、`store.ErrIncompleteStep`、`model.ErrAmbiguousModel`、`model.ErrProviderModified` |
 | `stale_epoch` | `409` | Run/Step 写入被单调租约 `epoch` 围栏拒绝：`store.ErrStaleEpoch`（**优先于 `store.ErrConflict` 匹配**） |
 | `invalid_transition` | `409` | 非法 Run 或 Action 状态转移：`store.ErrInvalidTransition` |
 | `request_too_large` | `413` | 请求体超过 `1 MiB` 限制（`details.max_bytes` 标明上限字节数） |
@@ -78,20 +78,21 @@
 
 ---
 
-## 4. 快照水位线响应头 `X-Eri-Snapshot-Seq`
+## 4. 快照水位线响应头 `X-Eri-Event-Instance` 与 `X-Eri-Snapshot-Seq`
 
-所有 `/api/*` 响应（含正常响应、错误响应与 SSE 建连响应头）均附带无符号十进制整数字符串头：
+所有 `/api/*` 响应（含正常响应、错误响应与 SSE 建连响应头）均通过单次原子 `EventBus.SnapshotCursor()` 采样并附带一对水位线头：
 
 ```http
+X-Eri-Event-Instance: eb_9f3a1c2d4e5f6a7b
 X-Eri-Snapshot-Seq: 42
 ```
 
-* **前置采样不变量**：HTTP 中间件在进入具体业务 handler、读取 SQLite 或内存注册表**之前**调用 `Runtime.Events().SnapshotSeq()` 采样当前全局事件序号（尚无事件发布时为 `"0"`）。
-* **前端无损接续闭环（同一 Runtime 生命周期内）**：
-  1. 客户端先请求 HTTP 快照接口（如会话列表、消息历史），记录响应头中的 `X-Eri-Snapshot-Seq`（记为 `S`）；
-  2. 客户端再携带 `after_seq=S` 连接 `GET /api/events?after_seq=S`；
-  3. 在同一 Runtime / `EventBus` 生命周期内，对于已成功发布且仍保留在内存环形缓冲中的事件，即使快照读库期间有并发写入产生序号 `S+1`，SSE 也会从 `S+1` 起完整补发；客户端按实体 ID / `seq` 幂等合并即可保证不漏事件、不重卡片。
-* **跨重启与断线边界**：`X-Eri-Snapshot-Seq` 是进程内存 `EventBus` 的发布水位线（非跨重启世代令牌，也非数据库事务提交点）；服务重启时仅当 `after_seq > latest_seq` 才会由服务端自动返回 `resync_required (server_restarted)`。客户端在 SSE 异常断连重连或无法确认服务端未重启时，应主动重拉 HTTP 快照后再续接。
+* **前置采样不变量**：HTTP 中间件在进入具体业务 handler、读取 SQLite 或内存注册表**之前**原子采样 `(instance_id, seq)`（尚无事件发布时 `X-Eri-Snapshot-Seq` 为 `"0"`，`X-Eri-Event-Instance` 为当前进程的启动实例 ID，独立于 Run 的 `epoch`）。
+* **前端无损接续闭环**：
+  1. 客户端先请求 HTTP 快照接口（如会话列表、消息历史），记录响应头中的 `X-Eri-Event-Instance`（记为 `I`）与 `X-Eri-Snapshot-Seq`（记为 `S`）；
+  2. 客户端再携带 `after_seq=S&instance_id=I` 连接 `GET /api/events?after_seq=S&instance_id=I`；
+  3. 在同一 `EventBus` 实例生命周期且环形缓冲未淘汰时，即使快照读库期间有并发写入产生序号 `S+1`，SSE 也会从 `S+1` 起完整补发；客户端按实体 ID / `seq` 幂等合并即可保证不漏事件、不重卡片；
+  4. **跨重启 100% 服务端兜底**：一旦服务重启，新实例会生成全新的 `X-Eri-Event-Instance`；即使新实例的 `seq` 已经反超旧客户端的 `S`，服务端发现 `instance_id` 不匹配（或带 `after_seq` 却缺少 `instance_id`）也会无条件返回 `resync_required (server_restarted)` 强制重拉快照。
 
 ---
 
@@ -99,12 +100,15 @@ X-Eri-Snapshot-Seq: 42
 
 Web 工作台每个页面仅维护 **1 条**全局 SSE 长连接（端点细节、心跳与示例见后续 `docs/api/events.md`）：
 
-* **续接与过滤参数**：
-  * `after_seq`（查询参数，无符号整数）或标准 `Last-Event-ID` 请求头：从指定全局序号之后继续补发（省略时仅接收建连后的实时新事件）。
-  * `session_id`（可选查询参数）：仅下发匹配该会话的领域事件；游标有效性（是否淘汰/重启）始终对照全局事件序列号判定。
+* **续接与过滤参数（`Last-Event-ID` 优先铁律）**：
+  * 每条领域事件 SSE 帧的 `id:` 字段固定输出复合游标 `<instance_id>:<seq>`（如 `id: eb_9f3a1c2d4e5f6a7b:42`）；
+  * 建连接受标准 `Last-Event-ID` 请求头（`<instance_id>:<seq>`）或查询参数 `after_seq` + `instance_id`（均省略时仅接收建连后的实时新事件）；
+  * **优先级**：当浏览器 `EventSource` 自动重连同时携带旧 URL 的 `?after_seq=` 与更新的 `Last-Event-ID` 请求头时，服务端**严格以 `Last-Event-ID` 优先**；格式畸形返回 `400 invalid_input`，实例号缺失或不匹配返回 `resync_required (server_restarted)`。
+  * `session_id`（可选查询参数）：仅下发匹配该会话的领域事件；游标有效性（是否淘汰/重启）始终对照全局事件序列号与实例标识判定。
 * **标准事件信封**（与 `pkg/core/events.go` `Event` 严格 1:1 对齐）：
   ```json
   {
+    "instance_id": "eb_9f3a1c2d4e5f6a7b",
     "seq": 12,
     "type": "message.appended",
     "timestamp": "2026-12-10T14:00:00Z",
@@ -114,24 +118,28 @@ Web 工作台每个页面仅维护 **1 条**全局 SSE 长连接（端点细节�
     "data": {}
   }
   ```
-  * `seq`：领域事件从 `1` 起严格单调递增；带外控制帧 `resync_required` 固定为 `0`。
-  * `type`：支持 9 种类型：`session.updated`、`inbox.updated`、`run.started`、`run.step.started`、`run.stream`（携带 `stream`）、`message.appended`、`action.updated`、`run.finished`、`resync_required`（携带 `resync`）。
+  * `instance_id`：当前服务端 `EventBus` 启动实例标识；
+  * `seq`：领域事件从 `1` 起严格单调递增；带外控制帧 `resync_required` 固定为 `0`（不输出 SSE `id:`）；
+  * `type`：支持 9 种类型：`session.updated`、`inbox.updated`、`run.started`、`run.step.started`、`run.stream`（携带 `stream`）、`message.appended`、`action.updated`、`run.finished`、`resync_required`（携带 `resync`）；
   * 可选字段：`session_id`、`run_id`、`step_no`（1-based，非步骤事件省略）、`stream`、`resync`、`data`。
-* **`resync_required` 重同步协议**：当请求的 `after_seq` 已被内存环形缓冲挤出（`cursor_evicted`）、高于当前服务端 `latest_seq`（如服务重启 `server_restarted`），或订阅者消费过慢触发有界队列保护（`slow_consumer`）时，服务端下发 `seq: 0` 的 `resync_required` 帧并关闭该流：
+* **`resync_required` 重同步协议与半句文本边界**：当请求的游标已被内存环形缓冲挤出（`cursor_evicted`）、`instance_id` 缺失/不匹配或 `after_seq > latest_seq`（`server_restarted`），或订阅者消费过慢触发有界队列保护（`slow_consumer`）时，服务端下发 `seq: 0` 的 `resync_required` 帧并关闭该流：
   ```json
   {
+    "instance_id": "eb_new9876543210ab",
     "seq": 0,
     "type": "resync_required",
     "timestamp": "2026-12-10T14:00:05Z",
     "resync": {
-      "reason": "cursor_evicted",
-      "requested_after_seq": 5,
-      "latest_seq": 5000,
-      "oldest_buffered_seq": 905
+      "reason": "server_restarted",
+      "requested_after_seq": 2,
+      "latest_seq": 3,
+      "oldest_buffered_seq": 1,
+      "expected_instance_id": "eb_old1234567890ab",
+      "current_instance_id": "eb_new9876543210ab"
     }
   }
   ```
-  客户端收到后必须重新执行「HTTP 快照 + 记录 `X-Eri-Snapshot-Seq` + 重新建立 SSE」；同理，当长连接异常断开且客户端无法确认服务端未重启时，重连前也应优先重拉 HTTP 快照。
+  客户端收到后必须重新执行「HTTP 快照 + 记录 `X-Eri-Event-Instance` / `X-Eri-Snapshot-Seq` + 重新建立 SSE」。P0 HTTP 快照只返回 SQLite 已落盘的确定消息与 Run 状态（不在服务端内存维护未落盘半句流式文本切片）；常规短断线走环形缓冲无损补发 `run.stream`，触发 `resync_required` 时前端展示已落盘消息与 `running` 状态并等待本步落盘收敛。
 
 ---
 
@@ -157,6 +165,7 @@ Web 工作台每个页面仅维护 **1 条**全局 SSE 长连接（端点细节�
   ```http
   HTTP/1.1 200 OK
   Content-Type: application/json; charset=utf-8
+  X-Eri-Event-Instance: eb_9f3a1c2d4e5f6a7b
   X-Eri-Snapshot-Seq: 0
   ```
   ```json

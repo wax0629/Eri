@@ -334,12 +334,15 @@ func (r *ModelRegistry) loadOrInit() error {
 			Favorites: []string{},
 			Providers: make(map[string]ProviderConfig),
 		}
-		if err := atomicWriteJSON(r.path, initCfg, configFilePerm, false); err != nil {
-			return err
+		created, createErr := createExclusiveJSON(r.path, initCfg, configFilePerm, false)
+		if createErr != nil {
+			return createErr
 		}
-		r.cfg = initCfg
-		r.bumpAllProviderRevsLocked()
-		return nil
+		if created {
+			r.cfg = initCfg
+			r.bumpAllProviderRevsLocked()
+			return nil
+		}
 	} else if err != nil {
 		return fmt.Errorf("stat %s: %w", r.path, err)
 	}

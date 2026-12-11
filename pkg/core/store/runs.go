@@ -17,8 +17,9 @@ const (
 	messageCols = `id, session_id, seq, run_id, step_no, role, content_json, provider, wire_api,
 		model, thinking_level, stop_reason, error_message, usage_json, cost_usd, cost_status, metadata_json, created_at`
 	actionCols = `id, run_id, session_id, message_id, step_no, action_index, tool_use_id, tool_name,
-		resolved_target, args_json, side_effect, state, result_summary, error_message, blob_path, edit_diff_ref,
-		started_at, finished_at, created_at, updated_at`
+		resolved_target, args_json, side_effect, state, result_summary, error_message,
+		result_content, result_is_error, result_media_json, result_metadata_json,
+		blob_path, edit_diff_ref, started_at, finished_at, created_at, updated_at`
 )
 
 // CreateRun inserts a new Run in queued or running state with monotonic lease epoch initialized.
@@ -186,12 +187,143 @@ func (s *Store) TransitionRunStatus(ctx context.Context, p TransitionRunParams) 
 		); err != nil {
 			return Run{}, err
 		}
+		if p.ToStatus == RunStatusAborted || p.ToStatus == RunStatusFailed {
+			if _, err := discardPendingSteersTx(c, tx, cur.SessionID, cur.ID, nowStr); err != nil {
+				return Run{}, err
+			}
+		}
 		return queryOne(c, tx, `SELECT `+runCols+` FROM runs WHERE id = ?`, scanRun, p.RunID)
 	})
 }
 
-// AppendMessage appends an immutable message with linear session-scoped seq ordering.
+// CommitRunStep atomically appends run-scoped messages, updates step progress/usage, marks
+// consumed inbox events, optionally transitions the Run to a terminal state, and discards
+// unconsumed pending steer events when aborting/failing—all fenced by ExpectedEpoch.
+func (s *Store) CommitRunStep(ctx context.Context, p CommitRunStepParams) (CommitRunStepResult, error) {
+	if p.RunID == "" || p.ExpectedEpoch <= 0 ||
+		(p.StepNo != nil && *p.StepNo < 0) ||
+		(p.ToStatus != "" && !p.ToStatus.IsValid()) ||
+		(p.StopReason != "" && !p.StopReason.IsValid()) {
+		return CommitRunStepResult{}, fmt.Errorf("%w: invalid commit run step parameters", ErrInvalidInput)
+	}
+	return withTxVal(ctx, s, func(c context.Context, tx *sql.Tx) (CommitRunStepResult, error) {
+		cur, err := requireRunEpochTx(c, tx, p.RunID, p.ExpectedEpoch)
+		if err != nil {
+			return CommitRunStepResult{}, err
+		}
+		if cur.Status != RunStatusRunning {
+			return CommitRunStepResult{}, fmt.Errorf("%w: run %s status %q is not running", ErrInvalidTransition, cur.ID, cur.Status)
+		}
+		nextStatus := cur.Status
+		if p.ToStatus != "" {
+			if !canTransitionRun(cur.Status, p.ToStatus) {
+				return CommitRunStepResult{}, fmt.Errorf("%w: run %s -> %s", ErrInvalidTransition, cur.Status, p.ToStatus)
+			}
+			nextStatus = p.ToStatus
+		}
+		nextStep := cur.CurrentStep
+		if p.StepNo != nil {
+			if *p.StepNo < cur.CurrentStep {
+				return CommitRunStepResult{}, fmt.Errorf("%w: step %d < current %d", ErrInvalidInput, *p.StepNo, cur.CurrentStep)
+			}
+			nextStep = *p.StepNo
+		}
+		usage := cur.UsageTotal
+		if p.UsageTotal != nil {
+			usage = *p.UsageTotal
+		}
+		usageRaw, err := marshalJSONField("usage_total", usage)
+		if err != nil {
+			return CommitRunStepResult{}, err
+		}
+
+		nowStr := formatTime(nowUTC())
+		for _, evID := range p.ConsumeEventIDs {
+			if evID == "" {
+				return CommitRunStepResult{}, fmt.Errorf("%w: empty inbox event id in ConsumeEventIDs", ErrInvalidInput)
+			}
+			res, err := tx.ExecContext(c,
+				`UPDATE event_inbox SET status = 'claimed', run_id = ?, claimed_at = ?
+				 WHERE id = ? AND session_id = ? AND status = 'pending' AND claimed_at IS NULL`,
+				cur.ID, nowStr, evID, cur.SessionID,
+			)
+			if err != nil {
+				return CommitRunStepResult{}, mapSQLiteErr(err)
+			}
+			n, err := res.RowsAffected()
+			if err != nil {
+				return CommitRunStepResult{}, err
+			}
+			if n == 0 {
+				return CommitRunStepResult{}, fmt.Errorf("%w: inbox event %s is not pending for session %s", ErrConflict, evID, cur.SessionID)
+			}
+		}
+
+		appended := make([]StoredMessage, 0, len(p.Messages))
+		for _, m := range p.Messages {
+			if m.SessionID != "" && m.SessionID != cur.SessionID {
+				return CommitRunStepResult{}, fmt.Errorf("%w: message session %s does not match run session %s", ErrInvalidInput, m.SessionID, cur.SessionID)
+			}
+			if m.RunID != "" && m.RunID != cur.ID {
+				return CommitRunStepResult{}, fmt.Errorf("%w: message run %s does not match run %s", ErrInvalidInput, m.RunID, cur.ID)
+			}
+			m.SessionID, m.RunID = cur.SessionID, cur.ID
+			if m.StepNo == 0 && p.StepNo != nil {
+				m.StepNo = *p.StepNo
+			}
+			stored, err := appendMessageTx(c, tx, m)
+			if err != nil {
+				return CommitRunStepResult{}, err
+			}
+			appended = append(appended, stored)
+		}
+
+		stopReason := cur.StopReason
+		if p.StopReason != "" {
+			stopReason = p.StopReason
+		}
+		errMsg := cur.ErrorMessage
+		if p.ErrorMessage != "" {
+			errMsg = p.ErrorMessage
+		}
+		finished := nullTime(cur.FinishedAt)
+		if nextStatus.IsTerminal() && !finished.Valid {
+			finished = sql.NullString{String: nowStr, Valid: true}
+		}
+		if err := execSQL(c, tx,
+			`UPDATE runs SET status = ?, stop_reason = ?, error_message = ?, current_step = ?,
+			 usage_total_json = ?, updated_at = ?, finished_at = ? WHERE id = ? AND epoch = ?`,
+			string(nextStatus), string(stopReason), errMsg, nextStep,
+			usageRaw, nowStr, finished, cur.ID, p.ExpectedEpoch,
+		); err != nil {
+			return CommitRunStepResult{}, err
+		}
+
+		var discarded int64
+		if p.DiscardPendingSteer || nextStatus == RunStatusAborted || nextStatus == RunStatusFailed {
+			if discarded, err = discardPendingSteersTx(c, tx, cur.SessionID, cur.ID, nowStr); err != nil {
+				return CommitRunStepResult{}, err
+			}
+		}
+		updatedRun, err := queryOne(c, tx, `SELECT `+runCols+` FROM runs WHERE id = ?`, scanRun, cur.ID)
+		if err != nil {
+			return CommitRunStepResult{}, err
+		}
+		return CommitRunStepResult{
+			Run:                 updatedRun,
+			Messages:            appended,
+			DiscardedSteerCount: discarded,
+		}, nil
+	})
+}
+
+// AppendMessage appends an immutable session-level message (RunID must be empty).
+// Messages belonging to an active Run must use CommitRunStep or CommitAssistantStepActions
+// so they remain strictly fenced by ExpectedEpoch.
 func (s *Store) AppendMessage(ctx context.Context, m StoredMessage) (StoredMessage, error) {
+	if m.RunID != "" {
+		return StoredMessage{}, fmt.Errorf("%w: run-scoped messages must use CommitRunStep or CommitAssistantStepActions", ErrInvalidInput)
+	}
 	return withTxVal(ctx, s, func(c context.Context, tx *sql.Tx) (StoredMessage, error) {
 		return appendMessageTx(c, tx, m)
 	})
@@ -239,7 +371,57 @@ func resolveForkSeqTx(ctx context.Context, db dbRunner, sessionID, runID string,
 	if !maxSeq.Valid {
 		return 0, fmt.Errorf("%w: no messages for run %s up to step %d", ErrNotFound, runID, stepNo)
 	}
+	if err := validateForkBoundaryTx(ctx, db, sessionID, maxSeq.Int64); err != nil {
+		return 0, err
+	}
 	return maxSeq.Int64, nil
+}
+
+// validateForkBoundaryTx ensures slicing sessionID at upToSeq yields a self-consistent history
+// with no unfinished step actions and no unpaired tool_use blocks.
+func validateForkBoundaryTx(ctx context.Context, db dbRunner, sessionID string, upToSeq int64) error {
+	if upToSeq <= 0 {
+		return nil
+	}
+	var incompleteActions int
+	if err := db.QueryRowContext(ctx,
+		`SELECT COUNT(1) FROM actions a
+		 JOIN messages m ON m.id = a.message_id
+		 WHERE a.session_id = ? AND m.seq <= ? AND a.state NOT IN ('ACCEPTED', 'BLOCKED')`,
+		sessionID, upToSeq,
+	).Scan(&incompleteActions); err != nil {
+		return err
+	}
+	if incompleteActions > 0 {
+		return fmt.Errorf("%w: %d unfinished action(s) exist at or before seq %d", ErrIncompleteStep, incompleteActions, upToSeq)
+	}
+
+	msgs, err := listRows(ctx, db,
+		`SELECT `+messageCols+` FROM messages WHERE session_id = ? AND seq <= ? ORDER BY seq ASC`,
+		scanMessage, sessionID, upToSeq,
+	)
+	if err != nil {
+		return err
+	}
+	unmatched := make(map[string]struct{})
+	for _, m := range msgs {
+		for _, blk := range m.Content {
+			switch blk.Type {
+			case model.BlockTypeToolUse:
+				if m.Role == model.RoleAssistant && blk.ToolUseID != "" {
+					unmatched[blk.ToolUseID] = struct{}{}
+				}
+			case model.BlockTypeToolResult:
+				if blk.ToolUseID != "" {
+					delete(unmatched, blk.ToolUseID)
+				}
+			}
+		}
+	}
+	if len(unmatched) > 0 {
+		return fmt.Errorf("%w: %d unpaired tool_use block(s) exist at seq %d", ErrIncompleteStep, len(unmatched), upToSeq)
+	}
+	return nil
 }
 
 // CommitAssistantStepActions atomically persists an assistant message and its step actions
@@ -285,7 +467,7 @@ func (s *Store) CommitAssistantStepActions(ctx context.Context, p CommitStepActi
 				return stepOut{}, err
 			}
 			if err := execSQL(c, tx,
-				`INSERT INTO actions (`+actionCols+`) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '', '', '', '', NULL, NULL, ?, ?)`,
+				`INSERT INTO actions (`+actionCols+`) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '', '', '', 0, NULL, '{}', '', '', NULL, NULL, ?, ?)`,
 				actID, run.ID, run.SessionID, msg.ID, p.StepNo, idx, item.ToolUseID, item.ToolName,
 				item.ResolvedTarget, argsRaw, boolToInt(item.SideEffect), string(ActionStatePending), nowStr, nowStr,
 			); err != nil {
@@ -354,11 +536,28 @@ func (s *Store) TransitionActionState(ctx context.Context, p TransitionActionPar
 		if p.ToState.IsTerminal() || p.ToState == ActionStateUnknown {
 			finishedAt = &now
 		}
+		var mediaNS sql.NullString
+		if p.ResultMedia != nil {
+			mediaRaw, err := marshalJSONField("result_media", p.ResultMedia)
+			if err != nil {
+				return Action{}, err
+			}
+			mediaNS = sql.NullString{String: mediaRaw, Valid: true}
+		}
+		metaJSON := "{}"
+		if len(p.ResultMetadata) > 0 {
+			metaJSON, err = marshalJSONField("result_metadata", p.ResultMetadata)
+			if err != nil {
+				return Action{}, err
+			}
+		}
 		if err := execSQL(c, tx,
-			`UPDATE actions SET state = ?, result_summary = ?, error_message = ?, blob_path = ?,
-			 edit_diff_ref = ?, started_at = ?, finished_at = ?, updated_at = ? WHERE id = ?`,
-			string(p.ToState), p.ResultSummary, p.ErrorMessage, p.BlobPath, p.EditDiffRef,
-			nullTime(startedAt), nullTime(finishedAt), formatTime(now), cur.ID,
+			`UPDATE actions SET state = ?, result_summary = ?, error_message = ?,
+			 result_content = ?, result_is_error = ?, result_media_json = ?, result_metadata_json = ?,
+			 blob_path = ?, edit_diff_ref = ?, started_at = ?, finished_at = ?, updated_at = ? WHERE id = ?`,
+			string(p.ToState), p.ResultSummary, p.ErrorMessage,
+			p.ResultContent, boolToInt(p.ResultIsError), mediaNS, metaJSON,
+			p.BlobPath, p.EditDiffRef, nullTime(startedAt), nullTime(finishedAt), formatTime(now), cur.ID,
 		); err != nil {
 			return Action{}, err
 		}
@@ -528,18 +727,35 @@ func scanMessage(s rowScanner) (StoredMessage, error) {
 
 func scanAction(s rowScanner) (Action, error) {
 	var a Action
-	var sideEffectInt int
-	var argsRaw, stateStr, created, updated string
-	var startedRaw, finishedRaw sql.NullString
+	var sideEffectInt, resultIsErrorInt int
+	var argsRaw, stateStr, resultMetaRaw, created, updated string
+	var resultMediaNS, startedRaw, finishedRaw sql.NullString
 	if err := s.Scan(
 		&a.ID, &a.RunID, &a.SessionID, &a.MessageID, &a.StepNo, &a.ActionIndex,
 		&a.ToolUseID, &a.ToolName, &a.ResolvedTarget, &argsRaw, &sideEffectInt,
-		&stateStr, &a.ResultSummary, &a.ErrorMessage, &a.BlobPath, &a.EditDiffRef,
-		&startedRaw, &finishedRaw, &created, &updated,
+		&stateStr, &a.ResultSummary, &a.ErrorMessage,
+		&a.ResultContent, &resultIsErrorInt, &resultMediaNS, &resultMetaRaw,
+		&a.BlobPath, &a.EditDiffRef, &startedRaw, &finishedRaw, &created, &updated,
 	); err != nil {
 		return Action{}, err
 	}
-	a.ArgsJSON, a.SideEffect, a.State = json.RawMessage(argsRaw), sideEffectInt == 1, ActionState(stateStr)
+	a.ArgsJSON, a.SideEffect, a.State, a.ResultIsError = json.RawMessage(argsRaw), sideEffectInt == 1, ActionState(stateStr), resultIsErrorInt == 1
+	if resultMediaNS.Valid && resultMediaNS.String != "" {
+		var media model.Media
+		if err := json.Unmarshal([]byte(resultMediaNS.String), &media); err != nil {
+			return Action{}, fmt.Errorf("unmarshal action result_media: %w", err)
+		}
+		a.ResultMedia = &media
+	}
+	if resultMetaRaw != "" && resultMetaRaw != "{}" {
+		var meta map[string]string
+		if err := json.Unmarshal([]byte(resultMetaRaw), &meta); err != nil {
+			return Action{}, fmt.Errorf("unmarshal action result_metadata: %w", err)
+		}
+		if len(meta) > 0 {
+			a.ResultMetadata = meta
+		}
+	}
 	var err error
 	if a.StartedAt, err = parseTimePtr(startedRaw); err != nil {
 		return Action{}, err

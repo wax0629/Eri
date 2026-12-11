@@ -417,6 +417,9 @@ func TestWithSnapshotSeqHeaderSamplesBeforeHandlerConcurrently(t *testing.T) {
 	if got := rec.Header().Get(SnapshotSeqHeader); got != "2" {
 		t.Fatalf("%s = %q, want \"2\" (sampled strictly before handler execution)", SnapshotSeqHeader, got)
 	}
+	if gotInst := rec.Header().Get(EventInstanceHeader); gotInst == "" || gotInst != rt.Events().InstanceID() {
+		t.Fatalf("%s = %q, want %q", EventInstanceHeader, gotInst, rt.Events().InstanceID())
+	}
 	var body map[string]uint64
 	if err := json.Unmarshal(rec.Body.Bytes(), &body); err != nil {
 		t.Fatalf("unmarshal response error: %v", err)
@@ -478,4 +481,75 @@ func TestWithAPIEnvelopePreservesPathValueFlusherAndJSONErrors(t *testing.T) {
 	if rec301.Code != http.StatusMovedPermanently || rec301.Header().Get("Location") != "/api/dir/" {
 		t.Fatalf("redirect status=%d Location=%q, want 301 /api/dir/", rec301.Code, rec301.Header().Get("Location"))
 	}
+}
+
+func TestParseSSECursorLastEventIDPrecedenceAndIncompleteStepMapping(t *testing.T) {
+	t.Parallel()
+
+	t.Run("last_event_id_overrides_stale_query", func(t *testing.T) {
+		t.Parallel()
+		req := httptest.NewRequest(http.MethodGet, "/api/events?after_seq=10&instance_id=eb_old", http.NoBody)
+		req.Header.Set("Last-Event-ID", "eb_fresh:25")
+		cur, err := ParseSSECursor(req)
+		if err != nil {
+			t.Fatalf("ParseSSECursor: %v", err)
+		}
+		if cur.AfterSeq == nil || *cur.AfterSeq != 25 || cur.InstanceID != "eb_fresh" || !cur.RequireInstanceMatch || !cur.FromLastEventID {
+			t.Fatalf("ParseSSECursor = %+v, want seq=25 instance=eb_fresh from Last-Event-ID", cur)
+		}
+	})
+
+	t.Run("query_after_seq_and_instance_id", func(t *testing.T) {
+		t.Parallel()
+		req := httptest.NewRequest(http.MethodGet, "/api/events?after_seq=7&instance_id=eb_123", http.NoBody)
+		cur, err := ParseSSECursor(req)
+		if err != nil {
+			t.Fatalf("ParseSSECursor: %v", err)
+		}
+		if cur.AfterSeq == nil || *cur.AfterSeq != 7 || cur.InstanceID != "eb_123" || !cur.RequireInstanceMatch || cur.FromLastEventID {
+			t.Fatalf("ParseSSECursor = %+v", cur)
+		}
+	})
+
+	t.Run("query_after_seq_missing_instance_forces_strict_match", func(t *testing.T) {
+		t.Parallel()
+		req := httptest.NewRequest(http.MethodGet, "/api/events?after_seq=7", http.NoBody)
+		cur, err := ParseSSECursor(req)
+		if err != nil {
+			t.Fatalf("ParseSSECursor: %v", err)
+		}
+		if cur.AfterSeq == nil || *cur.AfterSeq != 7 || cur.InstanceID != "" || !cur.RequireInstanceMatch {
+			t.Fatalf("ParseSSECursor = %+v, want RequireInstanceMatch=true", cur)
+		}
+	})
+
+	t.Run("malformed_cursors_return_400", func(t *testing.T) {
+		t.Parallel()
+		badReqs := []*http.Request{
+			func() *http.Request {
+				r := httptest.NewRequest(http.MethodGet, "/api/events", http.NoBody)
+				r.Header.Set("Last-Event-ID", "42")
+				return r
+			}(),
+			httptest.NewRequest(http.MethodGet, "/api/events?after_seq=abc", http.NoBody),
+			httptest.NewRequest(http.MethodGet, "/api/events?after_seq=1&after_seq=2", http.NoBody),
+			httptest.NewRequest(http.MethodGet, "/api/events?after_seq=1&instance_id=a:b", http.NoBody),
+		}
+		for i, r := range badReqs {
+			_, err := ParseSSECursor(r)
+			if err == nil {
+				t.Fatalf("badReq[%d] expected error", i)
+			}
+			rec := httptest.NewRecorder()
+			writeAPIError(rec, err)
+			assertAPIError(t, rec, http.StatusBadRequest, ErrCodeInvalidInput)
+		}
+	})
+
+	t.Run("incomplete_step_maps_to_409_conflict", func(t *testing.T) {
+		t.Parallel()
+		rec := httptest.NewRecorder()
+		writeAPIError(rec, store.ErrIncompleteStep)
+		assertAPIError(t, rec, http.StatusConflict, ErrCodeConflict)
+	})
 }

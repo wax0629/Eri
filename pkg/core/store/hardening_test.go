@@ -1,0 +1,302 @@
+package store_test
+
+import (
+	"context"
+	"errors"
+	"os"
+	"path/filepath"
+	"runtime"
+	"testing"
+	"time"
+
+	"github.com/wax0629/eri/internal/testkit"
+	"github.com/wax0629/eri/pkg/core/model"
+	"github.com/wax0629/eri/pkg/core/store"
+)
+
+func TestStoreOpenReadOnlyAndFixedNanoTimeOrderingIssue89(t *testing.T) {
+	t.Parallel()
+
+	ctx := context.Background()
+	dir := t.TempDir()
+	dbPath := filepath.Join(dir, "state.db")
+
+	st, err := store.Open(dbPath)
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	_, sess := seedProjectSession(t, st)
+
+	// Verify fixed 9-digit nanosecond UTC timestamps sort chronologically within the same second.
+	// Previously RFC3339Nano dropped trailing zeros (".51Z" < ".5Z" and ".1Z" < "00Z").
+	base := time.Date(2026, 12, 11, 10, 0, 0, 0, time.UTC)
+	offsets := []time.Duration{0, 100 * time.Millisecond, 500 * time.Millisecond, 510 * time.Millisecond}
+	wantIDs := make([]string, len(offsets))
+	for i, off := range offsets {
+		created, err := st.CreateRun(ctx, store.Run{SessionID: sess.ID, Status: store.RunStatusQueued})
+		if err != nil {
+			t.Fatalf("CreateRun[%d]: %v", i, err)
+		}
+		wantIDs[i] = created.ID
+		// Force exact sub-second timestamps via fixed 9-digit layout to mirror formatTime output.
+		tsStr := base.Add(off).UTC().Format("2006-01-02T15:04:05.000000000Z")
+		if _, err := st.DB().ExecContext(ctx, `UPDATE runs SET created_at = ?, updated_at = ? WHERE id = ?`, tsStr, tsStr, created.ID); err != nil {
+			t.Fatalf("set timestamp %s: %v", created.ID, err)
+		}
+	}
+	runs, err := st.ListRuns(ctx, sess.ID)
+	if err != nil {
+		t.Fatalf("ListRuns: %v", err)
+	}
+	if len(runs) != len(wantIDs) {
+		t.Fatalf("len(runs) = %d, want %d", len(runs), len(wantIDs))
+	}
+	for i, wantID := range wantIDs {
+		if runs[i].ID != wantID {
+			t.Fatalf("runs[%d].ID = %q, want %q (same-second ordering broken)", i, runs[i].ID, wantID)
+		}
+	}
+
+	// Verify newly inserted row uses fixed 9-digit nanosecond format in SQLite.
+	var rawCreated string
+	if err := st.DB().QueryRowContext(ctx, `SELECT created_at FROM sessions WHERE id = ?`, sess.ID).Scan(&rawCreated); err != nil {
+		t.Fatal(err)
+	}
+	if len(rawCreated) != len("2006-01-02T15:04:05.000000000Z") {
+		t.Fatalf("stored timestamp %q does not use fixed 9-digit nanosecond UTC format", rawCreated)
+	}
+	if err := st.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	// OpenReadOnly rejects migrations, rejects writes, and reads cleanly even from a read-only directory.
+	if _, err := store.OpenReadOnly(dbPath, store.WithMigration("ext", []string{"SELECT 1;"})); !errors.Is(err, store.ErrReadOnly) {
+		t.Fatalf("OpenReadOnly(WithMigration) = %v, want ErrReadOnly", err)
+	}
+	if _, err := store.OpenReadOnly(filepath.Join(dir, "missing.db")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("OpenReadOnly(missing) = %v, want os.ErrNotExist", err)
+	}
+
+	if runtime.GOOS != "windows" {
+		if err := os.Chmod(dir, 0o555); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = os.Chmod(dir, 0o700) })
+	}
+
+	ro, err := store.OpenReadOnly(dbPath)
+	if err != nil {
+		t.Fatalf("OpenReadOnly on read-only dir: %v", err)
+	}
+	defer func() { _ = ro.Close() }()
+	if !ro.ReadOnly() {
+		t.Fatal("ReadOnly() = false, want true")
+	}
+	gotRuns, err := ro.ListRuns(ctx, sess.ID)
+	if err != nil || len(gotRuns) != len(wantIDs) {
+		t.Fatalf("OpenReadOnly ListRuns = (%d, %v), want %d", len(gotRuns), err, len(wantIDs))
+	}
+	if _, err := ro.CreateProject(ctx, store.Project{Name: "blocked"}); !errors.Is(err, store.ErrReadOnly) {
+		t.Fatalf("write on OpenReadOnly = %v, want ErrReadOnly", err)
+	}
+	if err := ro.RegisterMigration("ext", []string{"SELECT 1;"}); !errors.Is(err, store.ErrReadOnly) {
+		t.Fatalf("RegisterMigration on OpenReadOnly = %v, want ErrReadOnly", err)
+	}
+}
+
+func TestCommitRunStepFenceAndSteerDiscardOnAbortIssue89(t *testing.T) {
+	t.Parallel()
+
+	st := openTestStore(t)
+	ctx := context.Background()
+	_, sess := seedProjectSession(t, st)
+	run := seedActiveRun(t, st, sess.ID)
+
+	// Bare AppendMessage rejects run-scoped messages so callers cannot bypass epoch fencing.
+	_, err := st.AppendMessage(ctx, store.StoredMessage{
+		SessionID: sess.ID, RunID: run.ID, StepNo: 1, Role: model.RoleAssistant,
+		Content: []model.ContentBlock{testkit.TextBlock("un-fenced")},
+	})
+	assertErrIs(t, err, store.ErrInvalidInput)
+
+	// Advance lease epoch from 1 -> 2; stale executor (epoch=1) must be rejected without writing history.
+	leased, err := st.AcquireRunLease(ctx, run.ID, run.Epoch)
+	if err != nil || leased.Epoch != 2 {
+		t.Fatalf("AcquireRunLease = (%+v, %v), want epoch 2", leased, err)
+	}
+	step1 := 1
+	_, err = st.CommitRunStep(ctx, store.CommitRunStepParams{
+		RunID:         run.ID,
+		ExpectedEpoch: 1,
+		StepNo:        &step1,
+		Messages: []store.StoredMessage{{
+			Role: model.RoleAssistant, Content: []model.ContentBlock{testkit.TextBlock("stale msg")},
+		}},
+	})
+	assertErrIs(t, err, store.ErrStaleEpoch)
+	if msgs, err := st.ListMessages(ctx, sess.ID); err != nil || len(msgs) != 0 {
+		t.Fatalf("messages after stale CommitRunStep = (%d, %v), want 0", len(msgs), err)
+	}
+
+	// Enqueue two steers: steer1 consumed in-run atomically, steer2 left pending when run aborts.
+	steer1, _, err := st.EnqueueEvent(ctx, store.InboxEvent{
+		IdempotencyKey: "steer-1", SessionID: sess.ID, Type: "steer", Payload: []byte(`{"text":"keep tests"}`),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	steer2, _, err := st.EnqueueEvent(ctx, store.InboxEvent{
+		IdempotencyKey: "steer-2", SessionID: sess.ID, Type: "steer", Payload: []byte(`{"text":"aborted steer"}`),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	res, err := st.CommitRunStep(ctx, store.CommitRunStepParams{
+		RunID:           run.ID,
+		ExpectedEpoch:   leased.Epoch,
+		StepNo:          &step1,
+		ConsumeEventIDs: []string{steer1.ID},
+		Messages: []store.StoredMessage{
+			{Role: model.RoleUser, Content: []model.ContentBlock{testkit.TextBlock("keep tests")}},
+			{Role: model.RoleAssistant, Content: []model.ContentBlock{testkit.TextBlock("aborted reply")}, StopReason: model.StopReasonAborted},
+		},
+		ToStatus:   store.RunStatusAborted,
+		StopReason: model.StopReasonAborted,
+	})
+	if err != nil {
+		t.Fatalf("CommitRunStep(abort): %v", err)
+	}
+	if res.Run.Status != store.RunStatusAborted || res.Run.CurrentStep != 1 || len(res.Messages) != 2 || res.DiscardedSteerCount != 1 {
+		t.Fatalf("CommitRunStep(abort) result = %+v", res)
+	}
+
+	// steer1 is claimed, steer2 is discarded, and ClaimNextRunnableSession must NOT auto-start a new run.
+	got1, err := st.GetEvent(ctx, steer1.IdempotencyKey)
+	if err != nil || got1.Status != store.InboxEventStatusClaimed || got1.ClaimedAt == nil {
+		t.Fatalf("steer1 = (%+v, %v), want claimed", got1, err)
+	}
+	got2, err := st.GetEvent(ctx, steer2.IdempotencyKey)
+	if err != nil || got2.Status != store.InboxEventStatusDiscarded || got2.DiscardedAt == nil {
+		t.Fatalf("steer2 = (%+v, %v), want discarded", got2, err)
+	}
+	claimed, err := st.ClaimNextRunnableSession(ctx, "full")
+	if err != nil || claimed != nil {
+		t.Fatalf("ClaimNextRunnableSession after aborted steer = (%+v, %v), want nil", claimed, err)
+	}
+
+	// Contrast: normal completed run leaves a boundary steer pending so the next run picks it up.
+	run2 := seedActiveRun(t, st, sess.ID)
+	if _, _, err := st.EnqueueEvent(ctx, store.InboxEvent{
+		IdempotencyKey: "steer-after-complete", SessionID: sess.ID, Type: "steer", Payload: []byte(`{"text":"follow up"}`),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.CommitRunStep(ctx, store.CommitRunStepParams{
+		RunID: run2.ID, ExpectedEpoch: run2.Epoch, ToStatus: store.RunStatusCompleted, StopReason: model.StopReasonStop,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	nextRun, err := st.ClaimNextRunnableSession(ctx, "full")
+	if err != nil || nextRun == nil || nextRun.Event.IdempotencyKey != "steer-after-complete" {
+		t.Fatalf("ClaimNextRunnableSession after completed run = (%+v, %v), want steer-after-complete", nextRun, err)
+	}
+}
+
+func TestForkRejectsIncompleteStepAndSplitToolPairIssue89(t *testing.T) {
+	t.Parallel()
+
+	st := openTestStore(t)
+	ctx := context.Background()
+	_, sess := seedProjectSession(t, st)
+	run := seedActiveRun(t, st, sess.ID)
+
+	// Step 0 user prompt (seq 1) — clean complete boundary.
+	if _, err := st.CommitRunStep(ctx, store.CommitRunStepParams{
+		RunID: run.ID, ExpectedEpoch: run.Epoch,
+		Messages: []store.StoredMessage{{
+			StepNo: 0, Role: model.RoleUser, Content: []model.ContentBlock{testkit.TextBlock("run tools")},
+		}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Step 1 assistant(tool_use) + 2 pending actions (seq 2) — incomplete step!
+	_, acts, err := st.CommitAssistantStepActions(ctx, store.CommitStepActionsParams{
+		RunID: run.ID, ExpectedEpoch: run.Epoch, StepNo: 1,
+		Message: store.StoredMessage{
+			Role:       model.RoleAssistant,
+			StopReason: model.StopReasonToolUse,
+			Content: []model.ContentBlock{
+				testkit.ToolUseBlock("call_a", "tool_a", `{}`),
+				testkit.ToolUseBlock("call_b", "tool_b", `{}`),
+			},
+		},
+		Actions: []store.Action{
+			{ToolUseID: "call_a", ToolName: "tool_a", ArgsJSON: []byte(`{}`), SideEffect: true},
+			{ToolUseID: "call_b", ToolName: "tool_b", ArgsJSON: []byte(`{}`), SideEffect: true},
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Mark A accepted (with full result) and B running (simulating mid-step crash).
+	if _, err := st.TransitionActionState(ctx, store.TransitionActionParams{
+		ActionID: acts[0].ID, ExpectedEpoch: run.Epoch, ToState: store.ActionStateRunning,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.TransitionActionState(ctx, store.TransitionActionParams{
+		ActionID: acts[0].ID, ExpectedEpoch: run.Epoch, ToState: store.ActionStateAccepted,
+		ResultSummary: "summary", ResultContent: "full-payload",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.TransitionActionState(ctx, store.TransitionActionParams{
+		ActionID: acts[1].ID, ExpectedEpoch: run.Epoch, ToState: store.ActionStateRunning,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Forking at incomplete step 1 by (run_id, step_no) or explicit UpToSeq=2 must fail with ErrIncompleteStep.
+	_, err = st.ResolveForkSeq(ctx, sess.ID, run.ID, 1)
+	assertErrIs(t, err, store.ErrIncompleteStep)
+	_, err = st.ForkSession(ctx, store.ForkSessionParams{SourceSessionID: sess.ID, RunID: run.ID, StepNo: 1})
+	assertErrIs(t, err, store.ErrIncompleteStep)
+	_, err = st.ForkSession(ctx, store.ForkSessionParams{SourceSessionID: sess.ID, UpToSeq: 2})
+	assertErrIs(t, err, store.ErrIncompleteStep)
+
+	// Forking at earlier complete step 0 (seq 1) still succeeds even while step 1 is incomplete!
+	forkedPrev, err := st.ForkSession(ctx, store.ForkSessionParams{SourceSessionID: sess.ID, RunID: run.ID, StepNo: 0})
+	if err != nil || forkedPrev.ForkedUpToSeq != 1 {
+		t.Fatalf("ForkSession(step 0) = (%+v, %v), want upToSeq=1", forkedPrev, err)
+	}
+
+	// Complete B and commit paired tool_result (seq 3).
+	if _, err := st.TransitionActionState(ctx, store.TransitionActionParams{
+		ActionID: acts[1].ID, ExpectedEpoch: run.Epoch, ToState: store.ActionStateAccepted, ResultContent: "b-ok",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	step1 := 1
+	if _, err := st.CommitRunStep(ctx, store.CommitRunStepParams{
+		RunID: run.ID, ExpectedEpoch: run.Epoch, StepNo: &step1,
+		Messages: []store.StoredMessage{{
+			StepNo: 1, Role: model.RoleToolResult,
+			Content: []model.ContentBlock{
+				testkit.ToolResultBlock("call_a", "tool_a", "full-payload"),
+				testkit.ToolResultBlock("call_b", "tool_b", "b-ok"),
+			},
+		}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Now (run, step 1) -> seq 3 succeeds, while explicit UpToSeq=2 (splitting the pair) is still rejected!
+	forkedFull, err := st.ForkSession(ctx, store.ForkSessionParams{SourceSessionID: sess.ID, RunID: run.ID, StepNo: 1})
+	if err != nil || forkedFull.ForkedUpToSeq != 3 {
+		t.Fatalf("ForkSession(complete step 1) = (%+v, %v), want upToSeq=3", forkedFull, err)
+	}
+	_, err = st.ForkSession(ctx, store.ForkSessionParams{SourceSessionID: sess.ID, UpToSeq: 2})
+	assertErrIs(t, err, store.ErrIncompleteStep)
+}

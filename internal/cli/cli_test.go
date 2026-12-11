@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/wax0629/eri/internal/cli"
+	"github.com/wax0629/eri/pkg/core"
 )
 
 func TestRunBasicCommands(t *testing.T) {
@@ -94,5 +95,61 @@ func TestRunServeGracefulShutdownAndIsolatedHome(t *testing.T) {
 	}
 	if !info.IsDir() {
 		t.Fatalf("expected %q to be a directory", home)
+	}
+}
+
+func TestRunServeWritesEndpointLockBlocksSecondServeAndAllowsReadOnlyLS(t *testing.T) {
+	t.Parallel()
+
+	home := filepath.Join(t.TempDir(), "serve-home")
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	var stdout1, stderr1 bytes.Buffer
+	doneCh := make(chan int, 1)
+	go func() {
+		doneCh <- cli.Run(ctx, []string{"serve", "--home", home, "--addr", "127.0.0.1:0"}, &stdout1, &stderr1)
+	}()
+
+	// Wait until server.json is published by the live eri serve instance.
+	var ep core.ServerEndpoint
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		var err error
+		ep, err = core.ReadServerEndpoint(home)
+		if err == nil && ep.Addr != "" && ep.InstanceID != "" {
+			break
+		}
+		if time.Now().After(deadline) {
+			cancel()
+			<-doneCh
+			t.Fatalf("timed out waiting for server.json (stdout=%q stderr=%q)", stdout1.String(), stderr1.String())
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+
+	// Second concurrent eri serve on the same ERI_HOME must fail fast with scheduler lock error.
+	var stdout2, stderr2 bytes.Buffer
+	if code := cli.Run(context.Background(), []string{"serve", "--home", home, "--addr", "127.0.0.1:0"}, &stdout2, &stderr2); code == 0 {
+		cancel()
+		<-doneCh
+		t.Fatal("second concurrent eri serve succeeded, want fail-fast scheduler lock error")
+	}
+	if !strings.Contains(stderr2.String(), "locked") {
+		t.Fatalf("second serve stderr = %q, want scheduler lock error", stderr2.String())
+	}
+
+	// Read-only `eri ls` MUST succeed unblocked while `eri serve` holds runtime.lock.
+	var lsOut, lsErr bytes.Buffer
+	if code := cli.Run(context.Background(), []string{"ls", "--home", home, "--json"}, &lsOut, &lsErr); code != 0 {
+		t.Fatalf("eri ls while serve active failed (code=%d stderr=%q)", code, lsErr.String())
+	}
+
+	cancel()
+	if code := <-doneCh; code != 0 {
+		t.Fatalf("first serve exit code = %d, want 0 (stderr=%q)", code, stderr1.String())
+	}
+	if _, err := core.ReadServerEndpoint(home); !os.IsNotExist(err) {
+		t.Fatalf("server.json should be removed on clean shutdown, got err=%v", err)
 	}
 }

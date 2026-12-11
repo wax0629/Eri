@@ -2,11 +2,15 @@ package core
 
 import (
 	"context"
+	"crypto/rand"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"sort"
+	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -30,6 +34,29 @@ type eventBusConfig struct {
 	ringCapacity int
 	subBuffer    int
 	now          func() time.Time
+	instanceID   string
+}
+
+var eventBusIDFallback atomic.Uint64
+
+func generateEventBusInstanceID() string {
+	var raw [8]byte
+	if _, err := rand.Read(raw[:]); err == nil {
+		return "eb_" + hex.EncodeToString(raw[:])
+	}
+	seq := eventBusIDFallback.Add(1)
+	return fmt.Sprintf("eb_%x_%d", time.Now().UTC().UnixNano(), seq)
+}
+
+// WithInstanceID sets an explicit startup InstanceID for the EventBus (useful in deterministic tests).
+// Empty or whitespace-only values are ignored in favor of a random generated ID.
+func WithInstanceID(id string) EventBusOption {
+	return func(c *eventBusConfig) {
+		trimmed := strings.TrimSpace(id)
+		if trimmed != "" && !strings.ContainsAny(trimmed, " \t\r\n:") {
+			c.instanceID = trimmed
+		}
+	}
 }
 
 // EventBusOption configures an EventBus created by NewEventBus.
@@ -77,6 +104,13 @@ type SubscribeOptions struct {
 	// When nil, only future live events are delivered. When non-nil, EventBus either
 	// resumes from *AfterSeq+1 via the ring buffer or delivers an EventResyncRequired frame.
 	AfterSeq *uint64
+	// InstanceID is the EventBus startup instance identifier paired with AfterSeq.
+	// When non-empty and different from the current EventBus InstanceID, Subscribe immediately
+	// emits EventResyncRequired(server_restarted) even if *AfterSeq <= latestSeq.
+	InstanceID string
+	// RequireInstanceMatch enforces that any non-nil AfterSeq must carry a matching non-empty
+	// InstanceID; missing InstanceID triggers EventResyncRequired(server_restarted).
+	RequireInstanceMatch bool
 	// SessionID optionally restricts delivered domain events to a single session.
 	// Empty SessionID subscribes globally to all sessions. Cursor validity is always
 	// evaluated against the global EventBus sequence regardless of SessionID filtering.
@@ -88,8 +122,9 @@ type SubscribeOptions struct {
 // EventBus is a single-connection global event broadcaster with a bounded replay ring buffer
 // and non-blocking per-subscriber slow-consumer isolation.
 type EventBus struct {
-	subBuffer int
-	now       func() time.Time
+	instanceID string
+	subBuffer  int
+	now        func() time.Time
 
 	mu        sync.Mutex
 	closed    bool
@@ -119,14 +154,34 @@ func NewEventBus(opts ...EventBusOption) *EventBus {
 			opt(&cfg)
 		}
 	}
-	return &EventBus{
-		subBuffer: cfg.subBuffer,
-		now:       cfg.now,
-		closeDone: make(chan struct{}),
-		ring:      newEventRing(cfg.ringCapacity),
-		subs:      make(map[uint64]*Subscription),
-		allSubs:   make(map[uint64]*Subscription),
+	instanceID := cfg.instanceID
+	if instanceID == "" {
+		instanceID = generateEventBusInstanceID()
 	}
+	return &EventBus{
+		instanceID: instanceID,
+		subBuffer:  cfg.subBuffer,
+		now:        cfg.now,
+		closeDone:  make(chan struct{}),
+		ring:       newEventRing(cfg.ringCapacity),
+		subs:       make(map[uint64]*Subscription),
+		allSubs:    make(map[uint64]*Subscription),
+	}
+}
+
+// InstanceID returns the immutable process-scoped startup identifier for this EventBus.
+func (b *EventBus) InstanceID() string {
+	if b == nil {
+		return ""
+	}
+	return b.instanceID
+}
+
+// SnapshotCursor atomically returns the EventBus startup InstanceID and latest assigned sequence.
+func (b *EventBus) SnapshotCursor() EventCursor {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return EventCursor{InstanceID: b.instanceID, Seq: b.latestSeq}
 }
 
 // SnapshotSeq returns the latest sequence number assigned by Publish (0 if no event has been published).
@@ -162,6 +217,7 @@ func (b *EventBus) Publish(ev Event) (Event, error) {
 	if stored.Stream != nil && len(stored.Stream.ToolInput) == 0 {
 		stored.Stream.ToolInput = nil
 	}
+	stored.InstanceID = b.instanceID
 	stored.Seq = b.latestSeq
 	if stored.Timestamp.IsZero() {
 		stored.Timestamp = b.now()
@@ -239,13 +295,18 @@ func (b *EventBus) Subscribe(ctx context.Context, opts SubscribeOptions) (*Subsc
 	if opts.AfterSeq != nil {
 		requestedAfterSeq = *opts.AfterSeq
 		switch {
+		case (opts.InstanceID != "" && opts.InstanceID != b.instanceID) || (opts.RequireInstanceMatch && opts.InstanceID == ""):
+			resyncEv := b.newResyncEventLocked(ResyncReasonFutureCursor, requestedAfterSeq, latest, oldest, opts.SessionID, opts.InstanceID)
+			b.mu.Unlock()
+			return newResyncSubscription(resyncEv), nil
+
 		case requestedAfterSeq > latest:
-			resyncEv := b.newResyncEventLocked(ResyncReasonFutureCursor, requestedAfterSeq, latest, oldest, opts.SessionID)
+			resyncEv := b.newResyncEventLocked(ResyncReasonFutureCursor, requestedAfterSeq, latest, oldest, opts.SessionID, opts.InstanceID)
 			b.mu.Unlock()
 			return newResyncSubscription(resyncEv), nil
 
 		case requestedAfterSeq < latest && (b.ring.count == 0 || requestedAfterSeq+1 < oldest):
-			resyncEv := b.newResyncEventLocked(ResyncReasonCursorEvicted, requestedAfterSeq, latest, oldest, opts.SessionID)
+			resyncEv := b.newResyncEventLocked(ResyncReasonCursorEvicted, requestedAfterSeq, latest, oldest, opts.SessionID, opts.InstanceID)
 			b.mu.Unlock()
 			return newResyncSubscription(resyncEv), nil
 
@@ -333,17 +394,20 @@ func (b *EventBus) oldestSeqLocked() uint64 {
 	return b.ring.buf[b.ring.head].Seq
 }
 
-func (b *EventBus) newResyncEventLocked(reason ResyncReason, requested, latest, oldest uint64, sessionID string) Event {
+func (b *EventBus) newResyncEventLocked(reason ResyncReason, requested, latest, oldest uint64, sessionID, expectedInstance string) Event {
 	return Event{
-		Seq:       0,
-		Type:      EventResyncRequired,
-		Timestamp: b.now().UTC().Round(0),
-		SessionID: sessionID,
+		InstanceID: b.instanceID,
+		Seq:        0,
+		Type:       EventResyncRequired,
+		Timestamp:  b.now().UTC().Round(0),
+		SessionID:  sessionID,
 		Resync: &ResyncPayload{
-			Reason:            reason,
-			RequestedAfterSeq: requested,
-			LatestSeq:         latest,
-			OldestBufferedSeq: oldest,
+			Reason:             reason,
+			RequestedAfterSeq:  requested,
+			LatestSeq:          latest,
+			OldestBufferedSeq:  oldest,
+			ExpectedInstanceID: expectedInstance,
+			CurrentInstanceID:  b.instanceID,
 		},
 	}
 }
