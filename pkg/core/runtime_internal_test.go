@@ -476,3 +476,170 @@ func TestSchedulerInternalResumeWakeupAndStrandedRunFinalizer(t *testing.T) {
 		t.Fatalf("stale finalizer touched newer epoch run: %+v (err=%v)", currentStolen, err)
 	}
 }
+
+func TestSteerClosingSlotFallbackAndAbortReleaseHandoff(t *testing.T) {
+	t.Parallel()
+
+	prov := model.NewReplayProvider([]model.ReplayTurn{
+		{Events: []model.StreamEvent{
+			{Type: model.StreamEventTextDelta, Delta: "closing-next-ok"},
+			{Type: model.StreamEventDone, StopReason: model.StopReasonStop},
+		}},
+		{Events: []model.StreamEvent{
+			{Type: model.StreamEventTextDelta, Delta: "after-abort-ok"},
+			{Type: model.StreamEventDone, StopReason: model.StopReasonStop},
+		}},
+	})
+	rt, err := New(
+		WithHome(t.TempDir()),
+		WithDefaultModel("anthropic/claude-sonnet-4-5"),
+		WithModelSpec("anthropic/claude-sonnet-4-5", testkit.Spec("anthropic", model.WireAPIAnthropicMessages, "claude-sonnet-4-5")),
+		WithProvider("anthropic", prov),
+		WithWorkerCount(1),
+		// Long poll interval ensures only explicit slot-release wakeup can start the next Run quickly.
+		WithPollInterval(30*time.Second),
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = rt.Close() })
+
+	ctx := context.Background()
+	if err := rt.Start(ctx); err != nil {
+		t.Fatal(err)
+	}
+
+	sess, err := rt.Store().CreateSession(ctx, store.Session{Title: "ClosingFallback"})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. slot.closing == true && !abortedOrFailed: Steer must not block, falls back to event_inbox,
+	//    returns SteerQueuedNextRun, and Run 2 starts immediately upon slot release.
+	run1, err := rt.Store().CreateRun(ctx, store.Run{SessionID: sess.ID, Status: store.RunStatusRunning})
+	if err != nil {
+		t.Fatal(err)
+	}
+	slot1 := &activeSessionSlot{
+		sessionID:  sess.ID,
+		runID:      run1.ID,
+		releasedCh: make(chan struct{}),
+		closing:    true,
+	}
+	rt.registerActiveSlot(slot1)
+
+	res1, err := rt.Steer(ctx, SteerRequest{
+		IdempotencyKey: "closing-fallback-1",
+		SessionID:      sess.ID,
+		Text:           "run after completed",
+	})
+	if err != nil || res1.Disposition != SteerQueuedNextRun || res1.EventID == "" {
+		t.Fatalf("Steer(closing completed slot) = (%+v, %v), want SteerQueuedNextRun", res1, err)
+	}
+	if _, err := rt.Store().TransitionRunStatus(ctx, store.TransitionRunParams{
+		RunID: run1.ID, ExpectedEpoch: run1.Epoch, ToStatus: store.RunStatusCompleted, StopReason: model.StopReasonStop,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	rt.unregisterActiveSlot(sess.ID, slot1)
+	rt.signalWakeup()
+
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		runs, err := rt.Store().ListRuns(ctx, sess.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(runs) == 2 && runs[1].Status == store.RunStatusCompleted {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("next Run did not wake up before 30s poll interval; runs=%+v", runs)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+
+	// 2. slot.closing == true && abortedOrFailed == true: Steer waits for slot release so
+	//    the aborting Run's discardPendingSteersTx cannot swallow a newly queued Steer,
+	//    and respects caller ctx cancellation while waiting.
+	runAborted, err := rt.Store().CreateRun(ctx, store.Run{SessionID: sess.ID, Status: store.RunStatusRunning})
+	if err != nil {
+		t.Fatal(err)
+	}
+	slot2 := &activeSessionSlot{
+		sessionID:       sess.ID,
+		runID:           runAborted.ID,
+		releasedCh:      make(chan struct{}),
+		closing:         true,
+		abortedOrFailed: true,
+	}
+	rt.registerActiveSlot(slot2)
+
+	shortCtx, cancelShort := context.WithTimeout(ctx, 25*time.Millisecond)
+	defer cancelShort()
+	if _, err := rt.Steer(shortCtx, SteerRequest{
+		IdempotencyKey: "canceled-while-aborting",
+		SessionID:      sess.ID,
+		Text:           "should cancel cleanly",
+	}); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("Steer with short ctx on aborting slot = %v, want DeadlineExceeded", err)
+	}
+
+	// AbortSession on an already terminalCommitted slot returns (false, nil).
+	slot2.mu.Lock()
+	slot2.terminalCommitted = true
+	slot2.mu.Unlock()
+	if ok, err := rt.AbortSession(ctx, sess.ID); err != nil || ok {
+		t.Fatalf("AbortSession on terminalCommitted slot = (%v, %v), want (false, nil)", ok, err)
+	}
+	slot2.mu.Lock()
+	slot2.terminalCommitted = false
+	slot2.mu.Unlock()
+
+	type steerOut struct {
+		res SteerResult
+		err error
+	}
+	outCh := make(chan steerOut, 1)
+	go func() {
+		r, sErr := rt.Steer(ctx, SteerRequest{
+			IdempotencyKey: "after-abort-release-1",
+			SessionID:      sess.ID,
+			Text:           "queued cleanly after abort commit",
+		})
+		outCh <- steerOut{res: r, err: sErr}
+	}()
+
+	select {
+	case got := <-outCh:
+		t.Fatalf("Steer returned prematurely before aborting slot released: %+v", got)
+	case <-time.After(30 * time.Millisecond):
+	}
+
+	if _, err := rt.Store().TransitionRunStatus(ctx, store.TransitionRunParams{
+		RunID: runAborted.ID, ExpectedEpoch: runAborted.Epoch, ToStatus: store.RunStatusAborted, StopReason: model.StopReasonAborted,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	rt.unregisterActiveSlot(sess.ID, slot2)
+	rt.signalWakeup()
+
+	got := <-outCh
+	if got.err != nil || got.res.Disposition != SteerQueuedNextRun || got.res.EventID == "" {
+		t.Fatalf("Steer after aborting slot release = (%+v, %v), want SteerQueuedNextRun", got.res, got.err)
+	}
+	deadline = time.Now().Add(2 * time.Second)
+	for {
+		runs, err := rt.Store().ListRuns(ctx, sess.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(runs) == 4 && runs[3].Status == store.RunStatusCompleted {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("Run after abort handoff did not complete; runs=%+v", runs)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+}

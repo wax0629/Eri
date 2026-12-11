@@ -46,6 +46,12 @@ type activeSessionSlot struct {
 	runID      string
 	runCancel  context.CancelFunc
 	releasedCh chan struct{}
+
+	mu                sync.Mutex
+	closing           bool
+	abortedOrFailed   bool
+	terminalCommitted bool
+	steerQueue        []SteerInput
 }
 
 type sessionLifecycleEventData struct {
@@ -153,23 +159,12 @@ func (r *Runtime) SubmitInboxEvent(ctx context.Context, req SubmitEventRequest) 
 		return store.InboxEvent{}, false, err
 	}
 
-	// Keep EnqueueEvent and pending notification inside inboxOrderMu.RLock so any worker that
-	// claims this event will drain this read lock before emitting EventInboxUpdated(claimed).
-	r.inboxOrderMu.RLock()
-	ev, inserted, err := r.store.EnqueueEvent(ctx, store.InboxEvent{
+	ev, inserted, err := r.enqueueInboxEvent(ctx, store.InboxEvent{
 		IdempotencyKey: req.IdempotencyKey,
 		SessionID:      req.SessionID,
 		Type:           req.Type,
 		Payload:        req.Payload,
 	})
-	if err == nil && inserted {
-		r.publishJSON(EventInboxUpdated, ev.SessionID, "", 0, InboxEventData{
-			EventID:   ev.ID,
-			SessionID: ev.SessionID,
-			Status:    ev.Status,
-		})
-	}
-	r.inboxOrderMu.RUnlock()
 	if err != nil {
 		return store.InboxEvent{}, false, err
 	}
@@ -179,6 +174,22 @@ func (r *Runtime) SubmitInboxEvent(ctx context.Context, req SubmitEventRequest) 
 	return ev, inserted, nil
 }
 
+func (r *Runtime) enqueueInboxEvent(ctx context.Context, in store.InboxEvent) (store.InboxEvent, bool, error) {
+	// Keep EnqueueEvent and pending notification inside inboxOrderMu.RLock so any worker that
+	// claims this event will drain this read lock before emitting EventInboxUpdated(claimed).
+	r.inboxOrderMu.RLock()
+	ev, inserted, err := r.store.EnqueueEvent(ctx, in)
+	if err == nil && inserted {
+		r.publishJSON(EventInboxUpdated, ev.SessionID, "", 0, InboxEventData{
+			EventID:   ev.ID,
+			SessionID: ev.SessionID,
+			Status:    ev.Status,
+		})
+	}
+	r.inboxOrderMu.RUnlock()
+	return ev, inserted, err
+}
+
 // SendUserMessage encodes a user message payload and idempotently submits it as
 // an InboxEventTypeUserMessage event via SubmitInboxEvent.
 func (r *Runtime) SendUserMessage(ctx context.Context, req SendUserMessageRequest) (store.InboxEvent, bool, error) {
@@ -186,26 +197,9 @@ func (r *Runtime) SendUserMessage(ctx context.Context, req SendUserMessageReques
 		return store.InboxEvent{}, false, ErrRuntimeClosed
 	}
 
-	var payload inboxUserPayload
-	if len(req.Blocks) > 0 {
-		if err := validateUserBlocks(req.Blocks); err != nil {
-			return store.InboxEvent{}, false, err
-		}
-		blocks := make([]model.ContentBlock, len(req.Blocks))
-		for i, blk := range req.Blocks {
-			blocks[i] = blk.Clone()
-		}
-		payload.Blocks = blocks
-	} else {
-		if strings.TrimSpace(req.Text) == "" {
-			return store.InboxEvent{}, false, fmt.Errorf("%w: user message requires non-empty text or blocks", store.ErrInvalidInput)
-		}
-		payload.Text = req.Text
-	}
-
-	raw, err := json.Marshal(payload)
+	raw, _, err := marshalUserPayload(req.Text, req.Blocks, "user message")
 	if err != nil {
-		return store.InboxEvent{}, false, fmt.Errorf("%w: marshal user message payload: %w", store.ErrInvalidInput, err)
+		return store.InboxEvent{}, false, err
 	}
 	return r.SubmitInboxEvent(ctx, SubmitEventRequest{
 		IdempotencyKey: req.IdempotencyKey,
@@ -389,7 +383,11 @@ func (r *Runtime) executeClaimedSessionBatch(claimed *store.ClaimedSessionBatch)
 	}
 	r.publishRunEvent(EventRunStarted, run)
 
-	if _, err := r.executeRun(runCtx, run, RunExecOptions{}); err != nil {
+	execOpts := RunExecOptions{
+		DrainSteers:      slot.drainSteers,
+		TryBeginFinalize: slot.tryBeginFinalize,
+	}
+	if _, err := r.executeRun(runCtx, run, execOpts); err != nil {
 		r.finalizeStrandedRun(runCtx, run, err)
 	}
 }
@@ -625,6 +623,31 @@ func (r *Runtime) reconcileAndFinalizeRun(
 	return res.Run, nil
 }
 
+func marshalUserPayload(text string, blocks []model.ContentBlock, kind string) (json.RawMessage, []model.ContentBlock, error) {
+	var payload inboxUserPayload
+	var cloned []model.ContentBlock
+	if len(blocks) > 0 {
+		if err := validateUserBlocks(blocks); err != nil {
+			return nil, nil, err
+		}
+		cloned = make([]model.ContentBlock, len(blocks))
+		for i, blk := range blocks {
+			cloned[i] = blk.Clone()
+		}
+		payload.Blocks = cloned
+	} else {
+		if strings.TrimSpace(text) == "" {
+			return nil, nil, fmt.Errorf("%w: %s requires non-empty text or blocks", store.ErrInvalidInput, kind)
+		}
+		payload.Text = text
+	}
+	raw, err := json.Marshal(payload)
+	if err != nil {
+		return nil, nil, fmt.Errorf("%w: marshal %s payload: %w", store.ErrInvalidInput, kind, err)
+	}
+	return raw, cloned, nil
+}
+
 func validateUserBlocks(blocks []model.ContentBlock) error {
 	for _, blk := range blocks {
 		if !blk.Type.IsValid() {
@@ -635,7 +658,7 @@ func validateUserBlocks(blocks []model.ContentBlock) error {
 }
 
 func validateInboxEventPayload(evType string, payload json.RawMessage) error {
-	if evType != InboxEventTypeUserMessage && evType != "steer" {
+	if evType != InboxEventTypeUserMessage && evType != InboxEventTypeSteer {
 		return nil
 	}
 	trimmed := bytes.TrimSpace(payload)
@@ -686,7 +709,7 @@ func inboxEventToStoredMessage(ev store.InboxEvent) (store.StoredMessage, error)
 		}
 	}
 
-	if evType == InboxEventTypeUserMessage || evType == "steer" {
+	if evType == InboxEventTypeUserMessage || evType == InboxEventTypeSteer {
 		if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("{}")) || bytes.Equal(trimmed, []byte("null")) {
 			return store.StoredMessage{
 				StepNo:  0,

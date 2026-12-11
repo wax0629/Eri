@@ -763,9 +763,17 @@ func (r *Runtime) finishTerminal(
 }
 
 func (r *Runtime) commitRunStepAndPublish(ctx context.Context, p store.CommitRunStepParams) (store.CommitRunStepResult, error) {
+	isTerminal := p.ToStatus.IsTerminal()
+	if isTerminal {
+		abortedOrFailed := p.ToStatus == store.RunStatusAborted || p.ToStatus == store.RunStatusFailed
+		r.markActiveSlotClosing(p.RunID, abortedOrFailed)
+	}
 	res, err := r.store.CommitRunStep(ctx, p)
 	if err != nil {
 		return store.CommitRunStepResult{}, err
+	}
+	if isTerminal {
+		r.markActiveSlotCommitted(p.RunID)
 	}
 	if len(p.ConsumeEventIDs) > 0 {
 		r.inboxOrderMu.Lock()
@@ -782,18 +790,24 @@ func (r *Runtime) commitRunStepAndPublish(ctx context.Context, p store.CommitRun
 	for i := range res.Messages {
 		r.publishMessageAppended(res.Messages[i])
 	}
-	if p.ToStatus.IsTerminal() {
+	if isTerminal {
 		r.publishRunEvent(EventRunFinished, res.Run)
 	}
 	return res, nil
 }
 
 func (r *Runtime) transitionRunAndPublish(ctx context.Context, p store.TransitionRunParams) (store.Run, error) {
+	isTerminal := p.ToStatus.IsTerminal()
+	if isTerminal {
+		abortedOrFailed := p.ToStatus == store.RunStatusAborted || p.ToStatus == store.RunStatusFailed
+		r.markActiveSlotClosing(p.RunID, abortedOrFailed)
+	}
 	updated, err := r.store.TransitionRunStatus(ctx, p)
 	if err != nil {
 		return store.Run{}, err
 	}
-	if p.ToStatus.IsTerminal() {
+	if isTerminal {
+		r.markActiveSlotCommitted(p.RunID)
 		r.publishRunEvent(EventRunFinished, updated)
 	}
 	return updated, nil
