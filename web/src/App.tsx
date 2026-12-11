@@ -3,6 +3,7 @@ import {
   WorkbenchStateContext,
   type Message,
   type PackId,
+  type QueuedSteer,
   type Session,
   type SidebarViewPref,
   type ThemeMode,
@@ -58,6 +59,25 @@ export default function App() {
   const [settingsInitialTab, setSettingsInitialTab] = useState<string>('models');
   const [toastMessage, setToastMessage] = useState<string | null>(null);
   const toastTimerRef = useRef<number | null>(null);
+  const [queuedSteersBySession, setQueuedSteersBySession] = useState<
+    Record<string, QueuedSteer[]>
+  >({});
+  const queuedSteersRef = useRef<Record<string, QueuedSteer[]>>({});
+  const [pausedRunBySession, setPausedRunBySession] = useState<Record<string, boolean>>({});
+  const activeRunTimersRef = useRef<Record<string, number>>({});
+
+  useEffect(() => {
+    queuedSteersRef.current = queuedSteersBySession;
+  }, [queuedSteersBySession]);
+
+  useEffect(() => {
+    const timers = activeRunTimersRef.current;
+    return () => {
+      for (const id of Object.values(timers)) {
+        window.clearTimeout(id);
+      }
+    };
+  }, []);
 
   useEffect(() => {
     document.documentElement.setAttribute('data-theme', theme);
@@ -107,13 +127,162 @@ export default function App() {
   );
 
   const isRunActive = activeSession.status === 'running';
+  const isRunPaused = Boolean(pausedRunBySession[activeSession.id]);
+
+  const queuedSteers = useMemo(
+    () => queuedSteersBySession[activeSession.id] ?? [],
+    [queuedSteersBySession, activeSession.id]
+  );
+
+  const scheduleMockRunCompletion = useCallback(
+    (sid: string, modelId: string, delayMs: number, resumed = false) => {
+      const model = MOCK_MODELS.find((m) => m.id === modelId) ?? MOCK_MODELS[0];
+      if (activeRunTimersRef.current[sid] !== undefined) {
+        window.clearTimeout(activeRunTimersRef.current[sid]);
+      }
+
+      activeRunTimersRef.current[sid] = window.setTimeout(() => {
+        delete activeRunTimersRef.current[sid];
+        const pendingSteers = queuedSteersRef.current[sid] ?? [];
+
+        setMessagesBySession((prev) => {
+          const list = prev[sid] ?? [];
+          let cursorStep = list.length > 0 ? list[list.length - 1].stepNumber + 1 : 1;
+
+          const injectedSteerMsgs: Message[] = pendingSteers.map((st, idx) => ({
+            id: `msg_steer_${Date.now()}_${idx}`,
+            sessionId: sid,
+            role: 'user',
+            stepNumber: cursorStep++,
+            timestamp: '刚刚',
+            content: `[Steer 插话] ${st.content}`,
+          }));
+
+          const assistantMsg: Message = {
+            id: `msg_a_${Date.now() + 1}`,
+            sessionId: sid,
+            role: 'assistant',
+            stepNumber: cursorStep,
+            timestamp: '刚刚',
+            modelLabel: model.label,
+            provider: model.provider,
+            thinking: {
+              durationSec: resumed ? 1.1 : 1.4,
+              content:
+                pendingSteers.length > 0
+                  ? `通过 ${model.wireProtocol} 协议${resumed ? '从暂停检查点继续' : '处理请求'}，已在步骤边界安全并入 ${pendingSteers.length} 条 Steer 插话引导，Layer 1 静态前缀保持 SHA-256 一致。`
+                  : `通过 ${model.wireProtocol} 协议${resumed ? '从暂停检查点恢复并完成处理' : '处理请求'}，Layer 1 静态前缀保持 SHA-256 一致。`,
+            },
+            content:
+              pendingSteers.length > 0
+                ? `已由 **${model.label}** ${resumed ? '继续处理完成' : '完成处理'}，并已按你的 Steer 引导调整输出方向（Layer 1 KV Cache 全程未失效）。`
+                : `已由 **${model.label}** ${resumed ? '恢复并处理完成' : '处理'}。Layer 1 静态前缀保持字节级一致，历史 KV Cache 可直接命中。`,
+            metrics: {
+              latencyMs: 640,
+              ttftMs: 195,
+              tokensIn: 23240,
+              tokensOut: 94,
+              costUsd: 0.0084,
+            },
+          };
+
+          return {
+            ...prev,
+            [sid]: [...list, ...injectedSteerMsgs, assistantMsg],
+          };
+        });
+
+        if (pendingSteers.length > 0) {
+          setQueuedSteersBySession((prev) => ({ ...prev, [sid]: [] }));
+        }
+
+        setPausedRunBySession((prev) => (prev[sid] ? { ...prev, [sid]: false } : prev));
+        setSessions((prev) =>
+          prev.map((s) => (s.id === sid && s.status === 'running' ? { ...s, status: 'idle' } : s))
+        );
+      }, delayMs);
+    },
+    []
+  );
+
+  const cancelQueuedSteer = useCallback(
+    (steerId: string) => {
+      setQueuedSteersBySession((prev) => ({
+        ...prev,
+        [activeSession.id]: (prev[activeSession.id] ?? []).filter((s) => s.id !== steerId),
+      }));
+    },
+    [activeSession.id]
+  );
+
+  const flushQueuedSteerNow = useCallback(
+    (steerId: string) => {
+      const sid = activeSession.id;
+      const target = (queuedSteersRef.current[sid] ?? []).find((s) => s.id === steerId);
+      if (!target) return;
+
+      setQueuedSteersBySession((prev) => ({
+        ...prev,
+        [sid]: (prev[sid] ?? []).filter((s) => s.id !== steerId),
+      }));
+
+      setMessagesBySession((prev) => {
+        const list = prev[sid] ?? [];
+        const nextStep = list.length > 0 ? list[list.length - 1].stepNumber + 1 : 1;
+        const steerMsg: Message = {
+          id: `msg_steer_${Date.now()}`,
+          sessionId: sid,
+          role: 'user',
+          stepNumber: nextStep,
+          timestamp: '刚刚',
+          content: `[Steer 插话] ${target.content}`,
+        };
+        return {
+          ...prev,
+          [sid]: [...list, steerMsg],
+        };
+      });
+
+      setPausedRunBySession((prev) => (prev[sid] ? { ...prev, [sid]: false } : prev));
+      setSessions((prev) =>
+        prev.map((s) => (s.id === sid ? { ...s, status: 'running' } : s))
+      );
+      scheduleMockRunCompletion(sid, activeSession.modelId, 1100, false);
+    },
+    [activeSession.id, activeSession.modelId, scheduleMockRunCompletion]
+  );
 
   const abortActiveRun = useCallback(() => {
+    const sid = activeSession.id;
+    if (activeRunTimersRef.current[sid] !== undefined) {
+      window.clearTimeout(activeRunTimersRef.current[sid]);
+      delete activeRunTimersRef.current[sid];
+    }
+    setPausedRunBySession((prev) => ({ ...prev, [sid]: true }));
     setSessions((prev) =>
-      prev.map((s) => (s.id === activeSession.id ? { ...s, status: 'idle' } : s))
+      prev.map((s) => (s.id === sid ? { ...s, status: 'paused' } : s))
     );
-    notify('已在当前步骤边界安全停止运行');
+    notify('已暂停当前执行，点击右下角继续');
   }, [activeSession.id, notify]);
+
+  const resumeActiveRun = useCallback(() => {
+    const sid = activeSession.id;
+    const hadPausedRun = Boolean(pausedRunBySession[sid]);
+    setPausedRunBySession((prev) => (prev[sid] ? { ...prev, [sid]: false } : prev));
+
+    if (hadPausedRun) {
+      setSessions((prev) =>
+        prev.map((s) => (s.id === sid ? { ...s, status: 'running' } : s))
+      );
+      scheduleMockRunCompletion(sid, activeSession.modelId, 2400, true);
+      notify('已继续执行');
+    } else {
+      setSessions((prev) =>
+        prev.map((s) => (s.id === sid && s.status === 'paused' ? { ...s, status: 'idle' } : s))
+      );
+      notify('会话已恢复');
+    }
+  }, [activeSession.id, activeSession.modelId, pausedRunBySession, scheduleMockRunCompletion, notify]);
 
   const selectSession = useCallback((sessionId: string) => {
     setActiveSessionId(sessionId);
@@ -198,65 +367,50 @@ export default function App() {
       const trimmed = content.trim();
       if (!trimmed) return;
 
-      const currentMsgs = messagesBySession[activeSession.id] ?? [];
-      const nextStep =
-        currentMsgs.length > 0 ? currentMsgs[currentMsgs.length - 1].stepNumber + 1 : 1;
-      const model =
-        MOCK_MODELS.find((m) => m.id === activeSession.modelId) ?? MOCK_MODELS[0];
+      const sid = activeSession.id;
 
+      /* 运行中再发送：作为悬浮 Steer 消息挂在输入框上方，等待下一步安全注入 */
       if (mode === 'steer') {
-        const steerMsg: Message = {
-          id: `msg_steer_${Date.now()}`,
-          sessionId: activeSession.id,
-          role: 'user',
-          stepNumber: nextStep,
-          timestamp: '刚刚',
-          content: `[Steer 插话] ${trimmed}`,
+        const steerItem: QueuedSteer = {
+          id: `steer_${Date.now()}`,
+          sessionId: sid,
+          content: trimmed,
+          createdAt: '待注入',
         };
-        setMessagesBySession((prev) => ({
+        setQueuedSteersBySession((prev) => ({
           ...prev,
-          [activeSession.id]: [...(prev[activeSession.id] ?? []), steerMsg],
+          [sid]: [...(prev[sid] ?? []), steerItem],
         }));
-        notify('已将 Steer 引导注入 Layer 4 动态尾部，未破坏 Layer 1 KV Cache');
         return;
       }
 
+      const currentMsgs = messagesBySession[sid] ?? [];
+      const nextStep =
+        currentMsgs.length > 0 ? currentMsgs[currentMsgs.length - 1].stepNumber + 1 : 1;
+
       const userMsg: Message = {
         id: `msg_u_${Date.now()}`,
-        sessionId: activeSession.id,
+        sessionId: sid,
         role: 'user',
         stepNumber: nextStep,
         timestamp: '刚刚',
         content: trimmed,
       };
-      const assistantMsg: Message = {
-        id: `msg_a_${Date.now() + 1}`,
-        sessionId: activeSession.id,
-        role: 'assistant',
-        stepNumber: nextStep + 1,
-        timestamp: '刚刚',
-        modelLabel: model.label,
-        provider: model.provider,
-        thinking: {
-          durationSec: 1.1,
-          content: `通过 ${model.wireProtocol} 协议处理请求，Layer 1 静态前缀保持 SHA-256 一致。`,
-        },
-        content: `已由 **${model.label}** 处理。Layer 1 静态前缀保持字节级一致，历史 KV Cache 可直接命中。`,
-        metrics: {
-          latencyMs: 640,
-          ttftMs: 195,
-          tokensIn: 23240,
-          tokensOut: 94,
-          costUsd: 0.0084,
-        },
-      };
 
       setMessagesBySession((prev) => ({
         ...prev,
-        [activeSession.id]: [...(prev[activeSession.id] ?? []), userMsg, assistantMsg],
+        [sid]: [...(prev[sid] ?? []), userMsg],
       }));
+
+      setPausedRunBySession((prev) => (prev[sid] ? { ...prev, [sid]: false } : prev));
+      setSessions((prev) =>
+        prev.map((s) => (s.id === sid ? { ...s, status: 'running' } : s))
+      );
+
+      /* 模拟真实流式处理窗口：期间可点右下角暂停，或再发一条体验上方悬浮 Steer */
+      scheduleMockRunCompletion(sid, activeSession.modelId, 4200, false);
     },
-    [activeSession.id, activeSession.modelId, messagesBySession, notify]
+    [activeSession.id, activeSession.modelId, messagesBySession, scheduleMockRunCompletion]
   );
 
   const resolveUnknownAction = useCallback(
@@ -433,7 +587,12 @@ export default function App() {
       messagesBySession,
       activeMessages,
       isRunActive,
+      isRunPaused,
+      queuedSteers,
+      cancelQueuedSteer,
+      flushQueuedSteerNow,
       abortActiveRun,
+      resumeActiveRun,
       sendUserMessage,
       resolveUnknownAction,
       forkSessionFromStep,
@@ -475,7 +634,12 @@ export default function App() {
       messagesBySession,
       activeMessages,
       isRunActive,
+      isRunPaused,
+      queuedSteers,
+      cancelQueuedSteer,
+      flushQueuedSteerNow,
       abortActiveRun,
+      resumeActiveRun,
       sendUserMessage,
       resolveUnknownAction,
       forkSessionFromStep,

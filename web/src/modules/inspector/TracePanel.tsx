@@ -140,12 +140,7 @@ export function TracePanel() {
                 role="tab"
                 aria-selected={isSelected}
                 onClick={() => setSelectedRunId(run.runId)}
-                className="rounded-md px-2.5 py-1.5 text-[12.5px] font-medium transition-all truncate"
-                style={{
-                  backgroundColor: isSelected ? 'var(--bg-elevated)' : 'transparent',
-                  color: isSelected ? 'var(--text-primary)' : 'var(--text-secondary)',
-                  boxShadow: isSelected ? '0 1px 2px rgba(15, 23, 42, 0.06)' : undefined,
-                }}
+                className="eri-pressable eri-segment-btn rounded-md px-2.5 py-1.5 text-[12.5px] font-medium truncate"
               >
                 {isExact ? '精确 5-Bucket 计费' : '中转未上报明细'}
               </button>
@@ -254,7 +249,7 @@ export function TracePanel() {
                 key={span.id}
                 type="button"
                 onClick={() => setSelectedSpanId(span.id)}
-                className="-mx-2 flex w-[calc(100%+16px)] items-center gap-2.5 rounded-md px-2 py-1.5 text-left transition-colors hover:bg-[var(--bg-hover)]"
+                className="eri-pressable -mx-2 flex w-[calc(100%+16px)] items-center gap-2.5 rounded-md px-2 py-1.5 text-left hover:bg-[var(--bg-hover)]"
                 style={{
                   backgroundColor: isSelected ? 'var(--bg-active)' : undefined,
                 }}

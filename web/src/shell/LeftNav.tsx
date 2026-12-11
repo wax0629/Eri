@@ -1,5 +1,5 @@
 import { useState } from 'react';
-import { ChevronDown, ChevronRight, Plus, SlidersHorizontal } from 'lucide-react';
+import { ChevronRight, Plus, SlidersHorizontal } from 'lucide-react';
 import { useWorkbench, type Session } from '../types/eri';
 
 export function LeftNav() {
@@ -15,8 +15,10 @@ export function LeftNav() {
   } = useWorkbench();
 
   const [collapsedProjects, setCollapsedProjects] = useState<Record<string, boolean>>({});
+  const [animatedProjects, setAnimatedProjects] = useState<Record<string, boolean>>({});
 
   const toggleProject = (projectId: string) => {
+    setAnimatedProjects((prev) => (prev[projectId] ? prev : { ...prev, [projectId]: true }));
     setCollapsedProjects((prev) => ({ ...prev, [projectId]: !prev[projectId] }));
   };
 
@@ -77,13 +79,7 @@ export function LeftNav() {
         <button
           type="button"
           onClick={() => notify('已创建新会话（默认不绑定本机目录，可随时按需关联）')}
-          className="flex w-full items-center gap-[8px] rounded-lg px-[10px] py-[7px] text-[13px] font-medium transition-colors hover:bg-[var(--bg-hover)]"
-          style={{
-            backgroundColor: theme === 'dark' ? 'var(--bg-subtle)' : 'var(--bg-elevated)',
-            color: 'var(--text-primary)',
-            border: '1px solid var(--border-subtle)',
-            boxShadow: theme === 'dark' ? 'none' : '0 1px 2px rgba(15, 23, 42, 0.03)',
-          }}
+          className="eri-pressable eri-btn-new-chat flex w-full items-center gap-[8px] rounded-lg px-[10px] py-[7px] text-[13px] font-medium"
         >
           <Plus size={14} className="shrink-0" style={{ color: 'var(--text-secondary)' }} />
           <span>新建会话</span>
@@ -101,23 +97,19 @@ export function LeftNav() {
               <button
                 type="button"
                 onClick={() => toggleProject(project.id)}
-                className="flex w-full items-center gap-[8px] rounded-md px-[10px] py-[5px] text-left transition-colors hover:bg-[var(--bg-hover)]"
+                aria-expanded={!isCollapsed}
+                className="eri-pressable flex w-full items-center gap-[8px] rounded-md px-[10px] py-[5px] text-left hover:bg-[var(--bg-hover)]"
               >
-                {isCollapsed ? (
-                  <ChevronRight
-                    size={14}
-                    className="shrink-0"
-                    style={{ color: 'var(--text-muted)' }}
-                  />
-                ) : (
-                  <ChevronDown
-                    size={14}
-                    className="shrink-0"
-                    style={{ color: 'var(--text-muted)' }}
-                  />
-                )}
+                <ChevronRight
+                  size={14}
+                  className="eri-chevron shrink-0"
+                  style={{
+                    color: 'var(--text-muted)',
+                    transform: isCollapsed ? 'rotate(0deg)' : 'rotate(90deg)',
+                  }}
+                />
                 <span
-                  className="truncate text-[12.5px] font-medium"
+                  className="truncate text-[12.5px] font-medium tracking-[0.005em]"
                   style={{ color: 'var(--text-muted)' }}
                 >
                   {project.name}
@@ -125,7 +117,11 @@ export function LeftNav() {
               </button>
 
               {!isCollapsed && (
-                <div className="space-y-0.5 pt-0.5">
+                <div
+                  className={`${
+                    animatedProjects[project.id] ? 'eri-disclosure-enter ' : ''
+                  }space-y-0.5 pt-0.5`}
+                >
                   {projectSessions.map((session) => {
                     const isActive = session.id === activeSessionId;
                     const dot = renderStatusDot(session, isActive);
@@ -135,7 +131,7 @@ export function LeftNav() {
                         key={session.id}
                         type="button"
                         onClick={() => selectSession(session.id)}
-                        className="flex w-full items-center justify-between gap-2 rounded-lg pl-[32px] pr-[10px] py-[6px] text-left transition-colors hover:bg-[var(--bg-hover)]"
+                        className="eri-pressable flex w-full items-center justify-between gap-2 rounded-lg pl-[32px] pr-[10px] py-[6px] text-left hover:bg-[var(--bg-hover)]"
                         style={{
                           backgroundColor: isActive ? 'var(--bg-active)' : undefined,
                           color: isActive ? 'var(--text-primary)' : 'var(--text-secondary)',
@@ -163,7 +159,7 @@ export function LeftNav() {
         <button
           type="button"
           onClick={() => openSettings('models')}
-          className="flex w-full items-center gap-[8px] rounded-lg px-[10px] py-[6px] text-[12.5px] transition-colors hover:bg-[var(--bg-hover)]"
+          className="eri-pressable flex w-full items-center gap-[8px] rounded-lg px-[10px] py-[6px] text-[12.5px] hover:bg-[var(--bg-hover)]"
           style={{ color: 'var(--text-secondary)' }}
         >
           <SlidersHorizontal size={14} className="shrink-0" />

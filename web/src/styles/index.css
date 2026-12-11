@@ -22,6 +22,7 @@
     font-family: var(--font-sans);
     font-size: 14px;
     line-height: 1.65;
+    font-optical-sizing: auto;
     -webkit-font-smoothing: antialiased;
     -moz-osx-font-smoothing: grayscale;
     text-rendering: optimizeLegibility;
@@ -47,6 +48,12 @@
   textarea {
     font-family: inherit;
     color: inherit;
+  }
+
+  input::placeholder,
+  textarea::placeholder {
+    color: var(--text-placeholder);
+    opacity: 1;
   }
 
   button {
@@ -122,7 +129,7 @@
   position: relative;
   width: 1px;
   background-color: var(--border-subtle);
-  transition: background-color 160ms cubic-bezier(0.25, 1, 0.5, 1);
+  transition: background-color 130ms var(--ease-out-quart);
   flex-shrink: 0;
   z-index: 10;
 }
@@ -141,6 +148,22 @@
 .eri-resize-handle[data-resize-handle-state='hover'],
 .eri-resize-handle[data-resize-handle-state='drag'] {
   background-color: var(--border-strong);
+}
+
+/* 顶栏左侧收起态 Eri 小标柔和入场 */
+@keyframes eri-mark-in {
+  from {
+    opacity: 0;
+    transform: translate3d(-4px, 0, 0) scale(0.95);
+  }
+  to {
+    opacity: 1;
+    transform: translate3d(0, 0, 0) scale(1);
+  }
+}
+
+.eri-mark-enter {
+  animation: eri-mark-in 140ms var(--ease-out-quart) both;
 }
 
 @keyframes eri-pulse {
@@ -164,14 +187,443 @@
   box-shadow: var(--shadow-popover);
   color: var(--text-primary);
   z-index: 50;
+  transform-origin: var(
+    --radix-popover-content-transform-origin,
+    var(--radix-dropdown-menu-content-transform-origin, center)
+  );
+  --eri-slide-x: 0px;
+  --eri-slide-y: -4px;
+}
+
+.eri-popover-surface[data-side='top'] {
+  --eri-slide-x: 0px;
+  --eri-slide-y: 4px;
+}
+
+.eri-popover-surface[data-side='bottom'] {
+  --eri-slide-x: 0px;
+  --eri-slide-y: -4px;
+}
+
+.eri-popover-surface[data-side='left'] {
+  --eri-slide-x: 4px;
+  --eri-slide-y: 0px;
+}
+
+.eri-popover-surface[data-side='right'] {
+  --eri-slide-x: -4px;
+  --eri-slide-y: 0px;
+}
+
+@keyframes eri-popover-in {
+  from {
+    opacity: 0;
+    transform: translate3d(var(--eri-slide-x), var(--eri-slide-y), 0) scale(0.975);
+  }
+  to {
+    opacity: 1;
+    transform: translate3d(0, 0, 0) scale(1);
+  }
+}
+
+@keyframes eri-popover-out {
+  from {
+    opacity: 1;
+    transform: translate3d(0, 0, 0) scale(1);
+  }
+  to {
+    opacity: 0;
+    transform: translate3d(var(--eri-slide-x), var(--eri-slide-y), 0) scale(0.98);
+  }
+}
+
+.eri-popover-surface[data-state='open'] {
+  animation: eri-popover-in var(--duration-ui) var(--ease-out-quart) both;
+}
+
+.eri-popover-surface[data-state='closed'] {
+  animation: eri-popover-out 90ms var(--ease-swift) both;
+}
+
+/* 弹窗蒙层与主体：柔和落位 + 沿原路退出 */
+@keyframes eri-fade-in {
+  from {
+    opacity: 0;
+  }
+  to {
+    opacity: 1;
+  }
+}
+
+@keyframes eri-fade-out {
+  from {
+    opacity: 1;
+  }
+  to {
+    opacity: 0;
+  }
+}
+
+@keyframes eri-dialog-in {
+  from {
+    opacity: 0;
+    transform: translate3d(0, 5px, 0) scale(0.975);
+  }
+  to {
+    opacity: 1;
+    transform: translate3d(0, 0, 0) scale(1);
+  }
+}
+
+@keyframes eri-dialog-out {
+  from {
+    opacity: 1;
+    transform: translate3d(0, 0, 0) scale(1);
+  }
+  to {
+    opacity: 0;
+    transform: translate3d(0, 4px, 0) scale(0.98);
+  }
+}
+
+.eri-dialog-overlay[data-state='open'] {
+  animation: eri-fade-in var(--duration-surface) var(--ease-out-quart) both;
+}
+
+.eri-dialog-overlay[data-state='closed'] {
+  animation: eri-fade-out 100ms var(--ease-swift) both;
+}
+
+.eri-dialog-content[data-state='open'] {
+  animation: eri-dialog-in var(--duration-surface) var(--ease-out-quart) both;
+}
+
+.eri-dialog-content[data-state='closed'] {
+  animation: eri-dialog-out 100ms var(--ease-swift) both;
+}
+
+/* 折叠披露块（思考过程 / 工具细节）柔和展开 */
+@keyframes eri-disclosure-in {
+  from {
+    opacity: 0;
+    transform: translate3d(0, -3px, 0);
+  }
+  to {
+    opacity: 1;
+    transform: translate3d(0, 0, 0);
+  }
+}
+
+.eri-disclosure-enter {
+  animation: eri-disclosure-in var(--duration-ui) var(--ease-out-quart) both;
+}
+
+/* Toast 轻盈浮现 */
+@keyframes eri-toast-in {
+  from {
+    opacity: 0;
+    transform: translate3d(0, 6px, 0) scale(0.98);
+  }
+  to {
+    opacity: 1;
+    transform: translate3d(0, 0, 0) scale(1);
+  }
+}
+
+.eri-toast-enter {
+  animation: eri-toast-in var(--duration-surface) var(--ease-out-quart) both;
+}
+
+/* 即时按压微反馈（pointer-down 零延迟触感，临界阻尼无回弹） */
+.eri-pressable {
+  transition:
+    background-color 140ms var(--ease-swift),
+    color 140ms var(--ease-swift),
+    border-color 140ms var(--ease-swift),
+    box-shadow 160ms var(--ease-out-quart),
+    transform var(--duration-press) var(--ease-swift);
+}
+
+.eri-pressable:active:not(:disabled) {
+  transform: scale(0.978);
+}
+
+.eri-pressable-icon {
+  transition:
+    background-color 140ms var(--ease-swift),
+    color 140ms var(--ease-swift),
+    transform var(--duration-press) var(--ease-swift);
+}
+
+.eri-pressable-icon:active:not(:disabled) {
+  transform: scale(0.94);
 }
 
 .eri-btn-primary {
   background-color: var(--btn-primary-bg);
   color: var(--btn-primary-text);
-  transition: background-color 150ms ease;
+  transition:
+    background-color 140ms var(--ease-swift),
+    opacity 140ms var(--ease-swift),
+    transform var(--duration-press) var(--ease-swift);
 }
 
 .eri-btn-primary:hover:not(:disabled) {
   background-color: var(--btn-primary-hover);
+}
+
+.eri-btn-primary:active:not(:disabled) {
+  transform: scale(0.975);
+}
+
+/* 开关滑块：临界阻尼平滑移动 + 按压时轻微横向张力（Apple 经典 Toggle 触感） */
+.eri-switch-root {
+  transition:
+    background-color var(--duration-surface) var(--ease-out-quart),
+    border-color var(--duration-surface) var(--ease-out-quart);
+}
+
+.eri-switch-thumb {
+  transition:
+    transform var(--duration-surface) var(--ease-out-quart),
+    width 120ms var(--ease-out-quart),
+    background-color 140ms var(--ease-swift);
+}
+
+.eri-switch-root:active .eri-switch-thumb {
+  width: 16px;
+}
+
+.eri-switch-root[data-state='checked']:active .eri-switch-thumb {
+  transform: translateX(15px) !important;
+}
+
+/* 旋转箭头统一临界阻尼曲线 */
+.eri-chevron {
+  transition: transform 130ms var(--ease-out-quart);
+}
+
+/* 触发按钮打开时下拉小箭头自然翻转 */
+button[data-state='open'] .eri-chevron-flip {
+  transform: rotate(180deg);
+}
+
+/* 主输入框聚焦柔和呼吸感（保持单层冷峻边界） */
+.eri-composer-shell {
+  box-shadow: var(--shadow-composer);
+  transition:
+    border-color var(--duration-ui) var(--ease-out-quart),
+    box-shadow var(--duration-surface) var(--ease-out-quart);
+}
+
+.eri-composer-shell:focus-within {
+  border-color: var(--border-strong) !important;
+  box-shadow: var(--shadow-composer-focus);
+}
+
+/* 搜索框聚焦边框提示 */
+.eri-search-input {
+  background-color: var(--bg-input);
+  border: 1px solid var(--border-subtle);
+  color: var(--text-primary);
+  transition:
+    border-color var(--duration-ui) var(--ease-out-quart),
+    background-color 140ms var(--ease-swift);
+}
+
+.eri-search-input:hover {
+  border-color: var(--border-default);
+}
+
+.eri-search-input:focus {
+  border-color: var(--border-strong);
+}
+
+/* 左侧新建会话按钮（不再被内联 style 覆盖 hover 态） */
+.eri-btn-new-chat {
+  background-color: var(--bg-new-chat);
+  color: var(--text-primary);
+  border: 1px solid var(--border-subtle);
+  box-shadow: var(--shadow-new-chat);
+}
+
+.eri-btn-new-chat:hover:not(:disabled) {
+  background-color: var(--bg-new-chat-hover);
+  border-color: var(--border-default);
+}
+
+/* 柔和胶囊按钮（顶栏 Worktree 胶囊 / 模拟冲突切换） */
+.eri-capsule-neutral {
+  background-color: var(--bg-subtle);
+  color: var(--text-secondary);
+}
+
+.eri-capsule-neutral:hover:not(:disabled) {
+  background-color: var(--bg-capsule-hover);
+}
+
+.eri-capsule-warning {
+  background-color: var(--status-warning-bg);
+  color: var(--status-warning-text);
+}
+
+.eri-capsule-warning:hover:not(:disabled) {
+  background-color: var(--status-warning-bg-hover);
+}
+
+/* 柔和警示按钮（运行态停止按钮） */
+.eri-btn-danger-soft {
+  background-color: var(--status-danger-bg);
+  color: var(--status-danger-text);
+}
+
+.eri-btn-danger-soft:hover:not(:disabled) {
+  background-color: var(--status-danger-bg-hover);
+}
+
+/* 顶部/右侧未选中 Tab 悬停文字柔和提亮 */
+.eri-tab-item {
+  color: var(--text-muted);
+  font-weight: 400;
+}
+
+.eri-tab-item:hover {
+  color: var(--text-primary);
+}
+
+.eri-tab-item[aria-selected='true'] {
+  color: var(--text-primary);
+  font-weight: 500;
+}
+
+/* 分段控件选中块（深浅模式自适应微立体感） */
+.eri-segment-btn {
+  background-color: transparent;
+  color: var(--text-secondary);
+}
+
+.eri-segment-btn:hover:not([aria-selected='true']) {
+  color: var(--text-primary);
+}
+
+.eri-segment-btn[aria-selected='true'],
+.eri-segment-btn[data-active='true'] {
+  background-color: var(--bg-elevated);
+  color: var(--text-primary);
+  box-shadow: var(--shadow-segment);
+}
+
+@keyframes eri-spin {
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+.eri-run-ring {
+  animation: eri-spin 1.05s linear infinite;
+  transform-origin: center;
+}
+
+/* 披露行与轻量文本操作：用克制提亮替代传统网页下划线 */
+.eri-disclosure-trigger {
+  color: var(--text-secondary);
+  transition: color 130ms var(--ease-swift);
+}
+
+.eri-disclosure-trigger:hover {
+  color: var(--text-primary);
+}
+
+.eri-disclosure-trigger-muted {
+  color: var(--text-muted);
+  transition: color 130ms var(--ease-swift);
+}
+
+.eri-disclosure-trigger-muted:hover {
+  color: var(--text-primary);
+}
+
+.eri-text-action {
+  color: var(--text-muted);
+  transition: color 130ms var(--ease-swift), opacity 130ms var(--ease-swift);
+}
+
+.eri-text-action:hover {
+  color: var(--text-primary);
+}
+
+.eri-text-action-accent {
+  color: var(--accent-text);
+  transition: opacity 130ms var(--ease-swift);
+}
+
+.eri-text-action-accent:hover {
+  opacity: 0.72;
+}
+
+/* 滚动区上下边界极淡实色渐隐（零毛玻璃，纯 var(--bg-canvas) 过渡） */
+.eri-scroll-edge-top {
+  background: linear-gradient(to bottom, var(--bg-canvas) 0%, transparent 100%);
+}
+
+.eri-scroll-edge-bottom {
+  background: linear-gradient(to top, var(--bg-canvas) 0%, transparent 100%);
+}
+
+/* 无障碍：尊重系统「减弱动态效果」与「增加对比度」设置 */
+@media (prefers-reduced-motion: reduce) {
+  .eri-pulse,
+  .eri-run-ring {
+    animation: none;
+  }
+
+  .eri-popover-surface[data-state='open'],
+  .eri-popover-surface[data-state='closed'],
+  .eri-dialog-content[data-state='open'],
+  .eri-dialog-content[data-state='closed'],
+  .eri-disclosure-enter,
+  .eri-toast-enter {
+    animation-name: eri-fade-in;
+    animation-duration: 120ms;
+    transform: none;
+  }
+
+  .eri-popover-surface[data-state='closed'],
+  .eri-dialog-content[data-state='closed'] {
+    animation-name: eri-fade-out;
+    animation-duration: 90ms;
+  }
+
+  .eri-pressable:active:not(:disabled),
+  .eri-pressable-icon:active:not(:disabled),
+  .eri-btn-primary:active:not(:disabled) {
+    transform: none;
+  }
+
+  .eri-switch-thumb,
+  .eri-chevron,
+  .eri-resize-handle {
+    transition-duration: 1ms;
+  }
+
+  .eri-mark-enter {
+    animation: eri-fade-in 100ms ease both;
+  }
+}
+
+@media (prefers-contrast: more) {
+  :root,
+  [data-theme='light'] {
+    --border-subtle: rgba(15, 23, 42, 0.18);
+    --border-default: rgba(15, 23, 42, 0.28);
+    --border-strong: rgba(15, 23, 42, 0.45);
+    --text-muted: #464D5B;
+  }
+
+  [data-theme='dark'] {
+    --border-subtle: rgba(236, 240, 248, 0.2);
+    --border-default: rgba(236, 240, 248, 0.32);
+    --border-strong: rgba(236, 240, 248, 0.5);
+    --text-muted: #A6AEBC;
+  }
 }

@@ -66,14 +66,14 @@ function AutomationSettingsView() {
             <Switch.Root
               checked={item.checked}
               onCheckedChange={item.onChange}
-              className="relative h-5 w-9 shrink-0 rounded-full transition-colors"
+              className="eri-switch-root relative h-5 w-9 shrink-0 rounded-full"
               style={{
                 backgroundColor: item.checked ? 'var(--btn-primary-bg)' : 'var(--bg-subtle)',
                 border: '1px solid var(--border-default)',
               }}
             >
               <Switch.Thumb
-                className="block h-3.5 w-3.5 rounded-full transition-transform"
+                className="eri-switch-thumb block h-3.5 w-3.5 rounded-full"
                 style={{
                   backgroundColor: item.checked ? 'var(--btn-primary-text)' : 'var(--text-muted)',
                   transform: item.checked ? 'translateX(17px)' : 'translateX(2px)',
@@ -135,11 +135,11 @@ export function SettingsModal() {
     <Dialog.Root open={settingsOpen} onOpenChange={(open) => !open && closeSettings()}>
       <Dialog.Portal>
         <Dialog.Overlay
-          className="fixed inset-0 z-40"
+          className="eri-dialog-overlay fixed inset-0 z-40"
           style={{ backgroundColor: 'var(--bg-overlay)' }}
         />
         <Dialog.Content
-          className="fixed left-1/2 top-1/2 z-50 w-[640px] max-w-[94vw] -translate-x-1/2 -translate-y-1/2 overflow-hidden rounded-xl focus:outline-none"
+          className="eri-dialog-content fixed left-1/2 top-1/2 z-50 w-[640px] max-w-[94vw] -translate-x-1/2 -translate-y-1/2 overflow-hidden rounded-xl focus:outline-none"
           style={{
             backgroundColor: 'var(--bg-elevated)',
             border: '1px solid var(--border-default)',
@@ -157,7 +157,7 @@ export function SettingsModal() {
               />
               <div>
                 <Dialog.Title
-                  className="text-[14px] font-medium"
+                  className="text-[14px] font-medium tracking-[-0.012em]"
                   style={{ color: 'var(--text-primary)' }}
                 >
                   工作台设置
@@ -173,7 +173,7 @@ export function SettingsModal() {
             <Dialog.Close asChild>
               <button
                 type="button"
-                className="inline-flex h-7 w-7 items-center justify-center rounded-md hover:bg-[var(--bg-hover)]"
+                className="eri-pressable-icon inline-flex h-7 w-7 items-center justify-center rounded-md hover:bg-[var(--bg-hover)]"
                 style={{ color: 'var(--text-muted)' }}
                 aria-label="关闭设置"
               >
@@ -190,7 +190,7 @@ export function SettingsModal() {
               <button
                 type="button"
                 onClick={() => setActiveTab('models')}
-                className="flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-[13px] text-left transition-colors"
+                className="eri-pressable flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-[13px] text-left hover:bg-[var(--bg-hover)]"
                 style={{
                   backgroundColor: activeTab === 'models' ? 'var(--bg-active)' : 'transparent',
                   color: activeTab === 'models' ? 'var(--text-primary)' : 'var(--text-secondary)',
@@ -203,7 +203,7 @@ export function SettingsModal() {
               <button
                 type="button"
                 onClick={() => setActiveTab('storage')}
-                className="flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-[13px] text-left transition-colors"
+                className="eri-pressable flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-[13px] text-left hover:bg-[var(--bg-hover)]"
                 style={{
                   backgroundColor: activeTab === 'storage' ? 'var(--bg-active)' : 'transparent',
                   color: activeTab === 'storage' ? 'var(--text-primary)' : 'var(--text-secondary)',
@@ -219,7 +219,7 @@ export function SettingsModal() {
                   key={tab.id}
                   type="button"
                   onClick={() => setActiveTab(tab.id)}
-                  className="flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-[13px] text-left transition-colors"
+                  className="eri-pressable flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-[13px] text-left hover:bg-[var(--bg-hover)]"
                   style={{
                     backgroundColor: activeTab === tab.id ? 'var(--bg-active)' : 'transparent',
                     color: activeTab === tab.id ? 'var(--text-primary)' : 'var(--text-secondary)',

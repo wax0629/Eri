@@ -65,11 +65,9 @@ export function SessionWorkspaceCapsule() {
       <DropdownMenu.Trigger asChild>
         <button
           type="button"
-          className="inline-flex h-6 items-center gap-1.5 rounded-md px-2 text-[12px] transition-colors hover:bg-[var(--bg-hover)]"
-          style={{
-            backgroundColor: isMissing ? 'var(--status-warning-bg)' : 'var(--bg-subtle)',
-            color: isMissing ? 'var(--status-warning-text)' : 'var(--text-secondary)',
-          }}
+          className={`eri-pressable inline-flex h-6 items-center gap-1.5 rounded-md px-2 text-[12px] ${
+            isMissing ? 'eri-capsule-warning' : 'eri-capsule-neutral'
+          }`}
           title={
             isBound
               ? `当前 Worktree：${worktreePath ?? localDir}${workspaceTrusted ? '（Trusted Workspace）' : ''}`
@@ -126,7 +124,11 @@ export function SessionWorkspaceCapsule() {
             />
           )}
 
-          <ChevronDown size={11.5} style={{ color: 'var(--text-muted)' }} />
+          <ChevronDown
+            size={11.5}
+            className="eri-chevron eri-chevron-flip"
+            style={{ color: 'var(--text-muted)' }}
+          />
         </button>
       </DropdownMenu.Trigger>
 

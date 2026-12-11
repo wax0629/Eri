@@ -49,7 +49,7 @@ export function PackManagerPopover() {
       <Popover.Trigger asChild>
         <button
           type="button"
-          className="inline-flex h-7 items-center gap-1.5 rounded-md px-2.5 text-[13px] transition-colors hover:bg-[var(--bg-hover)]"
+          className="eri-pressable inline-flex h-7 items-center gap-1.5 rounded-md px-2.5 text-[13px] hover:bg-[var(--bg-hover)]"
           style={{ color: 'var(--text-secondary)' }}
           aria-label="扩展 Packs 管理"
         >
@@ -88,42 +88,18 @@ export function PackManagerPopover() {
             >
               <button
                 type="button"
+                data-active={currentPreset === 'minimal_core'}
                 onClick={() => applyPackPreset('minimal_core')}
-                className="rounded-md px-2.5 py-1.5 text-[12.5px] font-medium transition-all"
-                style={{
-                  backgroundColor:
-                    currentPreset === 'minimal_core' ? 'var(--bg-elevated)' : 'transparent',
-                  color:
-                    currentPreset === 'minimal_core'
-                      ? 'var(--text-primary)'
-                      : 'var(--text-secondary)',
-                  boxShadow:
-                    currentPreset === 'minimal_core'
-                      ? '0 1px 2px rgba(15, 23, 42, 0.06)'
-                      : undefined,
-                }}
+                className="eri-pressable eri-segment-btn rounded-md px-2.5 py-1.5 text-[12.5px] font-medium"
               >
                 极简 Core 纯对话
               </button>
 
               <button
                 type="button"
+                data-active={currentPreset === 'developer_workbench'}
                 onClick={() => applyPackPreset('developer_workbench')}
-                className="rounded-md px-2.5 py-1.5 text-[12.5px] font-medium transition-all"
-                style={{
-                  backgroundColor:
-                    currentPreset === 'developer_workbench'
-                      ? 'var(--bg-elevated)'
-                      : 'transparent',
-                  color:
-                    currentPreset === 'developer_workbench'
-                      ? 'var(--text-primary)'
-                      : 'var(--text-secondary)',
-                  boxShadow:
-                    currentPreset === 'developer_workbench'
-                      ? '0 1px 2px rgba(15, 23, 42, 0.06)'
-                      : undefined,
-                }}
+                className="eri-pressable eri-segment-btn rounded-md px-2.5 py-1.5 text-[12.5px] font-medium"
               >
                 研发工作台
               </button>
@@ -155,8 +131,7 @@ export function PackManagerPopover() {
                         <button
                           type="button"
                           onClick={() => openSettings('automation-timers')}
-                          className="text-[11.5px] transition-colors hover:underline"
-                          style={{ color: 'var(--accent-text)' }}
+                          className="eri-text-action-accent text-[11.5px]"
                         >
                           设置
                         </button>
@@ -174,7 +149,7 @@ export function PackManagerPopover() {
                     checked={isEnabled}
                     onCheckedChange={(checked) => togglePack(pack.id, checked)}
                     aria-label={`切换 ${displayTitle}`}
-                    className="relative mt-0.5 h-5 w-9 shrink-0 rounded-full transition-colors"
+                    className="eri-switch-root relative mt-0.5 h-5 w-9 shrink-0 rounded-full"
                     style={{
                       backgroundColor: isEnabled
                         ? 'var(--btn-primary-bg)'
@@ -185,7 +160,7 @@ export function PackManagerPopover() {
                     }}
                   >
                     <Switch.Thumb
-                      className="block h-3.5 w-3.5 rounded-full transition-transform"
+                      className="eri-switch-thumb block h-3.5 w-3.5 rounded-full"
                       style={{
                         backgroundColor: isEnabled
                           ? 'var(--btn-primary-text)'
@@ -251,7 +226,7 @@ export function SidebarViewControls() {
           {renderedInTopBar ? (
             <button
               type="button"
-              className="inline-flex h-7 items-center gap-1.5 rounded-md px-2.5 text-[12.5px] transition-colors hover:bg-[var(--bg-hover)]"
+              className="eri-pressable inline-flex h-7 items-center gap-1.5 rounded-md px-2.5 text-[12.5px] hover:bg-[var(--bg-hover)]"
               style={{ color: 'var(--text-secondary)' }}
               title="Views 显示与排序"
             >
@@ -261,7 +236,7 @@ export function SidebarViewControls() {
           ) : (
             <button
               type="button"
-              className="inline-flex h-7 w-7 items-center justify-center rounded-md transition-colors hover:bg-[var(--bg-hover)]"
+              className="eri-pressable-icon inline-flex h-7 w-7 items-center justify-center rounded-md hover:bg-[var(--bg-hover)]"
               style={{ color: 'var(--text-muted)' }}
               title="Views 显示与排序"
               aria-label="Views 显示与排序"
@@ -290,8 +265,7 @@ export function SidebarViewControls() {
                 <button
                   type="button"
                   onClick={handleShowAll}
-                  className="text-[12px] transition-colors hover:underline"
-                  style={{ color: 'var(--accent-text)' }}
+                  className="eri-text-action-accent text-[12px]"
                 >
                   全部显示
                 </button>
@@ -338,7 +312,7 @@ export function SidebarViewControls() {
                         type="button"
                         disabled={isFirst}
                         onClick={() => moveSidebarView(pref.viewId, 'left')}
-                        className="inline-flex h-6 w-6 items-center justify-center rounded transition-colors hover:bg-[var(--bg-hover)]"
+                        className="eri-pressable-icon inline-flex h-6 w-6 items-center justify-center rounded hover:bg-[var(--bg-hover)]"
                         style={{ color: 'var(--text-secondary)' }}
                         title={`将 ${viewTitle} 左移`}
                         aria-label={`将 ${viewTitle} 左移`}
@@ -350,7 +324,7 @@ export function SidebarViewControls() {
                         type="button"
                         disabled={isLast}
                         onClick={() => moveSidebarView(pref.viewId, 'right')}
-                        className="inline-flex h-6 w-6 items-center justify-center rounded transition-colors hover:bg-[var(--bg-hover)]"
+                        className="eri-pressable-icon inline-flex h-6 w-6 items-center justify-center rounded hover:bg-[var(--bg-hover)]"
                         style={{ color: 'var(--text-secondary)' }}
                         title={`将 ${viewTitle} 右移`}
                         aria-label={`将 ${viewTitle} 右移`}
@@ -361,7 +335,7 @@ export function SidebarViewControls() {
                       <button
                         type="button"
                         onClick={() => setSidebarViewVisible(pref.viewId, !pref.visible)}
-                        className="inline-flex h-6 w-6 items-center justify-center rounded transition-colors hover:bg-[var(--bg-hover)]"
+                        className="eri-pressable-icon inline-flex h-6 w-6 items-center justify-center rounded hover:bg-[var(--bg-hover)]"
                         style={{
                           color: pref.visible ? 'var(--text-primary)' : 'var(--text-muted)',
                         }}
@@ -390,7 +364,7 @@ export function SidebarViewControls() {
         <button
           type="button"
           onClick={() => setRightSidebarCollapsed(true)}
-          className="inline-flex h-7 w-7 items-center justify-center rounded-md transition-colors hover:bg-[var(--bg-hover)]"
+          className="eri-pressable-icon inline-flex h-7 w-7 items-center justify-center rounded-md hover:bg-[var(--bg-hover)]"
           style={{ color: 'var(--text-muted)' }}
           title="收起右侧面板"
           aria-label="收起右侧面板"

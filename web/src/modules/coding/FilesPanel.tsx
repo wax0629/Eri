@@ -13,7 +13,6 @@ import { File as PierreFile, MultiFileDiff } from '@pierre/diffs/react';
 import type { FileContents } from '@pierre/diffs';
 import {
   AlertTriangle,
-  ChevronDown,
   ChevronUp,
   GitBranch,
   Search,
@@ -551,7 +550,7 @@ export function FilesPanel() {
             <button
               type="button"
               onClick={() => setSessionBindingMode(activeSession.id, 'unbound_chat')}
-              className="inline-flex items-center justify-center rounded-lg px-3 py-1.5 text-[12.5px] transition-colors hover:bg-[var(--bg-hover)]"
+              className="eri-pressable inline-flex items-center justify-center rounded-lg px-3 py-1.5 text-[12.5px] hover:bg-[var(--bg-hover)]"
               style={{
                 border: '1px solid var(--border-default)',
                 color: 'var(--text-secondary)',
@@ -595,11 +594,7 @@ export function FilesPanel() {
                 role="tab"
                 aria-selected={active}
                 onClick={() => setSubMode(tab.id)}
-                className="relative inline-flex h-full items-center gap-1.5 text-[12.5px] transition-colors"
-                style={{
-                  color: active ? 'var(--text-primary)' : 'var(--text-muted)',
-                  fontWeight: active ? 500 : 400,
-                }}
+                className="eri-pressable eri-tab-item relative inline-flex h-full items-center gap-1.5 text-[12.5px]"
               >
                 <span>{tab.label}</span>
                 {tab.id === 'tree-editor' && hasAnyConflict && (
@@ -669,18 +664,13 @@ export function FilesPanel() {
                   treeModel.setSearch(e.target.value);
                 }}
                 placeholder="搜索文件..."
-                className="h-6.5 w-full rounded-md pl-6.5 pr-6 text-[12px] outline-none transition-colors"
-                style={{
-                  backgroundColor: 'var(--bg-input)',
-                  border: '1px solid var(--border-subtle)',
-                  color: 'var(--text-primary)',
-                }}
+                className="eri-search-input h-6.5 w-full rounded-md pl-6.5 pr-6 text-[12px] outline-none"
               />
               {treeSearchValue && (
                 <button
                   type="button"
                   onClick={() => treeModel.closeSearch()}
-                  className="absolute right-1.5 top-1/2 -translate-y-1/2 inline-flex h-4 w-4 items-center justify-center rounded hover:bg-[var(--bg-hover)]"
+                  className="eri-pressable-icon absolute right-1.5 top-1/2 -translate-y-1/2 inline-flex h-4 w-4 items-center justify-center rounded hover:bg-[var(--bg-hover)]"
                   style={{ color: 'var(--text-muted)' }}
                   aria-label="清空搜索"
                 >
@@ -692,10 +682,17 @@ export function FilesPanel() {
             <button
               type="button"
               onClick={() => setTreeCollapsed((v) => !v)}
-              className="inline-flex items-center gap-0.5 rounded px-1.5 py-0.5 text-[11.5px] transition-colors hover:bg-[var(--bg-hover)] shrink-0"
+              aria-expanded={!treeCollapsed}
+              className="eri-pressable inline-flex items-center gap-0.5 rounded px-1.5 py-0.5 text-[11.5px] hover:bg-[var(--bg-hover)] shrink-0"
               style={{ color: 'var(--text-muted)' }}
             >
-              {treeCollapsed ? <ChevronDown size={12.5} /> : <ChevronUp size={12.5} />}
+              <ChevronUp
+                size={12.5}
+                className="eri-chevron"
+                style={{
+                  transform: treeCollapsed ? 'rotate(180deg)' : 'rotate(0deg)',
+                }}
+              />
               <span>{treeCollapsed ? '展开目录' : '收起目录'}</span>
             </button>
           </div>
@@ -775,15 +772,9 @@ export function FilesPanel() {
                 role="switch"
                 aria-checked={Boolean(activeConflict)}
                 onClick={handleToggleSimulateConflict}
-                className="rounded-md px-2 py-0.5 text-[11.5px] transition-colors"
-                style={{
-                  backgroundColor: activeConflict
-                    ? 'var(--status-warning-bg)'
-                    : 'var(--bg-subtle)',
-                  color: activeConflict
-                    ? 'var(--status-warning-text)'
-                    : 'var(--text-secondary)',
-                }}
+                className={`eri-pressable rounded-md px-2 py-0.5 text-[11.5px] ${
+                  activeConflict ? 'eri-capsule-warning' : 'eri-capsule-neutral'
+                }`}
               >
                 模拟外部修改冲突
               </button>
@@ -822,7 +813,7 @@ export function FilesPanel() {
                   <button
                     type="button"
                     onClick={handleAdoptExternalDisk}
-                    className="rounded-md px-2.5 py-1 transition-colors hover:bg-[var(--bg-hover)]"
+                    className="eri-pressable rounded-md px-2.5 py-1 hover:bg-[var(--bg-hover)]"
                     style={{ color: 'var(--text-secondary)' }}
                   >
                     重新加载磁盘版本
@@ -911,7 +902,7 @@ export function FilesPanel() {
               <button
                 type="button"
                 onClick={handleDiscardDraft}
-                className="rounded-md px-2.5 py-1 transition-colors hover:bg-[var(--bg-hover)]"
+                className="eri-pressable rounded-md px-2.5 py-1 hover:bg-[var(--bg-hover)]"
                 style={{ color: 'var(--text-secondary)' }}
               >
                 放弃修改
@@ -961,7 +952,7 @@ export function FilesPanel() {
                   key={change.filePath}
                   type="button"
                   onClick={() => setSelectedGitFilePath(change.filePath)}
-                  className="flex items-center justify-between gap-2 px-3 py-1.5 text-left transition-colors hover:bg-[var(--bg-hover)]"
+                  className="eri-pressable flex items-center justify-between gap-2 px-3 py-1.5 text-left hover:bg-[var(--bg-hover)]"
                   style={{
                     backgroundColor: selected ? 'var(--bg-active)' : undefined,
                   }}
@@ -1024,7 +1015,7 @@ export function FilesPanel() {
                   key={diffItem.actionId}
                   type="button"
                   onClick={() => setSelectedActionId(diffItem.actionId)}
-                  className="flex items-center justify-between gap-2 px-3 py-2 text-left transition-colors hover:bg-[var(--bg-hover)]"
+                  className="eri-pressable flex items-center justify-between gap-2 px-3 py-2 text-left hover:bg-[var(--bg-hover)]"
                   style={{
                     backgroundColor: selected ? 'var(--bg-active)' : undefined,
                   }}

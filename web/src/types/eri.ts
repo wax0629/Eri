@@ -329,6 +329,13 @@ export interface SidebarViewPref {
   order: number;
 }
 
+export interface QueuedSteer {
+  id: string;
+  sessionId: string;
+  content: string;
+  createdAt: string;
+}
+
 export interface WorkbenchStateContextValue {
   /* Theme */
   theme: ThemeMode;
@@ -350,7 +357,12 @@ export interface WorkbenchStateContextValue {
   messagesBySession: Record<string, Message[]>;
   activeMessages: Message[];
   isRunActive: boolean;
+  isRunPaused: boolean;
+  queuedSteers: QueuedSteer[];
+  cancelQueuedSteer: (steerId: string) => void;
+  flushQueuedSteerNow: (steerId: string) => void;
   abortActiveRun: () => void;
+  resumeActiveRun: () => void;
   sendUserMessage: (content: string, mode?: 'send' | 'steer') => void;
   resolveUnknownAction: (
     sessionId: string,

@@ -98,13 +98,7 @@ export function InboxPanel() {
             role="tab"
             aria-selected={filterMode === 'current'}
             onClick={() => setFilterMode('current')}
-            className="rounded-md px-3 py-1 text-[12.5px] font-medium transition-all"
-            style={{
-              backgroundColor: filterMode === 'current' ? 'var(--bg-elevated)' : 'transparent',
-              color: filterMode === 'current' ? 'var(--text-primary)' : 'var(--text-secondary)',
-              boxShadow:
-                filterMode === 'current' ? '0 1px 2px rgba(15, 23, 42, 0.06)' : undefined,
-            }}
+            className="eri-pressable eri-segment-btn rounded-md px-3 py-1 text-[12.5px] font-medium"
           >
             当前会话
           </button>
@@ -114,13 +108,7 @@ export function InboxPanel() {
             role="tab"
             aria-selected={filterMode === 'all'}
             onClick={() => setFilterMode('all')}
-            className="rounded-md px-3 py-1 text-[12.5px] font-medium transition-all"
-            style={{
-              backgroundColor: filterMode === 'all' ? 'var(--bg-elevated)' : 'transparent',
-              color: filterMode === 'all' ? 'var(--text-primary)' : 'var(--text-secondary)',
-              boxShadow:
-                filterMode === 'all' ? '0 1px 2px rgba(15, 23, 42, 0.06)' : undefined,
-            }}
+            className="eri-pressable eri-segment-btn rounded-md px-3 py-1 text-[12.5px] font-medium"
           >
             全部会话
           </button>
@@ -129,10 +117,10 @@ export function InboxPanel() {
         <button
           type="button"
           onClick={() => toggleSessionPause(activeSession.id)}
-          className="text-[12px] transition-colors hover:underline shrink-0"
-          style={{
-            color: isCurrentPaused ? 'var(--status-warning-text)' : 'var(--text-secondary)',
-          }}
+          className={`eri-pressable rounded-md px-1.5 py-0.5 text-[12px] hover:bg-[var(--bg-hover)] shrink-0 ${
+            isCurrentPaused ? '' : 'eri-text-action'
+          }`}
+          style={isCurrentPaused ? { color: 'var(--status-warning-text)' } : undefined}
         >
           {isCurrentPaused ? '恢复会话接收' : '暂停当前会话'}
         </button>
@@ -160,8 +148,7 @@ export function InboxPanel() {
           <button
             type="button"
             onClick={() => setFilterMode('all')}
-            className="pt-1 text-[12.5px] font-medium transition-colors hover:underline"
-            style={{ color: 'var(--accent-text)' }}
+            className="eri-text-action-accent pt-1 text-[12.5px] font-medium"
           >
             查看全部会话 Inbox
           </button>
@@ -220,8 +207,7 @@ export function InboxPanel() {
                     <button
                       type="button"
                       onClick={() => selectSession(evt.sessionId)}
-                      className="inline-flex items-center gap-0.5 shrink-0 transition-colors hover:underline"
-                      style={{ color: 'var(--accent-text)' }}
+                      className="eri-text-action-accent inline-flex items-center gap-0.5 shrink-0"
                     >
                       <span>切换</span>
                       <ArrowUpRight size={11} />

@@ -13,12 +13,17 @@
     'Noto Sans CJK SC', 'Microsoft YaHei', sans-serif;
   --font-mono: 'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
 
-  /* 圆角与顶栏尺寸 */
+  /* 圆角、顶栏尺寸与临界阻尼动效曲线（Apple 风格克制桌面微交互：零回弹、高跟手） */
   --radius-xs: 4px;
   --radius-sm: 6px;
   --radius-md: 10px;
   --radius-lg: 14px;
   --topbar-height: 44px;
+  --ease-out-quart: cubic-bezier(0.22, 1, 0.36, 1);
+  --ease-swift: cubic-bezier(0.2, 0, 0, 1);
+  --duration-press: 80ms;
+  --duration-ui: 130ms;
+  --duration-surface: 140ms;
 
   /* 冷瓷白 × 雾银灰分层表面 */
   --bg-app: #F5F6F8;        /* 侧栏与工作台冷雾灰外框 */
@@ -31,6 +36,9 @@
   --bg-hover: rgba(15, 23, 42, 0.038);
   --bg-active: rgba(15, 23, 42, 0.066);
   --bg-overlay: rgba(15, 23, 42, 0.28);
+  --bg-new-chat: #FFFFFF;
+  --bg-new-chat-hover: #F9FAFC;
+  --bg-capsule-hover: #E3E5EC;
 
   /* 1px 冷灰极细分隔线 */
   --border-subtle: rgba(15, 23, 42, 0.065);
@@ -43,6 +51,7 @@
   --text-secondary: #525866;  /* 冷岩灰次文 */
   --text-muted: #646C7C;      /* 雾银灰辅助说明 (>=4.75:1) */
   --text-faint: #9AA2B1;      /* 弱装饰分隔 */
+  --text-placeholder: #8A93A3;
   --text-inverse: #FFFFFF;
 
   /* 主操作深石墨按钮 + 克制冷钢蓝辅助强调色 */
@@ -65,11 +74,13 @@
   --status-warning: #9A6B2F;
   --status-warning-text: #7A521E;
   --status-warning-bg: rgba(154, 107, 47, 0.085);
+  --status-warning-bg-hover: rgba(154, 107, 47, 0.145);
   --status-warning-border: rgba(154, 107, 47, 0.23);
 
   --status-danger: #A8434B;
   --status-danger-text: #8A3138;
   --status-danger-bg: rgba(168, 67, 75, 0.08);
+  --status-danger-bg-hover: rgba(168, 67, 75, 0.145);
   --status-danger-border: rgba(168, 67, 75, 0.22);
 
   --status-info: #3D526F;
@@ -102,6 +113,10 @@
   --scrollbar-thumb: rgba(15, 23, 42, 0.14);
   --scrollbar-thumb-hover: rgba(15, 23, 42, 0.26);
   --shadow-popover: 0 12px 28px -8px rgba(15, 23, 42, 0.11), 0 2px 6px -2px rgba(15, 23, 42, 0.05);
+  --shadow-segment: 0 1px 2px rgba(15, 23, 42, 0.07), 0 0 0 1px rgba(15, 23, 42, 0.04);
+  --shadow-new-chat: 0 1px 2px rgba(15, 23, 42, 0.035);
+  --shadow-composer: 0 1px 3px rgba(15, 23, 42, 0.035);
+  --shadow-composer-focus: 0 4px 14px -4px rgba(15, 23, 42, 0.08), 0 1px 2px rgba(15, 23, 42, 0.04);
 }
 
 [data-theme='dark'] {
@@ -118,6 +133,9 @@
   --bg-hover: rgba(236, 240, 248, 0.045);
   --bg-active: rgba(236, 240, 248, 0.08);
   --bg-overlay: rgba(5, 7, 10, 0.66);
+  --bg-new-chat: #181B22;
+  --bg-new-chat-hover: #20242E;
+  --bg-capsule-hover: #222630;
 
   /* 1px 冷银灰细线 */
   --border-subtle: rgba(236, 240, 248, 0.068);
@@ -130,6 +148,7 @@
   --text-secondary: #98A0AE;
   --text-muted: #808897;
   --text-faint: #565E6D;
+  --text-placeholder: #646C7C;
   --text-inverse: #111318;
 
   /* 主操作冷瓷白按钮 + 雾银蓝辅助强调 */
@@ -152,11 +171,13 @@
   --status-warning: #C99757;
   --status-warning-text: #E0B57B;
   --status-warning-bg: rgba(201, 151, 87, 0.12);
+  --status-warning-bg-hover: rgba(201, 151, 87, 0.19);
   --status-warning-border: rgba(201, 151, 87, 0.27);
 
   --status-danger: #CC666E;
   --status-danger-text: #E58E95;
   --status-danger-bg: rgba(204, 102, 110, 0.12);
+  --status-danger-bg-hover: rgba(204, 102, 110, 0.2);
   --status-danger-border: rgba(204, 102, 110, 0.27);
 
   --status-info: #8BA2C2;
@@ -189,4 +210,8 @@
   --scrollbar-thumb: rgba(236, 240, 248, 0.13);
   --scrollbar-thumb-hover: rgba(236, 240, 248, 0.24);
   --shadow-popover: 0 14px 34px -8px rgba(0, 0, 0, 0.62), 0 3px 10px -3px rgba(0, 0, 0, 0.45);
+  --shadow-segment: 0 1px 3px rgba(0, 0, 0, 0.38), inset 0 1px 0 rgba(255, 255, 255, 0.06);
+  --shadow-new-chat: none;
+  --shadow-composer: 0 1px 3px rgba(0, 0, 0, 0.28);
+  --shadow-composer-focus: 0 6px 18px -6px rgba(0, 0, 0, 0.48), 0 1px 3px rgba(0, 0, 0, 0.32);
 }
