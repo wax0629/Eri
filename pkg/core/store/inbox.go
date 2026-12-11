@@ -128,24 +128,71 @@ func (s *Store) ClaimSessionEvents(ctx context.Context, sessionID, runID string,
 // ClaimNextRunnableSession atomically picks the oldest unclaimed event whose session is active
 // (unpaused, unarchived) and has no active run, creates a running Run (epoch 1), and claims that event.
 func (s *Store) ClaimNextRunnableSession(ctx context.Context, toolProfile string) (*ClaimedSessionRun, error) {
+	batch, err := s.ClaimNextRunnableSessionBatch(ctx, ClaimSessionBatchParams{
+		ToolProfile:   toolProfile,
+		CoalesceLimit: 1,
+	})
+	if err != nil || batch == nil {
+		return nil, err
+	}
+	return &ClaimedSessionRun{
+		Run:   batch.Run,
+		Event: batch.Events[0],
+	}, nil
+}
+
+// ClaimNextRunnableSessionBatch atomically selects the runnable session with the globally oldest
+// pending inbox event (preserving global FIFO without scanning paused session backlogs), creates a
+// running Run (epoch 1), claims up to CoalesceLimit pending events for that session, and—when
+// BuildMessage is provided—persists the initial run-scoped messages in the same SQLite transaction.
+//
+// When no runnable event exists, it returns (nil, nil) after a read-only check without acquiring
+// the store write lock.
+func (s *Store) ClaimNextRunnableSessionBatch(ctx context.Context, p ClaimSessionBatchParams) (*ClaimedSessionBatch, error) {
+	toolProfile := p.ToolProfile
 	if toolProfile == "" {
 		toolProfile = "full"
 	}
-	return withTxVal(ctx, s, func(c context.Context, tx *sql.Tx) (*ClaimedSessionRun, error) {
-		ev, err := queryOne(c, tx,
-			`SELECT e.id, e.idempotency_key, e.session_id, e.type, e.payload_json, e.status, e.run_id, e.claimed_at, e.discarded_at, e.created_at
-			 FROM event_inbox e JOIN sessions s ON s.id = e.session_id
-			 WHERE e.status = 'pending' AND e.claimed_at IS NULL AND s.paused = 0 AND s.archived_at IS NULL
-			   AND NOT EXISTS (SELECT 1 FROM runs r WHERE r.session_id = e.session_id AND r.status IN ('queued', 'running'))
-			 ORDER BY e.created_at ASC, e.rowid ASC LIMIT 1`,
-			scanInboxEvent,
-		)
-		if errors.Is(err, ErrNotFound) {
-			return nil, nil
-		}
+	limit := p.CoalesceLimit
+	if limit < 1 {
+		limit = 1
+	}
+
+	c := ctxOrBG(ctx)
+	var hasCandidate bool
+	if err := s.WithReadTx(c, func(tx *sql.Tx) error {
+		_, found, err := findOldestRunnableEventTx(c, tx)
+		hasCandidate = found
+		return err
+	}); err != nil {
+		return nil, err
+	}
+	if !hasCandidate {
+		return nil, nil
+	}
+
+	return withTxVal(c, s, func(c context.Context, tx *sql.Tx) (*ClaimedSessionBatch, error) {
+		head, found, err := findOldestRunnableEventTx(c, tx)
 		if err != nil {
 			return nil, err
 		}
+		if !found {
+			return nil, nil
+		}
+
+		pending, err := listRows(c, tx,
+			`SELECT `+inboxCols+` FROM event_inbox
+			 WHERE session_id = ? AND claimed_at IS NULL AND status = 'pending'
+			 ORDER BY created_at ASC, rowid ASC LIMIT ?`,
+			scanInboxEvent, head.SessionID, limit,
+		)
+		if err != nil {
+			return nil, err
+		}
+		if len(pending) == 0 {
+			return nil, nil
+		}
+
 		runID, err := resolveID("", IDPrefixRun)
 		if err != nil {
 			return nil, err
@@ -160,23 +207,131 @@ func (s *Store) ClaimNextRunnableSession(ctx context.Context, toolProfile string
 		}
 		if err := execSQL(c, tx,
 			`INSERT INTO runs (`+runCols+`) VALUES (?, ?, NULL, ?, 'running', 0, 1, '', '', ?, '{}', ?, ?, ?, NULL)`,
-			runID, ev.SessionID, toolProfile, usageRaw, nowStr, nowStr, nowStr,
+			runID, head.SessionID, toolProfile, usageRaw, nowStr, nowStr, nowStr,
 		); err != nil {
 			return nil, err
 		}
-		if err := execAffected(c, tx, `UPDATE event_inbox SET status = 'claimed', run_id = ?, claimed_at = ? WHERE id = ? AND status = 'pending' AND claimed_at IS NULL`, runID, nowStr, ev.ID); err != nil {
-			return nil, err
+
+		claimed := make([]InboxEvent, 0, len(pending))
+		for _, ev := range pending {
+			if err := execAffected(c, tx,
+				`UPDATE event_inbox SET status = 'claimed', run_id = ?, claimed_at = ?
+				 WHERE id = ? AND status = 'pending' AND claimed_at IS NULL`,
+				runID, nowStr, ev.ID,
+			); err != nil {
+				return nil, err
+			}
+			ev.Status, ev.RunID, ev.ClaimedAt = InboxEventStatusClaimed, runID, &now
+			claimed = append(claimed, ev)
 		}
-		ev.Status, ev.RunID, ev.ClaimedAt = InboxEventStatusClaimed, runID, &now
-		return &ClaimedSessionRun{
+
+		var persisted []StoredMessage
+		if p.BuildMessage != nil {
+			persisted = make([]StoredMessage, 0, len(claimed))
+			for _, ev := range claimed {
+				msg, err := p.BuildMessage(ev)
+				if err != nil {
+					return nil, err
+				}
+				if msg.SessionID != "" && msg.SessionID != head.SessionID {
+					return nil, fmt.Errorf("%w: message session %s does not match run session %s", ErrInvalidInput, msg.SessionID, head.SessionID)
+				}
+				if msg.RunID != "" && msg.RunID != runID {
+					return nil, fmt.Errorf("%w: message run %s does not match run %s", ErrInvalidInput, msg.RunID, runID)
+				}
+				msg.SessionID = head.SessionID
+				msg.RunID = runID
+				stored, err := appendMessageTx(c, tx, msg)
+				if err != nil {
+					return nil, err
+				}
+				persisted = append(persisted, stored)
+			}
+		}
+
+		return &ClaimedSessionBatch{
 			Run: Run{
-				ID: runID, SessionID: ev.SessionID, ToolProfile: toolProfile, Status: RunStatusRunning,
+				ID: runID, SessionID: head.SessionID, ToolProfile: toolProfile, Status: RunStatusRunning,
 				Epoch: 1, UsageTotal: usage, Metadata: json.RawMessage("{}"),
 				StartedAt: &startedAt, CreatedAt: now, UpdatedAt: now,
 			},
-			Event: ev,
+			Events:   claimed,
+			Messages: persisted,
 		}, nil
 	})
+}
+
+type runnableEventCandidate struct {
+	event      InboxEvent
+	createdRaw string
+	rowID      int64
+}
+
+// findOldestRunnableEventTx selects runnable sessions first and inspects only each session's
+// head pending event via idx_event_inbox_pending(session_id, claimed_at, created_at), avoiding
+// scans over large paused-session backlogs while preserving exact global FIFO ordering.
+func findOldestRunnableEventTx(ctx context.Context, tx *sql.Tx) (InboxEvent, bool, error) {
+	sessionIDs, err := listRows(ctx, tx,
+		`SELECT s.id FROM sessions s
+		 WHERE s.paused = 0 AND s.archived_at IS NULL
+		   AND NOT EXISTS (SELECT 1 FROM runs r WHERE r.session_id = s.id AND r.status IN ('queued', 'running'))`,
+		func(s rowScanner) (string, error) {
+			var id string
+			return id, s.Scan(&id)
+		},
+	)
+	if err != nil {
+		return InboxEvent{}, false, err
+	}
+	var best *runnableEventCandidate
+	for _, sid := range sessionIDs {
+		cand, err := queryOne(ctx, tx,
+			`SELECT rowid, created_at, `+inboxCols+` FROM event_inbox
+			 WHERE session_id = ? AND claimed_at IS NULL AND status = 'pending'
+			 ORDER BY created_at ASC, rowid ASC LIMIT 1`,
+			scanRunnableCandidate, sid,
+		)
+		if errors.Is(err, ErrNotFound) {
+			continue
+		}
+		if err != nil {
+			return InboxEvent{}, false, err
+		}
+		if best == nil || cand.createdRaw < best.createdRaw || (cand.createdRaw == best.createdRaw && cand.rowID < best.rowID) {
+			c := cand
+			best = &c
+		}
+	}
+	if best == nil {
+		return InboxEvent{}, false, nil
+	}
+	return best.event, true, nil
+}
+
+func scanRunnableCandidate(s rowScanner) (runnableEventCandidate, error) {
+	var cand runnableEventCandidate
+	var ev InboxEvent
+	var payloadRaw, statusStr, created string
+	var runID, claimedAt, discardedAt sql.NullString
+	if err := s.Scan(
+		&cand.rowID, &cand.createdRaw,
+		&ev.ID, &ev.IdempotencyKey, &ev.SessionID, &ev.Type, &payloadRaw, &statusStr, &runID, &claimedAt, &discardedAt, &created,
+	); err != nil {
+		return runnableEventCandidate{}, err
+	}
+	ev.Payload, ev.Status, ev.RunID = json.RawMessage(payloadRaw), InboxEventStatus(statusStr), runID.String
+	var err error
+	if ev.ClaimedAt, err = parseTimePtr(claimedAt); err != nil {
+		return runnableEventCandidate{}, err
+	}
+	if ev.DiscardedAt, err = parseTimePtr(discardedAt); err != nil {
+		return runnableEventCandidate{}, err
+	}
+	if ev.CreatedAt, err = parseTime(created); err != nil {
+		return runnableEventCandidate{}, err
+	}
+	cand.event = ev
+	return cand, nil
 }
 
 func discardPendingSteersTx(ctx context.Context, tx *sql.Tx, sessionID, runID, nowStr string) (int64, error) {

@@ -67,6 +67,7 @@ type Runtime struct {
 	defaultToolProfile tool.ToolProfile
 	extSchedLock       *SchedulerLock
 	ownedSchedLock     *SchedulerLock
+	borrowedExtLock    bool
 	streamClientCfg    model.StreamClientConfig
 	retryOpts          []model.RetryOption
 
@@ -83,8 +84,9 @@ type Runtime struct {
 	wakeupCh        chan struct{}
 	workerWG        sync.WaitGroup
 
-	activeMu   sync.Mutex
-	activeRuns map[string]*activeSessionSlot
+	activeMu     sync.Mutex
+	activeRuns   map[string]*activeSessionSlot
+	inboxOrderMu sync.RWMutex
 
 	closeMu   sync.Mutex
 	closed    atomic.Bool
@@ -95,6 +97,8 @@ type Runtime struct {
 	// Test-only hooks (nil/zero in production) used by internal concurrency tests.
 	beforeForkStore        func()
 	beforeSessionUpdate    func()
+	onActiveSlotWait       func()
+	onWorkerIdle           func()
 	terminalPersistTimeout time.Duration
 }
 
@@ -121,6 +125,10 @@ func New(opts ...Option) (*Runtime, error) {
 	homeDir, err := ResolveHome(cfg.HomeDir)
 	if err != nil {
 		return nil, err
+	}
+	homeDir, err = filepath.Abs(homeDir)
+	if err != nil {
+		return nil, fmt.Errorf("%w: resolve home directory: %w", ErrInvalidHome, err)
 	}
 
 	// Validate pure in-memory registries and declarations before touching disk or external stores.
@@ -387,10 +395,21 @@ func (r *Runtime) runShutdown(ctx context.Context, done chan struct{}) {
 			errs = append(errs, fmt.Errorf("close store: %w", err))
 		}
 	}
-	if r.ownedSchedLock != nil {
-		if err := r.ownedSchedLock.Release(); err != nil {
+	r.closeMu.Lock()
+	ownedLock := r.ownedSchedLock
+	r.ownedSchedLock = nil
+	borrowedExt := r.borrowedExtLock
+	r.borrowedExtLock = false
+	extLock := r.extSchedLock
+	r.closeMu.Unlock()
+
+	if ownedLock != nil {
+		if err := ownedLock.Release(); err != nil {
 			errs = append(errs, fmt.Errorf("release scheduler lock: %w", err))
 		}
+	}
+	if borrowedExt && extLock != nil {
+		extLock.releaseBorrow()
 	}
 	r.closeErr = errors.Join(errs...)
 }

@@ -87,6 +87,12 @@ func (s *Store) ListRuns(ctx context.Context, sessionID string) ([]Run, error) {
 	return readList(ctx, s, `SELECT `+runCols+` FROM runs WHERE session_id = ? ORDER BY created_at ASC, id ASC`, scanRun, sessionID)
 }
 
+// ListRunningRuns returns all runs currently in the running state across all sessions,
+// ordered by creation sequence.
+func (s *Store) ListRunningRuns(ctx context.Context) ([]Run, error) {
+	return readList(ctx, s, `SELECT `+runCols+` FROM runs WHERE status = 'running' ORDER BY created_at ASC, id ASC`, scanRun)
+}
+
 // AcquireRunLease transitions a non-terminal Run to running and increments its monotonic lease epoch.
 func (s *Store) AcquireRunLease(ctx context.Context, runID string, expectedEpoch int64) (Run, error) {
 	if runID == "" || expectedEpoch < 0 {

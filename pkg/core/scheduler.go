@@ -6,8 +6,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"os"
-	"path/filepath"
 	"strings"
 	"sync"
 	"time"
@@ -87,17 +85,35 @@ func (r *Runtime) Start(ctx context.Context) error {
 		return err
 	}
 
+	var (
+		acquiredOwnedLock *SchedulerLock
+		acquiredExtBorrow bool
+	)
 	if r.extSchedLock != nil {
-		if !schedulerLockActive(r.extSchedLock) {
-			return fmt.Errorf("%w: injected scheduler lock has been released", ErrSchedulerLocked)
+		if err := r.extSchedLock.borrow(); err != nil {
+			return err
 		}
+		acquiredExtBorrow = true
 	} else {
 		lock, err := AcquireSchedulerLock(r.homeDir)
 		if err != nil {
 			return err
 		}
-		r.ownedSchedLock = lock
+		acquiredOwnedLock = lock
 	}
+
+	if err := r.recoverOrphanRunningRuns(ctx); err != nil {
+		if acquiredOwnedLock != nil {
+			_ = acquiredOwnedLock.Release()
+		}
+		if acquiredExtBorrow {
+			r.extSchedLock.releaseBorrow()
+		}
+		return err
+	}
+
+	r.ownedSchedLock = acquiredOwnedLock
+	r.borrowedExtLock = acquiredExtBorrow
 
 	if r.wakeupCh == nil {
 		r.wakeupCh = make(chan struct{}, 1)
@@ -140,22 +156,31 @@ func (r *Runtime) SubmitInboxEvent(ctx context.Context, req SubmitEventRequest) 
 		strings.TrimSpace(req.Type) == "" {
 		return store.InboxEvent{}, false, fmt.Errorf("%w: idempotency_key, session_id, and type are required", store.ErrInvalidInput)
 	}
+	if err := validateInboxEventPayload(req.Type, req.Payload); err != nil {
+		return store.InboxEvent{}, false, err
+	}
 
+	// Keep EnqueueEvent and pending notification inside inboxOrderMu.RLock so any worker that
+	// claims this event will drain this read lock before emitting EventInboxUpdated(claimed).
+	r.inboxOrderMu.RLock()
 	ev, inserted, err := r.store.EnqueueEvent(ctx, store.InboxEvent{
 		IdempotencyKey: req.IdempotencyKey,
 		SessionID:      req.SessionID,
 		Type:           req.Type,
 		Payload:        req.Payload,
 	})
-	if err != nil {
-		return store.InboxEvent{}, false, err
-	}
-	if inserted {
+	if err == nil && inserted {
 		r.publishJSON(EventInboxUpdated, ev.SessionID, "", 0, InboxEventData{
 			EventID:   ev.ID,
 			SessionID: ev.SessionID,
 			Status:    ev.Status,
 		})
+	}
+	r.inboxOrderMu.RUnlock()
+	if err != nil {
+		return store.InboxEvent{}, false, err
+	}
+	if inserted {
 		r.signalWakeup()
 	}
 	return ev, inserted, nil
@@ -170,11 +195,11 @@ func (r *Runtime) SendUserMessage(ctx context.Context, req SendUserMessageReques
 
 	var payload inboxUserPayload
 	if len(req.Blocks) > 0 {
+		if err := validateUserBlocks(req.Blocks); err != nil {
+			return store.InboxEvent{}, false, err
+		}
 		blocks := make([]model.ContentBlock, len(req.Blocks))
 		for i, blk := range req.Blocks {
-			if !blk.Type.IsValid() {
-				return store.InboxEvent{}, false, fmt.Errorf("%w: invalid content block type %q", store.ErrInvalidInput, blk.Type)
-			}
 			blocks[i] = blk.Clone()
 		}
 		payload.Blocks = blocks
@@ -295,6 +320,9 @@ func (r *Runtime) workerLoop() {
 		}
 
 		timer.Reset(poll)
+		if r.onWorkerIdle != nil {
+			r.onWorkerIdle()
+		}
 		select {
 		case <-r.stopIntakeCh:
 			return
@@ -317,7 +345,11 @@ func (r *Runtime) claimAndExecuteOne() (bool, error) {
 	claimCtx, claimCancel := context.WithTimeout(context.Background(), r.abortPersistTimeout())
 	defer claimCancel()
 
-	claimed, err := r.store.ClaimNextRunnableSession(claimCtx, string(r.defaultToolProfile))
+	claimed, err := r.store.ClaimNextRunnableSessionBatch(claimCtx, store.ClaimSessionBatchParams{
+		ToolProfile:   string(r.defaultToolProfile),
+		CoalesceLimit: r.coalesceLimit,
+		BuildMessage:  inboxEventToStoredMessage,
+	})
 	if err != nil {
 		return false, err
 	}
@@ -325,11 +357,11 @@ func (r *Runtime) claimAndExecuteOne() (bool, error) {
 		return false, nil
 	}
 
-	r.executeClaimedSessionRun(claimed)
+	r.executeClaimedSessionBatch(claimed)
 	return true, nil
 }
 
-func (r *Runtime) executeClaimedSessionRun(claimed *store.ClaimedSessionRun) {
+func (r *Runtime) executeClaimedSessionBatch(claimed *store.ClaimedSessionBatch) {
 	run := claimed.Run
 	sessionID := run.SessionID
 
@@ -350,37 +382,10 @@ func (r *Runtime) executeClaimedSessionRun(claimed *store.ClaimedSessionRun) {
 	// Kick an idle peer worker so runnable events for other sessions start without waiting for PollInterval.
 	r.signalWakeup()
 
-	persistCtx, persistCancel := context.WithTimeout(context.Background(), r.abortPersistTimeout())
-	defer persistCancel()
-
-	claimedEvents, ok, err := r.claimCoalescedSessionEvents(persistCtx, claimed)
-	if err != nil {
-		_, _ = r.abortOrFail(runCtx, run, "", nil, nil, err)
-		return
-	}
-	if !ok {
-		return
-	}
-
-	msgs := make([]store.StoredMessage, len(claimedEvents))
-	for i := range claimedEvents {
-		msgs[i] = inboxEventToStoredMessage(claimedEvents[i])
-	}
-	commitRes, err := r.store.CommitRunStep(persistCtx, store.CommitRunStepParams{
-		RunID:         run.ID,
-		ExpectedEpoch: run.Epoch,
-		Messages:      msgs,
-	})
-	if err != nil {
-		if errors.Is(err, store.ErrNotFound) {
-			return
-		}
-		_, _ = r.abortOrFail(runCtx, run, "", nil, nil, fmt.Errorf("commit initial inbox messages: %w", err))
-		return
-	}
-	run = commitRes.Run
-
-	for _, ev := range claimedEvents {
+	// Hold inboxOrderMu exclusively while emitting claimed notifications so any in-flight
+	// SubmitInboxEvent that committed before our claim finishes emitting pending first.
+	r.inboxOrderMu.Lock()
+	for _, ev := range claimed.Events {
 		r.publishJSON(EventInboxUpdated, sessionID, run.ID, 0, InboxEventData{
 			EventID:   ev.ID,
 			SessionID: sessionID,
@@ -388,35 +393,140 @@ func (r *Runtime) executeClaimedSessionRun(claimed *store.ClaimedSessionRun) {
 			Status:    store.InboxEventStatusClaimed,
 		})
 	}
-	for i := range commitRes.Messages {
-		r.publishMessageAppended(commitRes.Messages[i])
+	r.inboxOrderMu.Unlock()
+	for i := range claimed.Messages {
+		r.publishMessageAppended(claimed.Messages[i])
 	}
 	r.publishRunEvent(EventRunStarted, run)
 
-	_, _ = r.executeRun(runCtx, run, RunExecOptions{})
-}
-
-func (r *Runtime) claimCoalescedSessionEvents(ctx context.Context, claimed *store.ClaimedSessionRun) ([]store.InboxEvent, bool, error) {
-	events := []store.InboxEvent{claimed.Event}
-	if r.coalesceLimit <= 1 {
-		return events, true, nil
-	}
-	extra, err := r.store.ClaimSessionEvents(ctx, claimed.Run.SessionID, claimed.Run.ID, r.coalesceLimit-1)
-	switch {
-	case err == nil:
-		return append(events, extra...), true, nil
-	case errors.Is(err, store.ErrConflict):
-		// Session was concurrently paused/archived right after ClaimNextRunnableSession;
-		// still execute the already-claimed initial event bound to this Run.
-		return events, true, nil
-	case errors.Is(err, store.ErrNotFound):
-		return nil, false, nil
-	default:
-		return nil, false, fmt.Errorf("claim coalesced session events: %w", err)
+	if _, err := r.executeRun(runCtx, run, RunExecOptions{}); err != nil {
+		r.finalizeStrandedRun(runCtx, run, err)
 	}
 }
 
-func inboxEventToStoredMessage(ev store.InboxEvent) store.StoredMessage {
+func (r *Runtime) finalizeStrandedRun(runCtx context.Context, run store.Run, runErr error) {
+	if errors.Is(runErr, store.ErrStaleEpoch) ||
+		errors.Is(runErr, store.ErrInvalidTransition) ||
+		errors.Is(runErr, store.ErrNotFound) ||
+		errors.Is(runErr, store.ErrClosed) {
+		return
+	}
+	const maxAttempts = 2
+	for attempt := range maxAttempts {
+		checkCtx, cancel := context.WithTimeout(context.Background(), r.abortPersistTimeout())
+		current, err := r.store.GetRun(checkCtx, run.ID)
+		cancel()
+		if err != nil {
+			if errors.Is(err, store.ErrNotFound) || errors.Is(err, store.ErrClosed) {
+				return
+			}
+			if attempt+1 < maxAttempts {
+				time.Sleep(20 * time.Millisecond)
+			}
+			continue
+		}
+		if current.Status != store.RunStatusRunning || current.Epoch != run.Epoch {
+			return
+		}
+		if _, ferr := r.abortOrFail(runCtx, current, "", nil, nil, runErr); ferr == nil ||
+			errors.Is(ferr, store.ErrStaleEpoch) ||
+			errors.Is(ferr, store.ErrInvalidTransition) ||
+			errors.Is(ferr, store.ErrNotFound) ||
+			errors.Is(ferr, store.ErrClosed) {
+			return
+		}
+		if attempt+1 < maxAttempts {
+			time.Sleep(20 * time.Millisecond)
+		}
+	}
+}
+
+// recoverOrphanRunningRuns runs after acquiring exclusive scheduler ownership and before
+// starting workers. It safely finalizes any left-over running Runs from a prior crashed
+// process without replaying old Runs or re-executing unknown side-effect actions.
+func (r *Runtime) recoverOrphanRunningRuns(ctx context.Context) error {
+	orphans, err := r.store.ListRunningRuns(ctx)
+	if err != nil {
+		return fmt.Errorf("list orphan running runs: %w", err)
+	}
+	for _, run := range orphans {
+		leased, err := r.store.AcquireRunLease(ctx, run.ID, run.Epoch)
+		if err != nil {
+			if errors.Is(err, store.ErrNotFound) || errors.Is(err, store.ErrInvalidTransition) || errors.Is(err, store.ErrStaleEpoch) {
+				continue
+			}
+			return fmt.Errorf("take over orphan run %s: %w", run.ID, err)
+		}
+		actions, err := r.store.ListActionsByRun(ctx, leased.ID)
+		if err != nil {
+			return fmt.Errorf("list actions for orphan run %s: %w", leased.ID, err)
+		}
+		for _, act := range actions {
+			if act.State != store.ActionStateRunning {
+				continue
+			}
+			errMsg := "action interrupted by unexpected process termination; outcome unknown"
+			if act.SideEffect {
+				errMsg = "side-effect action interrupted by unexpected process termination; outcome unknown and not re-executed"
+			}
+			if _, err := r.store.TransitionActionState(ctx, store.TransitionActionParams{
+				ActionID:      act.ID,
+				ExpectedEpoch: leased.Epoch,
+				ToState:       store.ActionStateUnknown,
+				ErrorMessage:  errMsg,
+			}); err != nil && !errors.Is(err, store.ErrInvalidTransition) {
+				return fmt.Errorf("mark orphan action %s unknown: %w", act.ID, err)
+			}
+		}
+		failed, err := r.store.TransitionRunStatus(ctx, store.TransitionRunParams{
+			RunID:         leased.ID,
+			ExpectedEpoch: leased.Epoch,
+			ToStatus:      store.RunStatusFailed,
+			StopReason:    model.StopReasonError,
+			ErrorMessage:  "run interrupted by unexpected process termination before completion",
+		})
+		if err != nil {
+			if errors.Is(err, store.ErrNotFound) || errors.Is(err, store.ErrInvalidTransition) || errors.Is(err, store.ErrStaleEpoch) {
+				continue
+			}
+			return fmt.Errorf("finalize orphan run %s: %w", leased.ID, err)
+		}
+		r.publishRunEvent(EventRunFinished, failed)
+	}
+	return nil
+}
+
+func validateUserBlocks(blocks []model.ContentBlock) error {
+	for _, blk := range blocks {
+		if !blk.Type.IsValid() {
+			return fmt.Errorf("%w: invalid content block type %q", store.ErrInvalidInput, blk.Type)
+		}
+	}
+	return nil
+}
+
+func validateInboxEventPayload(evType string, payload json.RawMessage) error {
+	if evType != InboxEventTypeUserMessage && evType != "steer" {
+		return nil
+	}
+	trimmed := bytes.TrimSpace(payload)
+	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("{}")) || bytes.Equal(trimmed, []byte("null")) {
+		return nil
+	}
+	if !json.Valid(trimmed) {
+		return fmt.Errorf("%w: invalid JSON payload", store.ErrInvalidInput)
+	}
+	var p inboxUserPayload
+	if json.Unmarshal(trimmed, &p) == nil && len(p.Blocks) > 0 {
+		return validateUserBlocks(p.Blocks)
+	}
+	return nil
+}
+
+func inboxEventToStoredMessage(ev store.InboxEvent) (store.StoredMessage, error) {
+	if err := validateInboxEventPayload(ev.Type, ev.Payload); err != nil {
+		return store.StoredMessage{}, err
+	}
 	var p inboxUserPayload
 	trimmed := bytes.TrimSpace(ev.Payload)
 	if len(trimmed) > 0 && json.Unmarshal(trimmed, &p) == nil {
@@ -425,26 +535,26 @@ func inboxEventToStoredMessage(ev store.InboxEvent) store.StoredMessage {
 			for i := range p.Blocks {
 				blocks[i] = p.Blocks[i].Clone()
 			}
-			return store.StoredMessage{StepNo: 0, Role: model.RoleUser, Content: blocks}
+			return store.StoredMessage{StepNo: 0, Role: model.RoleUser, Content: blocks}, nil
 		}
 		if p.Text != "" {
 			return store.StoredMessage{
 				StepNo:  0,
 				Role:    model.RoleUser,
 				Content: []model.ContentBlock{{Type: model.BlockTypeText, Text: p.Text}},
-			}
+			}, nil
 		}
 	}
 
 	if ev.Type == InboxEventTypeUserMessage || ev.Type == "steer" {
 		if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("{}")) || bytes.Equal(trimmed, []byte("null")) {
-			return store.StoredMessage{StepNo: 0, Role: model.RoleUser, Content: []model.ContentBlock{}}
+			return store.StoredMessage{StepNo: 0, Role: model.RoleUser, Content: []model.ContentBlock{}}, nil
 		}
 		return store.StoredMessage{
 			StepNo:  0,
 			Role:    model.RoleUser,
 			Content: []model.ContentBlock{{Type: model.BlockTypeText, Text: string(trimmed)}},
-		}
+		}, nil
 	}
 
 	label := fmt.Sprintf("[event:%s]", ev.Type)
@@ -455,7 +565,7 @@ func inboxEventToStoredMessage(ev store.InboxEvent) store.StoredMessage {
 		StepNo:  0,
 		Role:    model.RoleUser,
 		Content: []model.ContentBlock{{Type: model.BlockTypeText, Text: label}},
-	}
+	}, nil
 }
 
 func (r *Runtime) registerActiveSlot(slot *activeSessionSlot) {
@@ -468,7 +578,11 @@ func (r *Runtime) registerActiveSlot(slot *activeSessionSlot) {
 			return
 		}
 		waitCh := prev.releasedCh
+		onWait := r.onActiveSlotWait
 		r.activeMu.Unlock()
+		if onWait != nil {
+			onWait()
+		}
 		<-waitCh
 	}
 }
@@ -526,38 +640,9 @@ func (r *Runtime) stopSchedulerLocked() {
 	r.activeMu.Unlock()
 }
 
-func schedulerLockActive(l *SchedulerLock) bool {
-	if l == nil {
-		return false
-	}
-	l.mu.Lock()
-	defer l.mu.Unlock()
-	return !l.released && l.file != nil
-}
-
 func validateInjectedSchedulerLock(homeDir string, lock *SchedulerLock) error {
 	if lock == nil {
 		return nil
 	}
-	if !schedulerLockActive(lock) {
-		return fmt.Errorf("%w: injected scheduler lock has already been released", ErrInvalidConfig)
-	}
-	expectedPath := filepath.Join(homeDir, SchedulerLockFileName)
-	absLock, err := filepath.Abs(lock.Path())
-	if err != nil {
-		return fmt.Errorf("%w: resolve scheduler lock path: %w", ErrInvalidConfig, err)
-	}
-	absExpected, err := filepath.Abs(expectedPath)
-	if err != nil {
-		return fmt.Errorf("%w: resolve expected lock path: %w", ErrInvalidConfig, err)
-	}
-	if absLock == absExpected {
-		return nil
-	}
-	if fiLock, err1 := os.Stat(absLock); err1 == nil {
-		if fiExp, err2 := os.Stat(absExpected); err2 == nil && os.SameFile(fiLock, fiExp) {
-			return nil
-		}
-	}
-	return fmt.Errorf("%w: scheduler lock path %q does not belong to home %q", ErrInvalidConfig, lock.Path(), homeDir)
+	return lock.matchesHomeDir(homeDir)
 }

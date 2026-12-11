@@ -3,6 +3,7 @@ package store_test
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"sync"
 	"sync/atomic"
@@ -285,4 +286,131 @@ func TestClaimSessionEventsCoalescingAndMultiHandleWAL(t *testing.T) {
 	}
 	_, crossClaimErr := st1.ClaimSessionEvents(ctx, otherSess.ID, run.ID, 1)
 	assertErrIs(t, crossClaimErr, store.ErrInvalidInput)
+}
+
+func TestClaimNextRunnableSessionBatchAtomicityPausedBacklogAndRunningList(t *testing.T) {
+	t.Parallel()
+
+	st := openTestStore(t)
+	ctx := context.Background()
+	_, pausedSess := seedProjectSession(t, st)
+	pausedSess.Paused = true
+	if _, err := st.UpdateSession(ctx, pausedSess); err != nil {
+		t.Fatal(err)
+	}
+	runSessA, err := st.CreateSession(ctx, store.Session{Title: "RunnableA"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	runSessB, err := st.CreateSession(ctx, store.Session{Title: "RunnableB"})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Empty queue returns (nil, nil) via read-only precheck.
+	if empty, err := st.ClaimNextRunnableSessionBatch(ctx, store.ClaimSessionBatchParams{CoalesceLimit: 4}); err != nil || empty != nil {
+		t.Fatalf("empty ClaimNextRunnableSessionBatch = (%+v, %v), want nil", empty, err)
+	}
+
+	// Seed a large backlog on the paused session before any runnable events exist.
+	for i := range 200 {
+		if _, _, err := st.EnqueueEvent(ctx, store.InboxEvent{
+			IdempotencyKey: fmt.Sprintf("paused_%03d", i),
+			SessionID:      pausedSess.ID,
+			Type:           "user_message",
+			Payload:        json.RawMessage(`{"text":"paused"}`),
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if none, err := st.ClaimNextRunnableSessionBatch(ctx, store.ClaimSessionBatchParams{CoalesceLimit: 4}); err != nil || none != nil {
+		t.Fatalf("paused-only ClaimNextRunnableSessionBatch = (%+v, %v), want nil", none, err)
+	}
+
+	// Enqueue runnable events across A and B (A is oldest globally).
+	for _, ev := range []store.InboxEvent{
+		{IdempotencyKey: "a-1", SessionID: runSessA.ID, Type: "user_message", Payload: json.RawMessage(`{"text":"a1"}`)},
+		{IdempotencyKey: "b-1", SessionID: runSessB.ID, Type: "user_message", Payload: json.RawMessage(`{"text":"b1"}`)},
+		{IdempotencyKey: "a-2", SessionID: runSessA.ID, Type: "user_message", Payload: json.RawMessage(`{"text":"a2"}`)},
+		{IdempotencyKey: "a-3", SessionID: runSessA.ID, Type: "user_message", Payload: json.RawMessage(`{"text":"a3"}`)},
+	} {
+		if _, _, err := st.EnqueueEvent(ctx, ev); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// Failure inside BuildMessage must roll back the entire claim transaction cleanly.
+	boom := errors.New("simulated message build failure")
+	failedBatch, err := st.ClaimNextRunnableSessionBatch(ctx, store.ClaimSessionBatchParams{
+		ToolProfile:   "readonly",
+		CoalesceLimit: 2,
+		BuildMessage: func(ev store.InboxEvent) (store.StoredMessage, error) {
+			if ev.IdempotencyKey == "a-2" {
+				return store.StoredMessage{}, boom
+			}
+			return store.StoredMessage{
+				StepNo:  0,
+				Role:    model.RoleUser,
+				Content: []model.ContentBlock{{Type: model.BlockTypeText, Text: ev.IdempotencyKey}},
+			}, nil
+		},
+	})
+	if !errors.Is(err, boom) || failedBatch != nil {
+		t.Fatalf("failed ClaimNextRunnableSessionBatch = (%+v, %v), want boom", failedBatch, err)
+	}
+	if runs, err := st.ListRuns(ctx, runSessA.ID); err != nil || len(runs) != 0 {
+		t.Fatalf("runs after rollback = (%+v, %v), want 0", runs, err)
+	}
+	if msgs, err := st.ListMessages(ctx, runSessA.ID); err != nil || len(msgs) != 0 {
+		t.Fatalf("messages after rollback = (%+v, %v), want 0", msgs, err)
+	}
+	if pending, err := st.ListPendingEvents(ctx, runSessA.ID); err != nil || len(pending) != 3 {
+		t.Fatalf("pending events after rollback = (%d, %v), want 3", len(pending), err)
+	}
+
+	// Successful atomic batch claim picks A (oldest globally), coalesces [a-1, a-2], and persists both messages.
+	batchA, err := st.ClaimNextRunnableSessionBatch(ctx, store.ClaimSessionBatchParams{
+		ToolProfile:   "readonly",
+		CoalesceLimit: 2,
+		BuildMessage: func(ev store.InboxEvent) (store.StoredMessage, error) {
+			return store.StoredMessage{
+				StepNo:  0,
+				Role:    model.RoleUser,
+				Content: []model.ContentBlock{{Type: model.BlockTypeText, Text: ev.IdempotencyKey}},
+			}, nil
+		},
+	})
+	if err != nil || batchA == nil {
+		t.Fatalf("ClaimNextRunnableSessionBatch(A) = (%+v, %v)", batchA, err)
+	}
+	if batchA.Run.SessionID != runSessA.ID || batchA.Run.ToolProfile != "readonly" || batchA.Run.Epoch != 1 {
+		t.Fatalf("batchA.Run = %+v", batchA.Run)
+	}
+	if len(batchA.Events) != 2 || batchA.Events[0].IdempotencyKey != "a-1" || batchA.Events[1].IdempotencyKey != "a-2" {
+		t.Fatalf("batchA.Events = %+v, want [a-1, a-2]", batchA.Events)
+	}
+	if len(batchA.Messages) != 2 || batchA.Messages[0].RunID != batchA.Run.ID || batchA.Messages[0].Content[0].Text != "a-1" || batchA.Messages[1].Content[0].Text != "a-2" {
+		t.Fatalf("batchA.Messages = %+v", batchA.Messages)
+	}
+
+	// Next claim skips running A and picks B.
+	batchB, err := st.ClaimNextRunnableSessionBatch(ctx, store.ClaimSessionBatchParams{CoalesceLimit: 4})
+	if err != nil || batchB == nil || batchB.Run.SessionID != runSessB.ID || len(batchB.Events) != 1 || batchB.Events[0].IdempotencyKey != "b-1" {
+		t.Fatalf("ClaimNextRunnableSessionBatch(B) = (%+v, %v)", batchB, err)
+	}
+
+	// ListRunningRuns returns only running runs across all sessions, excluding queued/terminal runs.
+	queuedRun, err := st.CreateRun(ctx, store.Run{SessionID: pausedSess.ID, Status: store.RunStatusQueued})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.TransitionRunStatus(ctx, store.TransitionRunParams{
+		RunID: batchB.Run.ID, ExpectedEpoch: batchB.Run.Epoch, ToStatus: store.RunStatusCompleted, StopReason: model.StopReasonStop,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	running, err := st.ListRunningRuns(ctx)
+	if err != nil || len(running) != 1 || running[0].ID != batchA.Run.ID || running[0].ID == queuedRun.ID {
+		t.Fatalf("ListRunningRuns = (%+v, %v), want only %s", running, err, batchA.Run.ID)
+	}
 }

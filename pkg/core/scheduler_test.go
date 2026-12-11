@@ -427,9 +427,12 @@ func TestSchedulerPauseQueuesAndResumeAutoWakes(t *testing.T) {
 	t.Parallel()
 
 	prov := model.NewReplayProvider([]model.ReplayTurn{
+		turnEvents(model.StopReasonStop, nil, testkit.TextBlock("probe ok")),
 		turnEvents(model.StopReasonStop, nil, testkit.TextBlock("processed backlog")),
 	})
-	rt := newSchedulerTestRuntime(t, prov, core.WithWorkerCount(2), core.WithPollInterval(20*time.Millisecond))
+	// Use a poll interval much longer than the wakeup wait timeout so fallback polling
+	// cannot mask a missing wakeup signal from ResumeSession.
+	rt := newSchedulerTestRuntime(t, prov, core.WithWorkerCount(1), core.WithPollInterval(10*time.Second))
 	ctx := context.Background()
 
 	archAt := time.Now().UTC()
@@ -438,6 +441,7 @@ func TestSchedulerPauseQueuesAndResumeAutoWakes(t *testing.T) {
 		t.Fatalf("PauseSession(archived) = (%+v, %v)", pausedArch, err)
 	}
 
+	probeSess := mustCreateSession(t, rt, store.Session{Title: "Probe"})
 	sess := mustCreateSession(t, rt, store.Session{Title: "PauseResume"})
 	sub := mustSubscribeSession(t, rt, sess.ID)
 	mustStartScheduler(t, rt)
@@ -460,26 +464,41 @@ func TestSchedulerPauseQueuesAndResumeAutoWakes(t *testing.T) {
 	mustSendMsg(t, rt, sess.ID, "paused-1", "queued message 1")
 	mustSendMsg(t, rt, sess.ID, "paused-2", "queued message 2")
 
-	// Wait past multiple poll intervals and confirm zero Runs started while paused.
-	time.Sleep(80 * time.Millisecond)
-	if runs, err := rt.Store().ListRuns(ctx, sess.ID); err != nil || len(runs) != 0 || len(prov.Calls()) != 0 {
+	// Run a probe message through the single worker so we prove the worker loop is active,
+	// scanned the paused queue, skipped it, and returned to its 10s idle wait.
+	mustSendMsg(t, rt, probeSess.ID, "probe-1", "probe")
+	waitForRunCount(t, rt, probeSess.ID, store.RunStatusCompleted, 1)
+
+	if runs, err := rt.Store().ListRuns(ctx, sess.ID); err != nil || len(runs) != 0 || len(prov.Calls()) != 1 {
 		t.Fatalf("unexpected activity while paused: runs=%d calls=%d err=%v", len(runs), len(prov.Calls()), err)
 	}
 	if pending, err := rt.Store().ListPendingEvents(ctx, sess.ID); err != nil || len(pending) != 2 {
 		t.Fatalf("pending events while paused = (%d, %v), want 2", len(pending), err)
 	}
 
+	// Call ResumeSession only ONCE and require completion well before the 10s PollInterval.
 	resumedSess, err := rt.ResumeSession(ctx, sess.ID)
 	if err != nil || resumedSess.Paused || resumedSess.Version != 3 {
 		t.Fatalf("ResumeSession = (%+v, %v), want Paused=false Version=3", resumedSess, err)
 	}
-	if resumedAgain, err := rt.ResumeSession(ctx, sess.ID); err != nil || resumedAgain.Paused || resumedAgain.Version != 3 {
-		t.Fatalf("idempotent ResumeSession = (%+v, %v), want Version=3", resumedAgain, err)
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		runs, err := rt.Store().ListRuns(ctx, sess.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(runs) == 1 && runs[0].Status == store.RunStatusCompleted {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("single ResumeSession did not wake worker before 10s poll interval; runs=%+v", runs)
+		}
+		time.Sleep(10 * time.Millisecond)
 	}
 
-	runs := waitForRunCount(t, rt, sess.ID, store.RunStatusCompleted, 1)
-	if len(runs) != 1 {
-		t.Fatalf("runs after resume = %d, want 1", len(runs))
+	// Separately verify repeated ResumeSession is idempotent and does not bump Version.
+	if resumedAgain, err := rt.ResumeSession(ctx, sess.ID); err != nil || resumedAgain.Paused || resumedAgain.Version != 3 {
+		t.Fatalf("idempotent ResumeSession = (%+v, %v), want Version=3", resumedAgain, err)
 	}
 	if pending, err := rt.Store().ListPendingEvents(ctx, sess.ID); err != nil || len(pending) != 0 {
 		t.Fatalf("pending events after resume = (%d, %v), want 0", len(pending), err)
@@ -876,4 +895,278 @@ func TestSchedulerToolProfileCustomEventsAndShutdown(t *testing.T) {
 			t.Fatal("missing EventRunFinished(aborted) before EventBus closed during Shutdown")
 		}
 	})
+}
+
+func TestSchedulerInjectedLockBorrowingOrphanRecoveryValidationAndEventOrder(t *testing.T) {
+	t.Parallel()
+
+	t.Run("injected SchedulerLock allows only one active runtime at a time", func(t *testing.T) {
+		t.Parallel()
+		home := t.TempDir()
+		lock, err := core.AcquireSchedulerLock(home)
+		if err != nil {
+			t.Fatalf("AcquireSchedulerLock: %v", err)
+		}
+		defer func() { _ = lock.Release() }()
+
+		rt1, err := core.New(core.WithHome(home), core.WithSchedulerLock(lock), core.WithWorkerCount(1))
+		if err != nil {
+			t.Fatalf("New(rt1): %v", err)
+		}
+		defer func() { _ = rt1.Close() }()
+		rt2, err := core.New(core.WithHome(home), core.WithSchedulerLock(lock), core.WithWorkerCount(1))
+		if err != nil {
+			t.Fatalf("New(rt2): %v", err)
+		}
+		defer func() { _ = rt2.Close() }()
+
+		if err := rt1.Start(context.Background()); err != nil {
+			t.Fatalf("rt1.Start: %v", err)
+		}
+		if err := rt2.Start(context.Background()); !errors.Is(err, core.ErrSchedulerLocked) {
+			t.Fatalf("concurrent rt2.Start with same injected lock = %v, want ErrSchedulerLocked", err)
+		}
+		if err := rt1.Shutdown(context.Background()); err != nil {
+			t.Fatalf("rt1.Shutdown: %v", err)
+		}
+		// After rt1 fully stops its workers, rt2 may borrow the caller-owned lock.
+		if err := rt2.Start(context.Background()); err != nil {
+			t.Fatalf("rt2.Start after rt1.Shutdown: %v", err)
+		}
+		if err := rt2.Shutdown(context.Background()); err != nil {
+			t.Fatalf("rt2.Shutdown: %v", err)
+		}
+		// Caller still owns the OS lock until explicit Release().
+		if _, err := core.AcquireSchedulerLock(home); !errors.Is(err, core.ErrSchedulerLocked) {
+			t.Fatalf("AcquireSchedulerLock while caller still holds lock = %v, want ErrSchedulerLocked", err)
+		}
+	})
+
+	t.Run("Start recovers orphan running Run and unknown side-effect Action without replaying", func(t *testing.T) {
+		t.Parallel()
+		prov := model.NewReplayProvider([]model.ReplayTurn{
+			turnEvents(model.StopReasonStop, nil, testkit.TextBlock("fresh run succeeded")),
+		})
+		rt := newSchedulerTestRuntime(t, prov, core.WithWorkerCount(1))
+		ctx := context.Background()
+		sess := mustCreateSession(t, rt, store.Session{Title: "CrashRecovery"})
+
+		// Simulate a crashed prior process leaving a running Run and an in-flight side-effect Action.
+		orphanRun, err := rt.Store().CreateRun(ctx, store.Run{SessionID: sess.ID, Status: store.RunStatusRunning})
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, actions, err := rt.Store().CommitAssistantStepActions(ctx, store.CommitStepActionsParams{
+			RunID:         orphanRun.ID,
+			ExpectedEpoch: orphanRun.Epoch,
+			StepNo:        1,
+			Message: store.StoredMessage{
+				Role:       model.RoleAssistant,
+				StopReason: model.StopReasonToolUse,
+				Content:    []model.ContentBlock{testkit.ToolUseBlock("tu_side", "write_file", `{"path":"a.txt"}`)},
+			},
+			Actions: []store.Action{{
+				ActionIndex:    0,
+				ToolUseID:      "tu_side",
+				ToolName:       "write_file",
+				ResolvedTarget: "a.txt",
+				ArgsJSON:       json.RawMessage(`{"path":"a.txt"}`),
+				SideEffect:     true,
+			}},
+		})
+		if err != nil || len(actions) != 1 {
+			t.Fatalf("CommitAssistantStepActions = (%+v, %v)", actions, err)
+		}
+		if _, err := rt.Store().TransitionActionState(ctx, store.TransitionActionParams{
+			ActionID:      actions[0].ID,
+			ExpectedEpoch: orphanRun.Epoch,
+			ToState:       store.ActionStateRunning,
+		}); err != nil {
+			t.Fatal(err)
+		}
+
+		// Queue a fresh user message before Start.
+		mustSendMsg(t, rt, sess.ID, "after-crash-1", "continue cleanly")
+		mustStartScheduler(t, rt)
+
+		// The orphan Run must be marked failed with its running side-effect Action marked UNKNOWN,
+		// and the queued fresh message must be claimed and completed in a brand-new Run.
+		allRuns := waitForRunCount(t, rt, sess.ID, store.RunStatusCompleted, 1)
+		if len(allRuns) != 2 || allRuns[0].ID != orphanRun.ID || allRuns[0].Status != store.RunStatusFailed ||
+			allRuns[1].ID == orphanRun.ID || allRuns[1].Status != store.RunStatusCompleted {
+			t.Fatalf("allRuns = %+v, want [orphan failed, fresh completed]", allRuns)
+		}
+		recoveredRun, err := rt.Store().GetRun(ctx, orphanRun.ID)
+		if err != nil || recoveredRun.Status != store.RunStatusFailed || recoveredRun.Epoch <= orphanRun.Epoch {
+			t.Fatalf("recovered orphan run = (%+v, %v), want failed with bumped epoch", recoveredRun, err)
+		}
+		recoveredAct, err := rt.Store().GetAction(ctx, actions[0].ID)
+		if err != nil || recoveredAct.State != store.ActionStateUnknown {
+			t.Fatalf("recovered side-effect action = (%+v, %v), want UNKNOWN", recoveredAct, err)
+		}
+		if len(prov.Calls()) != 1 {
+			t.Fatalf("provider calls = %d, want 1 (orphan run must not replay)", len(prov.Calls()))
+		}
+	})
+
+	t.Run("SubmitInboxEvent rejects invalid user_message and steer blocks before enqueue", func(t *testing.T) {
+		t.Parallel()
+		prov := model.NewReplayProvider([]model.ReplayTurn{
+			turnEvents(model.StopReasonStop, nil, testkit.TextBlock("healthy session")),
+		})
+		rt := newSchedulerTestRuntime(t, prov, core.WithWorkerCount(1))
+		ctx := context.Background()
+		sess := mustCreateSession(t, rt, store.Session{Title: "BlockValidation"})
+
+		for _, evType := range []string{core.InboxEventTypeUserMessage, "steer"} {
+			if _, inserted, err := rt.SubmitInboxEvent(ctx, core.SubmitEventRequest{
+				IdempotencyKey: "bad-" + evType,
+				SessionID:      sess.ID,
+				Type:           evType,
+				Payload:        json.RawMessage(`{"blocks":[{"type":"bogus"}]}`),
+			}); !errors.Is(err, store.ErrInvalidInput) || inserted {
+				t.Fatalf("SubmitInboxEvent(%s, bogus block) = (%v, %v), want ErrInvalidInput", evType, inserted, err)
+			}
+		}
+		if pending, err := rt.Store().ListPendingEvents(ctx, sess.ID); err != nil || len(pending) != 0 {
+			t.Fatalf("pending events after rejected payloads = (%d, %v), want 0", len(pending), err)
+		}
+
+		mustStartScheduler(t, rt)
+		mustSendMsg(t, rt, sess.ID, "good-1", "valid message")
+		waitForRunCount(t, rt, sess.ID, store.RunStatusCompleted, 1)
+	})
+
+	t.Run("EventInboxUpdated pending always precedes claimed for same event under rapid polling", func(t *testing.T) {
+		t.Parallel()
+		const total = 8
+		turns := make([]model.ReplayTurn, total)
+		for i := range total {
+			turns[i] = turnEvents(model.StopReasonStop, nil, testkit.TextBlock(fmt.Sprintf("ok-%d", i)))
+		}
+		prov := model.NewReplayProvider(turns)
+		rt := newSchedulerTestRuntime(t, prov, core.WithWorkerCount(4), core.WithPollInterval(5*time.Millisecond), core.WithCoalesceLimit(1))
+		sess := mustCreateSession(t, rt, store.Session{Title: "EventOrder"})
+		sub, err := rt.Events().Subscribe(context.Background(), core.SubscribeOptions{SessionID: sess.ID, BufferSize: 512})
+		if err != nil {
+			t.Fatalf("Subscribe: %v", err)
+		}
+		t.Cleanup(func() { _ = sub.Close() })
+		mustStartScheduler(t, rt)
+
+		for i := range total {
+			mustSendMsg(t, rt, sess.ID, fmt.Sprintf("ord-%d", i), fmt.Sprintf("msg-%d", i))
+			waitForRunCount(t, rt, sess.ID, store.RunStatusCompleted, i+1)
+		}
+
+		pendingSeq := make(map[string]uint64, total)
+		claimedSeq := make(map[string]uint64, total)
+		events := waitForEvents(t, sub, func(evs []core.Event) bool {
+			finished := 0
+			for _, ev := range evs {
+				if ev.Type == core.EventRunFinished {
+					finished++
+				}
+			}
+			return finished >= total
+		})
+		for _, ev := range events {
+			if ev.Type != core.EventInboxUpdated {
+				continue
+			}
+			var data core.InboxEventData
+			if err := json.Unmarshal(ev.Data, &data); err != nil {
+				t.Fatalf("unmarshal inbox event: %v", err)
+			}
+			switch data.Status {
+			case store.InboxEventStatusPending:
+				pendingSeq[data.EventID] = ev.Seq
+			case store.InboxEventStatusClaimed:
+				claimedSeq[data.EventID] = ev.Seq
+			}
+		}
+		if len(claimedSeq) != total || len(pendingSeq) != total {
+			t.Fatalf("inbox notification counts pending=%d claimed=%d, want %d each", len(pendingSeq), len(claimedSeq), total)
+		}
+		for evID, cSeq := range claimedSeq {
+			pSeq, ok := pendingSeq[evID]
+			if !ok || pSeq >= cSeq {
+				t.Fatalf("event %s out of order: pending seq=%d (ok=%v), claimed seq=%d", evID, pSeq, ok, cSeq)
+			}
+		}
+	})
+}
+
+func TestSchedulerRelativeHomeAndChdirLockIdentity(t *testing.T) {
+	origWD, err := os.Getwd()
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chdir(origWD) })
+
+	dirA := t.TempDir()
+	dirB := t.TempDir()
+
+	// 1. Relative WithHome("data") in dirA must remain pinned to dirA/data even after Chdir(dirB).
+	if err := os.Chdir(dirA); err != nil {
+		t.Fatal(err)
+	}
+	rtA, err := core.New(core.WithHome("data"), core.WithWorkerCount(1))
+	if err != nil {
+		t.Fatalf("core.New(relative data in dirA): %v", err)
+	}
+	t.Cleanup(func() { _ = rtA.Close() })
+
+	wantHomeA, err := filepath.EvalSymlinks(filepath.Join(dirA, "data"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	gotHomeA, err := filepath.EvalSymlinks(rtA.HomeDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if gotHomeA != wantHomeA {
+		t.Fatalf("rtA.HomeDir() = %q (resolved %q), want %q", rtA.HomeDir(), gotHomeA, wantHomeA)
+	}
+
+	if err := os.Chdir(dirB); err != nil {
+		t.Fatal(err)
+	}
+	if err := rtA.Start(context.Background()); err != nil {
+		t.Fatalf("rtA.Start after Chdir(dirB): %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(dirB, "data", core.SchedulerLockFileName)); !os.IsNotExist(err) {
+		t.Fatalf("unexpected lock file created in dirB: err=%v", err)
+	}
+	if _, err := core.AcquireSchedulerLock(filepath.Join(dirA, "data")); !errors.Is(err, core.ErrSchedulerLocked) {
+		t.Fatalf("AcquireSchedulerLock(dirA/data) while rtA running = %v, want ErrSchedulerLocked", err)
+	}
+	if err := rtA.Shutdown(context.Background()); err != nil {
+		t.Fatalf("rtA.Shutdown: %v", err)
+	}
+
+	// 2. Lock acquired via relative path "data" in dirA must be rejected when creating a Runtime
+	// for relative path "data" in dirB after Chdir(dirB).
+	if err := os.Chdir(dirA); err != nil {
+		t.Fatal(err)
+	}
+	lockA, err := core.AcquireSchedulerLock("data")
+	if err != nil {
+		t.Fatalf("AcquireSchedulerLock(relative data in dirA): %v", err)
+	}
+	t.Cleanup(func() { _ = lockA.Release() })
+
+	if err := os.Chdir(dirB); err != nil {
+		t.Fatal(err)
+	}
+	// Pre-create dirB/data/runtime.lock as a distinct file to ensure os.SameFile rejects it.
+	if err := os.MkdirAll(filepath.Join(dirB, "data"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dirB, "data", core.SchedulerLockFileName), []byte{}, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := core.New(core.WithHome("data"), core.WithSchedulerLock(lockA)); !errors.Is(err, core.ErrInvalidConfig) {
+		t.Fatalf("New(WithHome('data') in dirB with dirA lock) = %v, want ErrInvalidConfig", err)
+	}
 }
