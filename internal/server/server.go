@@ -126,6 +126,7 @@ func isAPIPath(path string) bool {
 // watermarking and uniform JSON 404/405 handling automatically.
 func (s *Server) registerCoreRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("GET /api/capabilities", s.handleCapabilities)
+	s.registerSessionRoutes(mux)
 	s.registerEventRoutes(mux)
 	s.registerProjectRoutes(mux)
 	s.registerModelAndAuthRoutes(mux)

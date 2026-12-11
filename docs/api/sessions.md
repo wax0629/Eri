@@ -1,0 +1,347 @@
+# Eri Sessions API 契约
+
+本文定义会话（Session）CRUD、乐观版本锁（`version`）切模型与归档、历史消息游标分页以及精确分叉（Fork）接口；所有端点均遵循 [Eri HTTP / SSE API 通用契约](./README.md) 中的严格 JSON 对象解码（`1 MiB` 上限、顶层 `null` / 未知字段返回 `400 invalid_input`）、统一错误信封、游标分页及前置 `X-Eri-Event-Instance` / `X-Eri-Snapshot-Seq` 水位线头规范。
+
+> **部署与事件广播说明**：V1 默认面向本地单用户回环（`127.0.0.1`）工作台，路由层不单独提供多租户鉴权；若通过反向代理或非回环监听对外暴露，必须在入口网关层执行访问控制。写操作以 SQLite 事务落盘为准：若事务已提交但 `EventBus` 恰好已关闭导致 `session.updated` 广播跳过，服务端仍忠实返回成功状态与已提交对象，避免调用方重试产生重复会话。
+
+---
+
+## 1. 端点总览
+
+| 方法与路径 | 用途 | 成功状态码 | 领域事件 |
+| :--- | :--- | :---: | :--- |
+| `POST /api/sessions` | 创建会话（支持默认模型回退） | `201 Created` | `session.updated` (`action: "created"`) |
+| `GET /api/sessions` | 过滤与游标分页查询会话列表 | `200 OK` | — |
+| `GET /api/sessions/{session_id}` | 查询单个会话详情 | `200 OK` | — |
+| `PATCH /api/sessions/{session_id}` | 乐观锁局部更新会话 / 切换模型 / 归档 | `200 OK` | `session.updated` (`action: "updated"`) |
+| `DELETE /api/sessions/{session_id}` | 永久删除会话（级联清理运行/消息，保留已分叉子会话） | `204 No Content` | `session.updated` (`action: "deleted"`) |
+| `GET /api/sessions/{session_id}/messages` | 按 `seq ASC` 游标分页读取历史消息 | `200 OK` | — |
+| `POST /api/sessions/{session_id}/fork` | 按 `(run_id, step_no)` 或 `up_to_seq` 精确分叉子会话 | `201 Created` | `session.updated` (`action: "forked"`) |
+
+---
+
+## 2. 核心 DTO 结构
+
+### 2.1 `Session` 响应对象
+
+```json
+{
+  "id": "ses_019b1234567890abcdef1234",
+  "project_id": "prj_019b1234567890abcdef1234",
+  "parent_session_id": "",
+  "forked_up_to_seq": 0,
+  "title": "重构存储层",
+  "active_model": "anthropic/claude-sonnet-4-5",
+  "paused": false,
+  "archived_at": null,
+  "version": 1,
+  "metadata": {},
+  "created_at": "2026-12-11T04:00:00.123456789Z",
+  "updated_at": "2026-12-11T04:00:00.123456789Z"
+}
+```
+
+| 字段 | 类型 | 说明 |
+| :--- | :--- | :--- |
+| `id` | `string` | 会话唯一 ID（格式 `ses_<24hex>`） |
+| `project_id` | `string` | 所属项目 ID；未关联项目时为 `""` |
+| `parent_session_id` | `string` | 分叉来源父会话 ID；根会话或父会话已删除时为 `""` |
+| `forked_up_to_seq` | `integer` | 从父会话继承的包含式最大消息序号 `seq`；非分叉会话为 `0` |
+| `title` | `string` | 会话标题，可为空字符串 `""` |
+| `active_model` | `string` | 当前生效模型引用（规范格式 `<provider>/<model>`），未设置时为 `""` |
+| `paused` | `boolean` | 会话是否处于暂停调度状态（由运行控制面管理，`PATCH` 不修改该字段） |
+| `archived_at` | `string \| null` | 归档时间的 RFC 3339 UTC 字符串；未归档时固定为 `null` |
+| `version` | `integer` | 乐观并发版本号，创建时为 `1`，每次成功更新单调 `+1` |
+| `metadata` | `object` | 扩展 JSON 对象，默认 `{}`，永不为 `null` |
+| `created_at` | `string` | 创建时间（RFC 3339 UTC） |
+| `updated_at` | `string` | 最近更新时间（RFC 3339 UTC） |
+
+### 2.2 `Message` 响应对象
+
+```json
+{
+  "id": "msg_019b1234567890abcdef1234",
+  "session_id": "ses_019b1234567890abcdef1234",
+  "seq": 2,
+  "run_id": "run_019b1234567890abcdef1234",
+  "step_no": 1,
+  "role": "assistant",
+  "content": [
+    {"type": "thinking", "text": "plan", "signature": "sig_1"},
+    {"type": "tool_use", "tool_use_id": "call_1", "tool_name": "read", "tool_input": {"path": "main.go"}}
+  ],
+  "provider": "anthropic",
+  "wire_api": "anthropic-messages",
+  "model": "claude-sonnet-4-5",
+  "thinking_level": "medium",
+  "stop_reason": "toolUse",
+  "usage": {
+    "uncached_input_tokens": 100,
+    "cache_read_tokens": 50,
+    "cache_write_tokens": 0,
+    "output_tokens": 20,
+    "reasoning_tokens": 5,
+    "has_cache_breakdown": true
+  },
+  "cost": {
+    "cost_usd": null,
+    "status": "unknown"
+  },
+  "metadata": {},
+  "created_at": "2026-12-11T04:00:01.000000000Z"
+}
+```
+
+* **`cost.cost_usd == null` 不变量（Issue `#5 §3.2 #6`）**：当单次调用缺少用量或任一非零 token 桶缺少单价时，`cost.status` 为 `"unknown"` 且 `cost.cost_usd` **严格保持 `null`**，绝不按 `0` 混算；仅当 `status` 为 `"exact"` 或 `"estimated"` 时 `cost.cost_usd` 为非负有限浮点数。
+* **溯源可选字段**：`run_id`、`provider`、`wire_api`、`model`、`thinking_level`、`stop_reason`、`error_message` 仅在值为空时省略（例如通过 `AppendMessage` 独立写入或被 `fork` 复制出的历史消息不包含 `run_id`；通过 `CommitRunStep` 提交的 `user` / `assistant` / `tool_result` 消息均会保留 `run_id`）；`usage` 在无用量记录时为 `null`；`content` 永不为 `null`（空数组为 `[]`）。
+
+### 2.3 `session.updated` 领域事件载荷（`data`）
+
+前端通过单连接 `GET /api/events` 接收 `type: "session.updated"` 事件以实时维护会话树与置顶排序：
+
+* **`action: "created" | "updated"`**（显式输出完整摘要字段，**不对可清空字段使用 `omitempty`**，保证取消归档 `archived_at: null`、解绑项目 `project_id: ""`、清空 `title` / `active_model` 时前端可直接浅合并或替换而不丢字段）：
+  ```json
+  {
+    "action": "updated",
+    "session_id": "ses_019b1234567890abcdef1234",
+    "project_id": "",
+    "parent_session_id": "ses_019b1234567890abcdef0000",
+    "forked_up_to_seq": 3,
+    "title": "",
+    "active_model": "",
+    "paused": false,
+    "archived_at": null,
+    "version": 4,
+    "updated_at": "2026-12-11T04:05:00.000000000Z"
+  }
+  ```
+* **`action: "deleted"`**：仅包含 `{"action": "deleted", "session_id": "ses_..."}`。
+* **`action: "forked"`**：由 `Runtime.ForkSession` 广播，包含 `action`、`session_id`、`parent_session_id`、`forked_up_to_seq`（以及非空时的 `project_id`、`title`、`active_model`、`source_run_id`、`source_step_no`）。
+
+---
+
+## 3. 端点详述
+
+### 3.1 `POST /api/sessions` — 创建会话
+
+#### 请求体（JSON 对象，至少传 `{}`；显式字段均不可传 `null`）
+
+| 字段 | 必填 | 类型 | 说明与校验策略 |
+| :--- | :---: | :--- | :--- |
+| `project_id` | 否 | `string` | 所属项目 ID；不可传 `null` 或含空白字符；若指定了不存在的 `project_id`，SQLite 外键约束触发 `400 invalid_input` |
+| `title` | 否 | `string` | 会话标题，默认 `""`（不可传 `null`） |
+| `active_model` | 否 | `string` | 目标模型引用（`<provider>/<model>` 或唯一 `<model>`，不可传 `null`）；详见下方校验策略 |
+| `metadata` | 否 | `object` | 必须为 JSON 对象（传 `null`、数组或标量返回 `400 invalid_input`），省略默认 `{}` |
+
+#### `active_model` 解析与校验策略
+1. **省略或空串 `""`**：自动采用运行时 `DefaultModel`（若未配置默认模型则保持 `""`；若已配置且能在 `models.json` 解析，则归一化为规范 `<provider>/<model>`）。
+2. **显式指定非空值**：
+   * 语法非法（含空白字符，或形如 `"openai/"`、`"/gpt-5"` 的残缺斜杠引用）→ `400 invalid_input`；
+   * 在 `models.json` 中不存在 → `404 not_found`；
+   * 裸模型名同时匹配多个 Provider → `409 conflict`；
+   * 解析成功 → 归一化并持久化规范形式 `<provider>/<model>`。
+
+#### 示例
+
+```http
+POST /api/sessions HTTP/1.1
+Content-Type: application/json
+
+{
+  "project_id": "prj_019b1234567890abcdef1234",
+  "title": "排查构建问题",
+  "active_model": "gpt-5",
+  "metadata": {"source": "web"}
+}
+```
+
+```http
+HTTP/1.1 201 Created
+Content-Type: application/json; charset=utf-8
+X-Eri-Event-Instance: eb_9f3a1c2d4e5f6a7b
+X-Eri-Snapshot-Seq: 1
+
+{
+  "id": "ses_019b1234567890abcdef1234",
+  "project_id": "prj_019b1234567890abcdef1234",
+  "parent_session_id": "",
+  "forked_up_to_seq": 0,
+  "title": "排查构建问题",
+  "active_model": "openai/gpt-5",
+  "paused": false,
+  "archived_at": null,
+  "version": 1,
+  "metadata": {"source": "web"},
+  "created_at": "2026-12-11T04:00:00.123456789Z",
+  "updated_at": "2026-12-11T04:00:00.123456789Z"
+}
+```
+
+同时通过全局 `EventBus` 广播 `session.updated`（`data.action = "created"`）。
+
+---
+
+### 3.2 `GET /api/sessions` — 查询会话列表
+
+按 **`updated_at DESC, id DESC`** 稳定排序（最近更新置顶），默认排除已归档会话。
+
+#### 查询参数
+
+| 参数 | 类型 | 默认值 | 说明 |
+| :--- | :--- | :--- | :--- |
+| `project_id` | `string` | `""`（不过滤） | 按所属项目 ID 过滤；重复传参或纯空白返回 `400 invalid_input` |
+| `include_archived` | `"true" \| "false"` | `"false"` | 是否包含已归档会话；非 `"true"`/`"false"` 或重复传参返回 `400 invalid_input` |
+| `marker` | `string` | `""` | 上页 `next_marker` 返回的稳定会话 `id`（独占游标） |
+| `limit` | `integer` | `50` | 分页条数，范围 `1..200` |
+
+#### 响应示例 (`200 OK`)
+
+```json
+{
+  "items": [
+    {
+      "id": "ses_019b1234567890abcdef1234",
+      "project_id": "prj_019b1234567890abcdef1234",
+      "parent_session_id": "",
+      "forked_up_to_seq": 0,
+      "title": "排查构建问题",
+      "active_model": "openai/gpt-5",
+      "paused": false,
+      "archived_at": null,
+      "version": 1,
+      "metadata": {"source": "web"},
+      "created_at": "2026-12-11T04:00:00.123456789Z",
+      "updated_at": "2026-12-11T04:00:00.123456789Z"
+    }
+  ],
+  "next_marker": "ses_019b1234567890abcdef1234",
+  "has_more": true
+}
+```
+
+---
+
+### 3.3 `GET /api/sessions/{session_id}` — 获取会话详情
+
+* 成功返回 `200 OK` 与单个 `Session` JSON 对象。
+* 会话不存在返回 `404 not_found`。
+
+---
+
+### 3.4 `PATCH /api/sessions/{session_id}` — 乐观锁局部更新
+
+带乐观版本锁局部更新会话属性；**未传递的字段保持原值不变**。
+
+#### 请求体字段
+
+| 字段 | 必填 | 类型 | 说明 |
+| :--- | :---: | :--- | :--- |
+| `version` | **是** | `integer` | 客户端当前持有的乐观版本号（必须 `>= 1`；缺失、`null` 或 `< 1` 返回 `400 invalid_input`） |
+| `project_id` | 否 | `string \| null` | 更新关联项目 ID；传 `""` 或 `null` 解除项目关联；目标项目不存在返回 `400 invalid_input` |
+| `title` | 否 | `string` | 更新标题（传 `null` 返回 `400 invalid_input`） |
+| `active_model` | 否 | `string` | 切换活跃模型（沿用创建时的模型校验与 `<provider>/<model>` 归一化规则；传 `""` 清空绑定；传 `null` 返回 `400 invalid_input`） |
+| `archived` | 否 | `boolean` | `true` 归档（首次归档写入当前 UTC 时间到 `archived_at`）；`false` 取消归档（将 `archived_at` 置为 `null`）；传 `null` 返回 `400 invalid_input` |
+| `metadata` | 否 | `object` | 全量替换 `metadata` JSON 对象（传 `null` 或非对象返回 `400 invalid_input`） |
+
+> 至少须提供一个除 `version` 外的可更新字段，否则返回 `400 invalid_input`。
+
+#### 并发与版本冲突保护（Issue `#5 §3.2 #8`）
+* 数据库层执行 `UPDATE sessions SET ... version = version + 1 ... WHERE id = ? AND version = ?`。
+* 若持久化 `version` 与请求 `version` 不一致（过期提交或并发竞态落败），服务端直接返回 **`409 conflict`**，绝不静默覆盖既有数据；成功后返回最新 `Session`（`version + 1`）并广播 `session.updated`（`data.action = "updated"`）。
+
+---
+
+### 3.5 `DELETE /api/sessions/{session_id}` — 删除会话
+
+* 永久删除会话，数据库外键自动级联清理归属于该会话的 `runs`、`messages`、`actions` 与 `event_inbox` 记录；已从该会话分叉出的子会话继续保留（其 `parent_session_id` 置空为 `""`）。
+* 成功返回 **`204 No Content`**（无响应体，保留 `X-Eri-Event-Instance` / `X-Eri-Snapshot-Seq` 响应头）并广播 `session.updated`（`data.action = "deleted"`）。
+* 会话不存在返回 `404 not_found`。
+
+---
+
+### 3.6 `GET /api/sessions/{session_id}/messages` — 历史消息游标分页
+
+先校验会话存在（不存在返回 `404 not_found`），再按线性 **`seq ASC`** 返回不可变历史消息列表；空历史返回 `{"items":[],"next_marker":"","has_more":false}`。
+
+#### 查询参数
+* `marker`（可选字符串）：上一页 `next_marker` 返回的消息 `seq` 十进制字符串（如 `"50"`，独占游标；非法或不在当前快照内返回 `400 invalid_input`）。
+* `limit`（可选整数）：默认 `50`，允许 `1..200`。
+
+#### 响应示例 (`200 OK`)
+
+```json
+{
+  "items": [
+    {
+      "id": "msg_019b1234567890abcdef0001",
+      "session_id": "ses_019b1234567890abcdef1234",
+      "seq": 1,
+      "run_id": "run_019b1234567890abcdef0001",
+      "step_no": 0,
+      "role": "user",
+      "content": [{"type": "text", "text": "inspect code"}],
+      "usage": null,
+      "cost": {"cost_usd": null, "status": "unknown"},
+      "metadata": {},
+      "created_at": "2026-12-11T04:00:00.200000000Z"
+    }
+  ],
+  "next_marker": "",
+  "has_more": false
+}
+```
+
+---
+
+### 3.7 `POST /api/sessions/{session_id}/fork` — 精确分叉子会话
+
+基于 `Runtime.ForkSession` 在单个 SQLite 事务内创建子会话，复制源会话 `seq <= up_to_seq` 的全部不可变历史消息（新子会话初始 `paused = false`、`archived_at = null`、`version = 1`），**绝不修改本地工作区文件或 Git 状态**，并在成功后广播 `session.updated`（`data.action = "forked"`）。
+
+#### 请求体字段（两种定位模式严格互斥）
+
+| 字段 | 必填 | 类型 | 说明 |
+| :--- | :---: | :--- | :--- |
+| `run_id` | 条件必填 | `string` | 按步骤定位时的目标 `Run` ID（必须与 `step_no` 成对提供，且不能与 `up_to_seq` 同时传入） |
+| `step_no` | 条件必填 | `integer` | 包含式步骤上界（`>= 0`，底层定位该 Run 中 `step_no <= ?` 的最大消息 `seq`）；仅传 `step_no` 不传 `run_id` 或只传 `run_id` 不传 `step_no` 均返回 `400 invalid_input` |
+| `up_to_seq` | 条件必填 | `integer` | 显式包含式截断序号（`>= 0`，传 `0` 表示仅继承元数据创建空历史子会话）；不可与 `run_id` 同时传入 |
+| `title` | 否 | `string` | 覆盖子会话标题；省略或 `""` 时继承源会话标题 |
+| `active_model` | 否 | `string` | 覆盖子会话模型；省略或 `""` 时继承源会话模型；非空时按第 3.1 节相同规则校验并归一化 |
+
+> 请求体 `{}`（既未指定 `(run_id, step_no)` 也未指定 `up_to_seq`）或同时传入 `run_id` 与 `up_to_seq`（含 `up_to_seq: 0`）均返回 `400 invalid_input`。
+
+#### 半残步骤 Fork 拒绝契约（`#89` 决议）
+为保证分叉后的子会话历史永远处于可继续推理的自洽边界，底层 `store.ResolveForkSeq` / `store.ForkSession` 会校验截断边界 `<= up_to_seq` 内不存在未终结的 `actions`（`state NOT IN ('ACCEPTED', 'BLOCKED')`）且不存在未配对 `tool_result` 的 `tool_use` 块：
+* 若按 `(run_id, step_no)` 分叉的 Step 仍处于 `tool_use` 未收齐 `tool_result` 的中间态，或显式 `up_to_seq` 恰好切开了一条 `assistant(tool_use)` 与其配对 `tool_result` 消息，服务端统一将 `store.ErrIncompleteStep` 映射为 **`409 conflict`** 并拒绝创建子会话（同时不广播 `session.updated`）。
+* 该步骤之前的已完成步骤（如 `step_no: 0`）仍可正常分叉。
+
+#### 成功响应示例 (`201 Created`)
+
+```json
+{
+  "id": "ses_019b1234567890abcdef9999",
+  "project_id": "prj_019b1234567890abcdef1234",
+  "parent_session_id": "ses_019b1234567890abcdef1234",
+  "forked_up_to_seq": 3,
+  "title": "从 Step 1 分叉尝试新方案",
+  "active_model": "openai/gpt-5",
+  "paused": false,
+  "archived_at": null,
+  "version": 1,
+  "metadata": {"source": "web"},
+  "created_at": "2026-12-11T04:05:00.000000000Z",
+  "updated_at": "2026-12-11T04:05:00.000000000Z"
+}
+```
+
+---
+
+## 4. 错误码映射汇总
+
+| HTTP 状态 | `error.code` | 典型触发原因 |
+| :---: | :--- | :--- |
+| `400` | `invalid_input` | 畸形 JSON、未知字段、非法路径/分页参数、缺失或非法 `version`、空更新体、非法 `metadata`、不存在的 `project_id`、`active_model` 语法非法、非法 `fork` 参数组合 |
+| `404` | `not_found` | `session_id` 不存在、跨会话或不存在的 `run_id` / 该 Run 截至目标 `step_no` 没有消息、显式指定的 `active_model` 未在 `models.json` 配置 |
+| `405` | `method_not_allowed` | 路径匹配但 HTTP 方法不支持 |
+| `409` | `conflict` | `PATCH` 乐观锁 `version` 过期或并发写冲突；`POST /fork` 命中未收齐 `tool_result` 或切分 `tool_use`/`tool_result` 的半残步骤（`store.ErrIncompleteStep`）；裸模型名在多个 Provider 下歧义 |
+| `413` | `request_too_large` | 请求体超过 `1 MiB` |
+| `503` | `runtime_closed` | Runtime 或 SQLite Store 已关闭 |
