@@ -382,14 +382,6 @@ func validateOptionalID(val, field string) error {
 	return nil
 }
 
-func validateMetadataObject(raw json.RawMessage) error {
-	trimmed := bytes.TrimSpace(raw)
-	if len(trimmed) == 0 || trimmed[0] != '{' {
-		return invalidFieldError("metadata", "metadata must be a JSON object")
-	}
-	return nil
-}
-
 func validateCreateSessionRequest(req createSessionRequest) error {
 	for _, chk := range []struct {
 		field       string
