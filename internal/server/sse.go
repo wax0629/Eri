@@ -29,12 +29,8 @@ func (s *Server) handleEvents(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) serveEvents(w http.ResponseWriter, r *http.Request, heartbeatInterval, writeTimeout time.Duration) {
-	if s == nil || s.isClosed() || s.runtime == nil || s.runtime.Events() == nil {
+	if s.isClosed() || s.runtime.Events() == nil {
 		writeAPIError(w, core.ErrRuntimeClosed)
-		return
-	}
-	if r == nil {
-		writeAPIError(w, newAPIError(http.StatusBadRequest, ErrCodeInvalidInput, "request is required", nil))
 		return
 	}
 
@@ -45,9 +41,14 @@ func (s *Server) serveEvents(w http.ResponseWriter, r *http.Request, heartbeatIn
 	}
 
 	bus := s.runtime.Events()
-	sub, err := bus.Subscribe(r.Context(), opts)
+	subOpts := opts
+	if r.Method == http.MethodHead {
+		// HEAD probes carry no body; verify bus liveness in O(1) without scanning ring replay.
+		subOpts = core.SubscribeOptions{}
+	}
+	sub, err := bus.Subscribe(r.Context(), subOpts)
 	if err != nil {
-		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+		if errors.Is(err, context.Canceled) {
 			return
 		}
 		writeAPIError(w, err)
@@ -63,6 +64,7 @@ func (s *Server) serveEvents(w http.ResponseWriter, r *http.Request, heartbeatIn
 
 	rc := http.NewResponseController(w)
 	if err := setSSEWriteDeadline(rc, time.Time{}); err != nil {
+		writeAPIError(w, err)
 		return
 	}
 
@@ -83,7 +85,6 @@ func (s *Server) serveEvents(w http.ResponseWriter, r *http.Request, heartbeatIn
 	defer ticker.Stop()
 
 	events := sub.Events()
-	instID := bus.InstanceID()
 	for {
 		if r.Context().Err() != nil || s.isClosed() {
 			return
@@ -97,7 +98,7 @@ func (s *Server) serveEvents(w http.ResponseWriter, r *http.Request, heartbeatIn
 			if !ok {
 				return
 			}
-			if err := writeSSEEvent(w, rc, writeTimeout, instID, ev); err != nil {
+			if err := writeSSEEvent(w, rc, writeTimeout, ev); err != nil {
 				return
 			}
 			if ev.Type == core.EventResyncRequired {
@@ -130,7 +131,7 @@ func parseSSERequest(r *http.Request) (core.SubscribeOptions, error) {
 }
 
 func parseSSESessionID(r *http.Request) (string, error) {
-	if r == nil || r.URL == nil || r.URL.RawQuery == "" {
+	if r.URL.RawQuery == "" {
 		return "", nil
 	}
 	q, err := url.ParseQuery(r.URL.RawQuery)
@@ -182,37 +183,24 @@ func writeSSEComment(w http.ResponseWriter, rc *http.ResponseController, writeTi
 	return writeAndFlushSSE(w, rc, writeTimeout, fmt.Appendf(nil, ": %s\n\n", comment))
 }
 
-func writeSSEEvent(w http.ResponseWriter, rc *http.ResponseController, writeTimeout time.Duration, busInstanceID string, ev core.Event) error {
-	out := normalizeSSEEvent(busInstanceID, ev)
-	payload, err := json.Marshal(out)
+func writeSSEEvent(w http.ResponseWriter, rc *http.ResponseController, writeTimeout time.Duration, ev core.Event) error {
+	payload, err := json.Marshal(ev)
 	if err != nil {
 		return err
 	}
 	var buf bytes.Buffer
-	if out.Type != core.EventResyncRequired && out.Seq > 0 {
-		cursor := core.EventCursor{InstanceID: out.InstanceID, Seq: out.Seq}.String()
+	if ev.Type != core.EventResyncRequired && ev.Seq > 0 {
+		cursor := core.EventCursor{InstanceID: ev.InstanceID, Seq: ev.Seq}.String()
 		buf.WriteString("id: ")
 		buf.WriteString(cursor)
 		buf.WriteByte('\n')
 	}
 	buf.WriteString("event: ")
-	buf.WriteString(string(out.Type))
+	buf.WriteString(string(ev.Type))
 	buf.WriteByte('\n')
 	buf.WriteString("data: ")
 	buf.Write(payload)
 	buf.WriteString("\n\n")
 
 	return writeAndFlushSSE(w, rc, writeTimeout, buf.Bytes())
-}
-
-func normalizeSSEEvent(busInstanceID string, ev core.Event) core.Event {
-	if ev.InstanceID == "" && busInstanceID != "" {
-		ev.InstanceID = busInstanceID
-	}
-	if ev.Type == core.EventResyncRequired && ev.Resync != nil && ev.Resync.CurrentInstanceID == "" && busInstanceID != "" {
-		resyncCopy := ev.Resync.Clone()
-		resyncCopy.CurrentInstanceID = busInstanceID
-		ev.Resync = resyncCopy
-	}
-	return ev
 }

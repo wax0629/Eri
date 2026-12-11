@@ -55,7 +55,7 @@ X-Eri-Event-Instance: eb_9f3a1c2d4e5f6a7b
 X-Eri-Snapshot-Seq: 42
 ```
 
-* **写超时豁免与即时握手**：服务端使用 `http.NewResponseController(w).SetWriteDeadline(time.Time{})` 清除单连接写截止时间，写响应头后立即下发并 flush 初始注释帧 `: connected\n\n`，确保浏览器 `EventSource` 立即触发 `onopen`。
+* **写超时策略与即时握手**：服务端在空闲等待期间通过 `http.NewResponseController(w).SetWriteDeadline(time.Time{})` 豁免服务器级写超时，避免长连接被误杀；在每次单帧写出与 `Flush` 时施加 **`10s`** 单帧写超时保护（写完立即清零），防止慢速或僵死客户端无限阻塞；写响应头后立即下发并 flush 初始注释帧 `: connected\n\n`，确保浏览器 `EventSource` 立即触发 `onopen`。
 * **心跳保活**：默认每 `15s` 空闲期下发 `: keepalive\n\n` 并 flush；每次成功下发领域事件后会重置心跳计时。
 
 ### 2.2 线格式规范

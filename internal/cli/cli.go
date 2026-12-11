@@ -110,6 +110,9 @@ func runServe(ctx context.Context, args []string, stdout, stderr io.Writer) int 
 		Handler:           srv.Handler(),
 		ReadHeaderTimeout: readHeaderTimeout,
 	}
+	// Close active SSE streams immediately after Shutdown closes the listener so
+	// listeners stop accepting new traffic first while in-flight short requests drain cleanly.
+	httpServer.RegisterOnShutdown(srv.Close)
 
 	errCh := make(chan error, 1)
 	go func() {
@@ -120,9 +123,6 @@ func runServe(ctx context.Context, args []string, stdout, stderr io.Writer) int 
 
 	select {
 	case <-ctx.Done():
-		// Signal long-lived SSE streams to exit before draining HTTP so httpServer.Shutdown
-		// completes promptly while in-flight short requests still enjoy the shutdown window.
-		srv.Close()
 		httpShutdownCtx, httpCancel := context.WithTimeout(context.Background(), shutdownTimeout)
 		defer httpCancel()
 		httpErr := httpServer.Shutdown(httpShutdownCtx)

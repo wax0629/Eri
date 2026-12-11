@@ -303,20 +303,31 @@ func TestSSEValidationAndErrorResponses(t *testing.T) {
 		assertHTTPErrorEnvelope(t, closedTS.Client(), http.MethodGet, closedTS.URL+"/api/events", "", http.StatusServiceUnavailable, ErrCodeRuntimeClosed)
 	})
 
-	t.Run("nil server or request defensive checks", func(t *testing.T) {
+	t.Run("pre-header deadline or Subscribe timeout returns JSON error envelope instead of implicit 200", func(t *testing.T) {
 		t.Parallel()
-		var nilSrv *Server
-		nilSrv.Close() // defensive no-op on nil receiver
-		rec := httptest.NewRecorder()
-		nilSrv.serveEvents(rec, httptest.NewRequest(http.MethodGet, "/api/events", http.NoBody), 0, 0)
-		assertAPIError(t, rec, http.StatusServiceUnavailable, ErrCodeRuntimeClosed)
-
 		srv, _ := newTestServer(t)
-		recNilReq := httptest.NewRecorder()
-		srv.serveEvents(recNilReq, nil, 0, 0)
-		assertAPIError(t, recNilReq, http.StatusBadRequest, ErrCodeInvalidInput)
+
+		recDeadline := httptest.NewRecorder()
+		failingW := &failingDeadlineWriter{ResponseWriter: recDeadline, err: errors.New("boom deadline")}
+		srv.Handler().ServeHTTP(failingW, httptest.NewRequest(http.MethodGet, "/api/events", http.NoBody))
+		assertAPIError(t, recDeadline, http.StatusInternalServerError, ErrCodeInternalError)
+
+		expiredCtx, cancel := context.WithDeadline(context.Background(), time.Now().Add(-time.Second))
+		defer cancel()
+		recTimeout := httptest.NewRecorder()
+		reqTimeout := httptest.NewRequest(http.MethodGet, "/api/events", http.NoBody).WithContext(expiredCtx)
+		srv.Handler().ServeHTTP(recTimeout, reqTimeout)
+		assertAPIError(t, recTimeout, http.StatusInternalServerError, ErrCodeInternalError)
 	})
 }
+
+type failingDeadlineWriter struct {
+	http.ResponseWriter
+	err error
+}
+
+func (w *failingDeadlineWriter) Unwrap() http.ResponseWriter      { return w.ResponseWriter }
+func (w *failingDeadlineWriter) SetWriteDeadline(time.Time) error { return w.err }
 
 func TestSSELiveStreamReplayLastEventIDAndSessionFilter(t *testing.T) {
 	t.Parallel()
@@ -341,9 +352,36 @@ func TestSSELiveStreamReplayLastEventIDAndSessionFilter(t *testing.T) {
 		})
 		item, ev := reader.nextEvent(t)
 		wantID := core.EventCursor{InstanceID: instID, Seq: pub.Seq}.String()
-		if !item.HasID || item.ID != wantID || item.Event != string(core.EventStreamEvent) ||
+		if !item.HasID || item.ID != wantID || item.Event != "run.stream" ||
 			ev.InstanceID != instID || ev.Seq != pub.Seq || ev.Stream == nil || ev.Stream.Delta != "hello sse" {
 			t.Fatalf("SSE frame=(%+v, %+v), want id=%q", item, ev, wantID)
+		}
+		// Wire-level raw JSON key check for a regular event with non-zero step_no.
+		var raw map[string]any
+		if err := json.Unmarshal([]byte(item.Data), &raw); err != nil {
+			t.Fatalf("unmarshal raw wire JSON: %v", err)
+		}
+		if raw["instance_id"] != instID || raw["seq"] != float64(pub.Seq) || raw["type"] != "run.stream" || raw["step_no"] != float64(1) {
+			t.Fatalf("unexpected raw wire JSON for run.stream: %v", raw)
+		}
+
+		// Also verify step_no == 0 is omitted on the wire.
+		pubZeroStep := mustPublishServerEvent(t, rt, core.Event{
+			Type:      core.EventStreamEvent,
+			SessionID: "sess_live",
+			RunID:     "run_1",
+			Stream:    &model.StreamEvent{Type: model.StreamEventTextDelta, Delta: "no step"},
+		})
+		item2, _ := reader.nextEvent(t)
+		var rawZero map[string]any
+		if err := json.Unmarshal([]byte(item2.Data), &rawZero); err != nil {
+			t.Fatalf("unmarshal raw wire JSON (step_no=0): %v", err)
+		}
+		if rawZero["seq"] != float64(pubZeroStep.Seq) {
+			t.Fatalf("rawZero seq = %v, want %d", rawZero["seq"], pubZeroStep.Seq)
+		}
+		if _, exists := rawZero["step_no"]; exists {
+			t.Fatalf("expected step_no=0 to be omitted in raw wire JSON, got %v", rawZero)
 		}
 	})
 
@@ -402,21 +440,57 @@ func TestSSELiveStreamReplayLastEventIDAndSessionFilter(t *testing.T) {
 	})
 }
 
-func assertResyncAndEOF(t *testing.T, reader *sseReader, wantReason core.ResyncReason, wantAfter, wantLatest, wantOldest uint64, wantExpectedInst, wantCurrentInst string) {
+func assertResyncAndEOF(t *testing.T, reader *sseReader, wantReason string, wantAfter, wantLatest, wantOldest uint64, wantExpectedInst, wantCurrentInst string) {
 	t.Helper()
 	item, ev := reader.nextEvent(t)
 	if item.HasID {
 		t.Fatalf("resync_required frame MUST NOT contain id: line, got id=%q", item.ID)
 	}
-	if item.Event != string(core.EventResyncRequired) || ev.Seq != 0 || ev.Type != core.EventResyncRequired || ev.Resync == nil || ev.InstanceID != wantCurrentInst {
+	if item.Event != "resync_required" || ev.Seq != 0 || ev.Type != core.EventResyncRequired || ev.Resync == nil || ev.InstanceID != wantCurrentInst {
 		t.Fatalf("unexpected resync frame=(%+v, %+v)", item, ev)
 	}
 	r := ev.Resync
-	if r.Reason != wantReason || r.RequestedAfterSeq != wantAfter || r.LatestSeq != wantLatest ||
+	if string(r.Reason) != wantReason || r.RequestedAfterSeq != wantAfter || r.LatestSeq != wantLatest ||
 		r.OldestBufferedSeq != wantOldest || r.ExpectedInstanceID != wantExpectedInst || r.CurrentInstanceID != wantCurrentInst {
 		t.Fatalf("resync = %+v, want reason=%q after=%d latest=%d oldest=%d expected=%q current=%q",
 			*r, wantReason, wantAfter, wantLatest, wantOldest, wantExpectedInst, wantCurrentInst)
 	}
+
+	// Raw JSON wire-contract assertion: prevents struct omitempty regressions from hiding missing zero-value fields
+	// and pins literal wire reason strings ("cursor_evicted" / "server_restarted" / "slow_consumer").
+	var raw map[string]any
+	if err := json.Unmarshal([]byte(item.Data), &raw); err != nil {
+		t.Fatalf("unmarshal raw resync wire JSON: %v", err)
+	}
+	if seqVal, ok := raw["seq"]; !ok || seqVal != float64(0) {
+		t.Fatalf("raw resync JSON missing explicit seq=0: %v", raw)
+	}
+	if raw["type"] != "resync_required" || raw["instance_id"] != wantCurrentInst {
+		t.Fatalf("raw resync envelope mismatch: %v", raw)
+	}
+	rawResync, ok := raw["resync"].(map[string]any)
+	if !ok {
+		t.Fatalf("raw resync payload missing or not object: %v", raw)
+	}
+	for k, want := range map[string]any{
+		"reason":              wantReason,
+		"requested_after_seq": float64(wantAfter),
+		"latest_seq":          float64(wantLatest),
+		"oldest_buffered_seq": float64(wantOldest),
+		"current_instance_id": wantCurrentInst,
+	} {
+		if got, exists := rawResync[k]; !exists || got != want {
+			t.Fatalf("raw resync[%q] = (%v, exists=%v), want %v (full=%v)", k, got, exists, want, rawResync)
+		}
+	}
+	if wantExpectedInst == "" {
+		if v, exists := rawResync["expected_instance_id"]; exists {
+			t.Fatalf("expected expected_instance_id to be omitted on wire, got %q (full=%v)", v, rawResync)
+		}
+	} else if got, exists := rawResync["expected_instance_id"]; !exists || got != wantExpectedInst {
+		t.Fatalf("raw resync[expected_instance_id] = (%v, exists=%v), want %q", got, exists, wantExpectedInst)
+	}
+
 	if nextItem, err := reader.next(t); !errors.Is(err, io.EOF) {
 		t.Fatalf("expected io.EOF after resync_required, got (%+v, %v)", nextItem, err)
 	}
@@ -434,7 +508,36 @@ func TestSSEResyncRequiredAllReasons(t *testing.T) {
 		}
 		_, _, reader, closeStream := openSSEStream(t, ts.URL, fmt.Sprintf("/api/events?after_seq=1&instance_id=%s", instID), "")
 		defer closeStream()
-		assertResyncAndEOF(t, reader, core.ResyncReasonCursorEvicted, 1, 5, 3, instID, instID)
+		assertResyncAndEOF(t, reader, "cursor_evicted", 1, 5, 3, instID, instID)
+	})
+
+	t.Run("cursor_evicted with session_id filter bypasses session filtering", func(t *testing.T) {
+		t.Parallel()
+		_, rt, ts := newSSEServer(t, core.WithEventBusOptions(core.WithRingCapacity(3)))
+		instID := rt.Events().InstanceID()
+		// Advance global seq to 5 purely via sess_b while client subscribes to sess_a.
+		for range 5 {
+			mustPublishServerEvent(t, rt, core.Event{Type: core.EventInboxUpdated, SessionID: "sess_b"})
+		}
+		_, _, reader, closeStream := openSSEStream(t, ts.URL, fmt.Sprintf("/api/events?session_id=sess_a&after_seq=1&instance_id=%s", instID), "")
+		defer closeStream()
+		assertResyncAndEOF(t, reader, "cursor_evicted", 1, 5, 3, instID, instID)
+	})
+
+	t.Run("server_restarted at cold-start after_seq=0 on empty new instance", func(t *testing.T) {
+		t.Parallel()
+		_, rt1, ts1 := newSSEServer(t)
+		inst1 := rt1.Events().InstanceID()
+		ts1.Close()
+		_ = rt1.Close()
+
+		// Brand-new instance with latest_seq == 0: explicit after_seq=0 + stale inst1 MUST NOT be
+		// confused with cursorless live-only mode.
+		_, rt2, ts2 := newSSEServer(t)
+		inst2 := rt2.Events().InstanceID()
+		_, _, reader, closeStream := openSSEStream(t, ts2.URL, fmt.Sprintf("/api/events?after_seq=0&instance_id=%s", inst1), "")
+		defer closeStream()
+		assertResyncAndEOF(t, reader, "server_restarted", 0, 0, 0, inst1, inst2)
 	})
 
 	t.Run("server_restarted variants and full snapshot recovery", func(t *testing.T) {
@@ -467,7 +570,7 @@ func TestSSEResyncRequiredAllReasons(t *testing.T) {
 		}
 		for _, tc := range cases {
 			_, _, reader, closeStream := openSSEStream(t, ts2.URL, tc.path, tc.lastID)
-			assertResyncAndEOF(t, reader, core.ResyncReasonFutureCursor, tc.wantAfter, 3, 1, tc.wantExpected, inst2)
+			assertResyncAndEOF(t, reader, "server_restarted", tc.wantAfter, 3, 1, tc.wantExpected, inst2)
 			closeStream()
 		}
 
@@ -542,7 +645,7 @@ func TestSSEResyncRequiredAllReasons(t *testing.T) {
 		if item1, ev1 := reader.nextEvent(t); item1.ID != fmt.Sprintf("%s:1", instID) || ev1.Seq != 1 {
 			t.Fatalf("first event = (%+v, %+v), want seq=1", item1, ev1)
 		}
-		assertResyncAndEOF(t, reader, core.ResyncReasonSlowConsumer, 0, 4, 1, "", instID)
+		assertResyncAndEOF(t, reader, "slow_consumer", 0, 4, 1, "", instID)
 	})
 }
 
