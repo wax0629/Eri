@@ -35,7 +35,7 @@ func staticCBHook(c core.ContextContribution) core.ContextHook {
 type cbTypedNilHook struct{}
 
 func (*cbTypedNilHook) BuildContext(context.Context, core.ContextHookInput) (core.ContextContribution, error) {
-	return core.ContextContribution{}, nil
+	return core.ContextContribution{}, errors.New("typed-nil hook must not be called")
 }
 
 type cbTool struct {
