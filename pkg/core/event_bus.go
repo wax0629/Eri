@@ -562,16 +562,19 @@ func (s *Subscription) enqueueOrEvictSlow(ev Event, latestSeq, oldestSeq uint64)
 }
 
 func (s *Subscription) newSlowResyncEvent(ts time.Time, latestSeq, oldestSeq uint64) Event {
+	instID := s.bus.instanceID
 	return Event{
-		Seq:       0,
-		Type:      EventResyncRequired,
-		Timestamp: ts,
-		SessionID: s.sessionID,
+		InstanceID: instID,
+		Seq:        0,
+		Type:       EventResyncRequired,
+		Timestamp:  ts,
+		SessionID:  s.sessionID,
 		Resync: &ResyncPayload{
 			Reason:            ResyncReasonSlowConsumer,
 			RequestedAfterSeq: s.requestedAfterSeq,
 			LatestSeq:         latestSeq,
 			OldestBufferedSeq: oldestSeq,
+			CurrentInstanceID: instID,
 		},
 	}
 }

@@ -7,6 +7,7 @@ import (
 	"io/fs"
 	"net/http"
 	"strings"
+	"sync"
 
 	"github.com/wax0629/eri/internal/builtin"
 	"github.com/wax0629/eri/internal/webui"
@@ -28,6 +29,9 @@ type Server struct {
 	builtinFS    fs.FS
 	webUIEmbed   bool
 	capabilities Capabilities
+
+	closeOnce sync.Once
+	closedCh  chan struct{}
 }
 
 // New constructs the HTTP server around a core Runtime.
@@ -60,7 +64,34 @@ func New(rt *core.Runtime) (*Server, error) {
 			Modules:    modules,
 			Packs:      packs,
 		},
+		closedCh: make(chan struct{}),
 	}, nil
+}
+
+// Close signals active long-lived HTTP streams (such as SSE connections) to exit
+// promptly so http.Server.Shutdown can drain without blocking until its timeout.
+// Close is idempotent and safe for concurrent use.
+func (s *Server) Close() {
+	if s == nil {
+		return
+	}
+	s.closeOnce.Do(func() {
+		if s.closedCh != nil {
+			close(s.closedCh)
+		}
+	})
+}
+
+func (s *Server) isClosed() bool {
+	if s == nil || s.closedCh == nil {
+		return false
+	}
+	select {
+	case <-s.closedCh:
+		return true
+	default:
+		return false
+	}
 }
 
 // Handler builds the HTTP router for core endpoints and optional embedded UI.
@@ -95,6 +126,7 @@ func isAPIPath(path string) bool {
 // watermarking and uniform JSON 404/405 handling automatically.
 func (s *Server) registerCoreRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("GET /api/capabilities", s.handleCapabilities)
+	s.registerEventRoutes(mux)
 }
 
 func (s *Server) handleHealthz(w http.ResponseWriter, _ *http.Request) {
