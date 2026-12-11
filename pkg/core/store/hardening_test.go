@@ -170,6 +170,34 @@ func TestCommitRunStepFenceAndSteerDiscardOnAbortIssue89(t *testing.T) {
 	if res.Run.Status != store.RunStatusAborted || res.Run.CurrentStep != 1 || len(res.Messages) != 2 || res.DiscardedSteerCount != 1 {
 		t.Fatalf("CommitRunStep(abort) result = %+v", res)
 	}
+	if len(res.DiscardedSteerEventIDs) != 1 || res.DiscardedSteerEventIDs[0] != steer2.ID {
+		t.Fatalf("CommitRunStep(abort) DiscardedSteerEventIDs = %v, want [%s]", res.DiscardedSteerEventIDs, steer2.ID)
+	}
+
+	// Verify TransitionRunStatusWithResult also returns discarded steer EventIDs in FIFO order.
+	runDiscardTrans := seedActiveRun(t, st, sess.ID)
+	trSteerA, _, err := st.EnqueueEvent(ctx, store.InboxEvent{
+		IdempotencyKey: "trans-discard-a", SessionID: sess.ID, Type: "steer", Payload: []byte(`{"text":"a"}`),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	trSteerB, _, err := st.EnqueueEvent(ctx, store.InboxEvent{
+		IdempotencyKey: "trans-discard-b", SessionID: sess.ID, Type: "steer", Payload: []byte(`{"text":"b"}`),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	trRes, err := st.TransitionRunStatusWithResult(ctx, store.TransitionRunParams{
+		RunID: runDiscardTrans.ID, ExpectedEpoch: runDiscardTrans.Epoch, ToStatus: store.RunStatusFailed, StopReason: model.StopReasonError,
+	})
+	if err != nil {
+		t.Fatalf("TransitionRunStatusWithResult(failed): %v", err)
+	}
+	if trRes.Run.Status != store.RunStatusFailed || len(trRes.DiscardedSteerEventIDs) != 2 ||
+		trRes.DiscardedSteerEventIDs[0] != trSteerA.ID || trRes.DiscardedSteerEventIDs[1] != trSteerB.ID {
+		t.Fatalf("TransitionRunStatusWithResult = %+v, want discarded [%s, %s]", trRes, trSteerA.ID, trSteerB.ID)
+	}
 
 	// steer1 is claimed, steer2 is discarded, and ClaimNextRunnableSession must NOT auto-start a new run.
 	got1, err := st.GetEvent(ctx, steer1.IdempotencyKey)

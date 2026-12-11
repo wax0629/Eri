@@ -84,6 +84,7 @@ type Runtime struct {
 	wakeupCh        chan struct{}
 	workerWG        sync.WaitGroup
 
+	claimMu      sync.RWMutex
 	activeMu     sync.Mutex
 	activeRuns   map[string]*activeSessionSlot
 	inboxOrderMu sync.RWMutex
@@ -99,6 +100,8 @@ type Runtime struct {
 	beforeSessionUpdate    func()
 	onActiveSlotWait       func()
 	onWorkerIdle           func()
+	onSteerSlotWait        func()
+	afterClaimBeforeSlot   func()
 	terminalPersistTimeout time.Duration
 }
 

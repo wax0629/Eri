@@ -39,10 +39,15 @@ type SteerRequest struct {
 }
 
 // SteerResult describes the persistence and routing outcome of Runtime.Steer.
+// Duplicate is true when IdempotencyKey matched an existing steer event; EventStatus reports
+// the persisted inbox event status (pending, claimed, or discarded) so callers retrying after
+// timeouts can distinguish newly queued work from already claimed or discarded history.
 type SteerResult struct {
-	Disposition SteerDisposition `json:"disposition"`
-	EventID     string           `json:"event_id"`
-	RunID       string           `json:"run_id,omitempty"`
+	Disposition SteerDisposition       `json:"disposition"`
+	EventID     string                 `json:"event_id"`
+	RunID       string                 `json:"run_id,omitempty"`
+	Duplicate   bool                   `json:"duplicate,omitempty"`
+	EventStatus store.InboxEventStatus `json:"event_status,omitempty"`
 }
 
 // Steer idempotently persists a type="steer" event into event_inbox before returning and
@@ -86,13 +91,20 @@ func (r *Runtime) Steer(ctx context.Context, req SteerRequest) (SteerResult, err
 			return SteerResult{}, err
 		}
 
+		// Synchronize idle-session routing against worker ClaimNextRunnableSessionBatch +
+		// registerActiveSlot so a Steer arriving right after batch claim sees the new slot
+		// instead of being stranded in event_inbox behind the active Run.
+		r.claimMu.RLock()
 		slot := r.getActiveSlot(req.SessionID)
 		if slot == nil {
-			return r.submitQueuedSteer(ctx, inboxIn)
+			res, err := r.submitQueuedSteer(ctx, inboxIn)
+			r.claimMu.RUnlock()
+			return res, err
 		}
+		r.claimMu.RUnlock()
 
 		slot.mu.Lock()
-		if !slot.closing {
+		if slot.phase == slotPhaseActive {
 			// Hold slot.mu across EnqueueEvent so the active Run cannot enter finalization
 			// or commit terminal state while this steer is persisted and queued.
 			ev, inserted, err := r.enqueueInboxEvent(ctx, inboxIn)
@@ -101,6 +113,10 @@ func (r *Runtime) Steer(ctx context.Context, req SteerRequest) (SteerResult, err
 				return SteerResult{}, err
 			}
 			if !inserted {
+				if err := verifySteerEventType(ev); err != nil {
+					slot.mu.Unlock()
+					return SteerResult{}, err
+				}
 				res := duplicateSteerResult(ev, slot)
 				slot.mu.Unlock()
 				return res, nil
@@ -120,27 +136,26 @@ func (r *Runtime) Steer(ctx context.Context, req SteerRequest) (SteerResult, err
 				Disposition: SteerMergedActiveRun,
 				EventID:     ev.ID,
 				RunID:       runID,
+				Duplicate:   false,
+				EventStatus: ev.Status,
 			}, nil
 		}
 
-		if slot.abortedOrFailed {
-			// Wait until the aborting/failing Run finishes its terminal SQLite transaction
-			// (discardPendingSteersTx) and releases the slot so a subsequent Steer is not
-			// immediately discarded after returning SteerQueuedNextRun.
-			waitCh := slot.releasedCh
-			slot.mu.Unlock()
-			select {
-			case <-waitCh:
-				continue
-			case <-ctx.Done():
-				return SteerResult{}, ctx.Err()
-			}
-		}
-
-		// Current Run has already passed TryBeginFinalize and is committing completed;
-		// persist to event_inbox so the next Run claims it seamlessly on slot release.
+		// The current Run has already entered terminal finalization (completing, aborting,
+		// or committed). Wait for its terminal SQLite transaction and slot release before
+		// persisting/routing so a failed completion, abort, or crash recovery of the old Run
+		// can never discard a Steer already promised for the next Run.
+		waitCh := slot.releasedCh
 		slot.mu.Unlock()
-		return r.submitQueuedSteer(ctx, inboxIn)
+		if r.onSteerSlotWait != nil {
+			r.onSteerSlotWait()
+		}
+		select {
+		case <-waitCh:
+			continue
+		case <-ctx.Done():
+			return SteerResult{}, ctx.Err()
+		}
 	}
 }
 
@@ -149,28 +164,56 @@ func (r *Runtime) submitQueuedSteer(ctx context.Context, inboxIn store.InboxEven
 	if err != nil {
 		return SteerResult{}, err
 	}
-	if inserted {
-		r.signalWakeup()
+	if !inserted {
+		if err := verifySteerEventType(ev); err != nil {
+			return SteerResult{}, err
+		}
+		return SteerResult{
+			Disposition: SteerQueuedNextRun,
+			EventID:     ev.ID,
+			RunID:       ev.RunID,
+			Duplicate:   true,
+			EventStatus: ev.Status,
+		}, nil
 	}
+	r.signalWakeup()
 	return SteerResult{
 		Disposition: SteerQueuedNextRun,
 		EventID:     ev.ID,
 		RunID:       ev.RunID,
+		Duplicate:   false,
+		EventStatus: ev.Status,
 	}, nil
 }
 
+func verifySteerEventType(ev store.InboxEvent) error {
+	if ev.Type != InboxEventTypeSteer {
+		return fmt.Errorf(
+			"%w: idempotency key %q already belongs to inbox event type %q, not %q",
+			store.ErrConflict, ev.IdempotencyKey, ev.Type, InboxEventTypeSteer,
+		)
+	}
+	return nil
+}
+
 func duplicateSteerResult(ev store.InboxEvent, slot *activeSessionSlot) SteerResult {
-	if slot != nil && (slot.hasSteerLocked(ev.ID) || (ev.Status == store.InboxEventStatusClaimed && ev.RunID == slot.runID)) {
+	if slot != nil && (slot.hasSteerLocked(ev.ID) ||
+		slot.hasInFlightSteerLocked(ev.ID) ||
+		(ev.Status == store.InboxEventStatusClaimed && ev.RunID == slot.runID)) {
 		return SteerResult{
 			Disposition: SteerMergedActiveRun,
 			EventID:     ev.ID,
 			RunID:       slot.runID,
+			Duplicate:   true,
+			EventStatus: ev.Status,
 		}
 	}
 	return SteerResult{
 		Disposition: SteerQueuedNextRun,
 		EventID:     ev.ID,
 		RunID:       ev.RunID,
+		Duplicate:   true,
+		EventStatus: ev.Status,
 	}
 }
 
@@ -231,20 +274,28 @@ func (r *Runtime) abortMatchingSlot(ctx context.Context, match func(*activeSessi
 	}
 
 	slot.mu.Lock()
-	if slot.terminalCommitted {
+	switch slot.phase {
+	case slotPhaseCompleting, slotPhaseCommitted:
 		slot.mu.Unlock()
 		return false, nil
+	case slotPhaseAborting:
+		if slot.runCancel != nil {
+			slot.runCancel()
+		}
+		slot.mu.Unlock()
+		return true, nil
+	default:
+		slot.phase = slotPhaseAborting
+		slot.steerQueue = nil
+		clear(slot.inFlightSteers)
+		// Invoke runCancel before releasing slot.mu so any concurrent tryBeginFinalize
+		// observing slotPhaseAborting also sees runCtx.Err() != nil immediately.
+		if slot.runCancel != nil {
+			slot.runCancel()
+		}
+		slot.mu.Unlock()
+		return true, nil
 	}
-	slot.closing = true
-	slot.abortedOrFailed = true
-	slot.steerQueue = nil
-	cancel := slot.runCancel
-	slot.mu.Unlock()
-
-	if cancel != nil {
-		cancel()
-	}
-	return true, nil
 }
 
 func (s *activeSessionSlot) drainSteers() []SteerInput {
@@ -253,11 +304,12 @@ func (s *activeSessionSlot) drainSteers() []SteerInput {
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if len(s.steerQueue) == 0 {
+	if s.phase != slotPhaseActive || len(s.steerQueue) == 0 {
 		return nil
 	}
 	steers := s.steerQueue
 	s.steerQueue = nil
+	s.trackInFlightSteersLocked(steers)
 	return steers
 }
 
@@ -267,13 +319,31 @@ func (s *activeSessionSlot) tryBeginFinalize() ([]SteerInput, bool) {
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if s.phase == slotPhaseAborting || s.phase == slotPhaseCommitted {
+		return nil, false
+	}
 	if len(s.steerQueue) > 0 {
 		steers := s.steerQueue
 		s.steerQueue = nil
+		s.trackInFlightSteersLocked(steers)
 		return steers, false
 	}
-	s.closing = true
+	s.phase = slotPhaseCompleting
 	return nil, true
+}
+
+func (s *activeSessionSlot) trackInFlightSteersLocked(steers []SteerInput) {
+	if len(steers) == 0 {
+		return
+	}
+	if s.inFlightSteers == nil {
+		s.inFlightSteers = make(map[string]struct{}, len(steers))
+	}
+	for i := range steers {
+		if steers[i].EventID != "" {
+			s.inFlightSteers[steers[i].EventID] = struct{}{}
+		}
+	}
 }
 
 func (s *activeSessionSlot) hasSteerLocked(eventID string) bool {
@@ -283,6 +353,29 @@ func (s *activeSessionSlot) hasSteerLocked(eventID string) bool {
 		}
 	}
 	return false
+}
+
+func (s *activeSessionSlot) hasInFlightSteerLocked(eventID string) bool {
+	if eventID == "" || len(s.inFlightSteers) == 0 {
+		return false
+	}
+	_, ok := s.inFlightSteers[eventID]
+	return ok
+}
+
+func (r *Runtime) clearInFlightSteers(runID string, eventIDs []string) {
+	if len(eventIDs) == 0 {
+		return
+	}
+	slot := r.findActiveSlotByRun(runID)
+	if slot == nil {
+		return
+	}
+	slot.mu.Lock()
+	for _, id := range eventIDs {
+		delete(slot.inFlightSteers, id)
+	}
+	slot.mu.Unlock()
 }
 
 func (r *Runtime) getActiveSlot(sessionID string) *activeSessionSlot {
@@ -311,10 +404,14 @@ func (r *Runtime) markActiveSlotClosing(runID string, abortedOrFailed bool) {
 		return
 	}
 	slot.mu.Lock()
-	slot.closing = true
 	if abortedOrFailed {
-		slot.abortedOrFailed = true
+		if slot.phase != slotPhaseCommitted {
+			slot.phase = slotPhaseAborting
+		}
 		slot.steerQueue = nil
+		clear(slot.inFlightSteers)
+	} else if slot.phase == slotPhaseActive {
+		slot.phase = slotPhaseCompleting
 	}
 	slot.mu.Unlock()
 }
@@ -325,7 +422,8 @@ func (r *Runtime) markActiveSlotCommitted(runID string) {
 		return
 	}
 	slot.mu.Lock()
-	slot.closing = true
-	slot.terminalCommitted = true
+	slot.phase = slotPhaseCommitted
+	slot.steerQueue = nil
+	clear(slot.inFlightSteers)
 	slot.mu.Unlock()
 }

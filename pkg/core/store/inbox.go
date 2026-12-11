@@ -298,16 +298,31 @@ func findOldestRunnableEventTx(ctx context.Context, tx *sql.Tx) (InboxEvent, boo
 	return ev, true, nil
 }
 
-func discardPendingSteersTx(ctx context.Context, tx *sql.Tx, sessionID, runID, nowStr string) (int64, error) {
-	res, err := tx.ExecContext(ctx,
+func discardPendingSteersTx(ctx context.Context, tx *sql.Tx, sessionID, runID, nowStr string) ([]string, error) {
+	ids, err := listRows(ctx, tx,
+		`SELECT id FROM event_inbox
+		 WHERE session_id = ? AND type = 'steer' AND status = 'pending' AND claimed_at IS NULL
+		 ORDER BY created_at ASC, rowid ASC`,
+		func(s rowScanner) (string, error) {
+			var id string
+			return id, s.Scan(&id)
+		},
+		sessionID,
+	)
+	if err != nil {
+		return nil, err
+	}
+	if len(ids) == 0 {
+		return nil, nil
+	}
+	if _, err := tx.ExecContext(ctx,
 		`UPDATE event_inbox SET status = 'discarded', discarded_at = ?, run_id = ?
 		 WHERE session_id = ? AND type = 'steer' AND status = 'pending' AND claimed_at IS NULL`,
 		nowStr, nullString(runID), sessionID,
-	)
-	if err != nil {
-		return 0, mapSQLiteErr(err)
+	); err != nil {
+		return nil, mapSQLiteErr(err)
 	}
-	return res.RowsAffected()
+	return ids, nil
 }
 
 func scanInboxEvent(s rowScanner) (InboxEvent, error) {

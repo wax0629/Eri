@@ -41,17 +41,25 @@ type inboxUserPayload struct {
 	Blocks []model.ContentBlock `json:"blocks,omitempty"`
 }
 
+type slotPhase uint8
+
+const (
+	slotPhaseActive slotPhase = iota
+	slotPhaseCompleting
+	slotPhaseAborting
+	slotPhaseCommitted
+)
+
 type activeSessionSlot struct {
 	sessionID  string
 	runID      string
 	runCancel  context.CancelFunc
 	releasedCh chan struct{}
 
-	mu                sync.Mutex
-	closing           bool
-	abortedOrFailed   bool
-	terminalCommitted bool
-	steerQueue        []SteerInput
+	mu             sync.Mutex
+	phase          slotPhase
+	steerQueue     []SteerInput
+	inFlightSteers map[string]struct{}
 }
 
 type sessionLifecycleEventData struct {
@@ -329,34 +337,50 @@ func (r *Runtime) claimAndExecuteOne() (bool, error) {
 	claimCtx, claimCancel := context.WithTimeout(r.workerRunCtx, r.abortPersistTimeout())
 	defer claimCancel()
 
+	// Hold claimMu exclusively across ClaimNextRunnableSessionBatch + registerActiveSlot so
+	// concurrent Steer calls see an atomic handoff: steers enqueued before claim join this
+	// batch, and steers arriving after claim observe the newly registered active slot.
+	r.claimMu.Lock()
 	claimed, err := r.store.ClaimNextRunnableSessionBatch(claimCtx, store.ClaimSessionBatchParams{
 		ToolProfile:   string(r.defaultToolProfile),
 		CoalesceLimit: r.coalesceLimit,
 		BuildMessage:  inboxEventToStoredMessage,
 	})
 	if err != nil {
+		r.claimMu.Unlock()
 		return false, err
 	}
 	if claimed == nil {
+		r.claimMu.Unlock()
 		return false, nil
 	}
-
-	r.executeClaimedSessionBatch(claimed)
-	return true, nil
-}
-
-func (r *Runtime) executeClaimedSessionBatch(claimed *store.ClaimedSessionBatch) {
-	run := claimed.Run
-	sessionID := run.SessionID
+	if r.afterClaimBeforeSlot != nil {
+		r.afterClaimBeforeSlot()
+	}
 
 	runCtx, runCancel := context.WithCancel(r.workerRunCtx)
 	slot := &activeSessionSlot{
-		sessionID:  sessionID,
-		runID:      run.ID,
+		sessionID:  claimed.Run.SessionID,
+		runID:      claimed.Run.ID,
 		runCancel:  runCancel,
 		releasedCh: make(chan struct{}),
 	}
 	r.registerActiveSlot(slot)
+	r.claimMu.Unlock()
+
+	r.executeClaimedSessionBatch(runCtx, claimed, runCancel, slot)
+	return true, nil
+}
+
+func (r *Runtime) executeClaimedSessionBatch(
+	runCtx context.Context,
+	claimed *store.ClaimedSessionBatch,
+	runCancel context.CancelFunc,
+	slot *activeSessionSlot,
+) {
+	run := claimed.Run
+	sessionID := run.SessionID
+
 	defer func() {
 		runCancel()
 		r.unregisterActiveSlot(sessionID, slot)

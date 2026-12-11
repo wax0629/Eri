@@ -139,8 +139,8 @@ func TestSteerAndAbortGuardsValidationAndIdempotency(t *testing.T) {
 			Text:           "ignored-text",
 			Blocks:         []model.ContentBlock{testkit.TextBlock("block-steer")},
 		})
-		if err != nil || res1.Disposition != core.SteerQueuedNextRun || res1.EventID == "" {
-			t.Fatalf("idle Steer = (%+v, %v), want SteerQueuedNextRun", res1, err)
+		if err != nil || res1.Disposition != core.SteerQueuedNextRun || res1.EventID == "" || res1.Duplicate || res1.EventStatus != store.InboxEventStatusPending {
+			t.Fatalf("idle Steer = (%+v, %v), want fresh pending SteerQueuedNextRun", res1, err)
 		}
 		// Duplicate same-session IdempotencyKey & cross-session ErrConflict.
 		dupRes, err := rt.Steer(ctx, core.SteerRequest{
@@ -148,8 +148,8 @@ func TestSteerAndAbortGuardsValidationAndIdempotency(t *testing.T) {
 			SessionID:      sess.ID,
 			Text:           "duplicate ignored",
 		})
-		if err != nil || dupRes.EventID != res1.EventID {
-			t.Fatalf("duplicate Steer = (%+v, %v), want EventID %q", dupRes, err, res1.EventID)
+		if err != nil || dupRes.EventID != res1.EventID || !dupRes.Duplicate {
+			t.Fatalf("duplicate Steer = (%+v, %v), want Duplicate=true EventID %q", dupRes, err, res1.EventID)
 		}
 		if _, err := rt.Steer(ctx, core.SteerRequest{
 			IdempotencyKey: "idle-blocks-1",
@@ -164,25 +164,42 @@ func TestSteerAndAbortGuardsValidationAndIdempotency(t *testing.T) {
 		if err != nil || ev.Type != core.InboxEventTypeSteer || ev.Status != store.InboxEventStatusClaimed || ev.RunID != runs[0].ID {
 			t.Fatalf("persisted idle steer event = (%+v, %v), want claimed steer on %s", ev, err, runs[0].ID)
 		}
+		// Retrying an already-claimed steer reports Duplicate=true and EventStatus=claimed without relaunching.
+		replayedClaimed, err := rt.Steer(ctx, core.SteerRequest{
+			IdempotencyKey: "idle-blocks-1",
+			SessionID:      sess.ID,
+			Text:           "late retry after completion",
+		})
+		if err != nil || !replayedClaimed.Duplicate || replayedClaimed.EventStatus != store.InboxEventStatusClaimed || replayedClaimed.RunID != runs[0].ID {
+			t.Fatalf("replayed claimed Steer = (%+v, %v), want Duplicate+claimed on %s", replayedClaimed, err, runs[0].ID)
+		}
 		msgs, err := rt.Store().ListMessages(ctx, sess.ID)
 		if err != nil || len(msgs) != 2 || msgs[0].Content[0].Text != "block-steer" {
 			t.Fatalf("messages after idle block steer = (%+v, %v)", msgs, err)
 		}
 
-		// Paused session Steer persists in event_inbox without launching until ResumeSession.
+		// Same-session IdempotencyKey already used by a user_message must fail with ErrConflict (not silently drop steer).
 		if _, err := rt.PauseSession(ctx, sess.ID); err != nil {
 			t.Fatal(err)
+		}
+		mustSendMsg(t, rt, sess.ID, "user-msg-collision-key", "normal user message")
+		if _, err := rt.Steer(ctx, core.SteerRequest{
+			IdempotencyKey: "user-msg-collision-key",
+			SessionID:      sess.ID,
+			Text:           "must conflict instead of silently dropping",
+		}); !errors.Is(err, store.ErrConflict) {
+			t.Fatalf("idle Steer colliding with user_message key err = %v, want ErrConflict", err)
 		}
 		pausedRes, err := rt.Steer(ctx, core.SteerRequest{
 			IdempotencyKey: "paused-steer-1",
 			SessionID:      sess.ID,
 			Text:           "after-resume",
 		})
-		if err != nil || pausedRes.Disposition != core.SteerQueuedNextRun {
+		if err != nil || pausedRes.Disposition != core.SteerQueuedNextRun || pausedRes.Duplicate {
 			t.Fatalf("paused Steer = (%+v, %v)", pausedRes, err)
 		}
-		if pending, err := rt.Store().ListPendingEvents(ctx, sess.ID); err != nil || len(pending) != 1 || pending[0].Type != core.InboxEventTypeSteer {
-			t.Fatalf("pending while paused = (%+v, %v), want 1 steer", pending, err)
+		if pending, err := rt.Store().ListPendingEvents(ctx, sess.ID); err != nil || len(pending) != 2 || pending[1].Type != core.InboxEventTypeSteer {
+			t.Fatalf("pending while paused = (%+v, %v), want user_message + steer", pending, err)
 		}
 		if _, err := rt.ResumeSession(ctx, sess.ID); err != nil {
 			t.Fatal(err)
@@ -223,9 +240,11 @@ func TestSteerBoundaryExactOnceHighConcurrencyInvariant7(t *testing.T) {
 		},
 	}}, model.WithReplayLoop(true))
 
-	hook := beforeRunEndHook(func(ctx context.Context, _ core.RunEndHookContext) (core.LoopDecision, error) {
+	var origRunID atomic.Value
+	hook := beforeRunEndHook(func(ctx context.Context, info core.RunEndHookContext) (core.LoopDecision, error) {
 		n := hookCalls.Add(1)
 		if n == 1 {
+			origRunID.Store(info.Run.ID)
 			hookOnce.Do(func() { close(inBeforeEnd) })
 			select {
 			case <-releaseBeforeEnd:
@@ -265,10 +284,15 @@ func TestSteerBoundaryExactOnceHighConcurrencyInvariant7(t *testing.T) {
 	waitForChan(t, inBeforeEnd, "BeforeRunEnd boundary entry")
 
 	results := make([]core.SteerResult, totalRacers)
-	var mergedCount atomic.Int32
+	var mergedOrigCount atomic.Int32
+	firstMergedOrigCh := make(chan struct{}, 1)
 	var wg sync.WaitGroup
 	wave1Start := make(chan struct{})
 	wave2Start := make(chan struct{})
+	run1ID, _ := origRunID.Load().(string)
+	if run1ID == "" {
+		t.Fatal("failed to capture initial Run ID in BeforeRunEnd")
+	}
 
 	for i := range totalRacers {
 		wg.Add(1)
@@ -298,14 +322,18 @@ func TestSteerBoundaryExactOnceHighConcurrencyInvariant7(t *testing.T) {
 				return
 			}
 			results[idx] = res
-			if res.Disposition == core.SteerMergedActiveRun {
-				mergedCount.Add(1)
+			if res.Disposition == core.SteerMergedActiveRun && res.RunID == run1ID {
+				mergedOrigCount.Add(1)
+				select {
+				case firstMergedOrigCh <- struct{}{}:
+				default:
+				}
 			}
 		}(i)
 	}
 
 	close(wave1Start)
-	time.Sleep(5 * time.Millisecond)
+	waitForChan(t, firstMergedOrigCh, "first SteerMergedActiveRun into original Run")
 	close(wave2Start)
 	close(releaseBeforeEnd)
 	wg.Wait()
@@ -316,8 +344,8 @@ func TestSteerBoundaryExactOnceHighConcurrencyInvariant7(t *testing.T) {
 			t.Fatalf("derived run %s ended with status %s (err=%q), want completed", r.ID, r.Status, r.ErrorMessage)
 		}
 	}
-	if mergedCount.Load() == 0 {
-		t.Fatal("expected at least one SteerMergedActiveRun during BeforeRunEnd window")
+	if mergedOrigCount.Load() == 0 {
+		t.Fatalf("expected at least one SteerMergedActiveRun targeting original Run %s", run1ID)
 	}
 
 	// Verify exact-once appearance in SQLite messages for seed + every unique steer.
@@ -423,18 +451,32 @@ func TestSteerDiscardedOnAbortAndFailureWithoutRelaunchingRun(t *testing.T) {
 		ctx := context.Background()
 		sess := mustCreateSession(t, rt, store.Session{Title: "AbortDiscard"})
 		probe := mustCreateSession(t, rt, store.Session{Title: "WorkerProbe"})
+		sub, err := rt.Events().Subscribe(ctx, core.SubscribeOptions{SessionID: sess.ID, BufferSize: 256})
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = sub.Close() })
 		mustStartScheduler(t, rt)
 
 		mustSendMsg(t, rt, sess.ID, "abort-seed", "initial run")
 		waitForChan(t, started, "Run 1 stream start")
+
+		// Active-Run branch: reusing a user_message IdempotencyKey on the same session must return ErrConflict.
+		if _, err := rt.Steer(ctx, core.SteerRequest{
+			IdempotencyKey: "abort-seed",
+			SessionID:      sess.ID,
+			Text:           "must reject cross-type collision",
+		}); !errors.Is(err, store.ErrConflict) {
+			t.Fatalf("active Steer colliding with user_message key err = %v, want ErrConflict", err)
+		}
 
 		steerRes, err := rt.Steer(ctx, core.SteerRequest{
 			IdempotencyKey: "steer-before-abort",
 			SessionID:      sess.ID,
 			Text:           "must not trigger run 2",
 		})
-		if err != nil || steerRes.Disposition != core.SteerMergedActiveRun || steerRes.RunID == "" {
-			t.Fatalf("Steer = (%+v, %v), want SteerMergedActiveRun", steerRes, err)
+		if err != nil || steerRes.Disposition != core.SteerMergedActiveRun || steerRes.RunID == "" || steerRes.Duplicate {
+			t.Fatalf("Steer = (%+v, %v), want fresh SteerMergedActiveRun", steerRes, err)
 		}
 		// Persistence-first check while Run 1 is still blocked in Stream.
 		persistedBeforeAbort, err := rt.Store().GetEvent(ctx, "steer-before-abort")
@@ -458,6 +500,17 @@ func TestSteerDiscardedOnAbortAndFailureWithoutRelaunchingRun(t *testing.T) {
 		ev, err := rt.Store().GetEvent(ctx, "steer-before-abort")
 		if err != nil || ev.Status != store.InboxEventStatusDiscarded || ev.DiscardedAt == nil {
 			t.Fatalf("steer after abort = (%+v, %v), want discarded", ev, err)
+		}
+		assertDiscardedInboxEvent(t, sub, steerRes.EventID, runs[0].ID)
+
+		// Retrying the discarded Steer must report Duplicate=true and EventStatus=discarded without relaunching a Run.
+		retryDiscarded, err := rt.Steer(ctx, core.SteerRequest{
+			IdempotencyKey: "steer-before-abort",
+			SessionID:      sess.ID,
+			Text:           "retry discarded steer",
+		})
+		if err != nil || !retryDiscarded.Duplicate || retryDiscarded.EventStatus != store.InboxEventStatusDiscarded || retryDiscarded.EventID != steerRes.EventID {
+			t.Fatalf("retry discarded Steer = (%+v, %v), want Duplicate+discarded", retryDiscarded, err)
 		}
 		if runs, err := rt.Store().ListRuns(ctx, sess.ID); err != nil || len(runs) != 1 {
 			t.Fatalf("session runs after abort = (%+v, %v), want strictly 1 (no auto-relaunch)", runs, err)
@@ -559,6 +612,11 @@ func TestSteerDiscardedOnAbortAndFailureWithoutRelaunchingRun(t *testing.T) {
 				rt = newSchedulerTestRuntime(t, prov, opts...)
 				sess := mustCreateSession(t, rt, store.Session{Title: "FailDiscard-" + tc.name})
 				probe := mustCreateSession(t, rt, store.Session{Title: "Probe-" + tc.name})
+				sub, err := rt.Events().Subscribe(ctx, core.SubscribeOptions{SessionID: sess.ID, BufferSize: 256})
+				if err != nil {
+					t.Fatal(err)
+				}
+				t.Cleanup(func() { _ = sub.Close() })
 				mustStartScheduler(t, rt)
 				mustSendMsg(t, rt, sess.ID, "fail-seed-"+tc.name, "start")
 
@@ -575,7 +633,10 @@ func TestSteerDiscardedOnAbortAndFailureWithoutRelaunchingRun(t *testing.T) {
 					close(releaseErr)
 				}
 
-				waitForRunCount(t, rt, sess.ID, store.RunStatusFailed, 1)
+				failedRuns := waitForRunCount(t, rt, sess.ID, store.RunStatusFailed, 1)
+				if tc.mode == "hook_halt" && failedRuns[0].ErrorMessage != "circuit breaker" {
+					t.Fatalf("hook_halt ErrorMessage = %q, want %q", failedRuns[0].ErrorMessage, "circuit breaker")
+				}
 				mustSendMsg(t, rt, probe.ID, "probe-"+tc.name, "probe")
 				waitForRunCount(t, rt, probe.ID, store.RunStatusCompleted, 1)
 
@@ -583,6 +644,7 @@ func TestSteerDiscardedOnAbortAndFailureWithoutRelaunchingRun(t *testing.T) {
 				if err != nil || ev.Status != store.InboxEventStatusDiscarded || ev.DiscardedAt == nil {
 					t.Fatalf("steer after failure = (%+v, %v), want discarded", ev, err)
 				}
+				assertDiscardedInboxEvent(t, sub, ev.ID, failedRuns[0].ID)
 				if runs, err := rt.Store().ListRuns(ctx, sess.ID); err != nil || len(runs) != 1 {
 					t.Fatalf("runs after failure = (%+v, %v), want strictly 1", runs, err)
 				}
@@ -793,4 +855,40 @@ func TestAbortRunIsolationAndSlowToolCancellation(t *testing.T) {
 			t.Fatalf("step 2 tail message = %+v, want steer 'adjust step 2'", lastInStep2)
 		}
 	})
+}
+
+func assertDiscardedInboxEvent(t *testing.T, sub *core.Subscription, eventID, wantRunID string) {
+	t.Helper()
+	var pendingSeq, discardedSeq uint64
+	var discardedRunID string
+	for {
+		select {
+		case ev := <-sub.Events():
+			if ev.Type != core.EventInboxUpdated {
+				continue
+			}
+			var d core.InboxEventData
+			if err := json.Unmarshal(ev.Data, &d); err != nil {
+				t.Fatalf("unmarshal EventInboxUpdated: %v", err)
+			}
+			if d.EventID != eventID {
+				continue
+			}
+			switch d.Status {
+			case store.InboxEventStatusPending:
+				pendingSeq = ev.Seq
+			case store.InboxEventStatusDiscarded:
+				discardedSeq = ev.Seq
+				discardedRunID = d.RunID
+			}
+		default:
+			if pendingSeq == 0 || discardedSeq == 0 || pendingSeq >= discardedSeq {
+				t.Fatalf("EventInboxUpdated for %s: pendingSeq=%d discardedSeq=%d, want 0 < pending < discarded", eventID, pendingSeq, discardedSeq)
+			}
+			if discardedRunID != wantRunID {
+				t.Fatalf("EventInboxUpdated(discarded) RunID = %q, want %q", discardedRunID, wantRunID)
+			}
+			return
+		}
+	}
 }

@@ -343,6 +343,10 @@ func (r *Runtime) handleStopBranch(
 			return run, true, nil
 		}
 		if !ok {
+			if ctx.Err() != nil {
+				out, err := r.abortRun(ctx, run, nil, nil, "")
+				return out, false, err
+			}
 			return run, true, nil
 		}
 	}
@@ -740,7 +744,7 @@ func (r *Runtime) finishTerminal(
 		defer cancel()
 	}
 
-	if run.Status == store.RunStatusRunning && run.Epoch > 0 && len(msgs) > 0 {
+	if run.Status == store.RunStatusRunning && run.Epoch > 0 {
 		res, err := r.commitRunStepAndPublish(writeCtx, store.CommitRunStepParams{
 			RunID: run.ID, ExpectedEpoch: run.Epoch, StepNo: stepNo, UsageTotal: &run.UsageTotal,
 			Messages: msgs, ToStatus: toStatus, StopReason: stopReason, ErrorMessage: errMsg,
@@ -772,6 +776,9 @@ func (r *Runtime) commitRunStepAndPublish(ctx context.Context, p store.CommitRun
 	if err != nil {
 		return store.CommitRunStepResult{}, err
 	}
+	if len(p.ConsumeEventIDs) > 0 {
+		r.clearInFlightSteers(p.RunID, p.ConsumeEventIDs)
+	}
 	if isTerminal {
 		r.markActiveSlotCommitted(p.RunID)
 	}
@@ -787,6 +794,7 @@ func (r *Runtime) commitRunStepAndPublish(ctx context.Context, p store.CommitRun
 		}
 		r.inboxOrderMu.Unlock()
 	}
+	r.publishDiscardedInboxEvents(res.Run.SessionID, res.Run.ID, res.DiscardedSteerEventIDs)
 	for i := range res.Messages {
 		r.publishMessageAppended(res.Messages[i])
 	}
@@ -802,15 +810,34 @@ func (r *Runtime) transitionRunAndPublish(ctx context.Context, p store.Transitio
 		abortedOrFailed := p.ToStatus == store.RunStatusAborted || p.ToStatus == store.RunStatusFailed
 		r.markActiveSlotClosing(p.RunID, abortedOrFailed)
 	}
-	updated, err := r.store.TransitionRunStatus(ctx, p)
+	res, err := r.store.TransitionRunStatusWithResult(ctx, p)
 	if err != nil {
 		return store.Run{}, err
 	}
 	if isTerminal {
 		r.markActiveSlotCommitted(p.RunID)
-		r.publishRunEvent(EventRunFinished, updated)
 	}
-	return updated, nil
+	r.publishDiscardedInboxEvents(res.Run.SessionID, res.Run.ID, res.DiscardedSteerEventIDs)
+	if isTerminal {
+		r.publishRunEvent(EventRunFinished, res.Run)
+	}
+	return res.Run, nil
+}
+
+func (r *Runtime) publishDiscardedInboxEvents(sessionID, runID string, eventIDs []string) {
+	if len(eventIDs) == 0 {
+		return
+	}
+	r.inboxOrderMu.Lock()
+	for _, evID := range eventIDs {
+		r.publishJSON(EventInboxUpdated, sessionID, runID, 0, InboxEventData{
+			EventID:   evID,
+			SessionID: sessionID,
+			RunID:     runID,
+			Status:    store.InboxEventStatusDiscarded,
+		})
+	}
+	r.inboxOrderMu.Unlock()
 }
 
 func (r *Runtime) publishRunEvent(evType EventType, run store.Run) {
