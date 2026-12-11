@@ -255,6 +255,11 @@ func (r *Runtime) ResolveProvider(modelRef string) (model.ModelSpec, model.Provi
 	return r.router.Resolve(modelRef)
 }
 
+// IsClosed reports whether the runtime has started shutting down or is already closed.
+func (r *Runtime) IsClosed() bool {
+	return r == nil || r.closed.Load()
+}
+
 func (r *Runtime) beginOp() error {
 	if r == nil || r.store == nil {
 		return ErrRuntimeClosed

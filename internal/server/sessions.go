@@ -10,6 +10,7 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode"
 
 	"github.com/wax0629/eri/pkg/core"
 	"github.com/wax0629/eri/pkg/core/model"
@@ -70,10 +71,10 @@ func (p *patchField[T]) UnmarshalJSON(data []byte) error {
 }
 
 type createSessionRequest struct {
-	ProjectID   string          `json:"project_id"`
-	Title       string          `json:"title"`
-	ActiveModel string          `json:"active_model"`
-	Metadata    json.RawMessage `json:"metadata"`
+	ProjectID   patchField[string]          `json:"project_id"`
+	Title       patchField[string]          `json:"title"`
+	ActiveModel patchField[string]          `json:"active_model"`
+	Metadata    patchField[json.RawMessage] `json:"metadata"`
 }
 
 type patchSessionRequest struct {
@@ -86,22 +87,30 @@ type patchSessionRequest struct {
 }
 
 type forkSessionRequest struct {
-	RunID       string             `json:"run_id"`
+	RunID       patchField[string] `json:"run_id"`
 	StepNo      *int               `json:"step_no"`
 	UpToSeq     *int64             `json:"up_to_seq"`
-	Title       string             `json:"title"`
+	Title       patchField[string] `json:"title"`
 	ActiveModel patchField[string] `json:"active_model"`
 }
 
 type sessionEventData struct {
-	Action      string     `json:"action"`
-	SessionID   string     `json:"session_id"`
-	ProjectID   string     `json:"project_id,omitempty"`
-	Title       string     `json:"title,omitempty"`
-	ActiveModel string     `json:"active_model,omitempty"`
-	Paused      *bool      `json:"paused,omitempty"`
-	ArchivedAt  *time.Time `json:"archived_at,omitempty"`
-	Version     int64      `json:"version,omitempty"`
+	Action          string     `json:"action"`
+	SessionID       string     `json:"session_id"`
+	ProjectID       string     `json:"project_id"`
+	ParentSessionID string     `json:"parent_session_id"`
+	ForkedUpToSeq   int64      `json:"forked_up_to_seq"`
+	Title           string     `json:"title"`
+	ActiveModel     string     `json:"active_model"`
+	Paused          bool       `json:"paused"`
+	ArchivedAt      *time.Time `json:"archived_at"`
+	Version         int64      `json:"version"`
+	UpdatedAt       time.Time  `json:"updated_at"`
+}
+
+type sessionDeletedEventData struct {
+	Action    string `json:"action"`
+	SessionID string `json:"session_id"`
 }
 
 func (s *Server) registerSessionRoutes(mux *http.ServeMux) {
@@ -127,32 +136,41 @@ func decodeJSONObject[T any](w http.ResponseWriter, r *http.Request) (T, error) 
 	return *dst, nil
 }
 
+func (s *Server) sessionStore() (*store.Store, error) {
+	if s.runtime.IsClosed() {
+		return nil, core.ErrRuntimeClosed
+	}
+	return s.runtime.Store(), nil
+}
+
 func (s *Server) handleCreateSession(w http.ResponseWriter, r *http.Request) {
 	req, err := decodeJSONObject[createSessionRequest](w, r)
 	if err != nil {
 		writeAPIError(w, err)
 		return
 	}
-	if err := validateOptionalID(req.ProjectID, "project_id"); err != nil {
+	if err := validateCreateSessionRequest(req); err != nil {
 		writeAPIError(w, err)
 		return
 	}
-	activeModel, err := resolveSessionCreateModel(s.runtime, req.ActiveModel)
+	st, err := s.sessionStore()
 	if err != nil {
 		writeAPIError(w, err)
 		return
 	}
-	created, err := s.runtime.Store().CreateSession(r.Context(), store.Session{
-		ProjectID: req.ProjectID, Title: req.Title, ActiveModel: activeModel, Metadata: req.Metadata,
+	activeModel, err := resolveSessionCreateModel(s.runtime, req.ActiveModel.value)
+	if err != nil {
+		writeAPIError(w, err)
+		return
+	}
+	created, err := st.CreateSession(r.Context(), store.Session{
+		ProjectID: req.ProjectID.value, Title: req.Title.value, ActiveModel: activeModel, Metadata: req.Metadata.value,
 	})
 	if err != nil {
 		writeAPIError(w, err)
 		return
 	}
-	if err := s.publishSessionEvent("created", created); err != nil && !errors.Is(err, core.ErrEventBusClosed) {
-		writeAPIError(w, err)
-		return
-	}
+	s.publishSessionEvent("created", created)
 	writeJSON(w, http.StatusCreated, toSessionResponse(created))
 }
 
@@ -167,7 +185,12 @@ func (s *Server) handleListSessions(w http.ResponseWriter, r *http.Request) {
 		writeAPIError(w, err)
 		return
 	}
-	sessions, err := s.runtime.Store().ListSessions(r.Context(), filter)
+	st, err := s.sessionStore()
+	if err != nil {
+		writeAPIError(w, err)
+		return
+	}
+	sessions, err := st.ListSessions(r.Context(), filter)
 	if err != nil {
 		writeAPIError(w, err)
 		return
@@ -196,7 +219,12 @@ func (s *Server) handleGetSession(w http.ResponseWriter, r *http.Request) {
 		writeAPIError(w, err)
 		return
 	}
-	sess, err := s.runtime.Store().GetSession(r.Context(), sessionID)
+	st, err := s.sessionStore()
+	if err != nil {
+		writeAPIError(w, err)
+		return
+	}
+	sess, err := st.GetSession(r.Context(), sessionID)
 	if err != nil {
 		writeAPIError(w, err)
 		return
@@ -219,7 +247,12 @@ func (s *Server) handlePatchSession(w http.ResponseWriter, r *http.Request) {
 		writeAPIError(w, err)
 		return
 	}
-	cur, err := s.runtime.Store().GetSession(r.Context(), sessionID)
+	st, err := s.sessionStore()
+	if err != nil {
+		writeAPIError(w, err)
+		return
+	}
+	cur, err := st.GetSession(r.Context(), sessionID)
 	if err != nil {
 		writeAPIError(w, err)
 		return
@@ -233,15 +266,12 @@ func (s *Server) handlePatchSession(w http.ResponseWriter, r *http.Request) {
 		writeAPIError(w, err)
 		return
 	}
-	updated, err := s.runtime.Store().UpdateSession(r.Context(), next)
+	updated, err := st.UpdateSession(r.Context(), next)
 	if err != nil {
 		writeAPIError(w, err)
 		return
 	}
-	if err := s.publishSessionEvent("updated", updated); err != nil && !errors.Is(err, core.ErrEventBusClosed) {
-		writeAPIError(w, err)
-		return
-	}
+	s.publishSessionEvent("updated", updated)
 	writeJSON(w, http.StatusOK, toSessionResponse(updated))
 }
 
@@ -251,14 +281,16 @@ func (s *Server) handleDeleteSession(w http.ResponseWriter, r *http.Request) {
 		writeAPIError(w, err)
 		return
 	}
-	if err := s.runtime.Store().DeleteSession(r.Context(), sessionID); err != nil {
+	st, err := s.sessionStore()
+	if err != nil {
 		writeAPIError(w, err)
 		return
 	}
-	if err := s.publishSessionEvent("deleted", store.Session{ID: sessionID}); err != nil && !errors.Is(err, core.ErrEventBusClosed) {
+	if err := st.DeleteSession(r.Context(), sessionID); err != nil {
 		writeAPIError(w, err)
 		return
 	}
+	s.publishSessionDeletedEvent(sessionID)
 	w.WriteHeader(http.StatusNoContent)
 }
 
@@ -273,7 +305,11 @@ func (s *Server) handleListSessionMessages(w http.ResponseWriter, r *http.Reques
 		writeAPIError(w, err)
 		return
 	}
-	st := s.runtime.Store()
+	st, err := s.sessionStore()
+	if err != nil {
+		writeAPIError(w, err)
+		return
+	}
 	if _, err := st.GetSession(r.Context(), sessionID); err != nil {
 		writeAPIError(w, err)
 		return
@@ -333,24 +369,61 @@ func invalidFieldError(field, message string) *APIError {
 
 func pathSessionID(r *http.Request) (string, error) {
 	id := r.PathValue("session_id")
-	if strings.TrimSpace(id) == "" || strings.TrimSpace(id) != id {
+	if id == "" || strings.IndexFunc(id, unicode.IsSpace) >= 0 {
 		return "", invalidFieldError("session_id", "invalid session_id path parameter")
 	}
 	return id, nil
 }
 
 func validateOptionalID(val, field string) error {
-	if val != "" && (strings.TrimSpace(val) == "" || strings.TrimSpace(val) != val) {
+	if val != "" && strings.IndexFunc(val, unicode.IsSpace) >= 0 {
 		return invalidFieldError(field, fmt.Sprintf("invalid %s format", field))
 	}
 	return nil
 }
 
+func validateMetadataObject(raw json.RawMessage) error {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 || trimmed[0] != '{' {
+		return invalidFieldError("metadata", "metadata must be a JSON object")
+	}
+	return nil
+}
+
+func validateCreateSessionRequest(req createSessionRequest) error {
+	for _, chk := range []struct {
+		field       string
+		set, isNull bool
+	}{
+		{"project_id", req.ProjectID.set, req.ProjectID.null},
+		{"title", req.Title.set, req.Title.null},
+		{"active_model", req.ActiveModel.set, req.ActiveModel.null},
+		{"metadata", req.Metadata.set, req.Metadata.null},
+	} {
+		if chk.set && chk.isNull {
+			return invalidFieldError(chk.field, fmt.Sprintf("%s must not be null", chk.field))
+		}
+	}
+	if err := validateOptionalID(req.ProjectID.value, "project_id"); err != nil {
+		return err
+	}
+	if req.Metadata.set {
+		if err := validateMetadataObject(req.Metadata.value); err != nil {
+			return err
+		}
+	}
+	if req.ActiveModel.value != "" {
+		return validateModelRefSyntax(req.ActiveModel.value)
+	}
+	return nil
+}
+
 func parseListSessionsFilter(r *http.Request) (store.ListSessionsFilter, error) {
-	if r == nil || r.URL == nil || r.URL.RawQuery == "" {
+	raw := r.URL.RawQuery
+	if raw == "" || (!strings.Contains(raw, "project_id") && !strings.Contains(raw, "include_archived")) {
 		return store.ListSessionsFilter{}, nil
 	}
-	q, err := url.ParseQuery(r.URL.RawQuery)
+	q, err := url.ParseQuery(raw)
 	if err != nil {
 		return store.ListSessionsFilter{}, newAPIError(http.StatusBadRequest, ErrCodeInvalidInput, "invalid query string", nil)
 	}
@@ -405,6 +478,11 @@ func validatePatchSessionRequest(req patchSessionRequest) error {
 			return invalidFieldError(chk.field, fmt.Sprintf("%s must not be null", chk.field))
 		}
 	}
+	if req.Metadata.set {
+		if err := validateMetadataObject(req.Metadata.value); err != nil {
+			return err
+		}
+	}
 	if req.ActiveModel.set && req.ActiveModel.value != "" {
 		return validateModelRefSyntax(req.ActiveModel.value)
 	}
@@ -446,17 +524,30 @@ func applySessionPatch(rt *core.Runtime, cur store.Session, req patchSessionRequ
 }
 
 func buildForkRequest(rt *core.Runtime, sessionID string, req forkSessionRequest) (core.ForkRequest, error) {
-	if err := validateOptionalID(req.RunID, "run_id"); err != nil {
+	for _, chk := range []struct {
+		field       string
+		set, isNull bool
+	}{
+		{"run_id", req.RunID.set, req.RunID.null},
+		{"title", req.Title.set, req.Title.null},
+		{"active_model", req.ActiveModel.set, req.ActiveModel.null},
+	} {
+		if chk.set && chk.isNull {
+			return core.ForkRequest{}, invalidFieldError(chk.field, fmt.Sprintf("%s must not be null", chk.field))
+		}
+	}
+	runID := req.RunID.value
+	if err := validateOptionalID(runID, "run_id"); err != nil {
 		return core.ForkRequest{}, err
 	}
 	switch {
-	case req.UpToSeq != nil && req.RunID != "":
+	case req.UpToSeq != nil && runID != "":
 		return core.ForkRequest{}, newAPIError(http.StatusBadRequest, ErrCodeInvalidInput, "specify either up_to_seq or run_id, not both", nil)
-	case req.RunID == "" && req.StepNo != nil:
+	case runID == "" && req.StepNo != nil:
 		return core.ForkRequest{}, invalidFieldError("step_no", "step_no requires run_id")
-	case req.RunID != "" && req.StepNo == nil:
+	case runID != "" && req.StepNo == nil:
 		return core.ForkRequest{}, invalidFieldError("step_no", "step_no is required when run_id is specified")
-	case req.RunID == "" && req.UpToSeq == nil:
+	case runID == "" && req.UpToSeq == nil:
 		return core.ForkRequest{}, newAPIError(http.StatusBadRequest, ErrCodeInvalidInput, "either up_to_seq or (run_id, step_no) is required", nil)
 	case req.UpToSeq != nil && *req.UpToSeq < 0:
 		return core.ForkRequest{}, invalidFieldError("up_to_seq", "up_to_seq must be >= 0")
@@ -465,20 +556,15 @@ func buildForkRequest(rt *core.Runtime, sessionID string, req forkSessionRequest
 	}
 
 	var activeModel string
-	if req.ActiveModel.set {
-		if req.ActiveModel.null {
-			return core.ForkRequest{}, invalidFieldError("active_model", "active_model must not be null")
-		}
-		if req.ActiveModel.value != "" {
-			var err error
-			activeModel, err = resolveExplicitModelRef(rt, req.ActiveModel.value)
-			if err != nil {
-				return core.ForkRequest{}, err
-			}
+	if req.ActiveModel.value != "" {
+		var err error
+		activeModel, err = resolveExplicitModelRef(rt, req.ActiveModel.value)
+		if err != nil {
+			return core.ForkRequest{}, err
 		}
 	}
 	out := core.ForkRequest{
-		SourceSessionID: sessionID, RunID: req.RunID, Title: req.Title, ActiveModel: activeModel,
+		SourceSessionID: sessionID, RunID: runID, Title: req.Title.value, ActiveModel: activeModel,
 	}
 	if req.StepNo != nil {
 		out.StepNo = *req.StepNo
@@ -493,17 +579,12 @@ func resolveSessionCreateModel(rt *core.Runtime, requested string) (string, erro
 	if requested != "" {
 		return resolveExplicitModelRef(rt, requested)
 	}
-	if rt == nil {
-		return "", nil
-	}
 	def := strings.TrimSpace(rt.DefaultModel())
 	if def == "" {
 		return "", nil
 	}
-	if reg := rt.Models(); reg != nil {
-		if spec, err := reg.Resolve(def); err == nil {
-			return model.FormatModelRef(spec.Provider, spec.Model), nil
-		}
+	if spec, err := rt.Models().Resolve(def); err == nil {
+		return model.FormatModelRef(spec.Provider, spec.Model), nil
 	}
 	return def, nil
 }
@@ -522,9 +603,6 @@ func resolveExplicitModelRef(rt *core.Runtime, ref string) (string, error) {
 	if err := validateModelRefSyntax(ref); err != nil {
 		return "", err
 	}
-	if rt == nil || rt.Models() == nil {
-		return ref, nil
-	}
 	spec, err := rt.Models().Resolve(ref)
 	if err != nil {
 		return "", err
@@ -532,30 +610,37 @@ func resolveExplicitModelRef(rt *core.Runtime, ref string) (string, error) {
 	return model.FormatModelRef(spec.Provider, spec.Model), nil
 }
 
-func (s *Server) publishSessionEvent(action string, sess store.Session) error {
+func (s *Server) publishSessionEvent(action string, sess store.Session) {
 	bus := s.runtime.Events()
 	if bus == nil {
-		return nil
+		return
 	}
 	payload := sessionEventData{
-		Action:      action,
-		SessionID:   sess.ID,
-		ProjectID:   sess.ProjectID,
-		Title:       sess.Title,
-		ActiveModel: sess.ActiveModel,
-		ArchivedAt:  utcTimePtr(sess.ArchivedAt),
-		Version:     sess.Version,
+		Action:          action,
+		SessionID:       sess.ID,
+		ProjectID:       sess.ProjectID,
+		ParentSessionID: sess.ParentSessionID,
+		ForkedUpToSeq:   sess.ForkedUpToSeq,
+		Title:           sess.Title,
+		ActiveModel:     sess.ActiveModel,
+		Paused:          sess.Paused,
+		ArchivedAt:      utcTimePtr(sess.ArchivedAt),
+		Version:         sess.Version,
+		UpdatedAt:       sess.UpdatedAt.UTC(),
 	}
-	if action != "deleted" {
-		paused := sess.Paused
-		payload.Paused = &paused
+	if raw, err := json.Marshal(payload); err == nil {
+		_, _ = bus.Publish(core.Event{Type: core.EventSessionUpdated, SessionID: sess.ID, Data: raw})
 	}
-	raw, err := json.Marshal(payload)
-	if err != nil {
-		return fmt.Errorf("marshal session.updated payload: %w", err)
+}
+
+func (s *Server) publishSessionDeletedEvent(sessionID string) {
+	bus := s.runtime.Events()
+	if bus == nil {
+		return
 	}
-	_, err = bus.Publish(core.Event{Type: core.EventSessionUpdated, SessionID: sess.ID, Data: raw})
-	return err
+	if raw, err := json.Marshal(sessionDeletedEventData{Action: "deleted", SessionID: sessionID}); err == nil {
+		_, _ = bus.Publish(core.Event{Type: core.EventSessionUpdated, SessionID: sessionID, Data: raw})
+	}
 }
 
 func toSessionResponse(sess store.Session) sessionResponse {

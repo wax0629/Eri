@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"reflect"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -124,6 +125,7 @@ type testSessionEventData struct {
 	Paused          *bool      `json:"paused"`
 	ArchivedAt      *time.Time `json:"archived_at"`
 	Version         int64      `json:"version"`
+	UpdatedAt       *time.Time `json:"updated_at"`
 	SourceRunID     string     `json:"source_run_id"`
 	SourceStepNo    *int       `json:"source_step_no"`
 }
@@ -149,7 +151,7 @@ func readSessionEvent(t *testing.T, sub *core.Subscription) (core.Event, testSes
 func TestSessionCreateDefaultsAndValidation(t *testing.T) {
 	t.Parallel()
 
-	_, rt, handler := newSessionTestServer(t, core.WithDefaultModel("anthropic/claude-sonnet-4-5"))
+	_, rt, handler := newSessionTestServer(t, core.WithDefaultModel("claude-sonnet-4-5"))
 	seedTestModels(t, rt)
 	sub := subscribeEvents(t, rt)
 
@@ -206,6 +208,10 @@ func TestSessionCreateDefaultsAndValidation(t *testing.T) {
 		{"ambiguous bare model", `{"active_model":"shared-model"}`, http.StatusConflict, ErrCodeConflict},
 		{"nonexistent project_id", `{"project_id":"` + store.NewProjectID() + `"}`, http.StatusBadRequest, ErrCodeInvalidInput},
 		{"whitespace project_id", `{"project_id":"  "}`, http.StatusBadRequest, ErrCodeInvalidInput},
+		{"inner-space project_id", `{"project_id":"prj 1"}`, http.StatusBadRequest, ErrCodeInvalidInput},
+		{"null project_id", `{"project_id":null}`, http.StatusBadRequest, ErrCodeInvalidInput},
+		{"null title", `{"title":null}`, http.StatusBadRequest, ErrCodeInvalidInput},
+		{"null active_model", `{"active_model":null}`, http.StatusBadRequest, ErrCodeInvalidInput},
 		{"null metadata", `{"metadata":null}`, http.StatusBadRequest, ErrCodeInvalidInput},
 		{"array metadata", `{"metadata":[1,2]}`, http.StatusBadRequest, ErrCodeInvalidInput},
 	}
@@ -328,6 +334,8 @@ func TestSessionListGetDeleteAndPagination(t *testing.T) {
 		"/api/sessions?include_archived=",
 		"/api/sessions?include_archived=true&include_archived=false",
 		"/api/sessions?project_id=a&project_id=b",
+		"/api/sessions?project_id=prj%201",
+		"/api/sessions/ses%201",
 		"/api/sessions?project_id=%20",
 	} {
 		badRec := doAPIRequest(handler, http.MethodGet, badTarget, "")
@@ -451,6 +459,9 @@ func TestSessionPatchOptimisticLockAndConcurrencyInvariant8(t *testing.T) {
 		{"null active_model", "/api/sessions/" + sess.ID, `{"version":4,"active_model":null}`, http.StatusBadRequest, ErrCodeInvalidInput},
 		{"null archived", "/api/sessions/" + sess.ID, `{"version":4,"archived":null}`, http.StatusBadRequest, ErrCodeInvalidInput},
 		{"null metadata", "/api/sessions/" + sess.ID, `{"version":4,"metadata":null}`, http.StatusBadRequest, ErrCodeInvalidInput},
+		{"array metadata stale version", "/api/sessions/" + sess.ID, `{"version":1,"metadata":[1,2]}`, http.StatusBadRequest, ErrCodeInvalidInput},
+		{"array metadata missing session", "/api/sessions/does-not-exist", `{"version":1,"metadata":[1,2]}`, http.StatusBadRequest, ErrCodeInvalidInput},
+		{"inner-space session_id", "/api/sessions/ses%201", `{"version":1,"title":"X"}`, http.StatusBadRequest, ErrCodeInvalidInput},
 		{"malformed model", "/api/sessions/" + sess.ID, `{"version":4,"active_model":"/gpt-5"}`, http.StatusBadRequest, ErrCodeInvalidInput},
 		{"missing model", "/api/sessions/" + sess.ID, `{"version":4,"active_model":"openai/nope"}`, http.StatusNotFound, ErrCodeNotFound},
 		{"ambiguous model", "/api/sessions/" + sess.ID, `{"version":4,"active_model":"shared-model"}`, http.StatusConflict, ErrCodeConflict},
@@ -754,6 +765,41 @@ func TestSessionForkAndIncompleteStepContract(t *testing.T) {
 		t.Fatalf("fork1 messages mismatch: %+v", msgsPage.Items)
 	}
 
+	// Explicit positive up_to_seq=1 and up_to_seq=3 succeed with exact copied history,
+	// and out-of-range up_to_seq=999 copies all available messages with ForkedUpToSeq preserved.
+	for _, tc := range []struct {
+		upToSeq  int64
+		wantMsgs int
+	}{
+		{upToSeq: 1, wantMsgs: 1},
+		{upToSeq: 3, wantMsgs: 3},
+		{upToSeq: 999, wantMsgs: 3},
+	} {
+		recSeq := doAPIRequest(handler, http.MethodPost, "/api/sessions/"+sess.ID+"/fork",
+			`{"up_to_seq":`+strconv.FormatInt(tc.upToSeq, 10)+`}`)
+		if recSeq.Code != http.StatusCreated {
+			t.Fatalf("fork up_to_seq=%d status = %d (body=%s)", tc.upToSeq, recSeq.Code, recSeq.Body.String())
+		}
+		child := decodeBodyJSON[sessionResponse](t, recSeq)
+		if child.ForkedUpToSeq != tc.upToSeq {
+			t.Fatalf("fork up_to_seq=%d got ForkedUpToSeq=%d", tc.upToSeq, child.ForkedUpToSeq)
+		}
+		_, _ = readSessionEvent(t, sub)
+		childMsgsRec := doAPIRequest(handler, http.MethodGet, "/api/sessions/"+child.ID+"/messages", "")
+		if childMsgsRec.Code != http.StatusOK {
+			t.Fatalf("GET child messages status = %d", childMsgsRec.Code)
+		}
+		childMsgs := decodeBodyJSON[PageResponse[messageResponse]](t, childMsgsRec)
+		if len(childMsgs.Items) != tc.wantMsgs {
+			t.Fatalf("fork up_to_seq=%d copied %d messages, want %d", tc.upToSeq, len(childMsgs.Items), tc.wantMsgs)
+		}
+		for i, m := range childMsgs.Items {
+			if m.Seq != int64(i+1) {
+				t.Fatalf("fork up_to_seq=%d msg[%d].Seq = %d, want %d", tc.upToSeq, i, m.Seq, i+1)
+			}
+		}
+	}
+
 	// Explicit up_to_seq=0 forks empty history cleanly.
 	recZero := doAPIRequest(handler, http.MethodPost, "/api/sessions/"+sess.ID+"/fork", `{"up_to_seq":0}`)
 	if recZero.Code != http.StatusCreated {
@@ -781,6 +827,9 @@ func TestSessionForkAndIncompleteStepContract(t *testing.T) {
 		{"negative up_to_seq", sess.ID, `{"up_to_seq":-1}`, http.StatusBadRequest, ErrCodeInvalidInput},
 		{"negative step_no", sess.ID, `{"run_id":"` + run1.ID + `","step_no":-1}`, http.StatusBadRequest, ErrCodeInvalidInput},
 		{"whitespace run_id", sess.ID, `{"run_id":"  ","step_no":0}`, http.StatusBadRequest, ErrCodeInvalidInput},
+		{"inner-space run_id", sess.ID, `{"run_id":"run 1","step_no":0}`, http.StatusBadRequest, ErrCodeInvalidInput},
+		{"null run_id", sess.ID, `{"up_to_seq":0,"run_id":null}`, http.StatusBadRequest, ErrCodeInvalidInput},
+		{"null title", sess.ID, `{"up_to_seq":0,"title":null}`, http.StatusBadRequest, ErrCodeInvalidInput},
 		{"null active_model", sess.ID, `{"up_to_seq":0,"active_model":null}`, http.StatusBadRequest, ErrCodeInvalidInput},
 		{"missing active_model", sess.ID, `{"up_to_seq":0,"active_model":"openai/nope"}`, http.StatusNotFound, ErrCodeNotFound},
 		{"ambiguous active_model", sess.ID, `{"up_to_seq":0,"active_model":"shared-model"}`, http.StatusConflict, ErrCodeConflict},
@@ -876,5 +925,138 @@ func TestSessionWritesSucceedWhenEventBusClosed(t *testing.T) {
 	}
 	if _, err := rt.Store().GetSession(ctx, created.ID); err == nil {
 		t.Fatalf("deleted session still exists in store")
+	}
+}
+
+func TestSessionUpdatedEventPayloadClearsFieldsAndPreservesForkLink(t *testing.T) {
+	t.Parallel()
+
+	_, rt, handler := newSessionTestServer(t)
+	seedTestModels(t, rt)
+	ctx := context.Background()
+	sub := subscribeEvents(t, rt)
+
+	proj, err := rt.Store().CreateProject(ctx, store.Project{Name: "Tree"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	parent, err := rt.Store().CreateSession(ctx, store.Session{ProjectID: proj.ID, Title: "Parent", ActiveModel: "openai/gpt-5"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := rt.Store().AppendMessage(ctx, store.StoredMessage{
+		SessionID: parent.ID, Role: model.RoleUser,
+		Content: []model.ContentBlock{testkit.TextBlock("seed")},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Fork child at up_to_seq=1, then archive it (version 1 -> 2), then clear all nullable/clearable fields (version 2 -> 3).
+	forkRec := doAPIRequest(handler, http.MethodPost, "/api/sessions/"+parent.ID+"/fork", `{"up_to_seq":1}`)
+	if forkRec.Code != http.StatusCreated {
+		t.Fatalf("POST /fork status = %d (body=%s)", forkRec.Code, forkRec.Body.String())
+	}
+	child := decodeBodyJSON[sessionResponse](t, forkRec)
+	_, _ = readSessionEvent(t, sub)
+
+	archRec := doAPIRequest(handler, http.MethodPatch, "/api/sessions/"+child.ID, `{"version":1,"archived":true}`)
+	if archRec.Code != http.StatusOK {
+		t.Fatalf("PATCH archive status = %d (body=%s)", archRec.Code, archRec.Body.String())
+	}
+	_, _ = readSessionEvent(t, sub)
+
+	clearRec := doAPIRequest(handler, http.MethodPatch, "/api/sessions/"+child.ID,
+		`{"version":2,"archived":false,"project_id":null,"active_model":"","title":""}`)
+	if clearRec.Code != http.StatusOK {
+		t.Fatalf("PATCH clear status = %d (body=%s)", clearRec.Code, clearRec.Body.String())
+	}
+	ev, _ := readSessionEvent(t, sub)
+
+	var raw map[string]any
+	if err := json.Unmarshal(ev.Data, &raw); err != nil {
+		t.Fatalf("unmarshal raw event data (%s): %v", string(ev.Data), err)
+	}
+	if val, ok := raw["archived_at"]; !ok || val != nil {
+		t.Fatalf("expected explicit archived_at:null in event payload, got ok=%v val=%#v (raw=%s)", ok, val, string(ev.Data))
+	}
+	for _, key := range []string{"project_id", "active_model", "title"} {
+		if val, ok := raw[key]; !ok || val != "" {
+			t.Fatalf("expected explicit %s:\"\" in event payload, got ok=%v val=%#v (raw=%s)", key, ok, val, string(ev.Data))
+		}
+	}
+	if raw["parent_session_id"] != parent.ID || raw["forked_up_to_seq"] != float64(1) || raw["version"] != float64(3) {
+		t.Fatalf("expected preserved fork lineage & version in event payload: %s", string(ev.Data))
+	}
+	if updatedAt, ok := raw["updated_at"].(string); !ok || updatedAt == "" {
+		t.Fatalf("expected non-empty updated_at in event payload: %s", string(ev.Data))
+	}
+
+	// Deleted event only contains action and session_id.
+	delRec := doAPIRequest(handler, http.MethodDelete, "/api/sessions/"+child.ID, "")
+	if delRec.Code != http.StatusNoContent {
+		t.Fatalf("DELETE child status = %d", delRec.Code)
+	}
+	delEv, _ := readSessionEvent(t, sub)
+	var delRaw map[string]any
+	if err := json.Unmarshal(delEv.Data, &delRaw); err != nil {
+		t.Fatalf("unmarshal deleted event data: %v", err)
+	}
+	if len(delRaw) != 2 || delRaw["action"] != "deleted" || delRaw["session_id"] != child.ID {
+		t.Fatalf("unexpected deleted event payload: %s", string(delEv.Data))
+	}
+}
+
+func TestSessionEndpointsClosedRuntimeWithExternalStore(t *testing.T) {
+	t.Parallel()
+
+	ctx := context.Background()
+	extStore, err := store.Open(t.TempDir() + "/ext.db")
+	if err != nil {
+		t.Fatalf("store.Open() error: %v", err)
+	}
+	t.Cleanup(func() { _ = extStore.Close() })
+
+	_, rt, handler := newSessionTestServer(t, core.WithStore(extStore))
+	sess, err := extStore.CreateSession(ctx, store.Session{Title: "External"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := rt.Close(); err != nil {
+		t.Fatalf("rt.Close() error: %v", err)
+	}
+	if !rt.IsClosed() {
+		t.Fatalf("expected rt.IsClosed() == true after Close")
+	}
+
+	// All 7 endpoints must return 503 runtime_closed even though external store stays open.
+	cases := []struct {
+		method string
+		path   string
+		body   string
+	}{
+		{http.MethodPost, "/api/sessions", `{"title":"ShouldNotWrite"}`},
+		{http.MethodGet, "/api/sessions", ""},
+		{http.MethodGet, "/api/sessions/" + sess.ID, ""},
+		{http.MethodPatch, "/api/sessions/" + sess.ID, `{"version":1,"title":"Dirty"}`},
+		{http.MethodDelete, "/api/sessions/" + sess.ID, ""},
+		{http.MethodGet, "/api/sessions/" + sess.ID + "/messages", ""},
+		{http.MethodPost, "/api/sessions/" + sess.ID + "/fork", `{"up_to_seq":0}`},
+	}
+	for _, tc := range cases {
+		rec := doAPIRequest(handler, tc.method, tc.path, tc.body)
+		assertAPIError(t, rec, http.StatusServiceUnavailable, ErrCodeRuntimeClosed)
+	}
+
+	// Verify external store was neither closed by rt.Close() nor mutated by rejected requests.
+	got, err := extStore.GetSession(ctx, sess.ID)
+	if err != nil {
+		t.Fatalf("external store GetSession after rt.Close() failed: %v", err)
+	}
+	if got.Title != "External" || got.Version != 1 {
+		t.Fatalf("external store mutated after rt.Close(): %+v", got)
+	}
+	all, err := extStore.ListSessions(ctx, store.ListSessionsFilter{IncludeArchived: true})
+	if err != nil || len(all) != 1 {
+		t.Fatalf("expected exactly 1 untouched session in external store, got len=%d err=%v", len(all), err)
 	}
 }

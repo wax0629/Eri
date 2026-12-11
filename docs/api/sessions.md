@@ -95,19 +95,42 @@
 * **`cost.cost_usd == null` 不变量（Issue `#5 §3.2 #6`）**：当单次调用缺少用量或任一非零 token 桶缺少单价时，`cost.status` 为 `"unknown"` 且 `cost.cost_usd` **严格保持 `null`**，绝不按 `0` 混算；仅当 `status` 为 `"exact"` 或 `"estimated"` 时 `cost.cost_usd` 为非负有限浮点数。
 * **溯源可选字段**：`run_id`、`provider`、`wire_api`、`model`、`thinking_level`、`stop_reason`、`error_message` 仅在值为空时省略（例如通过 `AppendMessage` 独立写入或被 `fork` 复制出的历史消息不包含 `run_id`；通过 `CommitRunStep` 提交的 `user` / `assistant` / `tool_result` 消息均会保留 `run_id`）；`usage` 在无用量记录时为 `null`；`content` 永不为 `null`（空数组为 `[]`）。
 
+### 2.3 `session.updated` 领域事件载荷（`data`）
+
+前端通过单连接 `GET /api/events` 接收 `type: "session.updated"` 事件以实时维护会话树与置顶排序：
+
+* **`action: "created" | "updated"`**（显式输出完整摘要字段，**不对可清空字段使用 `omitempty`**，保证取消归档 `archived_at: null`、解绑项目 `project_id: ""`、清空 `title` / `active_model` 时前端可直接浅合并或替换而不丢字段）：
+  ```json
+  {
+    "action": "updated",
+    "session_id": "ses_019b1234567890abcdef1234",
+    "project_id": "",
+    "parent_session_id": "ses_019b1234567890abcdef0000",
+    "forked_up_to_seq": 3,
+    "title": "",
+    "active_model": "",
+    "paused": false,
+    "archived_at": null,
+    "version": 4,
+    "updated_at": "2026-12-11T04:05:00.000000000Z"
+  }
+  ```
+* **`action: "deleted"`**：仅包含 `{"action": "deleted", "session_id": "ses_..."}`。
+* **`action: "forked"`**：由 `Runtime.ForkSession` 广播，包含 `action`、`session_id`、`parent_session_id`、`forked_up_to_seq`（以及非空时的 `project_id`、`title`、`active_model`、`source_run_id`、`source_step_no`）。
+
 ---
 
 ## 3. 端点详述
 
 ### 3.1 `POST /api/sessions` — 创建会话
 
-#### 请求体（JSON 对象，至少传 `{}`）
+#### 请求体（JSON 对象，至少传 `{}`；显式字段均不可传 `null`）
 
 | 字段 | 必填 | 类型 | 说明与校验策略 |
 | :--- | :---: | :--- | :--- |
-| `project_id` | 否 | `string` | 所属项目 ID；不可含首尾或纯空白字符；若指定了不存在的 `project_id`，SQLite 外键约束触发 `400 invalid_input` |
-| `title` | 否 | `string` | 会话标题，默认 `""` |
-| `active_model` | 否 | `string` | 目标模型引用（`<provider>/<model>` 或唯一 `<model>`）；详见下方校验策略 |
+| `project_id` | 否 | `string` | 所属项目 ID；不可传 `null` 或含空白字符；若指定了不存在的 `project_id`，SQLite 外键约束触发 `400 invalid_input` |
+| `title` | 否 | `string` | 会话标题，默认 `""`（不可传 `null`） |
+| `active_model` | 否 | `string` | 目标模型引用（`<provider>/<model>` 或唯一 `<model>`，不可传 `null`）；详见下方校验策略 |
 | `metadata` | 否 | `object` | 必须为 JSON 对象（传 `null`、数组或标量返回 `400 invalid_input`），省略默认 `{}` |
 
 #### `active_model` 解析与校验策略
@@ -321,4 +344,4 @@ X-Eri-Snapshot-Seq: 1
 | `405` | `method_not_allowed` | 路径匹配但 HTTP 方法不支持 |
 | `409` | `conflict` | `PATCH` 乐观锁 `version` 过期或并发写冲突；`POST /fork` 命中未收齐 `tool_result` 或切分 `tool_use`/`tool_result` 的半残步骤（`store.ErrIncompleteStep`）；裸模型名在多个 Provider 下歧义 |
 | `413` | `request_too_large` | 请求体超过 `1 MiB` |
-| `503` | `runtime_closed` | Runtime / SQLite Store / EventBus 已关闭 |
+| `503` | `runtime_closed` | Runtime 或 SQLite Store 已关闭 |
