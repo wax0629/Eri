@@ -54,6 +54,9 @@ type Runtime struct {
 	policies      *tool.PolicyChain
 	events        *EventBus
 	ownedEventBus bool
+	router        *ProviderRouter
+	executor      *ActionExecutor
+	ctxBuilder    *ContextBuilder
 
 	defaultModel    string
 	systemPrompt    string
@@ -72,9 +75,9 @@ type Runtime struct {
 	closeErr  error
 	opWG      sync.WaitGroup
 
-	// Test-only synchronization hook (nil in production) used by internal concurrency tests
-	// to deterministically pause an in-flight ForkSession after beginOp.
-	beforeForkStore func()
+	// Test-only hooks (nil/zero in production) used by internal concurrency tests.
+	beforeForkStore        func()
+	terminalPersistTimeout time.Duration
 }
 
 // New constructs a core Runtime with the provided functional options.
@@ -173,6 +176,40 @@ func New(opts ...Option) (*Runtime, error) {
 		ownedEventBus = true
 	}
 
+	router, err := NewProviderRouter(ProviderRouterConfig{
+		Models:       models,
+		Auth:         auth,
+		DefaultModel: cfg.defaultModel,
+		StreamConfig: cfg.streamClientCfg,
+		RetryOptions: cfg.retryOpts,
+		Overrides:    cfg.providerOverrides,
+		ModelSpecs:   cfg.modelSpecs,
+	})
+	if err != nil {
+		return nil, fmt.Errorf("init provider router: %w", err)
+	}
+	executor, err := NewActionExecutor(ActionExecutorConfig{
+		Store:      st,
+		Tools:      toolsReg,
+		Policies:   policies,
+		Events:     bus,
+		FilterOpts: cfg.toolFilterOpts,
+		BlobsDir:   filepath.Join(homeDir, "blobs"),
+	})
+	if err != nil {
+		return nil, fmt.Errorf("init action executor: %w", err)
+	}
+	ctxBuilder, err := NewContextBuilder(ContextBuilderConfig{
+		Store:        st,
+		Tools:        toolsReg,
+		FilterOpts:   cfg.toolFilterOpts,
+		SystemPrompt: cfg.systemPrompt,
+		Hooks:        cfg.contextHooks,
+	})
+	if err != nil {
+		return nil, fmt.Errorf("init context builder: %w", err)
+	}
+
 	rt := &Runtime{
 		homeDir:         homeDir,
 		store:           st,
@@ -184,6 +221,9 @@ func New(opts ...Option) (*Runtime, error) {
 		policies:        policies,
 		events:          bus,
 		ownedEventBus:   ownedEventBus,
+		router:          router,
+		executor:        executor,
+		ctxBuilder:      ctxBuilder,
 		defaultModel:    cfg.defaultModel,
 		systemPrompt:    cfg.systemPrompt,
 		maxSteps:        cfg.maxSteps,
@@ -205,6 +245,14 @@ func (r *Runtime) HomeDir() string {
 		return ""
 	}
 	return r.homeDir
+}
+
+// ResolveProvider resolves modelRef into a ModelSpec and streaming Provider via ProviderRouter.
+func (r *Runtime) ResolveProvider(modelRef string) (model.ModelSpec, model.Provider, error) {
+	if r == nil {
+		return model.ModelSpec{}, nil, fmt.Errorf("%w: runtime is nil", ErrInvalidProviderRouterConfig)
+	}
+	return r.router.Resolve(modelRef)
 }
 
 func (r *Runtime) beginOp() error {

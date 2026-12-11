@@ -6,6 +6,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -348,4 +349,68 @@ func TestResourceIDGenerationAndStrictValidation(t *testing.T) {
 	assertErrIs(t, err, store.ErrInvalidInput)
 	_, err = st.CreateSession(ctx, store.Session{ID: "ses_bad", Title: "Bad"})
 	assertErrIs(t, err, store.ErrInvalidInput)
+}
+
+func TestStoreWithTxRespectsContextWhileWaitingForWriteLock(t *testing.T) {
+	t.Parallel()
+
+	st := openTestStore(t)
+	ctx := context.Background()
+
+	// Already-canceled context fails immediately without running callback even when unlocked.
+	canceledCtx, cancelNow := context.WithCancel(ctx)
+	cancelNow()
+	var ranCanceled atomic.Bool
+	err := st.WithTx(canceledCtx, func(_ *sql.Tx) error {
+		ranCanceled.Store(true)
+		return nil
+	})
+	assertErrIs(t, err, context.Canceled)
+	if ranCanceled.Load() {
+		t.Fatal("WithTx callback executed for already-canceled context")
+	}
+
+	// While one transaction holds the write lock, a contending WithTx respects its context deadline
+	// and never executes or commits in the background after returning.
+	locked := make(chan struct{})
+	release := make(chan struct{})
+	holderErr := make(chan error, 1)
+	go func() {
+		holderErr <- st.WithTx(ctx, func(_ *sql.Tx) error {
+			close(locked)
+			<-release
+			return nil
+		})
+	}()
+	<-locked
+
+	waitCtx, cancelWait := context.WithTimeout(ctx, 40*time.Millisecond)
+	defer cancelWait()
+	var ranTimedOut atomic.Bool
+	start := time.Now()
+	err = st.WithTx(waitCtx, func(_ *sql.Tx) error {
+		ranTimedOut.Store(true)
+		return nil
+	})
+	elapsed := time.Since(start)
+	assertErrIs(t, err, context.DeadlineExceeded)
+	if elapsed > 2*time.Second {
+		t.Fatalf("WithTx wait took %v, expected prompt return on context deadline", elapsed)
+	}
+	if ranTimedOut.Load() {
+		t.Fatal("timed-out WithTx callback must not run")
+	}
+
+	close(release)
+	if err := <-holderErr; err != nil {
+		t.Fatalf("holder WithTx failed: %v", err)
+	}
+	if ranTimedOut.Load() {
+		t.Fatal("timed-out WithTx callback executed after holder released lock")
+	}
+
+	// Subsequent writes succeed normally after lock release.
+	if _, err := st.CreateProject(ctx, store.Project{Name: "AfterContention"}); err != nil {
+		t.Fatalf("CreateProject after lock release: %v", err)
+	}
 }

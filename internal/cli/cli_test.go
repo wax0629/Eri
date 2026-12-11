@@ -1,8 +1,11 @@
 package cli_test
 
 import (
+	"bufio"
 	"bytes"
 	"context"
+	"io"
+	"net/http"
 	"os"
 	"path/filepath"
 	"strings"
@@ -148,6 +151,94 @@ func TestRunServeWritesEndpointLockBlocksSecondServeAndAllowsReadOnlyLS(t *testi
 	cancel()
 	if code := <-doneCh; code != 0 {
 		t.Fatalf("first serve exit code = %d, want 0 (stderr=%q)", code, stderr1.String())
+	}
+	if _, err := core.ReadServerEndpoint(home); !os.IsNotExist(err) {
+		t.Fatalf("server.json should be removed on clean shutdown, got err=%v", err)
+	}
+}
+
+func TestRunServeGracefulShutdownWithActiveSSEClient(t *testing.T) {
+	t.Parallel()
+
+	home := filepath.Join(t.TempDir(), "serve-sse-home")
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	var stdout, stderr bytes.Buffer
+	doneCh := make(chan int, 1)
+	go func() {
+		doneCh <- cli.Run(ctx, []string{"serve", "--home", home, "--addr", "127.0.0.1:0"}, &stdout, &stderr)
+	}()
+
+	var ep core.ServerEndpoint
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		var err error
+		ep, err = core.ReadServerEndpoint(home)
+		if err == nil && ep.Addr != "" && ep.InstanceID != "" {
+			break
+		}
+		if time.Now().After(deadline) {
+			cancel()
+			<-doneCh
+			t.Fatalf("timed out waiting for server.json (stdout=%q stderr=%q)", stdout.String(), stderr.String())
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+
+	req, err := http.NewRequestWithContext(context.Background(), http.MethodGet, "http://"+ep.Addr+"/api/events", nil)
+	if err != nil {
+		cancel()
+		<-doneCh
+		t.Fatalf("NewRequest: %v", err)
+	}
+	client := &http.Client{}
+	resp, err := client.Do(req)
+	if err != nil {
+		cancel()
+		<-doneCh
+		t.Fatalf("GET /api/events: %v", err)
+	}
+	defer func() { _ = resp.Body.Close() }()
+
+	if resp.StatusCode != http.StatusOK {
+		cancel()
+		<-doneCh
+		t.Fatalf("GET /api/events status = %d, want 200", resp.StatusCode)
+	}
+	br := bufio.NewReader(resp.Body)
+	line, err := br.ReadString('\n')
+	if err != nil || strings.TrimSpace(line) != ": connected" {
+		cancel()
+		<-doneCh
+		t.Fatalf("initial SSE line = (%q, %v), want \": connected\"", line, err)
+	}
+
+	// Trigger SIGTERM/Ctrl+C equivalent while an active SSE client is connected.
+	// Shutdown must complete promptly with exit code 0 rather than hitting the 5s timeout.
+	shutdownStart := time.Now()
+	cancel()
+
+	var exitCode int
+	select {
+	case exitCode = <-doneCh:
+	case <-time.After(3 * time.Second):
+		t.Fatal("eri serve did not shut down promptly with an active SSE client")
+	}
+	if exitCode != 0 {
+		t.Fatalf("eri serve exit code = %d, want 0 (elapsed=%v stderr=%q)", exitCode, time.Since(shutdownStart), stderr.String())
+	}
+	if elapsed := time.Since(shutdownStart); elapsed >= 3*time.Second {
+		t.Fatalf("eri serve shutdown took %v, expected prompt exit well below 5s timeout", elapsed)
+	}
+
+	// Active SSE client should observe clean EOF after server shutdown.
+	rest, err := io.ReadAll(br)
+	if err != nil {
+		t.Fatalf("reading remaining SSE stream after shutdown: %v", err)
+	}
+	if strings.TrimSpace(string(rest)) != "" {
+		t.Fatalf("unexpected trailing SSE data after shutdown: %q", string(rest))
 	}
 	if _, err := core.ReadServerEndpoint(home); !os.IsNotExist(err) {
 		t.Fatalf("server.json should be removed on clean shutdown, got err=%v", err)

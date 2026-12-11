@@ -86,6 +86,7 @@ func runServe(ctx context.Context, args []string, stdout, stderr io.Writer) int 
 		_, _ = fmt.Fprintf(stderr, "init server failed: %v\n", err)
 		return 1
 	}
+	defer srv.Close()
 
 	var lc net.ListenConfig
 	ln, err := lc.Listen(ctx, "tcp", *addrFlag)
@@ -109,6 +110,9 @@ func runServe(ctx context.Context, args []string, stdout, stderr io.Writer) int 
 		Handler:           srv.Handler(),
 		ReadHeaderTimeout: readHeaderTimeout,
 	}
+	// Close active SSE streams immediately after Shutdown closes the listener so
+	// listeners stop accepting new traffic first while in-flight short requests drain cleanly.
+	httpServer.RegisterOnShutdown(srv.Close)
 
 	errCh := make(chan error, 1)
 	go func() {

@@ -90,7 +90,7 @@ func assertSingleResyncFrame(tb testing.TB, sub *core.Subscription, wantReason c
 		tb.Fatalf("expected exactly 1 resync_required frame before close, got %d: %+v", len(events), events)
 	}
 	ev := events[0]
-	if ev.Type != core.EventResyncRequired || ev.Seq != 0 || ev.Resync == nil {
+	if ev.Type != core.EventResyncRequired || ev.Seq != 0 || ev.Resync == nil || ev.InstanceID == "" || ev.Resync.CurrentInstanceID != ev.InstanceID {
 		tb.Fatalf("unexpected resync frame: %+v", ev)
 	}
 	if ev.Resync.Reason != wantReason ||
@@ -675,7 +675,10 @@ func TestEventBusSlowConsumerBoundariesAndBufferSizeOneInterleaving(t *testing.T
 		for range 5 {
 			mustPublish(t, bus, core.Event{Type: core.EventInboxUpdated, SessionID: "s1"})
 		}
-		assertSingleResyncFrame(t, subSlow, core.ResyncReasonSlowConsumer, 4, 9, 1)
+		ev := assertSingleResyncFrame(t, subSlow, core.ResyncReasonSlowConsumer, 4, 9, 1)
+		if ev.InstanceID != bus.InstanceID() || ev.Resync.CurrentInstanceID != bus.InstanceID() {
+			t.Fatalf("slow_consumer instance mismatch: ev=%+v want=%q", ev, bus.InstanceID())
+		}
 	})
 
 	t.Run("BufferSize=1 receive then immediate publish never false-overflows", func(t *testing.T) {
