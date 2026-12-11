@@ -351,6 +351,7 @@ export interface WorkbenchStateContextValue {
   selectSession: (sessionId: string) => void;
   setSessionBindingMode: (sessionId: string, mode: WorkspaceBindingMode) => void;
   setSessionModel: (sessionId: string, modelId: string) => void;
+  inboxPausedBySession: Record<string, boolean>;
   toggleSessionPause: (sessionId: string) => void;
 
   /* Dialogue & Live Run Control */
@@ -358,6 +359,7 @@ export interface WorkbenchStateContextValue {
   activeMessages: Message[];
   isRunActive: boolean;
   isRunPaused: boolean;
+  runStateBySession: Record<string, 'idle' | 'running' | 'paused'>;
   queuedSteers: QueuedSteer[];
   cancelQueuedSteer: (steerId: string) => void;
   flushQueuedSteerNow: (steerId: string) => void;

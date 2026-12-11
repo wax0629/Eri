@@ -51,7 +51,7 @@
   --text-secondary: #525866;  /* 冷岩灰次文 */
   --text-muted: #646C7C;      /* 雾银灰辅助说明 (>=4.75:1) */
   --text-faint: #9AA2B1;      /* 弱装饰分隔 */
-  --text-placeholder: #8A93A3;
+  --text-placeholder: var(--text-muted);
   --text-inverse: #FFFFFF;
 
   /* 主操作深石墨按钮 + 克制冷钢蓝辅助强调色 */
@@ -148,7 +148,7 @@
   --text-secondary: #98A0AE;
   --text-muted: #808897;
   --text-faint: #565E6D;
-  --text-placeholder: #646C7C;
+  --text-placeholder: var(--text-muted);
   --text-inverse: #111318;
 
   /* 主操作冷瓷白按钮 + 雾银蓝辅助强调 */

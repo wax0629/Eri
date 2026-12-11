@@ -96,12 +96,21 @@ export function AppShell() {
   const [leftPhase, setLeftPhase] = useState<'open' | 'opening' | 'closing' | 'closed'>('open');
   const [leftOverlayWidth, setLeftOverlayWidth] = useState<number | null>(null);
   const [rightClosing, setRightClosing] = useState<RightClosingSnapshot | null>(null);
+  const [leftCollapsedProjects, setLeftCollapsedProjects] = useState<Record<string, boolean>>({});
+  const [leftAnimatedProjects, setLeftAnimatedProjects] = useState<Record<string, boolean>>({});
+  const leftNavScrollTopRef = useRef<number>(0);
+
+  const handleToggleLeftProject = useCallback((projectId: string) => {
+    setLeftAnimatedProjects((prev) => (prev[projectId] ? prev : { ...prev, [projectId]: true }));
+    setLeftCollapsedProjects((prev) => ({ ...prev, [projectId]: !prev[projectId] }));
+  }, []);
 
   const shellRootRef = useRef<HTMLDivElement | null>(null);
   const stageRegionRef = useRef<HTMLDivElement | null>(null);
   const leftSidebarElRef = useRef<HTMLDivElement | null>(null);
   const leftOverlayRef = useRef<HTMLDivElement | null>(null);
   const rightSidebarElRef = useRef<HTMLElement | null>(null);
+  const copilotDrawerElRef = useRef<HTMLElement | null>(null);
   const rightGhostRef = useRef<HTMLElement | null>(null);
 
   const lastLeftWidthRef = useRef<number>(220);
@@ -348,19 +357,27 @@ export function AppShell() {
         );
       }
 
-      // 计算中间对话列与输入框在展开左栏后的精确目标位移
+      // 计算对话列与输入框在展开左栏后的精确目标位移（区分普通居中主舞台与 Workspace 右侧 Copilot 抽屉）
       const containerW = root.offsetWidth || window.innerWidth;
-      const rightW =
-        showRightSidebar && rightSidebarElRef.current
-          ? rightSidebarElRef.current.offsetWidth
-          : 0;
-      const rightRatio = containerW > 0 ? rightW / containerW : 0;
-      const newCenterW = (containerW - targetW) * (1 - rightRatio);
       const isDocked = activeStageMode !== 'dialogue';
-      const padX = isDocked ? 16 : 24;
-      const innerAvail = Math.max(0, newCenterW - padX * 2);
-      const contentW = isDocked ? innerAvail : Math.min(720, innerAvail);
-      const targetStageLeft = targetW + padX + (innerAvail - contentW) / 2;
+      let targetStageLeft: number;
+      if (isDocked) {
+        const copilotW = copilotDrawerElRef.current?.offsetWidth ?? containerW * 0.36;
+        const copilotRatio = containerW > 0 ? copilotW / containerW : 0.36;
+        const newWorkspaceW = (containerW - targetW) * (1 - copilotRatio);
+        targetStageLeft = targetW + newWorkspaceW + 16;
+      } else {
+        const rightW =
+          showRightSidebar && rightSidebarElRef.current
+            ? rightSidebarElRef.current.offsetWidth
+            : 0;
+        const rightRatio = containerW > 0 ? rightW / containerW : 0;
+        const newCenterW = (containerW - targetW) * (1 - rightRatio);
+        const padX = 24;
+        const innerAvail = Math.max(0, newCenterW - padX * 2);
+        const contentW = Math.min(720, innerAvail);
+        targetStageLeft = targetW + padX + (innerAvail - contentW) / 2;
+      }
 
       for (const stageEl of root.querySelectorAll('[data-flip-stage]')) {
         const currentVisualLeft = stageEl.getBoundingClientRect().left;
@@ -392,6 +409,8 @@ export function AppShell() {
 
     return () => {
       cancelled = true;
+      // 依赖变化重建动画前保留当前实时视觉位置，防止左栏跳回屏幕外重滑
+      leftStartOffsetRef.current = el.getBoundingClientRect().left;
       for (const a of animations) a.cancel();
     };
   }, [leftPhase, leftOverlayWidth, showRightSidebar, activeStageMode]);
@@ -504,7 +523,12 @@ export function AppShell() {
                 }}
               >
                 <div ref={leftSidebarElRef} className="h-full w-full overflow-hidden">
-                  <LeftNav />
+                  <LeftNav
+                    collapsedProjects={leftCollapsedProjects}
+                    animatedProjects={leftAnimatedProjects}
+                    onToggleProject={handleToggleLeftProject}
+                    scrollTopRef={leftNavScrollTopRef}
+                  />
                 </div>
               </Panel>
               <PanelResizeHandle className="eri-resize-handle" />
@@ -630,6 +654,7 @@ export function AppShell() {
                         maxSize={48}
                       >
                         <aside
+                          ref={copilotDrawerElRef}
                           className="flex h-full w-full flex-col overflow-hidden"
                           style={{ backgroundColor: 'var(--bg-canvas)' }}
                           aria-label="侧栏 Copilot 对话"
@@ -666,11 +691,12 @@ export function AppShell() {
                   )}
                 </PanelGroup>
 
-                {/* 右侧栏离场层（仅在 175ms 滑出期间存在，纯 GPU 合成层，不重复挂载重型树组件） */}
-                {rightClosing && !showRightSidebar && !activeWorkspace && (
+                {/* 右侧栏离场层（保留至重开 layoutEffect 读完实时坐标后再通过 setRightClosing(null) 移除） */}
+                {rightClosing && !activeWorkspace && (
                   <aside
                     ref={rightGhostRef}
                     aria-hidden="true"
+                    inert
                     className="pointer-events-none absolute inset-y-0 right-0 z-30 flex flex-col overflow-hidden eri-hairline-l"
                     style={{
                       width: `${rightClosing.width}px`,
@@ -714,18 +740,24 @@ export function AppShell() {
           </Panel>
         </PanelGroup>
 
-        {/* 左侧栏入场/离场覆盖层（仅在 175-185ms 滑移期间存在，纯 GPU 合成层，全程 0px 裁切） */}
+        {/* 左侧栏入场/离场覆盖层（inert 禁止键盘 Tab 误入；共享折叠与滚动状态，零重置） */}
         {leftOverlayWidth !== null && (leftPhase === 'opening' || leftPhase === 'closing') && (
           <div
             ref={leftOverlayRef}
             aria-hidden="true"
+            inert
             className="pointer-events-none absolute inset-y-0 left-0 z-30 overflow-hidden eri-hairline-r"
             style={{
               width: `${leftOverlayWidth}px`,
               backgroundColor: 'var(--bg-app)',
             }}
           >
-            <LeftNav />
+            <LeftNav
+              collapsedProjects={leftCollapsedProjects}
+              animatedProjects={leftAnimatedProjects}
+              scrollTopRef={leftNavScrollTopRef}
+              isOverlay
+            />
           </div>
         )}
       </div>

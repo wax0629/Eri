@@ -29,6 +29,10 @@ export default function App() {
   const [activeSessionId, setActiveSessionId] = useState<string>(MOCK_SESSIONS[0].id);
   const [messagesBySession, setMessagesBySession] =
     useState<Record<string, Message[]>>(MOCK_MESSAGES_BY_SESSION);
+  const messagesBySessionRef = useRef(messagesBySession);
+  useEffect(() => {
+    messagesBySessionRef.current = messagesBySession;
+  }, [messagesBySession]);
   const [runtimeCapabilities, setRuntimeCapabilities] =
     useState<RuntimeCapabilities | null>(null);
   const [runtimeConnected, setRuntimeConnected] = useState<boolean>(false);
@@ -63,12 +67,42 @@ export default function App() {
     Record<string, QueuedSteer[]>
   >({});
   const queuedSteersRef = useRef<Record<string, QueuedSteer[]>>({});
-  const [pausedRunBySession, setPausedRunBySession] = useState<Record<string, boolean>>({});
+  const [runStateBySession, setRunStateBySession] = useState<
+    Record<string, 'idle' | 'running' | 'paused'>
+  >(() => {
+    const init: Record<string, 'idle' | 'running' | 'paused'> = {};
+    for (const s of MOCK_SESSIONS) {
+      if (s.status === 'running') {
+        init[s.id] = 'running';
+      }
+    }
+    return init;
+  });
+  const runStateRef = useRef(runStateBySession);
+  const [inboxPausedBySession, setInboxPausedBySession] = useState<Record<string, boolean>>(() => {
+    const init: Record<string, boolean> = {};
+    for (const s of MOCK_SESSIONS) {
+      if (s.status === 'paused') {
+        init[s.id] = true;
+      }
+    }
+    return init;
+  });
+  const inboxPausedRef = useRef(inboxPausedBySession);
   const activeRunTimersRef = useRef<Record<string, number>>({});
+  const forkSeqRef = useRef<number>(0);
 
   useEffect(() => {
     queuedSteersRef.current = queuedSteersBySession;
   }, [queuedSteersBySession]);
+
+  useEffect(() => {
+    runStateRef.current = runStateBySession;
+  }, [runStateBySession]);
+
+  useEffect(() => {
+    inboxPausedRef.current = inboxPausedBySession;
+  }, [inboxPausedBySession]);
 
   useEffect(() => {
     const timers = activeRunTimersRef.current;
@@ -126,8 +160,8 @@ export default function App() {
     [messagesBySession, activeSession.id]
   );
 
-  const isRunActive = activeSession.status === 'running';
-  const isRunPaused = Boolean(pausedRunBySession[activeSession.id]);
+  const isRunActive = (runStateBySession[activeSession.id] ?? 'idle') === 'running';
+  const isRunPaused = (runStateBySession[activeSession.id] ?? 'idle') === 'paused';
 
   const queuedSteers = useMemo(
     () => queuedSteersBySession[activeSession.id] ?? [],
@@ -144,6 +178,10 @@ export default function App() {
       activeRunTimersRef.current[sid] = window.setTimeout(() => {
         delete activeRunTimersRef.current[sid];
         const pendingSteers = queuedSteersRef.current[sid] ?? [];
+        const consumedIds = new Set(pendingSteers.map((st) => st.id));
+        const hasUnresolvedUnknown = (messagesBySessionRef.current[sid] ?? []).some((m) =>
+          m.actions?.some((act) => act.state === 'UNKNOWN')
+        );
 
         setMessagesBySession((prev) => {
           const list = prev[sid] ?? [];
@@ -192,13 +230,24 @@ export default function App() {
           };
         });
 
-        if (pendingSteers.length > 0) {
-          setQueuedSteersBySession((prev) => ({ ...prev, [sid]: [] }));
+        if (consumedIds.size > 0) {
+          setQueuedSteersBySession((prev) => ({
+            ...prev,
+            [sid]: (prev[sid] ?? []).filter((st) => !consumedIds.has(st.id)),
+          }));
         }
 
-        setPausedRunBySession((prev) => (prev[sid] ? { ...prev, [sid]: false } : prev));
+        setRunStateBySession((prev) => ({ ...prev, [sid]: 'idle' }));
         setSessions((prev) =>
-          prev.map((s) => (s.id === sid && s.status === 'running' ? { ...s, status: 'idle' } : s))
+          prev.map((s) => {
+            if (s.id !== sid) return s;
+            const nextStatus: Session['status'] = hasUnresolvedUnknown
+              ? 'attention_unknown'
+              : inboxPausedRef.current[sid]
+                ? 'paused'
+                : 'idle';
+            return { ...s, status: nextStatus };
+          })
         );
       }, delayMs);
     },
@@ -243,10 +292,7 @@ export default function App() {
         };
       });
 
-      setPausedRunBySession((prev) => (prev[sid] ? { ...prev, [sid]: false } : prev));
-      setSessions((prev) =>
-        prev.map((s) => (s.id === sid ? { ...s, status: 'running' } : s))
-      );
+      setRunStateBySession((prev) => ({ ...prev, [sid]: 'running' }));
       scheduleMockRunCompletion(sid, activeSession.modelId, 1100, false);
     },
     [activeSession.id, activeSession.modelId, scheduleMockRunCompletion]
@@ -258,31 +304,17 @@ export default function App() {
       window.clearTimeout(activeRunTimersRef.current[sid]);
       delete activeRunTimersRef.current[sid];
     }
-    setPausedRunBySession((prev) => ({ ...prev, [sid]: true }));
-    setSessions((prev) =>
-      prev.map((s) => (s.id === sid ? { ...s, status: 'paused' } : s))
-    );
+    setRunStateBySession((prev) => ({ ...prev, [sid]: 'paused' }));
     notify('已暂停当前执行，点击右下角继续');
   }, [activeSession.id, notify]);
 
   const resumeActiveRun = useCallback(() => {
     const sid = activeSession.id;
-    const hadPausedRun = Boolean(pausedRunBySession[sid]);
-    setPausedRunBySession((prev) => (prev[sid] ? { ...prev, [sid]: false } : prev));
-
-    if (hadPausedRun) {
-      setSessions((prev) =>
-        prev.map((s) => (s.id === sid ? { ...s, status: 'running' } : s))
-      );
-      scheduleMockRunCompletion(sid, activeSession.modelId, 2400, true);
-      notify('已继续执行');
-    } else {
-      setSessions((prev) =>
-        prev.map((s) => (s.id === sid && s.status === 'paused' ? { ...s, status: 'idle' } : s))
-      );
-      notify('会话已恢复');
-    }
-  }, [activeSession.id, activeSession.modelId, pausedRunBySession, scheduleMockRunCompletion, notify]);
+    if (runStateRef.current[sid] !== 'paused') return;
+    setRunStateBySession((prev) => ({ ...prev, [sid]: 'running' }));
+    scheduleMockRunCompletion(sid, activeSession.modelId, 2400, true);
+    notify('已继续执行');
+  }, [activeSession.id, activeSession.modelId, scheduleMockRunCompletion, notify]);
 
   const selectSession = useCallback((sessionId: string) => {
     setActiveSessionId(sessionId);
@@ -346,17 +378,19 @@ export default function App() {
 
   const toggleSessionPause = useCallback(
     (sessionId: string) => {
+      const nextPaused = !inboxPausedRef.current[sessionId];
+      setInboxPausedBySession((prev) => ({ ...prev, [sessionId]: nextPaused }));
       setSessions((prev) =>
         prev.map((s) => {
           if (s.id !== sessionId) return s;
-          const nextStatus = s.status === 'paused' ? 'idle' : 'paused';
-          notify(
-            nextStatus === 'paused'
-              ? '会话已暂停，后续 Cron 与通道消息将暂存于 WAL Inbox'
-              : '会话已恢复，Inbox 待处理事件已解锁'
-          );
-          return { ...s, status: nextStatus };
+          if (s.status === 'attention_unknown') return s;
+          return { ...s, status: nextPaused ? 'paused' : 'idle' };
         })
+      );
+      notify(
+        nextPaused
+          ? '会话已暂停，后续 Cron 与通道消息将暂存于 WAL Inbox'
+          : '会话已恢复，Inbox 待处理事件已解锁'
       );
     },
     [notify]
@@ -369,10 +403,10 @@ export default function App() {
 
       const sid = activeSession.id;
 
-      /* 运行中再发送：作为悬浮 Steer 消息挂在输入框上方，等待下一步安全注入 */
-      if (mode === 'steer') {
+      /* 若当前会话运行中（即使外部调用传 send 也强制走 Steer，绝不覆盖进行中的定时器） */
+      if (mode === 'steer' || runStateRef.current[sid] === 'running') {
         const steerItem: QueuedSteer = {
-          id: `steer_${Date.now()}`,
+          id: `steer_${Date.now()}_${++forkSeqRef.current}`,
           sessionId: sid,
           content: trimmed,
           createdAt: '待注入',
@@ -402,10 +436,7 @@ export default function App() {
         [sid]: [...(prev[sid] ?? []), userMsg],
       }));
 
-      setPausedRunBySession((prev) => (prev[sid] ? { ...prev, [sid]: false } : prev));
-      setSessions((prev) =>
-        prev.map((s) => (s.id === sid ? { ...s, status: 'running' } : s))
-      );
+      setRunStateBySession((prev) => ({ ...prev, [sid]: 'running' }));
 
       /* 模拟真实流式处理窗口：期间可点右下角暂停，或再发一条体验上方悬浮 Steer */
       scheduleMockRunCompletion(sid, activeSession.modelId, 4200, false);
@@ -467,7 +498,7 @@ export default function App() {
       const sourceMessages = (messagesBySession[activeSession.id] ?? []).filter(
         (m) => m.stepNumber <= stepNumber
       );
-      const forkId = `sess-fork-${Date.now().toString().slice(-4)}`;
+      const forkId = `sess-fork-${Date.now()}-${++forkSeqRef.current}`;
       const forked: Session = {
         ...activeSession,
         id: forkId,
@@ -583,11 +614,13 @@ export default function App() {
       selectSession,
       setSessionBindingMode,
       setSessionModel,
+      inboxPausedBySession,
       toggleSessionPause,
       messagesBySession,
       activeMessages,
       isRunActive,
       isRunPaused,
+      runStateBySession,
       queuedSteers,
       cancelQueuedSteer,
       flushQueuedSteerNow,
@@ -630,11 +663,13 @@ export default function App() {
       selectSession,
       setSessionBindingMode,
       setSessionModel,
+      inboxPausedBySession,
       toggleSessionPause,
       messagesBySession,
       activeMessages,
       isRunActive,
       isRunPaused,
+      runStateBySession,
       queuedSteers,
       cancelQueuedSteer,
       flushQueuedSteerNow,

@@ -39,15 +39,23 @@ function getStatusDisplay(status: InboxEvent['status']): {
 }
 
 export function InboxPanel() {
-  const { theme, sessions, activeSession, selectSession, toggleSessionPause } = useWorkbench();
+  const {
+    theme,
+    sessions,
+    activeSession,
+    inboxPausedBySession,
+    selectSession,
+    toggleSessionPause,
+  } = useWorkbench();
   const [filterMode, setFilterMode] = useState<InboxFilterMode>('all');
 
   const resolvedEvents = useMemo(() => {
     return MOCK_INBOX_EVENTS.map((evt): InboxEvent => {
       const targetSession = sessions.find((s) => s.id === evt.sessionId);
       if (!targetSession) return evt;
+      const targetInboxPaused = Boolean(inboxPausedBySession[targetSession.id]);
 
-      if (evt.status === 'queued' && targetSession.status === 'paused') {
+      if (evt.status === 'queued' && targetInboxPaused) {
         return {
           ...evt,
           status: 'blocked_paused',
@@ -57,7 +65,7 @@ export function InboxPanel() {
 
       if (
         evt.id === 'evt_04' &&
-        targetSession.status !== 'paused' &&
+        !targetInboxPaused &&
         targetSession.bindingMode === 'bound_repo'
       ) {
         return {
@@ -69,7 +77,7 @@ export function InboxPanel() {
 
       return evt;
     });
-  }, [sessions]);
+  }, [sessions, inboxPausedBySession]);
 
   const filteredEvents = useMemo(() => {
     if (filterMode === 'current') {
@@ -78,7 +86,7 @@ export function InboxPanel() {
     return resolvedEvents;
   }, [resolvedEvents, filterMode, activeSession.id]);
 
-  const isCurrentPaused = activeSession.status === 'paused';
+  const isCurrentPaused = Boolean(inboxPausedBySession[activeSession.id]);
 
   return (
     <div

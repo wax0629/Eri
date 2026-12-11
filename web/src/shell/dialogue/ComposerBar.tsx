@@ -1,4 +1,12 @@
-import { Fragment, useLayoutEffect, useRef, useState, type KeyboardEvent } from 'react';
+import {
+  Fragment,
+  useCallback,
+  useEffect,
+  useLayoutEffect,
+  useRef,
+  useState,
+  type KeyboardEvent,
+} from 'react';
 import * as DropdownMenu from '@radix-ui/react-dropdown-menu';
 import {
   ArrowUp,
@@ -16,6 +24,7 @@ export function ComposerBar({ isDocked = false }: { isDocked?: boolean }) {
     models,
     activeSession,
     setSessionModel,
+    inboxPausedBySession,
     toggleSessionPause,
     isRunActive,
     isRunPaused,
@@ -34,19 +43,31 @@ export function ComposerBar({ isDocked = false }: { isDocked?: boolean }) {
 
   const hasDraft = draft.trim().length > 0;
 
-  /* 输入框轻量自动增高（约 100px 整框舒适高度起步，上限 180px 后内部滚动） */
-  useLayoutEffect(() => {
+  /* 输入框轻量自动增高（约 100px 整框舒适高度起步，上限 180px；宽度变化时同步重算） */
+  const syncTextareaHeight = useCallback(() => {
     const el = textareaRef.current;
     if (!el) return;
     el.style.height = 'auto';
     const nextHeight = Math.min(180, Math.max(54, el.scrollHeight));
     el.style.height = `${nextHeight}px`;
     el.style.overflowY = el.scrollHeight > 180 ? 'auto' : 'hidden';
-  }, [draft]);
+  }, []);
+
+  useLayoutEffect(() => {
+    syncTextareaHeight();
+  }, [draft, syncTextareaHeight]);
+
+  useEffect(() => {
+    const el = textareaRef.current;
+    if (!el) return;
+    const ro = new ResizeObserver(syncTextareaHeight);
+    ro.observe(el);
+    return () => ro.disconnect();
+  }, [syncTextareaHeight]);
 
   const currentModel =
     models.find((m) => m.id === activeSession.modelId) ?? models[0];
-  const isPaused = activeSession.status === 'paused';
+  const isInboxPaused = Boolean(inboxPausedBySession[activeSession.id]);
 
   const packComposerNodes = packs
     .filter((p) => enabledPacks[p.id] && typeof p.renderComposerActions === 'function')
@@ -82,8 +103,8 @@ export function ComposerBar({ isDocked = false }: { isDocked?: boolean }) {
   };
 
   const showRunningPauseIcon = isRunActive && !hasDraft;
-  const showResumePlayIcon = !isRunActive && (isRunPaused || isPaused) && !hasDraft;
-  const showCronPauseBanner = isPaused && !isRunPaused;
+  const showResumePlayIcon = !isRunActive && isRunPaused && !hasDraft;
+  const showCronPauseBanner = isInboxPaused;
 
   return (
     <div
@@ -101,9 +122,9 @@ export function ComposerBar({ isDocked = false }: { isDocked?: boolean }) {
           isDocked ? 'w-full space-y-1.5' : 'mx-auto w-full max-w-[720px] space-y-1.5'
         }
       >
-        {/* 运行中追加发送时，在输入框正上方悬浮展示待注入的 Steer 消息 */}
+        {/* 运行中追加发送时，在输入框正上方悬浮展示待注入的 Steer 消息（限高独立滚动，保底输入框始终可见） */}
         {queuedSteers.length > 0 && (
-          <div className="space-y-1.5">
+          <div className="max-h-[124px] overflow-y-auto space-y-1.5 pr-0.5">
             {queuedSteers.map((steer) => (
               <div
                 key={steer.id}

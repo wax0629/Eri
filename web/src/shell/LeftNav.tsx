@@ -1,29 +1,59 @@
-import { useState } from 'react';
+import { useLayoutEffect, useRef, useState, type MutableRefObject } from 'react';
 import { ChevronRight, Plus, SlidersHorizontal } from 'lucide-react';
 import { useWorkbench, type Session } from '../types/eri';
 
-export function LeftNav() {
+export interface LeftNavProps {
+  collapsedProjects?: Record<string, boolean>;
+  animatedProjects?: Record<string, boolean>;
+  onToggleProject?: (projectId: string) => void;
+  scrollTopRef?: MutableRefObject<number>;
+  isOverlay?: boolean;
+}
+
+export function LeftNav({
+  collapsedProjects: controlledCollapsed,
+  animatedProjects: controlledAnimated,
+  onToggleProject,
+  scrollTopRef,
+  isOverlay = false,
+}: LeftNavProps = {}) {
   const {
     theme,
     projects,
     sessions,
     activeSessionId,
     selectSession,
-    isRunActive,
+    runStateBySession,
+    inboxPausedBySession,
     openSettings,
     notify,
   } = useWorkbench();
 
-  const [collapsedProjects, setCollapsedProjects] = useState<Record<string, boolean>>({});
-  const [animatedProjects, setAnimatedProjects] = useState<Record<string, boolean>>({});
+  const [localCollapsed, setLocalCollapsed] = useState<Record<string, boolean>>({});
+  const [localAnimated, setLocalAnimated] = useState<Record<string, boolean>>({});
+  const scrollContainerRef = useRef<HTMLDivElement | null>(null);
+
+  const collapsedProjects = controlledCollapsed ?? localCollapsed;
+  const animatedProjects = isOverlay ? {} : (controlledAnimated ?? localAnimated);
+
+  useLayoutEffect(() => {
+    if (scrollTopRef && scrollContainerRef.current) {
+      scrollContainerRef.current.scrollTop = scrollTopRef.current;
+    }
+  }, [scrollTopRef]);
 
   const toggleProject = (projectId: string) => {
-    setAnimatedProjects((prev) => (prev[projectId] ? prev : { ...prev, [projectId]: true }));
-    setCollapsedProjects((prev) => ({ ...prev, [projectId]: !prev[projectId] }));
+    if (onToggleProject) {
+      onToggleProject(projectId);
+      return;
+    }
+    setLocalAnimated((prev) => (prev[projectId] ? prev : { ...prev, [projectId]: true }));
+    setLocalCollapsed((prev) => ({ ...prev, [projectId]: !prev[projectId] }));
   };
 
-  const renderStatusDot = (session: Session, isActive: boolean) => {
-    if ((isActive && isRunActive) || session.status === 'running') {
+  const renderStatusDot = (session: Session) => {
+    const runState = runStateBySession[session.id] ?? 'idle';
+    if (runState === 'running') {
       return (
         <span
           className="inline-block h-1.5 w-1.5 rounded-full eri-pulse shrink-0"
@@ -41,12 +71,12 @@ export function LeftNav() {
         />
       );
     }
-    if (session.status === 'paused') {
+    if (runState === 'paused' || inboxPausedBySession[session.id]) {
       return (
         <span
           className="inline-block h-1.5 w-1.5 rounded-full shrink-0"
           style={{ backgroundColor: 'var(--text-faint)' }}
-          title="会话已暂停"
+          title={runState === 'paused' ? '执行已暂停' : '会话后台接收已暂停'}
         />
       );
     }
@@ -87,7 +117,15 @@ export function LeftNav() {
       </div>
 
       {/* 单行纯净项目与会话树（项目文本 x=44px，会话文本严格对齐 x=44px，0.0px 偏差） */}
-      <div className="flex-1 overflow-y-auto px-[12px] py-1 space-y-4">
+      <div
+        ref={scrollContainerRef}
+        onScroll={(e) => {
+          if (!isOverlay && scrollTopRef) {
+            scrollTopRef.current = e.currentTarget.scrollTop;
+          }
+        }}
+        className="flex-1 overflow-y-auto px-[12px] py-1 space-y-4"
+      >
         {projects.map((project) => {
           const isCollapsed = !!collapsedProjects[project.id];
           const projectSessions = sessions.filter((s) => s.projectId === project.id);
@@ -124,7 +162,7 @@ export function LeftNav() {
                 >
                   {projectSessions.map((session) => {
                     const isActive = session.id === activeSessionId;
-                    const dot = renderStatusDot(session, isActive);
+                    const dot = renderStatusDot(session);
 
                     return (
                       <button
