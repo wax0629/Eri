@@ -5,7 +5,7 @@
 response_language = "zh-CN"
 repo_context_files = ["AGENTS.md"]
 repo_context_from_default_branch = true
-reasoning_effort = "high"
+reasoning_effort = "medium"
 additional_reasoning_effort_models = ["gemini/gemini-4-carbon"]
 ai_timeout = 300
 output_run_details = true
