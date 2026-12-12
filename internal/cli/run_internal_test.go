@@ -345,3 +345,112 @@ func TestRunModeBCancelBeforeRunIDAssigned(t *testing.T) {
 
 	assertSessionBCompletelyUntouched(t, home, sessB, orphanB, toolB, &llmCallsB)
 }
+
+func TestRunOutputTrackerResyncDefersInFlightStepAndPreservesInstanceID(t *testing.T) {
+	t.Parallel()
+
+	t.Run("text_mode_defers_resynced_step_until_message_reconcile", func(t *testing.T) {
+		t.Parallel()
+		var stdout, stderr bytes.Buffer
+		tr := newRunOutputTracker("sess_1", "ev_1", "run_1", "inst_1", false, &stdout)
+
+		// Step 1 streams "A" before a resync gap skips "B".
+		if _, _, _, err := tr.handleEvent(core.Event{
+			InstanceID: "inst_1", Seq: 1, Type: core.EventStreamEvent, SessionID: "sess_1", RunID: "run_1", StepNo: 1,
+			Stream: &model.StreamEvent{Type: model.StreamEventTextDelta, Delta: "A"},
+		}); err != nil {
+			t.Fatal(err)
+		}
+		// Resync marks step 1 as deferred so trailing "C" does not corrupt prefix reconciliation.
+		tr.deferStreamUpTo(1)
+		if _, _, _, err := tr.handleEvent(core.Event{
+			InstanceID: "inst_1", Seq: 3, Type: core.EventStreamEvent, SessionID: "sess_1", RunID: "run_1", StepNo: 1,
+			Stream: &model.StreamEvent{Type: model.StreamEventTextDelta, Delta: "C"},
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if stdout.String() != "A" {
+			t.Fatalf("stdout during deferred step 1 = %q, want %q", stdout.String(), "A")
+		}
+		// Full persisted message "ABC" reconciles cleanly to append "BC".
+		msgRaw, _ := json.Marshal(core.MessageEventData{
+			MessageID: "msg_1", SessionID: "sess_1", Seq: 2, RunID: "run_1", StepNo: 1,
+			Role:    model.RoleAssistant,
+			Content: []model.ContentBlock{{Type: model.BlockTypeText, Text: "ABC"}},
+		})
+		if _, _, _, err := tr.handleEvent(core.Event{
+			InstanceID: "inst_1", Seq: 4, Type: core.EventMessageAppended, SessionID: "sess_1", RunID: "run_1", StepNo: 1,
+			Data: msgRaw,
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if stdout.String() != "ABC" {
+			t.Fatalf("stdout after step 1 reconcile = %q, want %q", stdout.String(), "ABC")
+		}
+		// Subsequent step 2 streams live normally.
+		if _, _, _, err := tr.handleEvent(core.Event{
+			InstanceID: "inst_1", Seq: 5, Type: core.EventStreamEvent, SessionID: "sess_1", RunID: "run_1", StepNo: 2,
+			Stream: &model.StreamEvent{Type: model.StreamEventTextDelta, Delta: "D"},
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if code := tr.finish(store.RunStatusCompleted, "", &stderr); code != 0 {
+			t.Fatalf("finish code = %d, want 0 (stderr=%q)", code, stderr.String())
+		}
+		if stdout.String() != "ABC\nD\n" {
+			t.Fatalf("final stdout = %q, want %q", stdout.String(), "ABC\nD\n")
+		}
+	})
+
+	t.Run("json_mode_recovered_events_carry_updated_instance_id", func(t *testing.T) {
+		t.Parallel()
+		var stdout, stderr bytes.Buffer
+		tr := newRunOutputTracker("sess_1", "ev_1", "run_1", "inst_old", true, &stdout)
+		tr.setInstanceID("inst_new")
+		if err := tr.reconcileMessages([]reconciledMessage{{
+			ID: "m1", SessionID: "sess_1", Seq: 2, RunID: "run_1", StepNo: 1,
+			Role:    model.RoleAssistant,
+			Content: []model.ContentBlock{{Type: model.BlockTypeText, Text: "recovered"}},
+		}}); err != nil {
+			t.Fatal(err)
+		}
+		if err := tr.emitRecoveredRunFinished(reconciledRun{
+			ID: "run_1", SessionID: "sess_1", Status: store.RunStatusCompleted, CurrentStep: 1,
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if code := tr.finish(store.RunStatusCompleted, "", &stderr); code != 0 {
+			t.Fatalf("finish code = %d, want 0", code)
+		}
+		lines := strings.Split(strings.TrimSpace(stdout.String()), "\n")
+		if len(lines) != 2 {
+			t.Fatalf("got %d NDJSON lines, want 2: %s", len(lines), stdout.String())
+		}
+		for _, line := range lines {
+			var ev core.Event
+			if err := json.Unmarshal([]byte(line), &ev); err != nil {
+				t.Fatalf("unmarshal NDJSON: %v", err)
+			}
+			if ev.InstanceID != "inst_new" {
+				t.Fatalf("recovered event instance_id = %q, want %q", ev.InstanceID, "inst_new")
+			}
+		}
+	})
+
+	t.Run("direct_transport_and_instance_match", func(t *testing.T) {
+		t.Parallel()
+		tr := newDirectHTTPTransport(cliAPITimeout)
+		if tr.Proxy != nil {
+			t.Fatal("expected direct HTTP transport Proxy to be nil")
+		}
+		if tr.ResponseHeaderTimeout != cliAPITimeout {
+			t.Fatalf("ResponseHeaderTimeout = %v, want %v", tr.ResponseHeaderTimeout, cliAPITimeout)
+		}
+		if err := checkServerInstanceMatch("inst_a", "inst_a"); err != nil {
+			t.Fatalf("matching instance_id errored: %v", err)
+		}
+		if err := checkServerInstanceMatch("inst_a", "inst_b"); err == nil {
+			t.Fatal("expected error on mismatched server instance_id")
+		}
+	})
+}

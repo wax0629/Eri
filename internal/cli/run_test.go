@@ -176,6 +176,7 @@ func TestRunCLIArgsStdinAndHelp(t *testing.T) {
 		{name: "whitespace stdin", args: []string{"run"}, stdin: " \t\r\n ", wantCode: 2, wantErr: "prompt must not be empty"},
 		{name: "dash prompt with empty stdin", args: []string{"run", "-"}, stdin: "", wantCode: 2, wantErr: "prompt must not be empty"},
 		{name: "empty home flag", args: []string{"run", "--home", "   ", "hi"}, wantCode: 2, wantErr: "non-empty directory path"},
+		{name: "home missing value before json", args: []string{"run", "--home", "--json", "hi"}, wantCode: 2, wantErr: "flag needs an argument"},
 		{name: "empty session flag", args: []string{"run", "--session", " ", "hi"}, wantCode: 2, wantErr: "non-empty session ID"},
 		{name: "session missing value before json", args: []string{"run", "--session", "--json", "hi"}, wantCode: 2, wantErr: "flag needs an argument"},
 		{name: "empty project flag", args: []string{"run", "--project", " ", "hi"}, wantCode: 2, wantErr: "non-empty project ID"},
@@ -239,9 +240,10 @@ func TestRunCLIArgsStdinAndHelp(t *testing.T) {
 			t.Fatalf("dash stdin run failed: code=%d stderr=%q", code, err2.String())
 		}
 
+		unseededHome := filepath.Join(t.TempDir(), "unseeded")
 		var out3, err3 bytes.Buffer
-		if code := cli.RunWithInput(context.Background(), []string{"run", "--model", "mock/m1", "--", "-literal-dash"}, nil, &out3, &err3); code == 0 {
-			t.Fatalf("expected missing home/model when using wrong default home if unseeded, got code 0")
+		if code := cli.RunWithInput(context.Background(), []string{"run", "--home", unseededHome, "--model", "mock/m1", "--", "-literal-dash"}, nil, &out3, &err3); code == 0 {
+			t.Fatalf("expected non-zero exit when model is missing in unseeded home, got code 0")
 		}
 		var out4, err4 bytes.Buffer
 		if code := cli.RunWithInput(context.Background(), []string{"run", "--home", home, "--model", "mock/m1", "--", "-literal-dash"}, nil, &out4, &err4); code != 0 {
@@ -353,13 +355,42 @@ func TestRunModeAProxyFullLoop(t *testing.T) {
 			sawClaimed, sawStarted, sawStream, sawMsgAppended, sawFinished, out2.String())
 	}
 
-	// Verify second LLM call received prior history.
+	// Verify second LLM call received prior history with structured roles and order.
 	mu.Lock()
-	if len(requests) != 2 || !strings.Contains(requests[1], "first turn") || !strings.Contains(requests[1], "reply-1") {
+	if len(requests) != 2 {
 		mu.Unlock()
-		t.Fatalf("expected second turn to include first turn history, got requests=%+v", requests)
+		t.Fatalf("expected 2 LLM requests, got %d", len(requests))
 	}
+	secondReqRaw := requests[1]
 	mu.Unlock()
+	var secondReq struct {
+		Messages []struct {
+			Role    string `json:"role"`
+			Content any    `json:"content"`
+		} `json:"messages"`
+	}
+	if err := json.Unmarshal([]byte(secondReqRaw), &secondReq); err != nil {
+		t.Fatalf("decode second LLM request: %v (raw=%s)", err, secondReqRaw)
+	}
+	var nonSys []struct {
+		Role string
+		Text string
+	}
+	for _, m := range secondReq.Messages {
+		if m.Role == "system" {
+			continue
+		}
+		nonSys = append(nonSys, struct {
+			Role string
+			Text string
+		}{Role: m.Role, Text: fmt.Sprint(m.Content)})
+	}
+	if len(nonSys) != 3 ||
+		nonSys[0].Role != "user" || !strings.Contains(nonSys[0].Text, "first turn") ||
+		nonSys[1].Role != "assistant" || !strings.Contains(nonSys[1].Text, "reply-1") ||
+		nonSys[2].Role != "user" || !strings.Contains(nonSys[2].Text, "second turn") {
+		t.Fatalf("unexpected second turn messages order/roles: %+v", nonSys)
+	}
 
 	// 3. Create project + new session with --project and bare --model, then verify --session --model semantics.
 	type projResp struct {
@@ -1084,5 +1115,411 @@ func TestRunModeBSingleSessionIsolationBlackBox(t *testing.T) {
 	}
 	if errors.Is(err, store.ErrNotFound) {
 		t.Fatal("unexpected ErrNotFound")
+	}
+}
+
+type cancelableTestReader struct {
+	mu       sync.Mutex
+	deadline time.Time
+	notify   chan struct{}
+}
+
+func newCancelableTestReader() *cancelableTestReader {
+	return &cancelableTestReader{notify: make(chan struct{}, 1)}
+}
+
+func (r *cancelableTestReader) SetReadDeadline(t time.Time) error {
+	r.mu.Lock()
+	r.deadline = t
+	r.mu.Unlock()
+	select {
+	case r.notify <- struct{}{}:
+	default:
+	}
+	return nil
+}
+
+func (r *cancelableTestReader) Read([]byte) (int, error) {
+	for {
+		r.mu.Lock()
+		d := r.deadline
+		r.mu.Unlock()
+		if !d.IsZero() && !time.Now().Before(d) {
+			return 0, os.ErrDeadlineExceeded
+		}
+		<-r.notify
+	}
+}
+
+func TestRunStdinRespondsToContextCancel(t *testing.T) {
+	t.Parallel()
+
+	ctx, cancel := context.WithCancel(context.Background())
+	reader := newCancelableTestReader()
+	var stdout, stderr bytes.Buffer
+	done := make(chan int, 1)
+	go func() {
+		done <- cli.RunWithInput(ctx, []string{"run", "--home", t.TempDir()}, reader, &stdout, &stderr)
+	}()
+
+	time.Sleep(30 * time.Millisecond)
+	cancel()
+
+	select {
+	case code := <-done:
+		if code != 1 {
+			t.Fatalf("stdin cancel exit code = %d, want 1 (stderr=%q)", code, stderr.String())
+		}
+		if !strings.Contains(stderr.String(), "canceled while reading prompt") {
+			t.Fatalf("stderr = %q, want cancel message", stderr.String())
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("RunWithInput blocked on stdin after context cancel")
+	}
+}
+
+func TestRunModeAFetchMsgsFailureNeverReturnsZero(t *testing.T) {
+	t.Parallel()
+
+	for _, jsonMode := range []bool{false, true} {
+		name := "text"
+		if jsonMode {
+			name = "json"
+		}
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			mockLLM := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				w.Header().Set("Content-Type", "text/event-stream")
+				_, _ = io.WriteString(w, "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"must-not-be-silently-dropped\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n")
+			}))
+			defer mockLLM.Close()
+
+			home := t.TempDir()
+			seedRunModelsAndAuth(t, home, mockLLM.URL+"/v1")
+
+			rt, err := core.New(core.WithHome(home), core.WithWorkerCount(1), core.WithPollInterval(20*time.Millisecond))
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer func() { _ = rt.Close() }()
+			if err := rt.Start(context.Background()); err != nil {
+				t.Fatal(err)
+			}
+			srv, err := server.New(rt)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer srv.Close()
+
+			handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				// Intercept GET /api/sessions/{id}/messages with 503 runtime_closed.
+				if r.Method == http.MethodGet && strings.HasPrefix(r.URL.Path, "/api/sessions/") && strings.HasSuffix(r.URL.Path, "/messages") {
+					w.Header().Set("Content-Type", "application/json")
+					w.WriteHeader(http.StatusServiceUnavailable)
+					_, _ = io.WriteString(w, `{"error":{"code":"runtime_closed","message":"runtime is shutting down"}}`)
+					return
+				}
+				// Drop inbox.updated so client must recover via GET /api/inbox/{event_id} + GET /messages.
+				if r.Method == http.MethodGet && r.URL.Path == "/api/events" {
+					cursor, _ := server.ParseSSECursor(r)
+					sub, sErr := rt.Events().Subscribe(r.Context(), core.SubscribeOptions{
+						AfterSeq:             cursor.AfterSeq,
+						InstanceID:           cursor.InstanceID,
+						RequireInstanceMatch: cursor.RequireInstanceMatch,
+						SessionID:            r.URL.Query().Get("session_id"),
+						BufferSize:           32,
+					})
+					if sErr != nil {
+						http.Error(w, sErr.Error(), http.StatusInternalServerError)
+						return
+					}
+					defer func() { _ = sub.Close() }()
+					w.Header().Set("Content-Type", "text/event-stream; charset=utf-8")
+					w.WriteHeader(http.StatusOK)
+					_, _ = io.WriteString(w, ": connected\n\n")
+					if f, ok := w.(http.Flusher); ok {
+						f.Flush()
+					}
+					for {
+						select {
+						case <-r.Context().Done():
+							return
+						case ev, ok := <-sub.Events():
+							if !ok {
+								return
+							}
+							// Drop inbox.updated and early run.started so recovery MUST fetch messages on later event/poll.
+							if ev.Type == core.EventInboxUpdated || ev.Type == core.EventRunStarted {
+								continue
+							}
+							b, _ := json.Marshal(ev)
+							_, _ = fmt.Fprintf(w, "id: %s:%d\nevent: %s\ndata: %s\n\n", ev.InstanceID, ev.Seq, ev.Type, b)
+							if f, ok := w.(http.Flusher); ok {
+								f.Flush()
+							}
+						}
+					}
+				}
+				srv.Handler().ServeHTTP(w, r)
+			})
+
+			ts := httptest.NewServer(handler)
+			defer ts.Close()
+			if err := core.WriteServerEndpoint(home, core.ServerEndpoint{
+				PID: os.Getpid(), Addr: ts.Listener.Addr().String(), InstanceID: rt.Events().InstanceID(),
+			}); err != nil {
+				t.Fatal(err)
+			}
+
+			args := []string{"run", "--home", home, "--model", "mock/m1"}
+			if jsonMode {
+				args = append(args, "--json")
+			}
+			args = append(args, "trigger message recovery failure")
+			var stdout, stderr bytes.Buffer
+			code := cli.Run(context.Background(), args, &stdout, &stderr)
+			if code != 1 {
+				t.Fatalf("expected non-zero exit when message recovery fails, got code=%d stdout=%q stderr=%q", code, stdout.String(), stderr.String())
+			}
+			if !strings.Contains(stderr.String(), "recover session messages") {
+				t.Fatalf("stderr = %q, want message recovery failure diagnostic", stderr.String())
+			}
+			if jsonMode && strings.Contains(stdout.String(), `"run.finished"`) {
+				t.Fatalf("JSON mode must not emit run.finished when message recovery failed: %s", stdout.String())
+			}
+		})
+	}
+}
+
+func TestRunModeASSEConnectHangRespondsToCancel(t *testing.T) {
+	t.Parallel()
+
+	llmStarted := make(chan struct{}, 1)
+	mockLLM := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		select {
+		case llmStarted <- struct{}{}:
+		default:
+		}
+		w.Header().Set("Content-Type", "text/event-stream")
+		_, _ = io.WriteString(w, "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"slow\"}}]}\n\n")
+		if f, ok := w.(http.Flusher); ok {
+			f.Flush()
+		}
+		<-r.Context().Done()
+	}))
+	defer mockLLM.Close()
+
+	home := t.TempDir()
+	seedRunModelsAndAuth(t, home, mockLLM.URL+"/v1")
+
+	rt, err := core.New(core.WithHome(home), core.WithWorkerCount(1), core.WithPollInterval(20*time.Millisecond))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = rt.Close() }()
+	if err := rt.Start(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	srv, err := server.New(rt)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer srv.Close()
+
+	var (
+		sseEntered   = make(chan struct{}, 1)
+		inboxLookups atomic.Int32
+		abortCalls   atomic.Int32
+	)
+	handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodGet && strings.HasPrefix(r.URL.Path, "/api/inbox/"):
+			inboxLookups.Add(1)
+		case r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/abort"):
+			abortCalls.Add(1)
+		case r.Method == http.MethodGet && r.URL.Path == "/api/events":
+			// Hang before writing response headers until client cancels the request.
+			select {
+			case sseEntered <- struct{}{}:
+			default:
+			}
+			<-r.Context().Done()
+			return
+		}
+		srv.Handler().ServeHTTP(w, r)
+	})
+	ts := httptest.NewServer(handler)
+	defer ts.Close()
+	if err := core.WriteServerEndpoint(home, core.ServerEndpoint{
+		PID: os.Getpid(), Addr: ts.Listener.Addr().String(), InstanceID: rt.Events().InstanceID(),
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	var stdout, stderr bytes.Buffer
+	done := make(chan int, 1)
+	go func() {
+		done <- cli.Run(ctx, []string{"run", "--home", home, "--model", "mock/m1", "hang sse connect"}, &stdout, &stderr)
+	}()
+
+	select {
+	case <-sseEntered:
+	case <-time.After(5 * time.Second):
+		cancel()
+		t.Fatal("timed out waiting for GET /api/events")
+	}
+	select {
+	case <-llmStarted:
+	case <-time.After(5 * time.Second):
+		cancel()
+		t.Fatal("timed out waiting for background run to start")
+	}
+
+	cancel()
+	select {
+	case code := <-done:
+		if code != 1 {
+			t.Fatalf("cancel during SSE connect code = %d, want 1 (stderr=%q)", code, stderr.String())
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("cli.Run hung during SSE connect instead of reacting to cancel")
+	}
+
+	if inboxLookups.Load() == 0 {
+		t.Fatal("expected GET /api/inbox/{event_id} lookup on cancel")
+	}
+	if abortCalls.Load() == 0 {
+		t.Fatal("expected POST /api/runs/{run_id}/abort call on cancel")
+	}
+
+	// Verify DB Run converged to aborted.
+	sessions, err := rt.Store().ListSessions(context.Background(), store.ListSessionsFilter{})
+	if err != nil || len(sessions) != 1 {
+		t.Fatalf("ListSessions = (%+v, %v), want 1", sessions, err)
+	}
+	runs, err := rt.Store().ListRuns(context.Background(), sessions[0].ID)
+	if err != nil || len(runs) != 1 || runs[0].Status != store.RunStatusAborted {
+		t.Fatalf("runs = (%+v, %v), want 1 aborted run", runs, err)
+	}
+}
+
+func TestRunModeAQueuedSessionNoInboxPollStorm(t *testing.T) {
+	t.Parallel()
+
+	turn1Started := make(chan struct{}, 1)
+	releaseTurn1 := make(chan struct{})
+	mockLLM := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		raw, _ := io.ReadAll(r.Body)
+		w.Header().Set("Content-Type", "text/event-stream")
+		if strings.Contains(string(raw), "queued turn 2") {
+			_, _ = io.WriteString(w, "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"turn-2-reply\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n")
+			return
+		}
+		select {
+		case turn1Started <- struct{}{}:
+		default:
+		}
+		<-releaseTurn1
+		for i := range 100 {
+			_, _ = fmt.Fprintf(w, "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"t%d \"}}]}\n\n", i)
+			if f, ok := w.(http.Flusher); ok {
+				f.Flush()
+			}
+		}
+		_, _ = io.WriteString(w, "data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n")
+	}))
+	defer mockLLM.Close()
+
+	home := t.TempDir()
+	seedRunModelsAndAuth(t, home, mockLLM.URL+"/v1")
+
+	rt, err := core.New(core.WithHome(home), core.WithWorkerCount(1), core.WithPollInterval(20*time.Millisecond))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = rt.Close() }()
+	if err := rt.Start(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	srv, err := server.New(rt)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer srv.Close()
+
+	sess, err := rt.Store().CreateSession(context.Background(), store.Session{Title: "QueuedSession", ActiveModel: "mock/m1"})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	var (
+		inboxLookups atomic.Int32
+		turn2Queued  = make(chan struct{}, 1)
+	)
+	handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodGet && strings.HasPrefix(r.URL.Path, "/api/inbox/") {
+			inboxLookups.Add(1)
+		}
+		srv.Handler().ServeHTTP(w, r)
+		if r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/messages") {
+			select {
+			case turn2Queued <- struct{}{}:
+			default:
+			}
+		}
+	})
+	ts := httptest.NewServer(handler)
+	defer ts.Close()
+	if err := core.WriteServerEndpoint(home, core.ServerEndpoint{
+		PID: os.Getpid(), Addr: ts.Listener.Addr().String(), InstanceID: rt.Events().InstanceID(),
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Start turn 1 directly on the session so run_1 is actively streaming.
+	if _, _, err := rt.SendUserMessage(context.Background(), core.SendUserMessageRequest{
+		IdempotencyKey: "storm-turn-1",
+		SessionID:      sess.ID,
+		Text:           "long turn 1",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-turn1Started:
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for turn 1 to start")
+	}
+
+	var stdout, stderr bytes.Buffer
+	done := make(chan int, 1)
+	go func() {
+		done <- cli.Run(context.Background(), []string{"run", "--home", home, "--session", sess.ID, "queued turn 2"}, &stdout, &stderr)
+	}()
+
+	select {
+	case <-turn2Queued:
+	case <-time.After(5 * time.Second):
+		close(releaseTurn1)
+		t.Fatal("timed out waiting for turn 2 submission")
+	}
+	// Give SSE subscription a brief moment to connect, then release all 100 token deltas from turn 1.
+	time.Sleep(30 * time.Millisecond)
+	close(releaseTurn1)
+
+	select {
+	case code := <-done:
+		if code != 0 {
+			t.Fatalf("queued turn 2 failed: code=%d stderr=%q", code, stderr.String())
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("timed out waiting for queued turn 2")
+	}
+
+	if stdout.String() != "turn-2-reply\n" {
+		t.Fatalf("stdout = %q, want %q", stdout.String(), "turn-2-reply\n")
+	}
+	if lookups := inboxLookups.Load(); lookups > 5 {
+		t.Fatalf("GET /api/inbox/{event_id} called %d times during 100-token prior run, want <= 5", lookups)
 	}
 }

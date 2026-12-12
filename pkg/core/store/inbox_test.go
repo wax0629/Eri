@@ -453,10 +453,6 @@ func TestClaimNextRunnableSessionBatchScopedToSessionAndListActiveRunsBySession(
 	}); err != nil {
 		t.Fatal(err)
 	}
-	runB, err := st.CreateRun(ctx, store.Run{SessionID: sessB.ID, Status: store.RunStatusQueued})
-	if err != nil {
-		t.Fatal(err)
-	}
 
 	// Whitespace SessionID must fail validation.
 	if _, err := st.ClaimNextRunnableSessionBatch(ctx, store.ClaimSessionBatchParams{SessionID: "  "}); !errors.Is(err, store.ErrInvalidInput) {
@@ -466,7 +462,7 @@ func TestClaimNextRunnableSessionBatchScopedToSessionAndListActiveRunsBySession(
 		t.Fatalf("ListActiveRunsBySession whitespace err = %v, want ErrInvalidInput", err)
 	}
 
-	// Scoped claim on A must skip older B and claim only A.
+	// Scoped claim on A must skip older runnable B and claim only A.
 	batchA, err := st.ClaimNextRunnableSessionBatch(ctx, store.ClaimSessionBatchParams{
 		SessionID:     sessA.ID,
 		CoalesceLimit: 4,
@@ -475,7 +471,7 @@ func TestClaimNextRunnableSessionBatchScopedToSessionAndListActiveRunsBySession(
 		t.Fatalf("scoped claim(A) = (%+v, %v), want scoped-a-1", batchA, err)
 	}
 
-	// While A is running, a second scoped claim on A returns nil without claiming B.
+	// While A is running and B is still runnable, a second scoped claim on A returns nil without claiming B.
 	againA, err := st.ClaimNextRunnableSessionBatch(ctx, store.ClaimSessionBatchParams{SessionID: sessA.ID, CoalesceLimit: 4})
 	if err != nil || againA != nil {
 		t.Fatalf("second scoped claim(A) while running = (%+v, %v), want (nil, nil)", againA, err)
@@ -485,6 +481,12 @@ func TestClaimNextRunnableSessionBatchScopedToSessionAndListActiveRunsBySession(
 	evB, err := st.GetEvent(ctx, "scoped-b-1")
 	if err != nil || evB.Status != store.InboxEventStatusPending || evB.RunID != "" || evB.ClaimedAt != nil {
 		t.Fatalf("session B event mutated: (%+v, %v)", evB, err)
+	}
+
+	// Create an active run on B after claim assertions to verify ListActiveRunsBySession isolation.
+	runB, err := st.CreateRun(ctx, store.Run{SessionID: sessB.ID, Status: store.RunStatusQueued})
+	if err != nil {
+		t.Fatal(err)
 	}
 
 	// ListActiveRunsBySession returns only the requested session's active runs.

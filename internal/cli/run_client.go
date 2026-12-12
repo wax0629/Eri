@@ -32,11 +32,30 @@ type cliAPIClient struct {
 	sseClient *http.Client
 }
 
+func newDirectHTTPTransport(respHeaderTimeout time.Duration) *http.Transport {
+	var tr *http.Transport
+	if base, ok := http.DefaultTransport.(*http.Transport); ok {
+		tr = base.Clone()
+	} else {
+		tr = &http.Transport{}
+	}
+	tr.Proxy = nil
+	if respHeaderTimeout > 0 {
+		tr.ResponseHeaderTimeout = respHeaderTimeout
+	}
+	return tr
+}
+
 func newCLIAPIClient(baseURL string) *cliAPIClient {
 	return &cliAPIClient{
-		baseURL:   strings.TrimRight(baseURL, "/"),
-		apiClient: &http.Client{Timeout: cliAPITimeout},
-		sseClient: &http.Client{},
+		baseURL: strings.TrimRight(baseURL, "/"),
+		apiClient: &http.Client{
+			Timeout:   cliAPITimeout,
+			Transport: newDirectHTTPTransport(0),
+		},
+		sseClient: &http.Client{
+			Transport: newDirectHTTPTransport(cliAPITimeout),
+		},
 	}
 }
 
@@ -73,48 +92,10 @@ type apiInboxEvent struct {
 	RunID          string                 `json:"run_id"`
 }
 
-type apiRun struct {
-	ID           string             `json:"id"`
-	SessionID    string             `json:"session_id"`
-	Status       store.RunStatus    `json:"status"`
-	CurrentStep  int                `json:"current_step"`
-	Epoch        int64              `json:"epoch"`
-	StopReason   model.StopReason   `json:"stop_reason"`
-	ErrorMessage string             `json:"error_message"`
-	UsageTotal   model.UsageSummary `json:"usage_total"`
-	UpdatedAt    time.Time          `json:"updated_at"`
-}
-
-func (r apiRun) toReconciled() reconciledRun {
-	return reconciledRun(r)
-}
-
 type apiAbortRunResp struct {
 	RunID     string `json:"run_id"`
 	SessionID string `json:"session_id"`
 	Aborted   bool   `json:"aborted"`
-}
-
-type apiMessage struct {
-	ID           string               `json:"id"`
-	SessionID    string               `json:"session_id"`
-	Seq          int64                `json:"seq"`
-	RunID        string               `json:"run_id"`
-	StepNo       int                  `json:"step_no"`
-	Role         model.Role           `json:"role"`
-	Content      []model.ContentBlock `json:"content"`
-	Provider     string               `json:"provider"`
-	WireAPI      model.WireAPI        `json:"wire_api"`
-	Model        string               `json:"model"`
-	StopReason   model.StopReason     `json:"stop_reason"`
-	ErrorMessage string               `json:"error_message"`
-	Usage        *model.Usage         `json:"usage"`
-	Cost         model.Cost           `json:"cost"`
-	CreatedAt    time.Time            `json:"created_at"`
-}
-
-func (m apiMessage) toReconciled() reconciledMessage {
-	return reconciledMessage(m)
 }
 
 type apiPage[T any] struct {
@@ -240,8 +221,8 @@ func (c *cliAPIClient) getInboxEvent(ctx context.Context, eventID string) (apiIn
 	return out, cursor, err
 }
 
-func (c *cliAPIClient) getRun(ctx context.Context, runID string) (apiRun, core.EventCursor, error) {
-	var out apiRun
+func (c *cliAPIClient) getRun(ctx context.Context, runID string) (reconciledRun, core.EventCursor, error) {
+	var out reconciledRun
 	cursor, err := c.doJSON(ctx, http.MethodGet, "/api/runs/"+url.PathEscape(runID), nil, &out)
 	return out, cursor, err
 }
@@ -269,7 +250,7 @@ func (c *cliAPIClient) listSessionMessagesAfter(ctx context.Context, sessionID s
 			q.Set("marker", marker)
 		}
 		path := "/api/sessions/" + url.PathEscape(sessionID) + "/messages?" + q.Encode()
-		var page apiPage[apiMessage]
+		var page apiPage[reconciledMessage]
 		cursor, err := c.doJSON(ctx, http.MethodGet, path, nil, &page)
 		if err != nil {
 			var apiErr *apiClientError
@@ -285,9 +266,7 @@ func (c *cliAPIClient) listSessionMessagesAfter(ctx context.Context, sessionID s
 			firstCursor = cursor
 			hasCursor = true
 		}
-		for i := range page.Items {
-			all = append(all, page.Items[i].toReconciled())
-		}
+		all = append(all, page.Items...)
 		if !page.HasMore || page.NextMarker == "" {
 			break
 		}

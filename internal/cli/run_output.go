@@ -13,33 +13,33 @@ import (
 )
 
 type reconciledMessage struct {
-	ID           string
-	SessionID    string
-	Seq          int64
-	RunID        string
-	StepNo       int
-	Role         model.Role
-	Content      []model.ContentBlock
-	Provider     string
-	WireAPI      model.WireAPI
-	Model        string
-	StopReason   model.StopReason
-	ErrorMessage string
-	Usage        *model.Usage
-	Cost         model.Cost
-	CreatedAt    time.Time
+	ID           string               `json:"id"`
+	SessionID    string               `json:"session_id"`
+	Seq          int64                `json:"seq"`
+	RunID        string               `json:"run_id"`
+	StepNo       int                  `json:"step_no"`
+	Role         model.Role           `json:"role"`
+	Content      []model.ContentBlock `json:"content"`
+	Provider     string               `json:"provider"`
+	WireAPI      model.WireAPI        `json:"wire_api"`
+	Model        string               `json:"model"`
+	StopReason   model.StopReason     `json:"stop_reason"`
+	ErrorMessage string               `json:"error_message"`
+	Usage        *model.Usage         `json:"usage"`
+	Cost         model.Cost           `json:"cost"`
+	CreatedAt    time.Time            `json:"created_at"`
 }
 
 type reconciledRun struct {
-	ID           string
-	SessionID    string
-	Status       store.RunStatus
-	CurrentStep  int
-	Epoch        int64
-	StopReason   model.StopReason
-	ErrorMessage string
-	UsageTotal   model.UsageSummary
-	UpdatedAt    time.Time
+	ID           string             `json:"id"`
+	SessionID    string             `json:"session_id"`
+	Status       store.RunStatus    `json:"status"`
+	CurrentStep  int                `json:"current_step"`
+	Epoch        int64              `json:"epoch"`
+	StopReason   model.StopReason   `json:"stop_reason"`
+	ErrorMessage string             `json:"error_message"`
+	UsageTotal   model.UsageSummary `json:"usage_total"`
+	UpdatedAt    time.Time          `json:"updated_at"`
 }
 
 type runOutputTracker struct {
@@ -54,13 +54,15 @@ type runOutputTracker struct {
 	reconciledUpToSeq        int64
 	reconciledAssistantSteps map[int]bool
 	streamedByStep           map[int]*strings.Builder
+	lastSeenStep             int
+	deferStreamUpToStep      int
 	lastTextStep             int
 	wroteAnyText             bool
 	lastByteNewline          bool
 	runFinishedEmitted       bool
 }
 
-func newRunOutputTracker(sessionID, eventID, initialRunID string, jsonOutput bool, stdout io.Writer) *runOutputTracker {
+func newRunOutputTracker(sessionID, eventID, initialRunID, initialInstanceID string, jsonOutput bool, stdout io.Writer) *runOutputTracker {
 	var enc *json.Encoder
 	if jsonOutput {
 		enc = json.NewEncoder(stdout)
@@ -73,8 +75,22 @@ func newRunOutputTracker(sessionID, eventID, initialRunID string, jsonOutput boo
 		jsonOutput:               jsonOutput,
 		stdout:                   stdout,
 		jsonEnc:                  enc,
+		lastInstanceID:           initialInstanceID,
 		reconciledAssistantSteps: make(map[int]bool),
 		streamedByStep:           make(map[int]*strings.Builder),
+	}
+}
+
+func (t *runOutputTracker) setInstanceID(id string) {
+	if id != "" && id != t.lastInstanceID {
+		t.lastInstanceID = id
+		t.lastEventSeq = 0
+	}
+}
+
+func (t *runOutputTracker) deferStreamUpTo(stepNo int) {
+	if stepNo > t.deferStreamUpToStep {
+		t.deferStreamUpToStep = stepNo
 	}
 }
 
@@ -89,9 +105,8 @@ func (t *runOutputTracker) handleEvent(ev core.Event) (status store.RunStatus, e
 	if ev.Type == core.EventResyncRequired {
 		return "", "", false, nil
 	}
-	if ev.InstanceID != "" && ev.InstanceID != t.lastInstanceID {
-		t.lastInstanceID = ev.InstanceID
-		t.lastEventSeq = 0
+	if ev.InstanceID != "" {
+		t.setInstanceID(ev.InstanceID)
 	}
 	if ev.Seq > 0 {
 		if ev.Seq <= t.lastEventSeq {
@@ -131,6 +146,9 @@ func (t *runOutputTracker) handleEvent(ev core.Event) (status store.RunStatus, e
 		if t.targetRunID == "" || ev.RunID != t.targetRunID {
 			return "", "", false, nil
 		}
+		if ev.StepNo > t.lastSeenStep {
+			t.lastSeenStep = ev.StepNo
+		}
 		if ev.Type == core.EventStreamEvent && t.reconciledAssistantSteps[ev.StepNo] {
 			return "", "", false, nil
 		}
@@ -140,6 +158,9 @@ func (t *runOutputTracker) handleEvent(ev core.Event) (status store.RunStatus, e
 		)
 		if ev.Type == core.EventMessageAppended && len(ev.Data) > 0 && json.Unmarshal(ev.Data, &msgData) == nil {
 			hasMsgData = true
+			if msgData.StepNo > t.lastSeenStep {
+				t.lastSeenStep = msgData.StepNo
+			}
 			if msgData.Seq > 0 && msgData.Seq <= t.reconciledUpToSeq {
 				return "", "", false, nil
 			}
@@ -153,6 +174,9 @@ func (t *runOutputTracker) handleEvent(ev core.Event) (status store.RunStatus, e
 		switch ev.Type {
 		case core.EventStreamEvent:
 			if !t.jsonOutput && ev.Stream != nil && ev.Stream.Type == model.StreamEventTextDelta {
+				if ev.StepNo <= t.deferStreamUpToStep {
+					return "", "", false, nil
+				}
 				if err := t.writeStreamDelta(ev.StepNo, ev.Stream.Delta); err != nil {
 					return "", "", false, err
 				}

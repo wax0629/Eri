@@ -57,12 +57,16 @@ func runRunWithCoreOptions(ctx context.Context, args []string, stdin io.Reader, 
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	opts, helpRequested, err := parseRunArgs(args, stdin, stderr)
+	opts, helpRequested, err := parseRunArgs(ctx, args, stdin, stderr)
 	if helpRequested {
 		_, _ = io.WriteString(stdout, runUsageText)
 		return 0
 	}
 	if err != nil {
+		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+			_, _ = fmt.Fprintf(stderr, "canceled while reading prompt: %v\n", err)
+			return 1
+		}
 		if !errors.Is(err, errFlagHandled) {
 			_, _ = fmt.Fprintln(stderr, err)
 		}
@@ -82,19 +86,19 @@ func runRunWithCoreOptions(ctx context.Context, args []string, stdin io.Reader, 
 	}
 
 	if len(extraOpts) == 0 {
-		baseURL, active, probeErr := detectActiveServer(ctx, absHome)
+		baseURL, expectedInstanceID, active, probeErr := detectActiveServer(ctx, absHome)
 		if probeErr != nil {
 			_, _ = fmt.Fprintf(stderr, "probe active server failed: %v\n", probeErr)
 			return 1
 		}
 		if active {
-			return runViaServer(ctx, baseURL, opts, stdout, stderr)
+			return runViaServer(ctx, baseURL, expectedInstanceID, opts, stdout, stderr)
 		}
 	}
 	return runStandalone(ctx, absHome, opts, stdout, stderr, extraOpts...)
 }
 
-func parseRunArgs(args []string, stdin io.Reader, stderr io.Writer) (runOptions, bool, error) {
+func parseRunArgs(ctx context.Context, args []string, stdin io.Reader, stderr io.Writer) (runOptions, bool, error) {
 	fs := flag.NewFlagSet("run", flag.ContinueOnError)
 	fs.SetOutput(stderr)
 	fs.Usage = func() {}
@@ -106,7 +110,7 @@ func parseRunArgs(args []string, stdin io.Reader, stderr io.Writer) (runOptions,
 	fs.StringVar(&opts.modelRef, "model", "", "")
 	fs.BoolVar(&opts.jsonOutput, "json", false, "")
 
-	positional, err := parseInterleavedFlagsGuard(fs, args, "session", "project", "model")
+	positional, err := parseInterleavedFlagsGuard(fs, args, "home", "session", "project", "model")
 	if err != nil {
 		if errors.Is(err, flag.ErrHelp) {
 			return runOptions{}, true, nil
@@ -139,7 +143,7 @@ func parseRunArgs(args []string, stdin io.Reader, stderr io.Writer) (runOptions,
 		}
 	}
 
-	prompt, err := readRunPrompt(positional, stdin)
+	prompt, err := readRunPrompt(ctx, positional, stdin)
 	if err != nil {
 		return runOptions{}, false, err
 	}
@@ -154,13 +158,32 @@ func isValidIDArg(id string) bool {
 	return id != "" && strings.IndexFunc(id, unicode.IsSpace) < 0 && !hasControlRune(id)
 }
 
-func readRunPrompt(positional []string, stdin io.Reader) (string, error) {
+type readDeadliner interface {
+	SetReadDeadline(time.Time) error
+}
+
+func readRunPrompt(ctx context.Context, positional []string, stdin io.Reader) (string, error) {
 	if len(positional) == 0 || (len(positional) == 1 && positional[0] == "-") {
 		if stdin == nil {
 			return "", nil
 		}
+		if err := ctx.Err(); err != nil {
+			return "", err
+		}
+		if d, ok := stdin.(readDeadliner); ok && d.SetReadDeadline(time.Time{}) == nil {
+			stopCancel := context.AfterFunc(ctx, func() {
+				_ = d.SetReadDeadline(time.Now())
+			})
+			defer func() {
+				stopCancel()
+				_ = d.SetReadDeadline(time.Time{})
+			}()
+		}
 		raw, err := io.ReadAll(stdin)
 		if err != nil {
+			if ctx.Err() != nil {
+				return "", ctx.Err()
+			}
 			return "", fmt.Errorf("read prompt from stdin: %w", err)
 		}
 		return string(raw), nil
@@ -182,40 +205,43 @@ func hasControlRune(s string) bool {
 	return strings.IndexFunc(s, unicode.IsControl) >= 0
 }
 
-func detectActiveServer(ctx context.Context, absHome string) (string, bool, error) {
+func detectActiveServer(ctx context.Context, absHome string) (baseURL, expectedInstanceID string, active bool, err error) {
 	ep, err := core.ReadServerEndpoint(absHome)
 	if err != nil {
-		return "", false, nil
+		return "", "", false, nil
 	}
-	baseURL := "http://" + normalizeConnectAddr(ep.Addr)
+	baseURL = "http://" + normalizeConnectAddr(ep.Addr)
 	probeCtx, cancel := context.WithTimeout(ctx, healthProbeTimeout)
 	defer cancel()
 
 	req, err := http.NewRequestWithContext(probeCtx, http.MethodGet, baseURL+"/healthz", nil)
 	if err != nil {
-		return "", false, nil
+		return "", "", false, nil
 	}
-	client := &http.Client{Timeout: healthProbeTimeout}
+	client := &http.Client{
+		Timeout:   healthProbeTimeout,
+		Transport: newDirectHTTPTransport(0),
+	}
 	resp, err := client.Do(req)
 	if err != nil {
 		if ctx.Err() != nil {
-			return "", false, ctx.Err()
+			return "", "", false, ctx.Err()
 		}
-		return "", false, nil
+		return "", "", false, nil
 	}
 	defer func() { _ = resp.Body.Close() }()
 
 	if resp.StatusCode != http.StatusOK {
-		return "", false, nil
+		return "", "", false, nil
 	}
 	var health apiHealthResp
 	if err := json.NewDecoder(resp.Body).Decode(&health); err != nil {
-		return "", false, nil
+		return "", "", false, nil
 	}
 	if health.Status != "ok" || !sameHomeDir(health.HomeDir, absHome) {
-		return "", false, nil
+		return "", "", false, nil
 	}
-	return baseURL, true, nil
+	return baseURL, cmp.Or(strings.TrimSpace(ep.InstanceID), parseHeaderCursor(resp.Header).InstanceID), true, nil
 }
 
 func normalizeConnectAddr(addr string) string {
@@ -275,17 +301,29 @@ func validateExistingSessionPreconditions(sessID, projID, activeModel string, pa
 	return nil
 }
 
-func runViaServer(ctx context.Context, baseURL string, opts runOptions, stdout, stderr io.Writer) int {
+func checkServerInstanceMatch(expected, actual string) error {
+	if expected != "" && actual != "" && expected != actual {
+		return fmt.Errorf("active server instance changed during request (expected %s, got %s)", expected, actual)
+	}
+	return nil
+}
+
+func runViaServer(ctx context.Context, baseURL, expectedInstanceID string, opts runOptions, stdout, stderr io.Writer) int {
 	client := newCLIAPIClient(baseURL)
 
 	var (
-		sess apiSession
-		err  error
+		sess       apiSession
+		sessCursor core.EventCursor
+		err        error
 	)
 	if opts.sessionID != "" {
-		sess, _, err = client.getSession(ctx, opts.sessionID)
+		sess, sessCursor, err = client.getSession(ctx, opts.sessionID)
 		if err != nil {
 			_, _ = fmt.Fprintf(stderr, "load session %s failed: %v\n", opts.sessionID, err)
+			return 1
+		}
+		if err := checkServerInstanceMatch(expectedInstanceID, sessCursor.InstanceID); err != nil {
+			_, _ = fmt.Fprintln(stderr, err)
 			return 1
 		}
 		if err := validateExistingServerSession(ctx, client, sess, opts); err != nil {
@@ -293,16 +331,30 @@ func runViaServer(ctx context.Context, baseURL string, opts runOptions, stdout, 
 			return 1
 		}
 	} else {
-		sess, _, err = client.createSession(ctx, opts.projectID, opts.modelRef)
+		sess, sessCursor, err = client.createSession(ctx, opts.projectID, opts.modelRef)
 		if err != nil {
 			_, _ = fmt.Fprintf(stderr, "create session failed: %v\n", err)
 			return 1
 		}
+		if err := checkServerInstanceMatch(expectedInstanceID, sessCursor.InstanceID); err != nil {
+			_, _ = fmt.Fprintln(stderr, err)
+			return 1
+		}
 	}
 
-	sendResp, postCursor, err := client.sendMessage(ctx, sess.ID, newCLIRunIdempotencyKey(), opts.prompt)
+	idemKey := newCLIRunIdempotencyKey()
+	sendResp, postCursor, err := client.sendMessage(ctx, sess.ID, idemKey, opts.prompt)
 	if err != nil {
+		var apiErr *apiClientError
+		if ctx.Err() != nil || !errors.As(err, &apiErr) {
+			_, _ = fmt.Fprintf(stderr, "submit message failed (%v); submission status is unknown and task may still be queued (session_id=%s, idempotency_key=%s)\n", err, sess.ID, idemKey)
+			return 1
+		}
 		_, _ = fmt.Fprintf(stderr, "submit message failed: %v\n", err)
+		return 1
+	}
+	if err := checkServerInstanceMatch(expectedInstanceID, postCursor.InstanceID); err != nil {
+		_, _ = fmt.Fprintln(stderr, err)
 		return 1
 	}
 	if sendResp.Status == store.InboxEventStatusDiscarded {
@@ -310,7 +362,7 @@ func runViaServer(ctx context.Context, baseURL string, opts runOptions, stdout, 
 		return 1
 	}
 
-	tracker := newRunOutputTracker(sess.ID, sendResp.EventID, sendResp.RunID, opts.jsonOutput, stdout)
+	tracker := newRunOutputTracker(sess.ID, sendResp.EventID, sendResp.RunID, cmp.Or(postCursor.InstanceID, expectedInstanceID), opts.jsonOutput, stdout)
 	return streamViaServer(ctx, client, tracker, postCursor, stderr)
 }
 
@@ -372,11 +424,12 @@ func resolveGroupedModelRef(grouped model.GroupedModels, ref string) (canonical 
 
 func streamViaServer(ctx context.Context, client *cliAPIClient, tracker *runOutputTracker, cursor core.EventCursor, stderr io.Writer) int {
 	resyncCount := 0
+	ignoredRunIDs := make(map[string]struct{})
 	for {
 		if ctx.Err() != nil {
 			return handleServerCancel(client, tracker, nil, nil, stderr)
 		}
-		nextCursor, done, exitCode, shouldResync := consumeServerSSEAttempt(ctx, client, tracker, cursor, &resyncCount, stderr)
+		nextCursor, done, exitCode, shouldResync := consumeServerSSEAttempt(ctx, client, tracker, cursor, &resyncCount, ignoredRunIDs, stderr)
 		if done {
 			return exitCode
 		}
@@ -392,10 +445,19 @@ func consumeServerSSEAttempt(
 	tracker *runOutputTracker,
 	cursor core.EventCursor,
 	resyncCount *int,
+	ignoredRunIDs map[string]struct{},
 	stderr io.Writer,
 ) (nextCursor core.EventCursor, done bool, exitCode int, shouldResync bool) {
 	sseCtx, sseCancel := context.WithCancel(context.Background())
+	stopConnectCancel := context.AfterFunc(ctx, sseCancel)
 	resp, err := client.openEvents(sseCtx, tracker.sessionID, cursor)
+	if !stopConnectCancel() {
+		if resp != nil && resp.Body != nil {
+			_ = resp.Body.Close()
+		}
+		sseCancel()
+		return cursor, true, handleServerCancel(client, tracker, nil, nil, stderr), false
+	}
 	if err != nil {
 		sseCancel()
 		if ctx.Err() != nil {
@@ -478,24 +540,41 @@ func consumeServerSSEAttempt(
 				cursor = core.EventCursor{InstanceID: cmp.Or(ev.InstanceID, cursor.InstanceID), Seq: ev.Seq}
 			}
 			if ev.Type != core.EventInboxUpdated && tracker.targetRunID == "" && ev.RunID != "" && ev.SessionID == tracker.sessionID {
-				inboxEv, _, err := client.getInboxEvent(ctx, tracker.eventID)
-				if err != nil {
-					if ctx.Err() != nil {
-						return cursor, true, handleServerCancel(client, tracker, sseCancel, evCh, stderr), false
+				if _, ignored := ignoredRunIDs[ev.RunID]; !ignored {
+					inboxEv, _, err := client.getInboxEvent(ctx, tracker.eventID)
+					if err != nil {
+						if ctx.Err() != nil {
+							return cursor, true, handleServerCancel(client, tracker, sseCancel, evCh, stderr), false
+						}
+						_, _ = fmt.Fprintf(stderr, "server disconnected while resolving inbox event %s: %v\n", tracker.eventID, err)
+						return cursor, true, 1, false
 					}
-					_, _ = fmt.Fprintf(stderr, "server disconnected while resolving inbox event %s: %v\n", tracker.eventID, err)
-					return cursor, true, 1, false
-				}
-				if inboxEv.Status == store.InboxEventStatusDiscarded {
-					return cursor, true, tracker.finish(store.RunStatusFailed, "inbox event was discarded before execution", stderr), false
-				}
-				if inboxEv.RunID != "" {
-					tracker.targetRunID = inboxEv.RunID
-					if ev.RunID == tracker.targetRunID && ev.Type != core.EventRunStarted {
-						if msgs, _, mErr := client.listSessionMessagesAfter(ctx, tracker.sessionID, tracker.reconciledUpToSeq); mErr == nil {
+					if inboxEv.Status == store.InboxEventStatusDiscarded {
+						return cursor, true, tracker.finish(store.RunStatusFailed, "inbox event was discarded before execution", stderr), false
+					}
+					if inboxEv.RunID == "" {
+						ignoredRunIDs[ev.RunID] = struct{}{}
+					} else {
+						tracker.targetRunID = inboxEv.RunID
+						if ev.RunID != tracker.targetRunID {
+							ignoredRunIDs[ev.RunID] = struct{}{}
+						}
+						if ev.RunID != tracker.targetRunID || ev.Type != core.EventRunStarted {
+							msgs, snapCursor, mErr := client.listSessionMessagesAfter(ctx, tracker.sessionID, tracker.reconciledUpToSeq)
+							if mErr != nil {
+								if ctx.Err() != nil {
+									return cursor, true, handleServerCancel(client, tracker, sseCancel, evCh, stderr), false
+								}
+								_, _ = fmt.Fprintf(stderr, "recover session messages for run %s failed: %v\n", tracker.targetRunID, mErr)
+								return cursor, true, 1, false
+							}
+							tracker.setInstanceID(snapCursor.InstanceID)
 							if rErr := tracker.reconcileMessages(msgs); rErr != nil {
 								_, _ = fmt.Fprintf(stderr, "write output failed: %v\n", rErr)
 								return cursor, true, 1, false
+							}
+							if ev.RunID == tracker.targetRunID && ev.Type == core.EventStreamEvent {
+								tracker.deferStreamUpTo(ev.StepNo)
 							}
 						}
 					}
@@ -525,7 +604,7 @@ func serverResyncDeps(client *cliAPIClient) resyncDeps {
 		},
 		fetchRun: func(c context.Context, runID string) (reconciledRun, error) {
 			r, _, err := client.getRun(c, runID)
-			return r.toReconciled(), err
+			return r, err
 		},
 	}
 }
@@ -550,6 +629,16 @@ func checkServerAttribution(ctx context.Context, client *cliAPIClient, tracker *
 	if runObj.Status.IsTerminal() {
 		return finishRecoveredTerminalRun(ctx, tracker, deps, runObj, stderr), true, true, nil
 	}
+	msgs, snapCursor, err := deps.fetchMsgs(ctx, tracker.sessionID, tracker.reconciledUpToSeq)
+	if err != nil {
+		return 1, true, false, err
+	}
+	tracker.setInstanceID(snapCursor.InstanceID)
+	if rErr := tracker.reconcileMessages(msgs); rErr != nil {
+		_, _ = fmt.Fprintf(stderr, "write output failed: %v\n", rErr)
+		return 1, true, true, nil
+	}
+	tracker.deferStreamUpTo(max(runObj.CurrentStep+1, tracker.lastSeenStep))
 	return 0, true, false, nil
 }
 
@@ -568,6 +657,7 @@ func resyncRunSnapshot(ctx context.Context, tracker *runOutputTracker, deps resy
 	if err != nil {
 		return core.EventCursor{}, false, 1, err
 	}
+	tracker.setInstanceID(snapCursor.InstanceID)
 	if tracker.targetRunID == "" {
 		status, runID, err := deps.fetchInbox(ctx, tracker.eventID)
 		if err != nil {
@@ -586,10 +676,11 @@ func resyncRunSnapshot(ctx context.Context, tracker *runOutputTracker, deps resy
 			return core.EventCursor{}, false, 1, err
 		}
 		if runObj.Status.IsTerminal() {
-			finalMsgs, _, err := deps.fetchMsgs(ctx, tracker.sessionID, tracker.reconciledUpToSeq)
+			finalMsgs, finalCursor, err := deps.fetchMsgs(ctx, tracker.sessionID, tracker.reconciledUpToSeq)
 			if err != nil {
 				return core.EventCursor{}, false, 1, err
 			}
+			tracker.setInstanceID(finalCursor.InstanceID)
 			if err := tracker.reconcileMessages(finalMsgs); err != nil {
 				_, _ = fmt.Fprintf(stderr, "write output failed: %v\n", err)
 				return snapCursor, true, 1, nil
@@ -600,6 +691,7 @@ func resyncRunSnapshot(ctx context.Context, tracker *runOutputTracker, deps resy
 			}
 			return snapCursor, true, tracker.finish(runObj.Status, runObj.ErrorMessage, stderr), nil
 		}
+		tracker.deferStreamUpTo(max(runObj.CurrentStep+1, tracker.lastSeenStep))
 	}
 	if err := tracker.reconcileMessages(msgs); err != nil {
 		_, _ = fmt.Fprintf(stderr, "write output failed: %v\n", err)
@@ -609,11 +701,15 @@ func resyncRunSnapshot(ctx context.Context, tracker *runOutputTracker, deps resy
 }
 
 func finishRecoveredTerminalRun(ctx context.Context, tracker *runOutputTracker, deps resyncDeps, runObj reconciledRun, stderr io.Writer) int {
-	if msgs, _, mErr := deps.fetchMsgs(ctx, tracker.sessionID, tracker.reconciledUpToSeq); mErr == nil {
-		if rErr := tracker.reconcileMessages(msgs); rErr != nil {
-			_, _ = fmt.Fprintf(stderr, "write output failed: %v\n", rErr)
-			return 1
-		}
+	msgs, snapCursor, mErr := deps.fetchMsgs(ctx, tracker.sessionID, tracker.reconciledUpToSeq)
+	if mErr != nil {
+		_, _ = fmt.Fprintf(stderr, "recover session messages for run %s failed: %v\n", runObj.ID, mErr)
+		return 1
+	}
+	tracker.setInstanceID(snapCursor.InstanceID)
+	if rErr := tracker.reconcileMessages(msgs); rErr != nil {
+		_, _ = fmt.Fprintf(stderr, "write output failed: %v\n", rErr)
+		return 1
 	}
 	if err := tracker.emitRecoveredRunFinished(runObj); err != nil {
 		_, _ = fmt.Fprintf(stderr, "write output failed: %v\n", err)
@@ -803,7 +899,7 @@ func runStandalone(ctx context.Context, absHome string, opts runOptions, stdout,
 		return 1
 	}
 
-	tracker := newRunOutputTracker(targetSessionID, ev.ID, ev.RunID, opts.jsonOutput, stdout)
+	tracker := newRunOutputTracker(targetSessionID, ev.ID, ev.RunID, rt.Events().InstanceID(), opts.jsonOutput, stdout)
 	return streamStandalone(ctx, rt, sub, tracker, stderr)
 }
 

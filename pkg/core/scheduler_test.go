@@ -1730,7 +1730,7 @@ func TestWithSchedulerSessionIsolatesClaimAndOrphanRecovery(t *testing.T) {
 	prov := &funcStreamProvider{
 		name: "anthropic",
 		streamFn: func(_ context.Context, req *model.GenerateRequest) (<-chan model.StreamEvent, error) {
-			ch := make(chan model.StreamEvent, 2)
+			ch := make(chan model.StreamEvent, 3)
 			for _, m := range req.Messages {
 				for _, b := range m.Content {
 					if strings.Contains(b.Text, "trigger B tool") {

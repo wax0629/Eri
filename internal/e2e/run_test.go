@@ -137,7 +137,55 @@ func TestE2ECLIRunWithReplayServer(t *testing.T) {
 	if code := cli.Run(context.Background(), []string{"run", "--home", home, "--session", sessions[0].ID, "--json", "continue"}, &out2, &err2); code != 0 {
 		t.Fatalf("eri run follow-up failed: code=%d stderr=%q", code, err2.String())
 	}
-	if !bytes.Contains(out2.Bytes(), []byte(`"follow-up-ok"`)) || !bytes.Contains(out2.Bytes(), []byte(`"run.finished"`)) {
-		t.Fatalf("follow-up NDJSON missing expected output: %s", out2.String())
+	var (
+		runID        string
+		sawAssistant bool
+		sawFinished  bool
+	)
+	for line := range bytes.SplitSeq(bytes.TrimSpace(out2.Bytes()), []byte("\n")) {
+		if len(bytes.TrimSpace(line)) == 0 {
+			continue
+		}
+		var ev core.Event
+		if err := json.Unmarshal(line, &ev); err != nil {
+			t.Fatalf("invalid follow-up NDJSON line %q: %v", string(line), err)
+		}
+		if ev.SessionID != sessions[0].ID {
+			t.Fatalf("NDJSON event session_id = %q, want %q (ev=%+v)", ev.SessionID, sessions[0].ID, ev)
+		}
+		if ev.RunID != "" {
+			if runID == "" {
+				runID = ev.RunID
+			} else if ev.RunID != runID {
+				t.Fatalf("NDJSON event run_id = %q, want consistent %q", ev.RunID, runID)
+			}
+		}
+		switch ev.Type {
+		case core.EventMessageAppended:
+			var msg core.MessageEventData
+			if err := json.Unmarshal(ev.Data, &msg); err != nil {
+				t.Fatalf("decode message.appended: %v", err)
+			}
+			if msg.Role == model.RoleAssistant {
+				for _, blk := range msg.Content {
+					if blk.Type == model.BlockTypeText && blk.Text == "follow-up-ok" {
+						sawAssistant = true
+					}
+				}
+			}
+		case core.EventRunFinished:
+			var fin core.RunEventData
+			if err := json.Unmarshal(ev.Data, &fin); err != nil {
+				t.Fatalf("decode run.finished: %v", err)
+			}
+			if fin.Status != store.RunStatusCompleted {
+				t.Fatalf("run.finished status = %q, want %q", fin.Status, store.RunStatusCompleted)
+			}
+			sawFinished = true
+		}
+	}
+	if runID == "" || !sawAssistant || !sawFinished {
+		t.Fatalf("follow-up NDJSON incomplete: runID=%q sawAssistant=%v sawFinished=%v\nraw=%s",
+			runID, sawAssistant, sawFinished, out2.String())
 	}
 }
