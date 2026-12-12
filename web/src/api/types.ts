@@ -1,0 +1,313 @@
+export interface RuntimeCapabilities {
+  version: string;
+  webui_embedded: boolean;
+  modules: string[];
+  packs: string[];
+}
+
+export interface RuntimeHealth {
+  status: string;
+  home_dir: string;
+}
+
+export interface Cursor {
+  readonly instance_id: string;
+  readonly seq: number;
+}
+
+export interface PageQuery {
+  marker?: string;
+  limit?: number;
+}
+
+export interface SessionQuery extends PageQuery {
+  project_id?: string;
+  include_archived?: boolean;
+}
+
+export interface Page<T> {
+  items: T[];
+  next_marker: string;
+  has_more: boolean;
+}
+
+export type WireAPI =
+  | 'openai-completions' | 'openai-responses' | 'anthropic-messages' | 'google-gemini';
+export type ThinkingLevel = 'off' | 'low' | 'medium' | 'high' | 'xhigh' | 'max' | 'ultra';
+export type ThinkingMap = Partial<Record<ThinkingLevel, string | null>>;
+
+export interface CompatConfig {
+  supports_store?: boolean;
+  supports_developer_role?: boolean;
+  supports_usage_in_streaming?: boolean;
+  supports_reasoning_effort?: boolean;
+  max_tokens_field?: string;
+  reasoning_effort_field?: string;
+  thinking_format?: string;
+  headers?: Record<string, string>;
+}
+
+export interface ModelConfig {
+  id: string;
+  display_name?: string;
+  wire_api?: WireAPI;
+  context_window?: number;
+  max_output?: number;
+  supports_tools?: boolean;
+  inputs?: string[];
+  reasoning?: boolean;
+  default_thinking?: ThinkingLevel;
+  thinking_level_map?: ThinkingMap;
+  thinking_map_source?: 'auto' | 'user';
+  pricing?: {
+    source: 'configured' | 'estimated';
+    input_uncached_per_1m?: number;
+    cache_read_per_1m?: number;
+    cache_write_per_1m?: number;
+    output_per_1m?: number;
+    reasoning_per_1m?: number;
+  };
+  compat?: CompatConfig;
+}
+
+export interface ModelSpec extends Omit<ModelConfig, 'id'> {
+  provider: string;
+  model: string;
+  wire_api: WireAPI;
+  base_url?: string;
+}
+
+export interface CatalogEntry {
+  ref: string;
+  provider_id: string;
+  spec: ModelSpec;
+}
+
+export interface GroupedModels {
+  favorites: CatalogEntry[];
+  providers: { provider_id: string; provider_name: string; models: CatalogEntry[] }[];
+}
+
+export interface Provider {
+  provider_id: string;
+  name?: string;
+  wire_api: WireAPI;
+  base_url?: string;
+  compat?: CompatConfig;
+  models: ModelConfig[];
+}
+
+export type ProviderInput = Omit<Provider, 'provider_id'> & { provider_id?: string };
+export type ModelInput = Omit<ModelConfig, 'id'> & { id?: string };
+export interface ProviderModel {
+  provider_id: string;
+  model: ModelConfig;
+  spec: ModelSpec;
+}
+
+export interface Discovery {
+  provider_id: string;
+  merged: boolean;
+  endpoint_url: string;
+  used_fallback: boolean;
+  models: { raw_id: string; config: ModelConfig }[];
+}
+
+export type AuthInput = { provider?: string } & (
+  | { type: 'api_key'; key: string; header?: string; prefix?: string }
+  | { type: 'bearer'; token: string }
+);
+
+export interface AuthCredentialView {
+  provider: string;
+  type: AuthInput['type'];
+  header?: string;
+  configured: boolean;
+  masked_value?: string;
+  env_vars?: string[];
+}
+
+interface Resource {
+  id: string;
+  created_at: string;
+  updated_at: string;
+  metadata: Record<string, unknown>;
+}
+
+export interface Project extends Resource {
+  name: string;
+  repo_ref: string;
+}
+
+export type ProjectPatch = Partial<Pick<Project, 'name' | 'repo_ref' | 'metadata'>>;
+export type CreateProject = ProjectPatch & { name: string; id?: string };
+
+export interface Session extends Resource {
+  project_id: string;
+  parent_session_id: string;
+  forked_up_to_seq: number;
+  title: string;
+  active_model: string;
+  paused: boolean;
+  archived_at: string | null;
+  version: number;
+}
+
+export type CreateSession = Partial<Pick<Session, 'project_id' | 'title' | 'active_model' | 'metadata'>>;
+export interface SessionPatch extends Omit<CreateSession, 'project_id'> {
+  version: number;
+  project_id?: string | null;
+  archived?: boolean;
+}
+
+export type ForkSession = Pick<CreateSession, 'title' | 'active_model'> & (
+  | { run_id: string; step_no: number; up_to_seq?: never }
+  | { up_to_seq: number; run_id?: never; step_no?: never }
+);
+
+export interface Media {
+  mime?: string;
+  url?: string;
+  data?: string;
+}
+
+export type InputBlock =
+  | { type: 'text'; text: string }
+  | { type: 'media'; media: Media & ({ url: string } | { data: string }) };
+
+export type UserInput = { idempotency_key?: string } & (
+  | { text: string; blocks?: never }
+  | { blocks: InputBlock[]; text?: never }
+);
+
+export interface ContentBlock {
+  type: 'text' | 'thinking' | 'redacted_thinking' | 'tool_use' | 'tool_result' | 'media';
+  text?: string;
+  signature?: string;
+  redacted_data?: string;
+  tool_use_id?: string;
+  tool_name?: string;
+  tool_input?: unknown;
+  thought_signature?: string;
+  tool_output?: string;
+  is_error?: boolean;
+  media?: Media;
+}
+
+export interface Usage {
+  uncached_input_tokens: number;
+  cache_read_tokens: number;
+  cache_write_tokens: number;
+  output_tokens: number;
+  reasoning_tokens: number;
+  has_cache_breakdown: boolean;
+}
+
+export type Cost =
+  | { status: 'unknown'; cost_usd: null }
+  | { status: 'exact' | 'estimated'; cost_usd: number };
+
+export interface UsageSummary {
+  tokens: Omit<Usage, 'has_cache_breakdown'>;
+  cost: Cost;
+  known_cost_usd: number;
+  unknown_cost_count: number;
+  main_cache_read_tokens: number;
+  main_cache_input_tokens: number;
+  main_cache_hit_rate: number | null;
+  call_count: number;
+}
+
+export type StopReason = 'stop' | 'toolUse' | 'length' | 'aborted' | 'error';
+
+export interface Message extends Omit<Resource, 'updated_at'> {
+  session_id: string;
+  seq: number;
+  run_id?: string;
+  step_no: number;
+  role: 'user' | 'assistant' | 'tool_result';
+  content: ContentBlock[];
+  provider?: string;
+  wire_api?: WireAPI;
+  model?: string;
+  thinking_level?: ThinkingLevel;
+  stop_reason?: StopReason;
+  error_message?: string;
+  usage: Usage | null;
+  cost: Cost;
+}
+
+export interface Run extends Resource {
+  session_id: string;
+  parent_run_id: string;
+  tool_profile: string;
+  status: 'queued' | 'running' | 'completed' | 'aborted' | 'failed';
+  current_step: number;
+  epoch: number;
+  stop_reason: StopReason | '';
+  error_message: string;
+  usage_total: UsageSummary;
+  started_at: string | null;
+  finished_at: string | null;
+}
+
+export interface Action extends Omit<Resource, 'metadata'> {
+  run_id: string;
+  session_id: string;
+  message_id: string;
+  step_no: number;
+  action_index: number;
+  tool_use_id: string;
+  tool_name: string;
+  resolved_target: string;
+  args_json: Record<string, unknown>;
+  side_effect: boolean;
+  state: 'pending' | 'running' | 'ACCEPTED' | 'BLOCKED' | 'UNKNOWN';
+  result_summary: string;
+  error_message: string;
+  result_content: string;
+  result_is_error: boolean;
+  result_media: Media | null;
+  result_metadata: Record<string, string>;
+  blob_path: string;
+  edit_diff_ref: string;
+  started_at: string | null;
+  finished_at: string | null;
+}
+
+interface Submission {
+  event_id: string;
+  idempotency_key: string;
+  session_id: string;
+  run_id: string;
+}
+
+export interface InboxEvent extends Submission {
+  type: string;
+  status: 'pending' | 'claimed' | 'discarded';
+  created_at: string;
+  claimed_at: string | null;
+  discarded_at: string | null;
+}
+
+export interface SendMessageResponse extends Submission {
+  status: InboxEvent['status'];
+  deduplicated: boolean;
+}
+
+export interface SteerResponse extends Submission {
+  disposition: 'merged_active_run' | 'queued_next_run' | 'discarded';
+  duplicate: boolean;
+  event_status: InboxEvent['status'];
+}
+
+export interface CancelResponse {
+  canceled: boolean;
+  event: InboxEvent;
+}
+
+export interface ExpediteResponse {
+  disposition: 'expedited' | 'already_claimed' | 'queued';
+  aborted_run_id: string;
+  event: InboxEvent;
+}

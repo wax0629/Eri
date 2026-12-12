@@ -14,9 +14,9 @@ tasks:
       - task --list
 
   web:deps:
-    desc: 安装前端依赖（若 web/node_modules 已存在则自动跳过）
+    desc: 安装前端依赖（已安装 Vitest 时自动跳过）
     status:
-      - test -d web/node_modules
+      - test -d web/node_modules/vitest
     cmds:
       - |
         if ! command -v npm >/dev/null 2>&1; then
@@ -24,7 +24,7 @@ tasks:
           printf '  HINT: 安装 Node.js 22+，或仅跑纯后端命令：task lint:go / task test / task build:api\n\n' >&2
           exit 1
         fi
-        printf '==> [web:deps] 检测到新工作树缺少 web/node_modules，执行 npm ci...\n'
+        printf '==> [web:deps] 检测到缺少前端依赖，执行 npm ci...\n'
         if ! npm --prefix web ci; then
           printf '\n✖ [web:deps] 前端依赖安装失败\n' >&2
           printf '  HINT: 检查网络/npm 源后重试：npm --prefix web ci\n\n' >&2
@@ -153,6 +153,12 @@ tasks:
           exit 1
         fi
 
+  test:web:
+    desc: 运行前端单测（Vitest，Node 环境）
+    deps: [web:deps]
+    cmds:
+      - npm --prefix web test
+
   test:e2e:
     desc: 运行离线 $0 ReplayProvider 端到端测试（-tags e2e）
     cmds:
@@ -239,6 +245,7 @@ tasks:
     desc: 提交 PR 前一键总门禁（等价 PR CI：lint + test + 覆盖率 + 双轨零 CGO 构建）
     cmds:
       - task: lint
+      - task: test:web
       - task: test
       - task: cov:check
       - task: build:api

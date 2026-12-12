@@ -1,0 +1,150 @@
+import { afterEach, expect, it, vi } from 'vitest';
+import {
+  api, ApiError, captureSnapshot, fetchCapabilities, fetchHealthz, latestSnapshot,
+  pageWithFallback, StaleSnapshotError,
+} from './client';
+
+function response(instance: string, seq: number, body: unknown = {}, status = 200) {
+  const headers = { 'X-Eri-Event-Instance': instance, 'X-Eri-Snapshot-Seq': String(seq) };
+  return status === 204 ? new Response(null, { status, headers }) : Response.json(body, { status, headers });
+}
+
+afterEach(() => vi.unstubAllGlobals());
+
+it('samples errors, preserves error details and never includes the submitted credential', async () => {
+  const error = { code: 'auth_not_configured', message: 'Not configured', details: { field: 'key' } };
+  const fetch = vi.fn().mockResolvedValueOnce(response('errors', 12, { error }, 422))
+    .mockResolvedValueOnce(new Response('private proxy details', { status: 502 }));
+  vi.stubGlobal('fetch', fetch);
+  const failure = await api.putAuth('a', { type: 'api_key', key: 'fake-secret' }).catch(e => e);
+  expect(failure).toBeInstanceOf(ApiError);
+  expect(failure).toMatchObject({ ...error, status: 422 });
+  expect(JSON.stringify(failure)).not.toContain('fake-secret');
+  expect(latestSnapshot()).toEqual({ instance_id: 'errors', seq: 12 });
+  await expect(api.listAuth()).rejects.toMatchObject({ code: 'http_error', message: 'HTTP 502' });
+});
+
+it('keeps probe signatures, honors abort signals and excludes healthz from the watermark', async () => {
+  const controller = new AbortController();
+  const fetch = vi.fn().mockResolvedValueOnce(response('probe', 0, { modules: ['core'] }))
+    .mockResolvedValueOnce(response('other', 200, { status: 'ok' }));
+  vi.stubGlobal('fetch', fetch);
+  expect(await fetchCapabilities(controller.signal)).toEqual({ modules: ['core'] });
+  expect(await fetchHealthz(controller.signal)).toEqual({ status: 'ok' });
+  expect(fetch.mock.calls.map(([path, init]) => [path, init.method, init.signal])).toEqual([
+    ['/api/capabilities', 'GET', controller.signal], ['/healthz', 'GET', controller.signal],
+  ]);
+  expect(latestSnapshot()).toEqual({ instance_id: 'probe', seq: 0 });
+});
+
+it('encodes model IDs, uses provider collection lookup and sends snake_case JSON controls', async () => {
+  const calls: unknown[] = [];
+  vi.stubGlobal('fetch', async (path: string, init: RequestInit) => {
+    const headers = new Headers(init.headers);
+    expect(headers.get('Accept')).toBe('application/json');
+    if (init.method !== 'GET') expect(headers.get('Content-Type')).toBe('application/json');
+    calls.push([init.method, path, init.body && JSON.parse(String(init.body))]);
+    if (path === '/api/providers') return response('routes', 1, { providers: [{ provider_id: 'a' }] });
+    return response('routes', 2, {}, init.method === 'DELETE' ? 204 : 200);
+  });
+  expect(await api.getProvider('a')).toEqual({ provider_id: 'a' });
+  await api.putModel('a', 'b/c', { display_name: 'demo' });
+  await api.setThinkingMap('a', 'b/c', { xhigh: null });
+  await api.discoverModels('a', true);
+  await api.patchSession('s', { version: 3, project_id: null });
+  await api.forkSession('s', { up_to_seq: 0 });
+  await api.sendMessage('s', { text: 'hi', idempotency_key: 'key' });
+  await api.steer('s', { blocks: [{ type: 'text', text: 'more' }] });
+  await api.pauseSession('s');
+  await api.resumeSession('s');
+  await api.abortSession('s');
+  await api.abortRun('r');
+  await expect(api.deleteProject('p')).resolves.toBeUndefined();
+  expect(calls).toEqual([
+    ['GET', '/api/providers', undefined],
+    ['PUT', '/api/providers/a/models/b%2Fc', { display_name: 'demo' }],
+    ['PUT', '/api/providers/a/models/b%2Fc/thinking-map', { thinking_level_map: { xhigh: null } }],
+    ['POST', '/api/providers/a/discover', { merge: true }],
+    ['PATCH', '/api/sessions/s', { version: 3, project_id: null }],
+    ['POST', '/api/sessions/s/fork', { up_to_seq: 0 }],
+    ['POST', '/api/sessions/s/messages', { text: 'hi', idempotency_key: 'key' }],
+    ['POST', '/api/sessions/s/steer', { blocks: [{ type: 'text', text: 'more' }] }],
+    ['POST', '/api/sessions/s/pause', {}],
+    ['POST', '/api/sessions/s/resume', {}],
+    ['POST', '/api/sessions/s/abort', {}],
+    ['POST', '/api/runs/r/abort', {}],
+    ['DELETE', '/api/projects/p', undefined],
+  ]);
+});
+
+it('preserves #113 cancel retries, expedite dispositions and transition conflicts', async () => {
+  const event = { event_id: 'e', status: 'discarded' };
+  const fetch = vi.fn()
+    .mockResolvedValueOnce(response('inbox', 1, { canceled: false, event }))
+    .mockResolvedValueOnce(response('inbox', 2, {
+      disposition: 'already_claimed', event: { status: 'claimed' }, aborted_run_id: '',
+    }))
+    .mockResolvedValueOnce(response('inbox', 3, { error: { code: 'invalid_transition' } }, 409));
+  vi.stubGlobal('fetch', fetch);
+  expect(await api.cancelInboxEvent('e')).toEqual({ canceled: false, event });
+  expect(await api.expediteInboxEvent('f')).toMatchObject({ disposition: 'already_claimed', aborted_run_id: '' });
+  await expect(api.cancelInboxEvent('f')).rejects.toMatchObject({ status: 409, code: 'invalid_transition' });
+  expect(fetch.mock.calls.map(([p, init]) => [p, init.method, init.body])).toEqual([
+    ['/api/inbox/e/cancel', 'POST', '{}'], ['/api/inbox/f/expedite', 'POST', '{}'],
+    ['/api/inbox/f/cancel', 'POST', '{}'],
+  ]);
+});
+
+it('restarts only expired marker pages once, retaining filters and reporting replacement', async () => {
+  const bad = (field: string) => response('pages', 1, {
+    error: { code: 'invalid_input', details: { field } },
+  }, 400);
+  const fetch = vi.fn().mockResolvedValueOnce(bad('marker'))
+    .mockResolvedValueOnce(response('pages', 2, { items: [], next_marker: '', has_more: false }))
+    .mockResolvedValueOnce(bad('limit')).mockResolvedValueOnce(bad('marker')).mockResolvedValueOnce(bad('marker'));
+  vi.stubGlobal('fetch', fetch);
+  const query = { marker: 'a+b', limit: 5, include_archived: false, project_id: 'x' };
+  expect(await pageWithFallback(api.listSessions, query)).toMatchObject({ restarted: true, items: [] });
+  expect(fetch.mock.calls.map(([url]) => url)).toEqual([
+    '/api/sessions?marker=a%2Bb&limit=5&include_archived=false&project_id=x',
+    '/api/sessions?limit=5&include_archived=false&project_id=x',
+  ]);
+  await expect(pageWithFallback(api.listSessions, query)).rejects.toMatchObject({ details: { field: 'limit' } });
+  await expect(pageWithFallback(api.listSessions, query)).rejects.toBeInstanceOf(ApiError);
+  expect(fetch).toHaveBeenCalledTimes(5);
+});
+
+it('isolates overlapping loads and keeps the highest HTTP sample distinct from both resume cursors', async () => {
+  let release!: (res: Response) => void;
+  const fetch = vi.fn().mockReturnValueOnce(new Promise<Response>(r => { release = r; }))
+    .mockResolvedValueOnce(response('batch', 21))
+    .mockResolvedValueOnce(response('batch', 39))
+    .mockResolvedValueOnce(response('batch', 44));
+  vi.stubGlobal('fetch', fetch);
+  const first = captureSnapshot(c => Promise.all([c.listSessions(), c.listMessages('s')]));
+  const second = await captureSnapshot(c => c.listProjects());
+  await api.getModels();
+  release(response('batch', 5));
+  expect((await first).cursor.seq).toBe(5);
+  expect(second.cursor.seq).toBe(39);
+  expect(latestSnapshot()?.seq).toBe(44);
+});
+
+it('rejects late old-instance responses and mixed snapshots even when the new seq is lower', async () => {
+  let release!: (res: Response) => void;
+  const fetch = vi.fn().mockResolvedValueOnce(response('old', 99))
+    .mockReturnValueOnce(new Promise<Response>(r => { release = r; }))
+    .mockResolvedValueOnce(response('new', 1))
+    .mockResolvedValueOnce(response('old', 100));
+  vi.stubGlobal('fetch', fetch);
+  const load = captureSnapshot(async c => {
+    await c.listProjects();
+    return c.listSessions();
+  });
+  const late = api.getModels();
+  await expect(load).rejects.toBeInstanceOf(StaleSnapshotError);
+  release(response('old', 101));
+  await expect(late).rejects.toBeInstanceOf(StaleSnapshotError);
+  await expect(api.listAuth()).rejects.toBeInstanceOf(StaleSnapshotError);
+  expect(latestSnapshot()).toEqual({ instance_id: 'new', seq: 1 });
+});
