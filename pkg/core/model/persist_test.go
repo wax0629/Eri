@@ -1,6 +1,7 @@
 package model_test
 
 import (
+	"fmt"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -29,14 +30,14 @@ func TestConcurrentFirstInitNeverClobbersPersistedConfigIssue90(t *testing.T) {
 				<-start
 				reg, err := model.OpenModelRegistry(path)
 				if err != nil {
-					errCh <- err
+					errCh <- fmt.Errorf("writer open: %w", err)
 					return
 				}
 				if err := reg.UpsertProvider("openai", model.ProviderConfig{
 					WireAPI: model.WireAPIOpenAIResponses,
 					Models:  []model.ModelConfig{{ID: "gpt-5.2"}},
 				}); err != nil {
-					errCh <- err
+					errCh <- fmt.Errorf("writer upsert: %w", err)
 				}
 			}()
 
@@ -47,7 +48,7 @@ func TestConcurrentFirstInitNeverClobbersPersistedConfigIssue90(t *testing.T) {
 					defer wg.Done()
 					<-start
 					if _, err := model.OpenModelRegistry(path); err != nil {
-						errCh <- err
+						errCh <- fmt.Errorf("reader open: %w", err)
 					}
 				}()
 			}
@@ -84,14 +85,14 @@ func TestConcurrentFirstInitNeverClobbersPersistedConfigIssue90(t *testing.T) {
 				<-start
 				st, err := model.OpenAuthStore(path)
 				if err != nil {
-					errCh <- err
+					errCh <- fmt.Errorf("writer open: %w", err)
 					return
 				}
 				if err := st.SetCredential("anthropic", model.AuthCredential{
 					Type: model.AuthTypeAPIKey,
 					Key:  "sk-ant-concurrent-secret-9999",
 				}); err != nil {
-					errCh <- err
+					errCh <- fmt.Errorf("writer set_credential: %w", err)
 				}
 			}()
 
@@ -101,7 +102,7 @@ func TestConcurrentFirstInitNeverClobbersPersistedConfigIssue90(t *testing.T) {
 					defer wg.Done()
 					<-start
 					if _, err := model.OpenAuthStore(path); err != nil {
-						errCh <- err
+						errCh <- fmt.Errorf("reader open: %w", err)
 					}
 				}()
 			}

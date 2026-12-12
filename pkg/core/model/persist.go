@@ -9,7 +9,14 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+	"sync"
+	"time"
 )
+
+// configFileIOMu serializes in-process config reads (models.json / auth.json) against
+// atomic rename replacement so concurrent Open/Reload calls on Windows do not collide
+// with os.Rename on an open read handle.
+var configFileIOMu sync.RWMutex
 
 const (
 	privateDirPerm  os.FileMode = 0o700
@@ -202,7 +209,7 @@ func atomicWriteFile(path string, data []byte, perm os.FileMode, isPrivate bool)
 			_ = os.Remove(tmpPath)
 		}
 	}()
-	if err := os.Rename(tmpPath, cleanPath); err != nil {
+	if err := renameConfigFile(tmpPath, cleanPath); err != nil {
 		return fmt.Errorf("rename %s to %s: %w", tmpPath, cleanPath, err)
 	}
 	renamed = true
@@ -213,6 +220,57 @@ func atomicWriteFile(path string, data []byte, perm os.FileMode, isPrivate bool)
 		}
 	}
 	return nil
+}
+
+func readConfigFile(path string, isPrivate bool) ([]byte, error) {
+	configFileIOMu.RLock()
+	defer configFileIOMu.RUnlock()
+
+	if isPrivate {
+		if err := ensurePrivateFilePerm(path); err != nil {
+			return nil, err
+		}
+	}
+	// #nosec G304 -- path is the store's configured models.json or auth.json path.
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		return nil, fmt.Errorf("read %s: %w", path, err)
+	}
+	return raw, nil
+}
+
+func renameConfigFile(tmpPath, cleanPath string) error {
+	configFileIOMu.Lock()
+	defer configFileIOMu.Unlock()
+
+	if runtime.GOOS != "windows" {
+		return os.Rename(tmpPath, cleanPath)
+	}
+	// On Windows, a brief cross-process read handle (e.g. concurrent `eri ls`) can transiently
+	// fail MoveFileExW with access denied / sharing violation; retry with short bounded backoff.
+	backoff := time.Millisecond
+	var err error
+	for attempt := range 6 {
+		err = os.Rename(tmpPath, cleanPath)
+		if err == nil {
+			return nil
+		}
+		if attempt == 5 || !isWindowsTransientRenameErr(err) {
+			return err
+		}
+		time.Sleep(backoff)
+		backoff *= 2
+	}
+	return err
+}
+
+func isWindowsTransientRenameErr(err error) bool {
+	if errors.Is(err, os.ErrPermission) {
+		return true
+	}
+	msg := strings.ToLower(err.Error())
+	return strings.Contains(msg, "access is denied") ||
+		strings.Contains(msg, "being used by another process")
 }
 
 func ensurePrivateFilePerm(path string) error {

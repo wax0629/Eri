@@ -50,7 +50,6 @@ type Runtime struct {
 	models        *model.ModelRegistry
 	auth          *model.AuthStore
 	tools         *tool.Registry
-	toolFilterOpt []tool.FilterOption
 	policies      *tool.PolicyChain
 	events        *EventBus
 	ownedEventBus bool
@@ -68,11 +67,8 @@ type Runtime struct {
 	extSchedLock       *SchedulerLock
 	ownedSchedLock     *SchedulerLock
 	borrowedExtLock    bool
-	streamClientCfg    model.StreamClientConfig
-	retryOpts          []model.RetryOption
 
 	loopHooks    []LoopHook
-	contextHooks []ContextHook
 	capabilities RuntimeCapabilities
 	closers      []capabilityCloser
 
@@ -253,7 +249,6 @@ func New(opts ...Option) (*Runtime, error) {
 		models:             models,
 		auth:               auth,
 		tools:              toolsReg,
-		toolFilterOpt:      slices.Clone(cfg.toolFilterOpts),
 		policies:           policies,
 		events:             bus,
 		ownedEventBus:      ownedEventBus,
@@ -268,10 +263,7 @@ func New(opts ...Option) (*Runtime, error) {
 		coalesceLimit:      cfg.coalesceLimit,
 		defaultToolProfile: cfg.defaultToolProfile,
 		extSchedLock:       cfg.schedulerLock,
-		streamClientCfg:    cfg.streamClientCfg,
-		retryOpts:          slices.Clone(cfg.retryOpts),
 		loopHooks:          slices.Clone(cfg.loopHooks),
-		contextHooks:       slices.Clone(cfg.contextHooks),
 		capabilities:       caps,
 		closers:            closers,
 		wakeupCh:           make(chan struct{}, 1),

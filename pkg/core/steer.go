@@ -1,7 +1,6 @@
 package core
 
 import (
-	"cmp"
 	"context"
 	"fmt"
 	"strings"
@@ -120,11 +119,7 @@ func (r *Runtime) Steer(ctx context.Context, req SteerRequest) (SteerResult, err
 				return SteerResult{}, err
 			}
 			if !inserted {
-				if err := verifySteerEventType(ev); err != nil {
-					slot.mu.Unlock()
-					return SteerResult{}, err
-				}
-				res := duplicateSteerResult(ev, slot)
+				res := duplicateSteerResult(ev)
 				slot.mu.Unlock()
 				return res, nil
 			}
@@ -172,10 +167,7 @@ func (r *Runtime) submitQueuedSteer(ctx context.Context, inboxIn store.InboxEven
 		return SteerResult{}, err
 	}
 	if !inserted {
-		if err := verifySteerEventType(ev); err != nil {
-			return SteerResult{}, err
-		}
-		return duplicateSteerResult(ev, nil), nil
+		return duplicateSteerResult(ev), nil
 	}
 	r.signalWakeup()
 	return SteerResult{
@@ -187,17 +179,7 @@ func (r *Runtime) submitQueuedSteer(ctx context.Context, inboxIn store.InboxEven
 	}, nil
 }
 
-func verifySteerEventType(ev store.InboxEvent) error {
-	if ev.Type != InboxEventTypeSteer {
-		return fmt.Errorf(
-			"%w: idempotency key %q already belongs to inbox event type %q, not %q",
-			store.ErrConflict, ev.IdempotencyKey, ev.Type, InboxEventTypeSteer,
-		)
-	}
-	return nil
-}
-
-func duplicateSteerResult(ev store.InboxEvent, slot *activeSessionSlot) SteerResult {
+func duplicateSteerResult(ev store.InboxEvent) SteerResult {
 	switch ev.Status {
 	case store.InboxEventStatusDiscarded:
 		return SteerResult{
@@ -221,15 +203,6 @@ func duplicateSteerResult(ev store.InboxEvent, slot *activeSessionSlot) SteerRes
 				Disposition: SteerMergedActiveRun,
 				EventID:     ev.ID,
 				RunID:       ev.RunID,
-				Duplicate:   true,
-				EventStatus: ev.Status,
-			}
-		}
-		if slot != nil && (slot.hasSteerLocked(ev.ID) || slot.hasInFlightSteerLocked(ev.ID)) {
-			return SteerResult{
-				Disposition: SteerMergedActiveRun,
-				EventID:     ev.ID,
-				RunID:       cmp.Or(ev.RunID, slot.runID),
 				Duplicate:   true,
 				EventStatus: ev.Status,
 			}
@@ -314,7 +287,6 @@ func (r *Runtime) abortMatchingSlot(ctx context.Context, match func(*activeSessi
 	default:
 		slot.phase = slotPhaseAborting
 		slot.steerQueue = nil
-		clear(slot.inFlightSteers)
 		// Invoke runCancel before releasing slot.mu so any concurrent tryBeginFinalize
 		// observing slotPhaseAborting also sees runCtx.Err() != nil immediately.
 		if slot.runCancel != nil {
@@ -336,7 +308,6 @@ func (s *activeSessionSlot) drainSteers() []SteerInput {
 	}
 	steers := s.steerQueue
 	s.steerQueue = nil
-	s.trackInFlightSteersLocked(steers)
 	return steers
 }
 
@@ -352,57 +323,10 @@ func (s *activeSessionSlot) tryBeginFinalize() ([]SteerInput, bool) {
 	if len(s.steerQueue) > 0 {
 		steers := s.steerQueue
 		s.steerQueue = nil
-		s.trackInFlightSteersLocked(steers)
 		return steers, false
 	}
 	s.phase = slotPhaseCompleting
 	return nil, true
-}
-
-func (s *activeSessionSlot) trackInFlightSteersLocked(steers []SteerInput) {
-	if len(steers) == 0 {
-		return
-	}
-	if s.inFlightSteers == nil {
-		s.inFlightSteers = make(map[string]struct{}, len(steers))
-	}
-	for i := range steers {
-		if steers[i].EventID != "" {
-			s.inFlightSteers[steers[i].EventID] = struct{}{}
-		}
-	}
-}
-
-func (s *activeSessionSlot) hasSteerLocked(eventID string) bool {
-	for i := range s.steerQueue {
-		if s.steerQueue[i].EventID == eventID {
-			return true
-		}
-	}
-	return false
-}
-
-func (s *activeSessionSlot) hasInFlightSteerLocked(eventID string) bool {
-	if eventID == "" || len(s.inFlightSteers) == 0 {
-		return false
-	}
-	_, ok := s.inFlightSteers[eventID]
-	return ok
-}
-
-func (r *Runtime) clearInFlightSteers(runID string, eventIDs []string) {
-	if len(eventIDs) == 0 {
-		return
-	}
-	slot := r.findActiveSlotByRun(runID)
-	if slot == nil {
-		return
-	}
-	slot.mu.Lock()
-	for _, id := range eventIDs {
-		delete(slot.inFlightSteers, id)
-	}
-	slot.mu.Unlock()
 }
 
 func (r *Runtime) getActiveSlot(sessionID string) *activeSessionSlot {
@@ -436,7 +360,6 @@ func (r *Runtime) tryFinalizeAtMaxSteps(runID string) bool {
 		return false
 	}
 	slot.steerQueue = nil
-	clear(slot.inFlightSteers)
 	slot.phase = slotPhaseCompleting
 	return true
 }
@@ -452,7 +375,6 @@ func (r *Runtime) markActiveSlotClosing(runID string, abortedOrFailed bool) {
 			slot.phase = slotPhaseAborting
 		}
 		slot.steerQueue = nil
-		clear(slot.inFlightSteers)
 	} else if slot.phase == slotPhaseActive {
 		slot.phase = slotPhaseCompleting
 	}
@@ -467,6 +389,5 @@ func (r *Runtime) markActiveSlotCommitted(runID string) {
 	slot.mu.Lock()
 	slot.phase = slotPhaseCommitted
 	slot.steerQueue = nil
-	clear(slot.inFlightSteers)
 	slot.mu.Unlock()
 }

@@ -1321,10 +1321,11 @@ func TestSchedulerRelativeHomeAndChdirLockIdentity(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() { _ = os.Chdir(origWD) })
-
+	// Allocate temp dirs before registering cwd restore cleanup so LIFO cleanup leaves
+	// dirA/dirB before t.TempDir removes them (required on Windows).
 	dirA := t.TempDir()
 	dirB := t.TempDir()
+	t.Cleanup(func() { _ = os.Chdir(origWD) })
 
 	// 1. Relative WithHome("data") in dirA must remain pinned to dirA/data even after Chdir(dirB).
 	if err := os.Chdir(dirA); err != nil {
@@ -1387,5 +1388,298 @@ func TestSchedulerRelativeHomeAndChdirLockIdentity(t *testing.T) {
 	}
 	if _, err := core.New(core.WithHome("data"), core.WithSchedulerLock(lockA)); !errors.Is(err, core.ErrInvalidConfig) {
 		t.Fatalf("New(WithHome('data') in dirB with dirA lock) = %v, want ErrInvalidConfig", err)
+	}
+}
+
+func TestReconcileReusedToolUseIDAcrossRunsAndStepsPreservesFork(t *testing.T) {
+	t.Parallel()
+
+	ctx := context.Background()
+	home := t.TempDir()
+	sideTool := &testTool{name: "write_file", sideEffect: tool.SideEffectMutating}
+
+	var (
+		sessCrossRunID, run1ID, run2ID string
+		sessMultiStepID, run3ID        string
+	)
+	{
+		rt, err := core.New(core.WithHome(home), core.WithTools(sideTool))
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		// Case 1: Cross-run reused tool_use_id ("call_1").
+		// Run 1 finishes call_1 normally with a persisted tool_result.
+		// Run 2 reuses call_1, persists ACCEPTED output, and crashes before writing tool_result.
+		sess1 := mustCreateSession(t, rt, store.Session{Title: "CrossRunReusedToolID"})
+		sessCrossRunID = sess1.ID
+
+		run1, err := rt.Store().CreateRun(ctx, store.Run{SessionID: sess1.ID, Status: store.RunStatusRunning})
+		if err != nil {
+			t.Fatal(err)
+		}
+		run1ID = run1.ID
+		_, acts1, err := rt.Store().CommitAssistantStepActions(ctx, store.CommitStepActionsParams{
+			RunID: run1.ID, ExpectedEpoch: run1.Epoch, StepNo: 1,
+			Message: store.StoredMessage{
+				Role: model.RoleAssistant, StopReason: model.StopReasonToolUse,
+				Content: []model.ContentBlock{testkit.ToolUseBlock("call_1", "read_file", `{"path":"a.go"}`)},
+			},
+			Actions: []store.Action{{
+				ActionIndex: 0, ToolUseID: "call_1", ToolName: "read_file", ArgsJSON: json.RawMessage(`{"path":"a.go"}`),
+			}},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := rt.Store().TransitionActionState(ctx, store.TransitionActionParams{
+			ActionID: acts1[0].ID, ExpectedEpoch: run1.Epoch, ToState: store.ActionStateRunning,
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := rt.Store().TransitionActionState(ctx, store.TransitionActionParams{
+			ActionID: acts1[0].ID, ExpectedEpoch: run1.Epoch, ToState: store.ActionStateAccepted,
+			ResultContent: "run1-output", ResultSummary: "run1-output",
+		}); err != nil {
+			t.Fatal(err)
+		}
+		step1 := 1
+		if _, err := rt.Store().CommitRunStep(ctx, store.CommitRunStepParams{
+			RunID: run1.ID, ExpectedEpoch: run1.Epoch, StepNo: &step1,
+			Messages: []store.StoredMessage{{
+				StepNo: 1, Role: model.RoleToolResult,
+				Content: []model.ContentBlock{testkit.ToolResultBlock("call_1", "read_file", "run1-output")},
+			}},
+			ToStatus: store.RunStatusCompleted, StopReason: model.StopReasonStop,
+		}); err != nil {
+			t.Fatal(err)
+		}
+
+		run2, err := rt.Store().CreateRun(ctx, store.Run{SessionID: sess1.ID, Status: store.RunStatusRunning})
+		if err != nil {
+			t.Fatal(err)
+		}
+		run2ID = run2.ID
+		_, acts2, err := rt.Store().CommitAssistantStepActions(ctx, store.CommitStepActionsParams{
+			RunID: run2.ID, ExpectedEpoch: run2.Epoch, StepNo: 1,
+			Message: store.StoredMessage{
+				Role: model.RoleAssistant, StopReason: model.StopReasonToolUse,
+				Content: []model.ContentBlock{testkit.ToolUseBlock("call_1", "read_file", `{"path":"b.go"}`)},
+			},
+			Actions: []store.Action{{
+				ActionIndex: 0, ToolUseID: "call_1", ToolName: "read_file", ArgsJSON: json.RawMessage(`{"path":"b.go"}`),
+			}},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := rt.Store().TransitionActionState(ctx, store.TransitionActionParams{
+			ActionID: acts2[0].ID, ExpectedEpoch: run2.Epoch, ToState: store.ActionStateRunning,
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := rt.Store().TransitionActionState(ctx, store.TransitionActionParams{
+			ActionID: acts2[0].ID, ExpectedEpoch: run2.Epoch, ToState: store.ActionStateAccepted,
+			ResultContent: "run2-output", ResultSummary: "run2-output",
+		}); err != nil {
+			t.Fatal(err)
+		}
+
+		// Case 2: Same-run multi-step reused tool_use_id ("call_1") plus running side-effect call.
+		sess2 := mustCreateSession(t, rt, store.Session{Title: "SameRunMultiStepReusedToolID"})
+		sessMultiStepID = sess2.ID
+		run3, err := rt.Store().CreateRun(ctx, store.Run{SessionID: sess2.ID, Status: store.RunStatusRunning})
+		if err != nil {
+			t.Fatal(err)
+		}
+		run3ID = run3.ID
+		_, step1Acts, err := rt.Store().CommitAssistantStepActions(ctx, store.CommitStepActionsParams{
+			RunID: run3.ID, ExpectedEpoch: run3.Epoch, StepNo: 1,
+			Message: store.StoredMessage{
+				Role: model.RoleAssistant, StopReason: model.StopReasonToolUse,
+				Content: []model.ContentBlock{testkit.ToolUseBlock("call_1", "read_file", `{"path":"s1.go"}`)},
+			},
+			Actions: []store.Action{{
+				ActionIndex: 0, ToolUseID: "call_1", ToolName: "read_file", ArgsJSON: json.RawMessage(`{"path":"s1.go"}`),
+			}},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := rt.Store().TransitionActionState(ctx, store.TransitionActionParams{
+			ActionID: step1Acts[0].ID, ExpectedEpoch: run3.Epoch, ToState: store.ActionStateRunning,
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := rt.Store().TransitionActionState(ctx, store.TransitionActionParams{
+			ActionID: step1Acts[0].ID, ExpectedEpoch: run3.Epoch, ToState: store.ActionStateAccepted,
+			ResultContent: "step1-output", ResultSummary: "step1-output",
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := rt.Store().CommitRunStep(ctx, store.CommitRunStepParams{
+			RunID: run3.ID, ExpectedEpoch: run3.Epoch, StepNo: &step1,
+			Messages: []store.StoredMessage{{
+				StepNo: 1, Role: model.RoleToolResult,
+				Content: []model.ContentBlock{testkit.ToolResultBlock("call_1", "read_file", "step1-output")},
+			}},
+		}); err != nil {
+			t.Fatal(err)
+		}
+
+		// Step 2 reuses "call_1" (ACCEPTED) and leaves a side-effect action in running state.
+		_, step2Acts, err := rt.Store().CommitAssistantStepActions(ctx, store.CommitStepActionsParams{
+			RunID: run3.ID, ExpectedEpoch: run3.Epoch, StepNo: 2,
+			Message: store.StoredMessage{
+				Role: model.RoleAssistant, StopReason: model.StopReasonToolUse,
+				Content: []model.ContentBlock{
+					testkit.ToolUseBlock("call_1", "read_file", `{"path":"s2.go"}`),
+					testkit.ToolUseBlock("call_se", "write_file", `{"path":"out.txt"}`),
+				},
+			},
+			Actions: []store.Action{
+				{ActionIndex: 0, ToolUseID: "call_1", ToolName: "read_file", ArgsJSON: json.RawMessage(`{"path":"s2.go"}`)},
+				{ActionIndex: 1, ToolUseID: "call_se", ToolName: "write_file", ArgsJSON: json.RawMessage(`{"path":"out.txt"}`), SideEffect: true},
+			},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := rt.Store().TransitionActionState(ctx, store.TransitionActionParams{
+			ActionID: step2Acts[0].ID, ExpectedEpoch: run3.Epoch, ToState: store.ActionStateRunning,
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := rt.Store().TransitionActionState(ctx, store.TransitionActionParams{
+			ActionID: step2Acts[0].ID, ExpectedEpoch: run3.Epoch, ToState: store.ActionStateAccepted,
+			ResultContent: "step2-output", ResultSummary: "step2-output",
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := rt.Store().TransitionActionState(ctx, store.TransitionActionParams{
+			ActionID: step2Acts[1].ID, ExpectedEpoch: run3.Epoch, ToState: store.ActionStateRunning,
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if err := rt.Close(); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// Restart a fresh Runtime on the same home and verify recovery.
+	recoveredRT, err := core.New(core.WithHome(home), core.WithTools(sideTool), core.WithWorkerCount(1))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = recoveredRT.Close() })
+	if err := recoveredRT.Start(ctx); err != nil {
+		t.Fatalf("recoveredRT.Start: %v", err)
+	}
+
+	// Verify Case 1: Run 1 has 1 tool_result (no duplicate), Run 2 recovered 1 tool_result with exact output, Fork succeeds.
+	msgs1, err := recoveredRT.Store().ListMessages(ctx, sessCrossRunID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var run1Results, run2Results []model.ContentBlock
+	for _, m := range msgs1 {
+		if m.Role != model.RoleToolResult {
+			continue
+		}
+		switch m.RunID {
+		case run1ID:
+			run1Results = append(run1Results, m.Content...)
+		case run2ID:
+			run2Results = append(run2Results, m.Content...)
+		}
+	}
+	if len(run1Results) != 1 || run1Results[0].ToolOutput != "run1-output" {
+		t.Fatalf("run1 tool_results = %+v, want exactly 1 preserved run1-output", run1Results)
+	}
+	if len(run2Results) != 1 || run2Results[0].ToolUseID != "call_1" || run2Results[0].ToolOutput != "run2-output" || run2Results[0].IsError {
+		t.Fatalf("run2 recovered tool_results = %+v, want 1 accepted run2-output", run2Results)
+	}
+	forked, err := recoveredRT.ForkSession(ctx, core.ForkRequest{SourceSessionID: sessCrossRunID, RunID: run2ID, StepNo: 1})
+	if err != nil || forked.ForkedUpToSeq != 4 {
+		t.Fatalf("ForkSession(run2, step 1) = (%+v, %v), want upToSeq=4", forked, err)
+	}
+
+	// Verify Case 2: Step 1 untouched, Step 2 recovered both call_1 (accepted output) and call_se (UNKNOWN, 0 re-executions).
+	if got := sideTool.calls.Load(); got != 0 {
+		t.Fatalf("side-effect tool re-executed %d times during recovery, want 0", got)
+	}
+	msgs2, err := recoveredRT.Store().ListMessages(ctx, sessMultiStepID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var step1ResCount, step2ResCount int
+	var gotStep2Call1 string
+	for _, m := range msgs2 {
+		if m.RunID != run3ID || m.Role != model.RoleToolResult {
+			continue
+		}
+		if m.StepNo == 1 {
+			step1ResCount += len(m.Content)
+		}
+		if m.StepNo == 2 {
+			step2ResCount += len(m.Content)
+			for _, blk := range m.Content {
+				if blk.ToolUseID == "call_1" {
+					gotStep2Call1 = blk.ToolOutput
+				}
+			}
+		}
+	}
+	if step1ResCount != 1 || step2ResCount != 2 || gotStep2Call1 != "step2-output" {
+		t.Fatalf("multi-step recovery counts=(s1:%d, s2:%d) step2Call1=%q, want (1, 2, step2-output)",
+			step1ResCount, step2ResCount, gotStep2Call1)
+	}
+	run3Acts, err := recoveredRT.Store().ListActionsByRun(ctx, run3ID)
+	if err != nil || len(run3Acts) != 3 || run3Acts[2].State != store.ActionStateUnknown {
+		t.Fatalf("run3 actions = (%+v, %v), want step2 side-effect action UNKNOWN", run3Acts, err)
+	}
+	// Step 1 remains forkable while Step 2 is blocked by UNKNOWN action.
+	if _, err := recoveredRT.ForkSession(ctx, core.ForkRequest{SourceSessionID: sessMultiStepID, RunID: run3ID, StepNo: 1}); err != nil {
+		t.Fatalf("ForkSession(run3, step 1) unexpected error: %v", err)
+	}
+	if _, err := recoveredRT.ForkSession(ctx, core.ForkRequest{SourceSessionID: sessMultiStepID, RunID: run3ID, StepNo: 2}); !errors.Is(err, store.ErrIncompleteStep) {
+		t.Fatalf("ForkSession(run3, step 2 with UNKNOWN) = %v, want ErrIncompleteStep", err)
+	}
+}
+
+func TestRuntimeIdempotencyKeyCrossTypeConflictSymmetric(t *testing.T) {
+	t.Parallel()
+
+	ctx := context.Background()
+	rt := newSchedulerTestRuntime(t, nil)
+	sess := mustCreateSession(t, rt, store.Session{Title: "CrossTypeIdempotency"})
+
+	// Order 1: Steer first, then SendUserMessage with same IdempotencyKey -> ErrConflict (never silently swallowed).
+	if _, err := rt.Steer(ctx, core.SteerRequest{
+		IdempotencyKey: "shared-key-1", SessionID: sess.ID, Text: "steer first",
+	}); err != nil {
+		t.Fatalf("Steer(shared-key-1): %v", err)
+	}
+	if _, _, err := rt.SendUserMessage(ctx, core.SendUserMessageRequest{
+		IdempotencyKey: "shared-key-1", SessionID: sess.ID, Text: "user message second",
+	}); !errors.Is(err, store.ErrConflict) {
+		t.Fatalf("SendUserMessage after Steer with same key = %v, want store.ErrConflict", err)
+	}
+
+	// Order 2: SendUserMessage first, then Steer with same IdempotencyKey -> ErrConflict.
+	if _, _, err := rt.SendUserMessage(ctx, core.SendUserMessageRequest{
+		IdempotencyKey: "shared-key-2", SessionID: sess.ID, Text: "user message first",
+	}); err != nil {
+		t.Fatalf("SendUserMessage(shared-key-2): %v", err)
+	}
+	if _, err := rt.Steer(ctx, core.SteerRequest{
+		IdempotencyKey: "shared-key-2", SessionID: sess.ID, Text: "steer second",
+	}); !errors.Is(err, store.ErrConflict) {
+		t.Fatalf("Steer after SendUserMessage with same key = %v, want store.ErrConflict", err)
+	}
+
+	pending, err := rt.Store().ListPendingEvents(ctx, sess.ID)
+	if err != nil || len(pending) != 2 {
+		t.Fatalf("pending events = (%+v, %v), want exactly 2 original events", pending, err)
 	}
 }

@@ -437,13 +437,9 @@ func buildAuthCredentialView(providerID string, cred AuthCredential, lookup func
 }
 
 func readAndValidateAuthFile(path string) (AuthConfig, error) {
-	if err := ensurePrivateFilePerm(path); err != nil {
-		return AuthConfig{}, err
-	}
-	// #nosec G304 -- path is the store's configured auth.json path verified via ensurePrivateFilePerm.
-	raw, err := os.ReadFile(path)
+	raw, err := readConfigFile(path, true)
 	if err != nil {
-		return AuthConfig{}, fmt.Errorf("read %s: %w", path, err)
+		return AuthConfig{}, err
 	}
 	var cfg AuthConfig
 	if err := unmarshalJSONObject(raw, &cfg); err != nil {
