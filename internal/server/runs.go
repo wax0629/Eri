@@ -15,9 +15,9 @@ import (
 )
 
 type userInputRequest struct {
-	IdempotencyKey patchField[string]               `json:"idempotency_key"`
-	Text           patchField[string]               `json:"text"`
-	Blocks         patchField[[]model.ContentBlock] `json:"blocks"`
+	IdempotencyKey patchField[string]            `json:"idempotency_key"`
+	Text           patchField[string]            `json:"text"`
+	Blocks         patchField[[]json.RawMessage] `json:"blocks"`
 }
 
 type parsedUserInput struct {
@@ -460,12 +460,17 @@ func parseUserInputRequest(w http.ResponseWriter, r *http.Request) (parsedUserIn
 		if len(req.Blocks.value) == 0 {
 			return parsedUserInput{}, invalidFieldError("blocks", "blocks must not be empty")
 		}
-		if err := validateExternalUserBlocks(req.Blocks.value); err != nil {
-			return parsedUserInput{}, err
+		blocks := make([]model.ContentBlock, len(req.Blocks.value))
+		for i, raw := range req.Blocks.value {
+			block, err := decodeExternalBlock(raw)
+			if err != nil {
+				return parsedUserInput{}, invalidFieldError("blocks", fmt.Sprintf("blocks[%d]: %v", i, err))
+			}
+			blocks[i] = block
 		}
 		return parsedUserInput{
 			idempotencyKey: idemKey,
-			blocks:         req.Blocks.value,
+			blocks:         blocks,
 		}, nil
 	case req.Text.set:
 		if strings.TrimSpace(req.Text.value) == "" {
@@ -480,56 +485,54 @@ func parseUserInputRequest(w http.ResponseWriter, r *http.Request) (parsedUserIn
 	}
 }
 
-func validateExternalUserBlocks(blocks []model.ContentBlock) error {
-	for i, blk := range blocks {
-		switch blk.Type {
-		case model.BlockTypeText:
-			if strings.TrimSpace(blk.Text) == "" {
-				return invalidFieldError("blocks", fmt.Sprintf("blocks[%d]: text block requires non-empty text", i))
-			}
-			if hasDisallowedTextBlockFields(blk) {
-				return invalidFieldError("blocks", fmt.Sprintf("blocks[%d]: text block contains disallowed fields", i))
-			}
-		case model.BlockTypeMedia:
-			if blk.Media == nil {
-				return invalidFieldError("blocks", fmt.Sprintf("blocks[%d]: media block requires media payload", i))
-			}
-			if hasDisallowedMediaBlockFields(blk) {
-				return invalidFieldError("blocks", fmt.Sprintf("blocks[%d]: media block contains disallowed fields", i))
-			}
-			if strings.TrimSpace(blk.Media.URL) == "" && len(blk.Media.Data) == 0 {
-				return invalidFieldError("blocks", fmt.Sprintf("blocks[%d]: media block requires url or data", i))
-			}
-			if blk.Media.URL != "" && strings.TrimSpace(blk.Media.URL) == "" {
-				return invalidFieldError("blocks", fmt.Sprintf("blocks[%d]: media.url must not be whitespace-only", i))
-			}
-			if blk.Media.MIME != "" && strings.TrimSpace(blk.Media.MIME) == "" {
-				return invalidFieldError("blocks", fmt.Sprintf("blocks[%d]: media.mime must not be whitespace-only", i))
-			}
-		default:
-			return invalidFieldError("blocks", fmt.Sprintf("blocks[%d]: block type %q is not allowed; only %q and %q are permitted", i, blk.Type, model.BlockTypeText, model.BlockTypeMedia))
-		}
+// Each RawMessage is already one JSON value. Decode only the public input
+// fields so additions to the internal IR cannot expand the HTTP contract.
+func decodeExternalBlock(raw json.RawMessage) (model.ContentBlock, error) {
+	var input struct {
+		Type  model.BlockType    `json:"type"`
+		Text  patchField[string] `json:"text"`
+		Media json.RawMessage    `json:"media"`
 	}
-	return nil
-}
-
-func hasDisallowedTextBlockFields(blk model.ContentBlock) bool {
-	return blk.Media != nil || hasDisallowedCommonInternalFields(blk)
-}
-
-func hasDisallowedMediaBlockFields(blk model.ContentBlock) bool {
-	return blk.Text != "" || hasDisallowedCommonInternalFields(blk)
-}
-
-func hasDisallowedCommonInternalFields(blk model.ContentBlock) bool {
-	return blk.Signature != "" ||
-		blk.RedactedData != "" ||
-		blk.ToolUseID != "" ||
-		blk.ToolName != "" ||
-		len(bytes.TrimSpace(blk.ToolInput)) > 0 ||
-		blk.ThoughtSignature != "" ||
-		blk.ToolOutput != "" ||
-		blk.IsError
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(&input); err != nil {
+		return model.ContentBlock{}, err
+	}
+	switch input.Type {
+	case model.BlockTypeText:
+		if strings.TrimSpace(input.Text.value) == "" || input.Media != nil {
+			return model.ContentBlock{}, fmt.Errorf("text block requires only non-empty text")
+		}
+		return model.ContentBlock{Type: input.Type, Text: input.Text.value}, nil
+	case model.BlockTypeMedia:
+		if input.Text.set || input.Media == nil {
+			return model.ContentBlock{}, fmt.Errorf("media block requires only a media payload")
+		}
+		var media struct {
+			URL  patchField[string] `json:"url"`
+			MIME patchField[string] `json:"mime"`
+			Data []byte             `json:"data"`
+		}
+		dec = json.NewDecoder(bytes.NewReader(input.Media))
+		dec.DisallowUnknownFields()
+		if err := dec.Decode(&media); err != nil {
+			return model.ContentBlock{}, err
+		}
+		if media.URL.set && strings.TrimSpace(media.URL.value) == "" {
+			return model.ContentBlock{}, fmt.Errorf("media.url must not be blank")
+		}
+		if media.MIME.set && strings.TrimSpace(media.MIME.value) == "" {
+			return model.ContentBlock{}, fmt.Errorf("media.mime must not be blank")
+		}
+		if !media.URL.set && len(media.Data) == 0 {
+			return model.ContentBlock{}, fmt.Errorf("media block requires url or data")
+		}
+		return model.ContentBlock{Type: input.Type, Media: &model.Media{
+			URL: media.URL.value, MIME: media.MIME.value, Data: media.Data,
+		}}, nil
+	default:
+		return model.ContentBlock{}, fmt.Errorf("unsupported block type %q", input.Type)
+	}
 }
 
 func newIdempotencyKey() string {
@@ -552,8 +555,10 @@ func toInboxEventResponse(ev store.InboxEvent) inboxEventResponse {
 
 func toRunResponse(r store.Run) runResponse {
 	usage := r.UsageTotal.Clone()
-	if usage.Cost.Status == "" {
+	if usage == (model.UsageSummary{}) {
 		usage = model.NewUsageSummary()
+	} else if usage.Cost.Status == "" {
+		usage.Cost = model.Cost{Status: model.CostStatusUnknown}
 	}
 	return runResponse{
 		ID:           r.ID,

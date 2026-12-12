@@ -405,6 +405,11 @@ func TestStoreKeysetPaginationRunsAndMarkers(t *testing.T) {
 		t.Fatalf("ListRunsPage walked %v, want %v", gotOrder, wantOrder)
 	}
 
+	tied, err := st.ListRunsPage(ctx, sess.ID, store.PageParams{Marker: runHigh, Limit: 2})
+	if err != nil || len(tied.Items) != 2 || tied.Items[0].ID != runLow || tied.Items[1].ID != rOldest.ID || tied.HasMore || tied.NextMarker != "" {
+		t.Fatalf("page after tied marker = (%+v, %v), want runLow then oldest", tied, err)
+	}
+
 	tail, err := st.ListRunsPage(ctx, sess.ID, store.PageParams{Marker: rOldest.ID, Limit: 2})
 	if err != nil || tail.Items == nil || len(tail.Items) != 0 || tail.HasMore || tail.NextMarker != "" {
 		t.Fatalf("tail ListRunsPage = (%+v, %v), want empty non-nil page", tail, err)

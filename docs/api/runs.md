@@ -148,7 +148,7 @@
 | `epoch` | `integer` | 单调递增租约代际（`>= 0`）。 |
 | `stop_reason` | `string` | 终止原因（`""` \| `"stop"` \| `"toolUse"` \| `"length"` \| `"aborted"` \| `"error"`）。 |
 | `error_message` | `string` | 失败或中止原因摘要，无错误时为 `""`。 |
-| `usage_total` | `object` | 5 桶汇总用量与三态计费：<br>• 遵循 Issue `#5 §3.2 #6`：任一调用缺少用量或单价时，`cost.status = "unknown"` 且 `cost.cost_usd = null`（绝不按 `0` 混算），`known_cost_usd` 保留已知小计；<br>• 无主循环缓存拆分上报时，`main_cache_hit_rate` 固定为 `null`。 |
+| `usage_total` | `object` | 5 桶汇总用量与三态计费：<br>• 遵循 Issue `#5 §3.2 #6`：任一调用缺少用量或单价时，`cost.status = "unknown"` 且 `cost.cost_usd = null`（绝不按 `0` 混算），`known_cost_usd` 保留已知小计；<br>• 已有用量但费用状态缺失时，保留 token、调用次数与已知小计，费用按未知处理。全零初始汇总返回精确零费用。<br>• 无主循环缓存拆分上报时，`main_cache_hit_rate` 固定为 `null`。 |
 | `metadata` | `object` | 扩展 JSON 对象，默认 `{}`，永不为 `null`。 |
 | `started_at` | `string \| null` | 开始运行时间（RFC 3339 UTC），未启动时为 `null`。 |
 | `created_at` | `string` | 创建时间（RFC 3339 UTC）。 |
@@ -224,10 +224,11 @@
 1. **`text` 与 `blocks` 二选一**：同一请求中同时出现 `text` 与 `blocks` 字段（即使其中一个为空串 `""` 或空数组 `[]`），或两者均未提供，一律返回 `400 invalid_input`。
 2. **外部提交块类型严格白名单**：`blocks` 数组元素**仅允许**用户输入块类型 `"text"` 与 `"media"`，**严禁**伪造内部推理或工具块（如 `"tool_use"`、`"tool_result"`、`"thinking"`、`"redacted_thinking"` 或未知类型 / `null` 元素）：
    * `type: "text"`：必须包含非空白 `text` 字符串，且禁止附带 `signature`、`redacted_data`、`tool_use_id`、`tool_name`、`tool_input`、`thought_signature`、`tool_output`、`is_error`、`media` 等非文本字段；
-   * `type: "media"`：必须包含非空 `media` 对象且至少提供非空白 `url` 或非空 `data`（若提供 `mime`/`url` 不可为空白），且禁止附带 `text` 及任何上述内部字段；
-   * 违反上述任一规则返回 `400 invalid_input`（`details.field = "blocks"`）。
+   * `type: "media"`：必须包含非空 `media` 对象且至少提供非空白 `url` 或非空 `data`（若提供 `mime`/`url`，不可为 `null`、空串或纯空白），且禁止附带 `text` 及任何上述内部字段；
+   * 块及其 `media` 对象拒绝未知字段。禁用字段即使显式传入零值或 `null` 也会被拒绝。违反上述任一规则返回 `400 invalid_input`（`details.field = "blocks"`）。
 
 #### 幂等、跨重启/结束后重试与冲突语义
+* **媒体入队**：`202` 表示事件已接收，不保证模型能处理图片。建议为内联数据提供正确的 `mime`，缺少时部分适配器会跳过该图片。
 * **同键同会话同类型重试**：即使关联 Run 在客户端重连读流前已经执行完毕（`completed`/`aborted`/`failed`），再次以同一 `idempotency_key` 调用本接口仍返回 **`202 Accepted`**，携带 `deduplicated: true`、`status: "claimed"` 与准确的 `run_id`，**绝不重复触发新 Run**。
 * **跨会话或跨类型复用键**：同一 `idempotency_key` 若已被其他 `session_id` 占用，或已被同会话下的不同事件类型（如 `steer`）占用，服务端返回 **`409 conflict`**。
 * **目标会话不存在**：返回 `404 not_found`。
@@ -300,7 +301,7 @@ X-Eri-Snapshot-Seq: 10
 
 * **`POST /api/sessions/{session_id}/abort`**：
   * 先校验 `session_id` 存在（不存在返回 `404 not_found`），请求体为空或 `{}`；
-  * 调用 `Runtime.AbortSession` 取消该会话当前活跃 Run（若会话空闲或 Run 已进入终结提交阶段，`aborted` 返回 `false`）；
+  * 当调度器已认领 Run 但尚未注册活跃槽位时，两个取消入口都会等待本次交接完成后再匹配。调用 `Runtime.AbortSession` 取消该会话当前活跃 Run（若会话空闲或 Run 已进入终结提交阶段，`aborted` 返回 `false`）；
   * 成功响应 (`200 OK`)：
     ```json
     {

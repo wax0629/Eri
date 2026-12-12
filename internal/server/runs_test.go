@@ -333,7 +333,7 @@ func TestSendSessionMessageValidationConflictsAndPostCompletionDedup(t *testing.
 	assertAPIError(t, doSessionRequest(handler, http.MethodPost, "/api/sessions/%20/messages", `{"text":"hi"}`), http.StatusBadRequest, ErrCodeInvalidInput)
 }
 
-func TestPauseQueueAndResumeWakesBacklog(t *testing.T) {
+func TestPauseQueueAndResumeProcessesBacklog(t *testing.T) {
 	t.Parallel()
 
 	prov := model.NewReplayProvider([]model.ReplayTurn{
@@ -381,7 +381,7 @@ func TestPauseQueueAndResumeWakesBacklog(t *testing.T) {
 	runsBeforeRec := doSessionRequest(handler, http.MethodGet, "/api/sessions/"+sess.ID+"/runs", "")
 	assertEmptyPageResponse(t, runsBeforeRec)
 
-	// Resume session -> returns paused=false and wakes worker well before the 10s poll interval.
+	// Verify the HTTP transition and backlog processing. Core tests isolate the wakeup signal.
 	resumeRec := doSessionRequest(handler, http.MethodPost, "/api/sessions/"+sess.ID+"/resume", "")
 	if resumeRec.Code != http.StatusOK {
 		t.Fatalf("POST /resume status = %d (body=%s)", resumeRec.Code, resumeRec.Body.String())
@@ -789,7 +789,8 @@ func TestRunsPaginationGetRunAndRunActionsOrderingWithUnknownState(t *testing.T)
 	if emptyActRec.Code != http.StatusOK {
 		t.Fatalf("GET empty actions status = %d", emptyActRec.Code)
 	}
-	if !strings.Contains(emptyActRec.Body.String(), `"actions":[]`) {
+	emptyBody := decodeBodyJSON[runActionsResponse](t, emptyActRec)
+	if emptyBody.RunID != rOldest.ID || emptyBody.Actions == nil || len(emptyBody.Actions) != 0 {
 		t.Fatalf("expected non-null empty actions array, got %s", emptyActRec.Body.String())
 	}
 
@@ -878,10 +879,6 @@ func TestRunsPaginationGetRunAndRunActionsOrderingWithUnknownState(t *testing.T)
 		actsBody.Actions[2].State != store.ActionStateUnknown || !actsBody.Actions[2].SideEffect ||
 		actsBody.Actions[2].ResultMetadata == nil || len(actsBody.Actions[2].ResultMetadata) != 0 {
 		t.Fatalf("unexpected action states/metadata: %+v", actsBody.Actions)
-	}
-	// Verify result_metadata serializes as {} (not null) for UNKNOWN action without metadata.
-	if !strings.Contains(actsRec.Body.String(), `"result_metadata":{}`) {
-		t.Fatalf("expected non-null empty result_metadata object in %s", actsRec.Body.String())
 	}
 
 	assertAPIError(t, doSessionRequest(handler, http.MethodGet, "/api/runs/run_missing/actions", ""), http.StatusNotFound, ErrCodeNotFound)
@@ -974,5 +971,56 @@ func TestRunControlRoutesEnvelopeHardeningAndClosedRuntime(t *testing.T) {
 	gotRun, err := extStore.GetRun(ctx, run.ID)
 	if err != nil || gotRun.Status != store.RunStatusQueued {
 		t.Fatalf("external store mutated after rt.Close(): (%+v, %v)", gotRun, err)
+	}
+}
+
+func TestUserBlocksRejectUnknownAndForbiddenFieldsBeforeEnqueue(t *testing.T) {
+	t.Parallel()
+	_, rt, handler := newRunControlTestServer(t, nil)
+	sess := mustCreateTestSession(t, rt, store.Session{Title: "strict blocks"})
+	for _, route := range []string{"messages", "steer"} {
+		for _, block := range []string{
+			`{"type":"text","text":"ok","extra":1}`,
+			`{"type":"text","text":"ok","tool_use_id":""}`,
+			`{"type":"text","text":"ok","is_error":false}`,
+			`{"type":"text","text":"ok","media":null}`,
+			`{"type":"media","media":{"url":"https://example.com/a.png","extra":1}}`,
+			`{"type":"media","text":"","media":{"url":"https://example.com/a.png"}}`,
+			`{"type":"media","media":{"url":"https://example.com/a.png","mime":""}}`,
+			`{"type":"media","media":{"url":null,"data":"aGk="}}`,
+		} {
+			rec := doSessionRequest(handler, http.MethodPost, "/api/sessions/"+sess.ID+"/"+route, `{"blocks":[`+block+`]}`)
+			env := assertAPIError(t, rec, http.StatusBadRequest, ErrCodeInvalidInput)
+			if env.Error.Details["field"] != "blocks" {
+				t.Fatalf("%s %s: details = %v", route, block, env.Error.Details)
+			}
+		}
+	}
+	pending, err := rt.Store().ListPendingEvents(context.Background(), sess.ID)
+	if err != nil || len(pending) != 0 {
+		t.Fatalf("pending after invalid inputs = %v, %v", pending, err)
+	}
+}
+
+func TestRunResponsesPreserveUsageWithoutCostStatus(t *testing.T) {
+	t.Parallel()
+	_, rt, h := newRunControlTestServer(t, nil)
+	sess := mustCreateTestSession(t, rt, store.Session{Title: "usage"})
+	usage := model.UsageSummary{Tokens: model.TokenTotals{UncachedInputTokens: 500, OutputTokens: 120}, CallCount: 2, KnownCostUSD: 0.25, UnknownCostCount: 1, MainCacheReadTokens: 5, MainCacheInputTokens: 20}
+	run, err := rt.Store().CreateRun(context.Background(), store.Run{SessionID: sess.ID, UsageTotal: usage})
+	if err != nil {
+		t.Fatal(err)
+	}
+	detail := doSessionRequest(h, http.MethodGet, "/api/runs/"+run.ID, "")
+	list := doSessionRequest(h, http.MethodGet, "/api/sessions/"+sess.ID+"/runs", "")
+	page := decodeBodyJSON[PageResponse[runResponse]](t, list)
+	if len(page.Items) != 1 {
+		t.Fatalf("items = %v", page.Items)
+	}
+	usage.Cost.Status = model.CostStatusUnknown
+	for _, got := range []runResponse{decodeBodyJSON[runResponse](t, detail), page.Items[0]} {
+		if got.ID != run.ID || !reflect.DeepEqual(got.UsageTotal, usage) {
+			t.Fatalf("run usage = %+v, want %+v", got, usage)
+		}
 	}
 }
