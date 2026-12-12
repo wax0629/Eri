@@ -1,7 +1,8 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { Panel, PanelGroup, PanelResizeHandle } from 'react-resizable-panels';
 import { Maximize2 } from 'lucide-react';
-import { useWorkbench, type SidebarTabContribution } from '../types/eri';
+import { gateWorkbench } from '../modules/packAvailability';
+import { WorkbenchStateContext, useWorkbench, type SidebarTabContribution } from '../types/eri';
 import { TopBar } from './TopBar';
 import { LeftNav } from './LeftNav';
 import { DialogueView } from './dialogue/DialogueView';
@@ -80,6 +81,16 @@ interface RightClosingSnapshot {
 }
 
 export function AppShell() {
+  const state = useWorkbench();
+  const gated = useMemo(() => gateWorkbench(state), [state]);
+  return (
+    <WorkbenchStateContext.Provider value={gated}>
+      <WorkbenchLayout />
+    </WorkbenchStateContext.Provider>
+  );
+}
+
+function WorkbenchLayout() {
   const {
     packs,
     enabledPacks,
@@ -153,19 +164,6 @@ export function AppShell() {
     }
     return result;
   }, [availablePackViews, sidebarPrefs]);
-
-  useEffect(() => {
-    if (visibleSidebarTabs.length === 0) {
-      if (activeSidebarTabId !== null) {
-        setActiveSidebarTabId(null);
-      }
-      return;
-    }
-    const exists = visibleSidebarTabs.some((t) => t.id === activeSidebarTabId);
-    if (!exists) {
-      setActiveSidebarTabId(visibleSidebarTabs[0].id);
-    }
-  }, [visibleSidebarTabs, activeSidebarTabId, setActiveSidebarTabId]);
 
   const activeWorkspace = useMemo(() => {
     if (activeStageMode === 'dialogue') return null;
@@ -429,6 +427,10 @@ export function AppShell() {
   useLayoutEffect(() => {
     const prev = prevShowRightRef.current;
     prevShowRightRef.current = showRightSidebar;
+    if (visibleSidebarTabs.length === 0) {
+      setRightClosing(null);
+      return;
+    }
     if (prev === showRightSidebar || activeWorkspace) return;
 
     const prevStageLefts = lastStageLeftsRef.current;
@@ -475,7 +477,7 @@ export function AppShell() {
         });
       }
     }
-  }, [showRightSidebar, activeWorkspace]);
+  }, [showRightSidebar, activeWorkspace, visibleSidebarTabs.length]);
 
   /* 右侧栏离场抽屉纯 GPU 滑出 */
   useLayoutEffect(() => {
@@ -692,7 +694,7 @@ export function AppShell() {
                 </PanelGroup>
 
                 {/* 右侧栏离场层（保留至重开 layoutEffect 读完实时坐标后再通过 setRightClosing(null) 移除） */}
-                {rightClosing && !activeWorkspace && (
+                {rightClosing && visibleSidebarTabs.length > 0 && !activeWorkspace && (
                   <aside
                     ref={rightGhostRef}
                     aria-hidden="true"

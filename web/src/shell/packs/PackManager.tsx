@@ -10,6 +10,7 @@ import {
   PanelRightClose,
   SlidersHorizontal,
 } from 'lucide-react';
+import { isPackReady } from '../../modules/packAvailability';
 import { useWorkbench, type PackId } from '../../types/eri';
 
 const CANONICAL_PACK_TITLES: Record<PackId, string> = {
@@ -29,11 +30,16 @@ export function PackManagerPopover() {
   const {
     theme,
     packs,
+    runtimeCapabilities,
     enabledPacks,
     togglePack,
     applyPackPreset,
     openSettings,
   } = useWorkbench();
+
+  const modules = runtimeCapabilities?.modules;
+  const canEnableAll = packs.every((pack) => isPackReady(pack, modules));
+  const unavailable = modules ? '后端模块未装载' : '尚未确认后端能力';
 
   const currentPreset = useMemo(() => {
     const c = enabledPacks.coding;
@@ -97,9 +103,11 @@ export function PackManagerPopover() {
 
               <button
                 type="button"
+                disabled={!canEnableAll}
+                title={canEnableAll ? undefined : unavailable}
                 data-active={currentPreset === 'developer_workbench'}
                 onClick={() => applyPackPreset('developer_workbench')}
-                className="eri-pressable eri-segment-btn rounded-md px-2.5 py-1.5 text-[12.5px] font-medium"
+                className="disabled:opacity-50 disabled:cursor-not-allowed eri-pressable eri-segment-btn rounded-md px-2.5 py-1.5 text-[12.5px] font-medium"
               >
                 研发工作台
               </button>
@@ -109,7 +117,8 @@ export function PackManagerPopover() {
           {/* 扁平分隔的独立 Pack 列表（零嵌套卡片） */}
           <div className="divide-y" style={{ borderColor: 'var(--border-subtle)' }}>
             {packs.map((pack) => {
-              const isEnabled = Boolean(enabledPacks[pack.id]);
+              const ready = isPackReady(pack, modules);
+              const isEnabled = ready && Boolean(enabledPacks[pack.id]);
               const displayTitle = CANONICAL_PACK_TITLES[pack.id] ?? pack.name;
 
               return (
@@ -127,6 +136,11 @@ export function PackManagerPopover() {
                       >
                         {displayTitle}
                       </span>
+                      {!ready && (
+                        <span className="text-[11px]" style={{ color: 'var(--text-muted)' }}>
+                          {unavailable}
+                        </span>
+                      )}
                       {isEnabled && pack.id === 'automation' && (
                         <button
                           type="button"
@@ -146,10 +160,11 @@ export function PackManagerPopover() {
                   </div>
 
                   <Switch.Root
+                    disabled={!ready}
                     checked={isEnabled}
                     onCheckedChange={(checked) => togglePack(pack.id, checked)}
                     aria-label={`切换 ${displayTitle}`}
-                    className="eri-switch-root relative mt-0.5 h-5 w-9 shrink-0 rounded-full"
+                    className="disabled:opacity-50 disabled:cursor-not-allowed eri-switch-root relative mt-0.5 h-5 w-9 shrink-0 rounded-full"
                     style={{
                       backgroundColor: isEnabled
                         ? 'var(--btn-primary-bg)'
@@ -211,7 +226,7 @@ export function SidebarViewControls() {
     activePackPrefs.length > 0 && (visibleActiveCount === 0 || rightSidebarCollapsed);
 
   const handleShowAll = () => {
-    for (const pref of orderedPrefs) {
+    for (const pref of activePackPrefs) {
       if (!pref.visible) {
         setSidebarViewVisible(pref.viewId, true);
       }

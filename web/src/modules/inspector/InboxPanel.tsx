@@ -1,7 +1,7 @@
-import { useMemo, useState } from 'react';
+import { useState } from 'react';
 import { ArrowUpRight } from 'lucide-react';
 import { useWorkbench, type InboxEvent } from '../../types/eri';
-import { MOCK_INBOX_EVENTS } from '../../mock/data';
+import { PanelEmpty } from '../PanelState';
 
 type InboxFilterMode = 'current' | 'all';
 
@@ -41,7 +41,7 @@ function getStatusDisplay(status: InboxEvent['status']): {
 export function InboxPanel() {
   const {
     theme,
-    sessions,
+    inboxEvents,
     activeSession,
     inboxPausedBySession,
     selectSession,
@@ -49,42 +49,10 @@ export function InboxPanel() {
   } = useWorkbench();
   const [filterMode, setFilterMode] = useState<InboxFilterMode>('all');
 
-  const resolvedEvents = useMemo(() => {
-    return MOCK_INBOX_EVENTS.map((evt): InboxEvent => {
-      const targetSession = sessions.find((s) => s.id === evt.sessionId);
-      if (!targetSession) return evt;
-      const targetInboxPaused = Boolean(inboxPausedBySession[targetSession.id]);
-
-      if (evt.status === 'queued' && targetInboxPaused) {
-        return {
-          ...evt,
-          status: 'blocked_paused',
-          blockedReason: '当前会话已暂停，定时任务暂存 SQLite WAL 队列等待恢复',
-        };
-      }
-
-      if (
-        evt.id === 'evt_04' &&
-        !targetInboxPaused &&
-        targetSession.bindingMode === 'bound_repo'
-      ) {
-        return {
-          ...evt,
-          status: 'queued',
-          blockedReason: undefined,
-        };
-      }
-
-      return evt;
-    });
-  }, [sessions, inboxPausedBySession]);
-
-  const filteredEvents = useMemo(() => {
-    if (filterMode === 'current') {
-      return resolvedEvents.filter((e) => e.sessionId === activeSession.id);
-    }
-    return resolvedEvents;
-  }, [resolvedEvents, filterMode, activeSession.id]);
+  if (!inboxEvents) return <PanelEmpty>暂无收件箱数据</PanelEmpty>;
+  const filteredEvents = filterMode === 'current'
+    ? inboxEvents.filter((event) => event.sessionId === activeSession.id)
+    : inboxEvents;
 
   const isCurrentPaused = Boolean(inboxPausedBySession[activeSession.id]);
 
@@ -148,18 +116,20 @@ export function InboxPanel() {
             draggable={false}
           />
           <div className="text-[13px] font-medium" style={{ color: 'var(--text-secondary)' }}>
-            当前会话暂无排队事件
+            {filterMode === 'current' ? '当前会话暂无排队事件' : '暂无排队事件'}
           </div>
           <p className="text-[12px] max-w-[248px]" style={{ color: 'var(--text-muted)' }}>
             运行中的追问合并、Steer 插话与 Cron / Dream 定时任务会在此处排队。
           </p>
-          <button
-            type="button"
-            onClick={() => setFilterMode('all')}
-            className="eri-text-action-accent pt-1 text-[12.5px] font-medium"
-          >
-            查看全部会话 Inbox
-          </button>
+          {filterMode === 'current' && (
+            <button
+              type="button"
+              onClick={() => setFilterMode('all')}
+              className="eri-text-action-accent pt-1 text-[12.5px] font-medium"
+            >
+              查看全部会话 Inbox
+            </button>
+          )}
         </div>
       ) : (
         <div className="divide-y" style={{ borderColor: 'var(--border-subtle)' }}>

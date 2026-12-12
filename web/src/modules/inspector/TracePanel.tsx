@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useState } from 'react';
 import { useWorkbench, type RunTraceData, type SpanItem, type TokenBuckets } from '../../types/eri';
-import { MOCK_TRACE_RUNS } from '../../mock/data';
+import { PanelEmpty } from '../PanelState';
 
 interface BucketRowDef {
   key: keyof TokenBuckets;
@@ -80,23 +80,22 @@ function getSpanStyle(span: SpanItem): {
 
 export function TracePanel() {
   const { activeSession } = useWorkbench();
+  const runs = activeSession.traceRuns?.filter((run) => run.sessionId === activeSession.id);
+  if (!runs?.length) return <PanelEmpty>当前会话暂无运行记录</PanelEmpty>;
 
-  const [selectedRunId, setSelectedRunId] = useState<string>(() => {
-    const match = MOCK_TRACE_RUNS.find((r) => r.runId === activeSession.activeRunId);
-    return match ? match.runId : MOCK_TRACE_RUNS[0].runId;
-  });
-
-  useEffect(() => {
-    const match = MOCK_TRACE_RUNS.find((r) => r.runId === activeSession.activeRunId);
-    if (match) {
-      setSelectedRunId(match.runId);
-    }
-  }, [activeSession.id, activeSession.activeRunId]);
-
-  const activeRun: RunTraceData = useMemo(
-    () => MOCK_TRACE_RUNS.find((r) => r.runId === selectedRunId) ?? MOCK_TRACE_RUNS[0],
-    [selectedRunId]
+  return (
+    <TraceDetails
+      key={activeSession.id}
+      runs={runs}
+      activeRunId={activeSession.activeRunId}
+    />
   );
+}
+
+function TraceDetails({ runs, activeRunId }: { runs: RunTraceData[]; activeRunId: string }) {
+  const [selectedRunId, setSelectedRunId] = useState(activeRunId);
+  useEffect(() => setSelectedRunId(activeRunId), [activeRunId]);
+  const activeRun = runs.find((run) => run.runId === selectedRunId) ?? runs[0];
 
   const [selectedSpanId, setSelectedSpanId] = useState<string>(activeRun.spans[0]?.id ?? '');
 
@@ -128,11 +127,10 @@ export function TracePanel() {
           className="grid grid-cols-2 gap-1 rounded-lg p-1"
           style={{ backgroundColor: 'var(--bg-subtle)' }}
           role="tablist"
-          aria-label="切换运行计费样本"
+          aria-label="切换运行记录"
         >
-          {MOCK_TRACE_RUNS.map((run) => {
+          {runs.map((run) => {
             const isSelected = run.runId === activeRun.runId;
-            const isExact = run.billingMode === 'exact_5_bucket';
             return (
               <button
                 key={run.runId}
@@ -142,7 +140,7 @@ export function TracePanel() {
                 onClick={() => setSelectedRunId(run.runId)}
                 className="eri-pressable eri-segment-btn rounded-md px-2.5 py-1.5 text-[12.5px] font-medium truncate"
               >
-                {isExact ? '精确 5-Bucket 计费' : '中转未上报明细'}
+                {run.label || run.runId}
               </button>
             );
           })}
@@ -413,9 +411,7 @@ export function TracePanel() {
           className="pt-2 eri-hairline-t text-[12px] leading-relaxed"
           style={{ color: 'var(--text-muted)' }}
         >
-          {activeRun.billingMode === 'exact_5_bucket'
-            ? `${activeRun.costBreakdownNote} · 5-Bucket 严格互斥，Cache 命中率 86.96%。`
-            : `${activeRun.costBreakdownNote}。中转网关省略缓存明细时严格记为「未上报」，绝不伪造为 0%。`}
+          {activeRun.costBreakdownNote}
         </p>
       </section>
     </div>
