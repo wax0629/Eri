@@ -1,69 +1,43 @@
-# AGENTS.md — Eri 仓库级研发规则索引
+# Eri 研发协作
 
-**Eri** 是零 CGO 单二进制 Go Agent 微内核（SDK + Runtime）与可扩展本地 Web 工作台。后端使用 Go（版本与依赖以 [go.mod](go.mod) 为准），正式前端工作台位于 [web/](web/)，命令入口以 [Taskfile.yml](Taskfile.yml) 为准。
+Eri 是零 CGO 的单二进制 Go Agent 微内核（SDK 与 Runtime），提供可扩展的本地 Web 工作台。依赖以 [go.mod](go.mod) 和 [web/package.json](web/package.json) 为准，命令见 [Taskfile.yml](Taskfile.yml)。
 
----
+用户当前指令优先于仓库约定和 Skill。沿用已授权的范围，完成实现与验证。文档、规则和源码存在冲突时，说明差异及处理依据。改动具体路径时叠加该路径的局部 `AGENTS.md`。
 
-## 1. SSOT 基线与文档边界（动代码前先查）
+## 按改动范围核对契约
 
-三份顶层 Proposal **常开（`OPEN`）作为活体标准基线**，涉及对应领域变更前用 `gh issue view <N>` 核对最新契约，严禁凭记忆猜接口：
+变更对应领域前，用 `gh issue view <编号>` 核对下表中相关的常开基线。同一任务内可复用已确认且未变化的内容。只读定位不需要预读全部设计。
 
-| 入口 | 类型 | 权威内容 |
-| :--- | :--- | :--- |
-| **Issue #5** | `SysArch-Design`（常开） | 系统架构、M1–M6 契约、Core/Module/Pack/View 四层边界、10 条业务不变量 |
-| **Issue #6** | `Feat-Design`（常开） | 目标目录形态、5 层依赖白名单、双轨 `go:embed`、测试/覆盖率/CI 与 Worktree 规范 |
-| **Issue #7** | `UED-Design`（常开） | 可扩展工作台交互体验与视觉设计规范 |
-| `docs/api/` | 对外接口契约（Slice 1 起） | 随代码版本同步的 HTTP/SSE 路径、字段、错误码与分页契约 |
-| 子目录 `AGENTS.md` | 局部模块规则 | 改动对应路径时叠加读取（如后续新增模块级 `web/AGENTS.md`） |
+| 改动 | 依据 |
+| --- | --- |
+| 内核、模块接口、分层或业务不变量 | [#5 系统架构](https://github.com/wax0629/Eri/issues/5)，含 M1–M6 与 Core、Module、Pack、View 边界 |
+| 目录、依赖、构建、测试、CI 或工作树规范 | [#6 工程规范](https://github.com/wax0629/Eri/issues/6) |
+| 工作台交互与视觉设计 | [#7 体验规范](https://github.com/wax0629/Eri/issues/7) |
+| HTTP 或 SSE 对外契约 | [docs/api/](docs/api/)，随实现同步路径、字段、错误码与分页 |
 
-> 冲突处理：用户当前明确指令优先于仓库静态约定；若发现文档与源码或规则冲突，显式指出后再按约定推进。
+改动内核、主循环、存储、工具、MCP、计费或 Pack 前，逐条核对 #5 §3.2 的十项不变量。对受影响的行为补具名回归测试。凭证另按 `auth.json` 权限 `0600` 和脱敏要求处理。
 
----
+## 按任务使用项目技能
 
-## 2. 按需 Skill 路由（具体流程放 Skill，不塞进本文件）
+| 任务 | 入口 |
+| --- | --- |
+| 编写或评审设计提案，配置 Issue 元数据，确定文档归属 | [proposal-workflow](.agents/skills/proposal-workflow/SKILL.md) |
+| 拆分执行任务，管理工作树，提交 PR，核对关联或合后收尾 | [pr-worktree-workflow](.agents/skills/pr-worktree-workflow/SKILL.md) |
+| 新增、重构或评审单测、组件测试、契约、离线 E2E 或测试夹具 | [testing-workflow](.agents/skills/testing-workflow/SKILL.md) |
 
-| 触发场景 | 必须先读取的 Skill |
-| :--- | :--- |
-| 撰写/评审 `UED-Design` / `SysArch-Design` / `Feat-Design` Proposal、配置 Issue 元数据、界定 Git 文档边界 | [.agents/skills/proposal-workflow/SKILL.md](.agents/skills/proposal-workflow/SKILL.md) |
-| 拆分子 Issue、创建/重命名/清理 PR 独立 Worktree、提交 PR、核对 `Refs`/`Closes` 与合后收尾 | [.agents/skills/pr-worktree-workflow/SKILL.md](.agents/skills/pr-worktree-workflow/SKILL.md) |
-| 编写/重构单测、真 SQLite 组件测、契约测试或离线 E2E，设计 `internal/testkit` 夹具与控制测试信噪比 | [.agents/skills/testing-workflow/SKILL.md](.agents/skills/testing-workflow/SKILL.md) |
+## 工程边界
 
----
+- 设计提案、评审记录和临时计划留在 GitHub Issues。#5、#6、#7 保持常开，只用 `Refs` 引用。仅完整解决具体执行子 Issue 时用 `Closes`。
+- 主仓库保持在干净的 `main`，不在主分支开发或直接推送。每个 PR 独占 `.worktrees/pr<N>-<slug>`，不改动其他并行工作树。
+- 公开 Go 包只放在 `pkg/`。依赖从上层指向下层，基础到入口依次为 `pkg/core/model` → `pkg/core/{tool,store}` → `pkg/core` → 七个平级 `pkg/ext/*` → `internal/{cli,server,webui,builtin}` → `cmd/eri`。具体白名单见 [checkdeps](scripts/checkdeps/)。
+- `pkg/core` 通过 `core.Option` 接入扩展，不导入 `pkg/ext/*`。扩展保持 Headless，不互相导入或依赖 `internal/*`。生产代码不引入 `internal/testkit`。`cmd/eri/main.go` 只做入口装配。
+- 交付构建用 `CGO_ENABLED=0`，不引入 `"C"` 或 `mattn/go-sqlite3`。默认 `!embedweb` 无需 Node，`web/` 构建到忽略提交的 `internal/webui/dist/`，单二进制发布使用 `-tags embedweb`。
+- `./.runtime/dev/` 用于本地开发，`t.TempDir()` 用于测试。开发和测试都不读写 `~/.eri/`。默认测试与 CI 使用 `ReplayProvider` 或 `httptest`，不调用外网付费模型。
 
-## 3. 全局硬红线（任何任务绝不可破）
+## 验证与交付
 
-1. **文档与 Issue 红线**：
-   * 严禁将 Proposal 草稿、评审记录或临时计划 Markdown 提交进 Git（仅留在 GitHub Issues）。
-   * 常开基线（`#5` / `#6` / `#7`）**永不关闭**：PR 对基线一律只写 `Refs #<N>`，仅对拆分出的具体执行子 Issue 写 `Closes #<sub-issue>`。
-2. **分支与 Worktree 红线**：
-   * 主仓库目录**始终停留在干净的 `main` 分支**，严禁直接在 `main` 编码或直接推送到 `main`。
-   * 每个 PR 独占 `.worktrees/pr<N>-<slug>` 独立工作树；严禁改动其他并行 PR 的 `.worktrees/*` 目录。
-3. **Go 架构与零 CGO 红线（由 `scripts/checkdeps` 与 CI 强制卡死）**：
-   * 交付构建强制 `CGO_ENABLED=0`（严禁引入 `"C"` 或 `mattn/go-sqlite3`，存储使用纯 Go `modernc.org/sqlite`）；竞态测试显式用 `CGO_ENABLED=1 go test -race`。
-   * 严守 5 层单向依赖：`pkg/core/model` → `pkg/core/{tool,store}` → `pkg/core` → 7 个平级 `pkg/ext/*` → `internal/{cli,server,webui,builtin}` → `cmd/eri`。
-   * 仓库对外公开 Go 包只允许在 `pkg/...` 下；`pkg/core` 禁引 `pkg/ext/*`（用 `core.Option` 依赖倒置）；`pkg/ext/*` 纯 Headless、彼此零交叉依赖、禁引 `internal/*`；生产代码禁引 `internal/testkit`；`cmd/eri/main.go` 仅做入口装配。
-   * 前后端双轨：`web/` 构建输出至 `internal/webui/dist/`（gitignored），默认 `!embedweb` 零 Node 依赖，单二进制发布加 `-tags embedweb`。
-4. **测试与运行目录隔离红线**：
-   * 提交 PR 前必须在当前 worktree 内跑通 **`task check`**（与 PR CI 等价）。
-   * 严禁 `sqlmock`（SQLite 必须用 `t.TempDir()` 起真库测）；并发测试必用真 goroutine + `-race`；默认测试与 CI 严禁调外网付费 LLM API（用 `ReplayProvider` / `httptest`）。
-   * 分层覆盖率：`pkg/core/...` ≥ 80%，`pkg/ext` & `internal/{cli,server,builtin}` ≥ 70%；复杂结构用轻量 Builder 构造高信噪比表驱动用例，严禁刷无意义 getter/本地假 mock 单测或整块复制大字面量，严禁放过 flaky test。
-   * 三套运行目录隔离：日常 `~/.eri/`、本地开发 `./.runtime/dev/`（`task dev:api`）、测试 `t.TempDir()`；**严禁开发调试或测试读写 `~/.eri/`**。
-5. **业务核心不变量红线**：
-   * 改动内核、主循环、存储、工具、MCP、计费或 Pack 逻辑前，必须逐条核对 `#5 §3.2` 的 10 条不变量（截断零执行、未知 `side_effect` 不重跑、专用 Worktree 不回退、同步历史不触发执行、Layer 1 纯净与历史不可变、未知费用存 `null`、边界 `Steer` 恰一次、并发写不静默覆盖、Pack 零跨包依赖与 `auth.json 0600` 脱敏）。
+开发时按影响范围运行检查。SQLite 用真实 `modernc.org/sqlite` 临时库，不用 `sqlmock`。并发测试用真实 goroutine 和 `CGO_ENABLED=1 go test -race`。涉及主循环或 HTTP/SSE 端到端链路时加跑 `task test:e2e`。
 
----
+提交 PR 前在本工作树通过 `task check` 和 `git diff --check`。覆盖率下限为 `pkg/core/...` 80%，`pkg/ext/...` 与 `internal/{cli,server,builtin}` 70%。报告实际结果和未验证项，偶发失败需查明原因。
 
-## 4. 高频命令
-
-```sh
-task            # 列出全部可用命令（同 task --list）
-task check      # 提交前一键总门禁（等价 PR CI：lint + test + 覆盖率 + 双轨零 CGO 构建）
-task fmt        # 自动格式化 Go 源码（gofmt -w）
-task lint       # 全量静态检查（lint:go + lint:web）
-task test       # 单测 + 真 SQLite 组件测（-race -shuffle=on）
-task test:e2e   # 离线 $0 Replay 端到端测试（-tags e2e）
-task cov        # 运行测试并校验分层覆盖率（task cov:html 可看浏览器红绿行）
-task dev        # 全栈联调（Go API + Vite HMR，可用 API_ADDR 改端口）
-task dev:api    # 仅启动纯 Go 后端（隔离目录 ./.runtime/dev）
-task build      # 构建带内置前端的单二进制（task build:api 仅编纯后端）
-```
+用 `task` 查看命令。`task dev:api` 启动隔离后端，`task dev` 用于全栈联调，`task build:api` 与 `task build` 分别验证两条构建路径。
