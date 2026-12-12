@@ -2,6 +2,7 @@ package store_test
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"os"
 	"path/filepath"
@@ -357,5 +358,218 @@ func TestForkRejectsIncompleteStepAndSplitToolPairIssue89(t *testing.T) {
 		t.Fatalf("ForkSession(complete step 1) = (%+v, %v), want upToSeq=3", forkedFull, err)
 	}
 	_, err = st.ForkSession(ctx, store.ForkSessionParams{SourceSessionID: sess.ID, UpToSeq: 2})
+	assertErrIs(t, err, store.ErrIncompleteStep)
+}
+
+func TestEnqueueEventCrossTypeIdempotencyConflict(t *testing.T) {
+	t.Parallel()
+
+	ctx := context.Background()
+	st := openTestStore(t)
+	sess, err := st.CreateSession(ctx, store.Session{Title: "CrossTypeInbox"})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	ev1, ins1, err := st.EnqueueEvent(ctx, store.InboxEvent{
+		IdempotencyKey: "k-steer-first", SessionID: sess.ID, Type: "steer", Payload: json.RawMessage(`{"text":"hi"}`),
+	})
+	if err != nil || !ins1 || ev1.Type != "steer" {
+		t.Fatalf("EnqueueEvent(steer) = (%+v, %v, %v)", ev1, ins1, err)
+	}
+	// Same session + same type is idempotent.
+	dup, insDup, err := st.EnqueueEvent(ctx, store.InboxEvent{
+		IdempotencyKey: "k-steer-first", SessionID: sess.ID, Type: "steer", Payload: json.RawMessage(`{"text":"retry"}`),
+	})
+	if err != nil || insDup || dup.ID != ev1.ID {
+		t.Fatalf("duplicate same-type EnqueueEvent = (%+v, %v, %v)", dup, insDup, err)
+	}
+	// Same session + different type must conflict in both orders.
+	_, _, err = st.EnqueueEvent(ctx, store.InboxEvent{
+		IdempotencyKey: "k-steer-first", SessionID: sess.ID, Type: "user_message", Payload: json.RawMessage(`{"text":"msg"}`),
+	})
+	assertErrIs(t, err, store.ErrConflict)
+
+	if _, ins, err := st.EnqueueEvent(ctx, store.InboxEvent{
+		IdempotencyKey: "k-msg-first", SessionID: sess.ID, Type: "user_message", Payload: json.RawMessage(`{"text":"msg"}`),
+	}); err != nil || !ins {
+		t.Fatalf("EnqueueEvent(user_message) = (%v, %v)", ins, err)
+	}
+	_, _, err = st.EnqueueEvent(ctx, store.InboxEvent{
+		IdempotencyKey: "k-msg-first", SessionID: sess.ID, Type: "steer", Payload: json.RawMessage(`{"text":"steer"}`),
+	})
+	assertErrIs(t, err, store.ErrConflict)
+}
+
+func TestTransitionActionStateLeaseFencingAndManualUnknownResolution(t *testing.T) {
+	t.Parallel()
+
+	ctx := context.Background()
+	st := openTestStore(t)
+	sess, err := st.CreateSession(ctx, store.Session{Title: "ActionLeaseFence"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	run, err := st.CreateRun(ctx, store.Run{SessionID: sess.ID, Status: store.RunStatusRunning})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, acts, err := st.CommitAssistantStepActions(ctx, store.CommitStepActionsParams{
+		RunID: run.ID, ExpectedEpoch: run.Epoch, StepNo: 1,
+		Message: store.StoredMessage{
+			Role: model.RoleAssistant, StopReason: model.StopReasonToolUse,
+			Content: []model.ContentBlock{
+				testkit.ToolUseBlock("call_ro", "read_file", `{}`),
+				testkit.ToolUseBlock("call_se", "write_file", `{}`),
+			},
+		},
+		Actions: []store.Action{
+			{ToolUseID: "call_ro", ToolName: "read_file", ArgsJSON: []byte(`{}`)},
+			{ToolUseID: "call_se", ToolName: "write_file", ArgsJSON: []byte(`{}`), SideEffect: true},
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Omitted ExpectedEpoch (zero value) must NOT bypass lease fencing on active execution transitions.
+	_, err = st.TransitionActionState(ctx, store.TransitionActionParams{
+		ActionID: acts[0].ID, ToState: store.ActionStateRunning,
+	})
+	assertErrIs(t, err, store.ErrInvalidInput)
+
+	// 2. Bump lease epoch -> stale epoch fails, zero epoch still fails, current epoch succeeds.
+	leased, err := st.AcquireRunLease(ctx, run.ID, run.Epoch)
+	if err != nil || leased.Epoch != 2 {
+		t.Fatalf("AcquireRunLease = (%+v, %v)", leased, err)
+	}
+	_, err = st.TransitionActionState(ctx, store.TransitionActionParams{
+		ActionID: acts[0].ID, ExpectedEpoch: 1, ToState: store.ActionStateRunning,
+	})
+	assertErrIs(t, err, store.ErrStaleEpoch)
+	_, err = st.TransitionActionState(ctx, store.TransitionActionParams{
+		ActionID: acts[0].ID, ExpectedEpoch: 0, ToState: store.ActionStateRunning,
+	})
+	assertErrIs(t, err, store.ErrInvalidInput)
+	if _, err := st.TransitionActionState(ctx, store.TransitionActionParams{
+		ActionID: acts[0].ID, ExpectedEpoch: leased.Epoch, ToState: store.ActionStateRunning,
+	}); err != nil {
+		t.Fatalf("TransitionActionState(valid epoch 2) = %v", err)
+	}
+
+	// Move side-effect action to UNKNOWN, then terminate Run as failed.
+	if _, err := st.TransitionActionState(ctx, store.TransitionActionParams{
+		ActionID: acts[1].ID, ExpectedEpoch: leased.Epoch, ToState: store.ActionStateRunning,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.TransitionActionState(ctx, store.TransitionActionParams{
+		ActionID: acts[1].ID, ExpectedEpoch: leased.Epoch, ToState: store.ActionStateUnknown, ErrorMessage: "crashed",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.TransitionRunStatus(ctx, store.TransitionRunParams{
+		RunID: run.ID, ExpectedEpoch: leased.Epoch, ToStatus: store.RunStatusFailed, StopReason: model.StopReasonError,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// 3. Execution transitions on a non-running Run are rejected even with matching epoch.
+	_, err = st.TransitionActionState(ctx, store.TransitionActionParams{
+		ActionID: acts[0].ID, ExpectedEpoch: leased.Epoch, ToState: store.ActionStateAccepted,
+	})
+	assertErrIs(t, err, store.ErrInvalidTransition)
+
+	// 4. Post-crash manual resolution UNKNOWN -> ACCEPTED/BLOCKED succeeds on a failed Run
+	//    without requiring an active lease, while still checking an explicitly provided wrong epoch.
+	_, err = st.TransitionActionState(ctx, store.TransitionActionParams{
+		ActionID: acts[1].ID, ExpectedEpoch: 1, ToState: store.ActionStateAccepted,
+	})
+	assertErrIs(t, err, store.ErrStaleEpoch)
+	resolved, err := st.TransitionActionState(ctx, store.TransitionActionParams{
+		ActionID: acts[1].ID, ToState: store.ActionStateAccepted, ResultSummary: "manually verified",
+	})
+	if err != nil || resolved.State != store.ActionStateAccepted {
+		t.Fatalf("manual UNKNOWN -> ACCEPTED on failed run = (%+v, %v)", resolved, err)
+	}
+}
+
+func TestValidateForkBoundaryScopedByRunAndStep(t *testing.T) {
+	t.Parallel()
+
+	ctx := context.Background()
+	st := openTestStore(t)
+	sess, err := st.CreateSession(ctx, store.Session{Title: "ForkScopedToolUse"})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Run 1 Step 1 has an unpaired call_1 (no tool_result).
+	run1, err := st.CreateRun(ctx, store.Run{SessionID: sess.ID, Status: store.RunStatusRunning})
+	if err != nil {
+		t.Fatal(err)
+	}
+	step1 := 1
+	if _, err := st.CommitRunStep(ctx, store.CommitRunStepParams{
+		RunID: run1.ID, ExpectedEpoch: run1.Epoch, StepNo: &step1,
+		Messages: []store.StoredMessage{{
+			StepNo: 1, Role: model.RoleAssistant,
+			Content: []model.ContentBlock{testkit.ToolUseBlock("call_1", "read_file", `{}`)},
+		}},
+		ToStatus: store.RunStatusFailed, StopReason: model.StopReasonError,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Run 2 Step 1 reuses call_1 and pairs it properly.
+	run2, err := st.CreateRun(ctx, store.Run{SessionID: sess.ID, Status: store.RunStatusRunning})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.CommitRunStep(ctx, store.CommitRunStepParams{
+		RunID: run2.ID, ExpectedEpoch: run2.Epoch, StepNo: &step1,
+		Messages: []store.StoredMessage{
+			{StepNo: 1, Role: model.RoleAssistant, Content: []model.ContentBlock{testkit.ToolUseBlock("call_1", "read_file", `{}`)}},
+			{StepNo: 1, Role: model.RoleToolResult, Content: []model.ContentBlock{testkit.ToolResultBlock("call_1", "read_file", "run2-ok")}},
+		},
+		ToStatus: store.RunStatusCompleted, StopReason: model.StopReasonStop,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	// Run 2's tool_result for call_1 must NOT mask Run 1's unpaired call_1.
+	_, err = st.ResolveForkSeq(ctx, sess.ID, run2.ID, 1)
+	assertErrIs(t, err, store.ErrIncompleteStep)
+
+	// Same-run multi-step reuse: Step 1 paired, Step 2 unpaired -> must be rejected.
+	sess2, err := st.CreateSession(ctx, store.Session{Title: "ForkScopedMultiStep"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	run3, err := st.CreateRun(ctx, store.Run{SessionID: sess2.ID, Status: store.RunStatusRunning})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.CommitRunStep(ctx, store.CommitRunStepParams{
+		RunID: run3.ID, ExpectedEpoch: run3.Epoch, StepNo: &step1,
+		Messages: []store.StoredMessage{
+			{StepNo: 1, Role: model.RoleAssistant, Content: []model.ContentBlock{testkit.ToolUseBlock("call_1", "read_file", `{}`)}},
+			{StepNo: 1, Role: model.RoleToolResult, Content: []model.ContentBlock{testkit.ToolResultBlock("call_1", "read_file", "ok")}},
+		},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	step2 := 2
+	if _, err := st.CommitRunStep(ctx, store.CommitRunStepParams{
+		RunID: run3.ID, ExpectedEpoch: run3.Epoch, StepNo: &step2,
+		Messages: []store.StoredMessage{
+			{StepNo: 2, Role: model.RoleAssistant, Content: []model.ContentBlock{testkit.ToolUseBlock("call_1", "read_file", `{}`)}},
+		},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.ResolveForkSeq(ctx, sess2.ID, run3.ID, 1); err != nil {
+		t.Fatalf("ResolveForkSeq(step 1) unexpected error: %v", err)
+	}
+	_, err = st.ResolveForkSeq(ctx, sess2.ID, run3.ID, 2)
 	assertErrIs(t, err, store.ErrIncompleteStep)
 }

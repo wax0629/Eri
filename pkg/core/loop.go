@@ -788,9 +788,6 @@ func (r *Runtime) commitRunStepAndPublish(ctx context.Context, p store.CommitRun
 	if err != nil {
 		return store.CommitRunStepResult{}, err
 	}
-	if len(p.ConsumeEventIDs) > 0 {
-		r.clearInFlightSteers(p.RunID, p.ConsumeEventIDs)
-	}
 	if isTerminal {
 		r.markActiveSlotCommitted(p.RunID)
 	}

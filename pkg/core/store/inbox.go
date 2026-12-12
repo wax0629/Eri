@@ -14,7 +14,7 @@ const inboxCols = `id, idempotency_key, session_id, type, payload_json, status, 
 
 // EnqueueEvent idempotently inserts an inbox event keyed by IdempotencyKey.
 // Returns (event, true, nil) on insert, (existing, false, nil) on duplicate IdempotencyKey within
-// the same session, or ErrConflict if IdempotencyKey collides across sessions.
+// the same session and event type, or ErrConflict if IdempotencyKey collides across sessions or types.
 func (s *Store) EnqueueEvent(ctx context.Context, ev InboxEvent) (InboxEvent, bool, error) {
 	if ev.IdempotencyKey == "" || ev.SessionID == "" || ev.Type == "" {
 		return InboxEvent{}, false, fmt.Errorf("%w: idempotency_key, session_id, and type are required", ErrInvalidInput)
@@ -68,6 +68,9 @@ func (s *Store) EnqueueEvent(ctx context.Context, ev InboxEvent) (InboxEvent, bo
 		}
 		if stored.SessionID != ev.SessionID {
 			return enqueueOut{}, fmt.Errorf("%w: idempotency_key %q already bound to session %s", ErrConflict, ev.IdempotencyKey, stored.SessionID)
+		}
+		if stored.Type != ev.Type {
+			return enqueueOut{}, fmt.Errorf("%w: idempotency_key %q already bound to type %q, not %q", ErrConflict, ev.IdempotencyKey, stored.Type, ev.Type)
 		}
 		return enqueueOut{ev: stored, inserted: false}, nil
 	})

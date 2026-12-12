@@ -9,7 +9,6 @@ import (
 	"strings"
 	"sync"
 
-	"github.com/wax0629/eri/internal/builtin"
 	"github.com/wax0629/eri/internal/webui"
 	"github.com/wax0629/eri/pkg/core"
 )
@@ -26,7 +25,6 @@ type Capabilities struct {
 type Server struct {
 	runtime      *core.Runtime
 	webFS        fs.FS
-	builtinFS    fs.FS
 	webUIEmbed   bool
 	capabilities Capabilities
 
@@ -38,10 +36,6 @@ type Server struct {
 func New(rt *core.Runtime) (*Server, error) {
 	if rt == nil {
 		return nil, fmt.Errorf("%w: runtime is nil", core.ErrInvalidConfig)
-	}
-	skillsFS, err := builtin.SkillsFS()
-	if err != nil {
-		return nil, err
 	}
 	webFS, embedded := webui.DistFS()
 	caps := rt.Capabilities()
@@ -56,7 +50,6 @@ func New(rt *core.Runtime) (*Server, error) {
 	return &Server{
 		runtime:    rt,
 		webFS:      webFS,
-		builtinFS:  skillsFS,
 		webUIEmbed: embedded,
 		capabilities: Capabilities{
 			Version:    "0.0.0-dev",

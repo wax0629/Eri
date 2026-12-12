@@ -1205,10 +1205,9 @@ func estimatedPricing(in, cacheRead, cacheWrite, out float64, reasoning *float64
 }
 
 func readAndValidateModelsFile(path string) (ModelsConfig, error) {
-	// #nosec G304 -- path is the registry's configured models.json path.
-	raw, err := os.ReadFile(path)
+	raw, err := readConfigFile(path, false)
 	if err != nil {
-		return ModelsConfig{}, fmt.Errorf("read %s: %w", path, err)
+		return ModelsConfig{}, err
 	}
 	var cfg ModelsConfig
 	if err := unmarshalJSONObject(raw, &cfg); err != nil {

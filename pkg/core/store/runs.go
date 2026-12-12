@@ -487,23 +487,38 @@ func validateForkBoundaryTx(ctx context.Context, db dbRunner, sessionID string, 
 	if err != nil {
 		return err
 	}
-	unmatched := make(map[string]struct{})
+	type forkToolUseKey struct {
+		runID     string
+		stepNo    int
+		toolUseID string
+	}
+	unmatched := make(map[forkToolUseKey]int)
 	for _, m := range msgs {
 		for _, blk := range m.Content {
 			switch blk.Type {
 			case model.BlockTypeToolUse:
 				if m.Role == model.RoleAssistant && blk.ToolUseID != "" {
-					unmatched[blk.ToolUseID] = struct{}{}
+					key := forkToolUseKey{runID: m.RunID, stepNo: m.StepNo, toolUseID: blk.ToolUseID}
+					unmatched[key]++
 				}
 			case model.BlockTypeToolResult:
 				if blk.ToolUseID != "" {
-					delete(unmatched, blk.ToolUseID)
+					key := forkToolUseKey{runID: m.RunID, stepNo: m.StepNo, toolUseID: blk.ToolUseID}
+					if count := unmatched[key]; count > 1 {
+						unmatched[key] = count - 1
+					} else {
+						delete(unmatched, key)
+					}
 				}
 			}
 		}
 	}
 	if len(unmatched) > 0 {
-		return fmt.Errorf("%w: %d unpaired tool_use block(s) exist at seq %d", ErrIncompleteStep, len(unmatched), upToSeq)
+		remaining := 0
+		for _, count := range unmatched {
+			remaining += count
+		}
+		return fmt.Errorf("%w: %d unpaired tool_use block(s) exist at seq %d", ErrIncompleteStep, remaining, upToSeq)
 	}
 	return nil
 }
@@ -604,13 +619,29 @@ func (s *Store) TransitionActionState(ctx context.Context, p TransitionActionPar
 		if err != nil {
 			return Action{}, err
 		}
-		if p.ExpectedEpoch > 0 {
-			if _, err := requireRunEpochTx(c, tx, cur.RunID, p.ExpectedEpoch); err != nil {
-				return Action{}, err
-			}
-		}
 		if !canTransitionAction(cur.State, p.ToState, cur.SideEffect) {
 			return Action{}, fmt.Errorf("%w: action %s -> %s (side_effect=%v)", ErrInvalidTransition, cur.State, p.ToState, cur.SideEffect)
+		}
+		if cur.State == ActionStateUnknown {
+			// Post-crash manual resolution of UNKNOWN -> ACCEPTED/BLOCKED operates on a
+			// terminated Run where no active execution lease exists; if ExpectedEpoch is
+			// explicitly supplied, still verify it matches the Run's current epoch.
+			if p.ExpectedEpoch > 0 {
+				if _, err := requireRunEpochTx(c, tx, cur.RunID, p.ExpectedEpoch); err != nil {
+					return Action{}, err
+				}
+			}
+		} else {
+			if p.ExpectedEpoch <= 0 {
+				return Action{}, fmt.Errorf("%w: expected_epoch must be positive for %s -> %s", ErrInvalidInput, cur.State, p.ToState)
+			}
+			run, err := requireRunEpochTx(c, tx, cur.RunID, p.ExpectedEpoch)
+			if err != nil {
+				return Action{}, err
+			}
+			if run.Status != RunStatusRunning {
+				return Action{}, fmt.Errorf("%w: run %s status %q is not running", ErrInvalidTransition, run.ID, run.Status)
+			}
 		}
 		now := nowUTC()
 		startedAt, finishedAt := cur.StartedAt, cur.FinishedAt

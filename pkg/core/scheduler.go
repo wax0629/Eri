@@ -56,10 +56,9 @@ type activeSessionSlot struct {
 	runCancel  context.CancelFunc
 	releasedCh chan struct{}
 
-	mu             sync.Mutex
-	phase          slotPhase
-	steerQueue     []SteerInput
-	inFlightSteers map[string]struct{}
+	mu         sync.Mutex
+	phase      slotPhase
+	steerQueue []SteerInput
 }
 
 type sessionLifecycleEventData struct {
@@ -512,6 +511,11 @@ func (r *Runtime) recoverOrphanActiveRuns(ctx context.Context) error {
 	return nil
 }
 
+type runToolUseKey struct {
+	stepNo    int
+	toolUseID string
+}
+
 type unpairedToolUse struct {
 	stepNo    int
 	toolUseID string
@@ -539,16 +543,19 @@ func (r *Runtime) reconcileAndFinalizeRun(
 		return run, fmt.Errorf("list actions for run %s: %w", run.ID, err)
 	}
 
-	pairedToolUseIDs := make(map[string]struct{})
+	pairedToolUses := make(map[runToolUseKey]struct{})
 	for _, m := range msgs {
+		if m.RunID != run.ID {
+			continue
+		}
 		for _, blk := range m.Content {
 			if blk.Type == model.BlockTypeToolResult && blk.ToolUseID != "" {
-				pairedToolUseIDs[blk.ToolUseID] = struct{}{}
+				pairedToolUses[runToolUseKey{stepNo: m.StepNo, toolUseID: blk.ToolUseID}] = struct{}{}
 			}
 		}
 	}
 
-	unpairedByID := make(map[string]unpairedToolUse)
+	unpairedByKey := make(map[runToolUseKey]unpairedToolUse)
 	var unpairedOrder []unpairedToolUse
 	for _, m := range msgs {
 		if m.RunID != run.ID || m.Role != model.RoleAssistant {
@@ -558,22 +565,24 @@ func (r *Runtime) reconcileAndFinalizeRun(
 			if blk.Type != model.BlockTypeToolUse || blk.ToolUseID == "" {
 				continue
 			}
-			if _, ok := pairedToolUseIDs[blk.ToolUseID]; ok {
+			key := runToolUseKey{stepNo: m.StepNo, toolUseID: blk.ToolUseID}
+			if _, ok := pairedToolUses[key]; ok {
 				continue
 			}
-			if _, seen := unpairedByID[blk.ToolUseID]; seen {
+			if _, seen := unpairedByKey[key]; seen {
 				continue
 			}
 			u := unpairedToolUse{stepNo: m.StepNo, toolUseID: blk.ToolUseID, toolName: blk.ToolName}
-			unpairedByID[blk.ToolUseID] = u
+			unpairedByKey[key] = u
 			unpairedOrder = append(unpairedOrder, u)
 		}
 	}
 
 	stepBlocks := make(map[int][]model.ContentBlock)
-	matchedUnpaired := make(map[string]struct{})
+	matchedUnpaired := make(map[runToolUseKey]struct{})
 	for _, act := range actions {
-		u, needsResult := unpairedByID[act.ToolUseID]
+		key := runToolUseKey{stepNo: act.StepNo, toolUseID: act.ToolUseID}
+		u, needsResult := unpairedByKey[key]
 		needsTransition := act.State == store.ActionStatePending || act.State == store.ActionStateRunning
 		if !needsResult && !needsTransition {
 			continue
@@ -588,13 +597,13 @@ func (r *Runtime) reconcileAndFinalizeRun(
 				stepNo = u.stepNo
 			}
 			stepBlocks[stepNo] = append(stepBlocks[stepNo], blk)
-			matchedUnpaired[act.ToolUseID] = struct{}{}
+			matchedUnpaired[key] = struct{}{}
 		}
 	}
 
 	// Ensure any unpaired tool_use lacking a matching actions row still gets a paired error tool_result.
 	for _, u := range unpairedOrder {
-		if _, ok := matchedUnpaired[u.toolUseID]; ok {
+		if _, ok := matchedUnpaired[runToolUseKey{stepNo: u.stepNo, toolUseID: u.toolUseID}]; ok {
 			continue
 		}
 		stepBlocks[u.stepNo] = append(stepBlocks[u.stepNo], model.ContentBlock{
