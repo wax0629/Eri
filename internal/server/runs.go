@@ -57,6 +57,17 @@ type inboxEventResponse struct {
 	DiscardedAt    *time.Time             `json:"discarded_at"`
 }
 
+type cancelInboxResponse struct {
+	Canceled bool               `json:"canceled"`
+	Event    inboxEventResponse `json:"event"`
+}
+
+type expediteInboxResponse struct {
+	Disposition  core.ExpediteDisposition `json:"disposition"`
+	AbortedRunID string                   `json:"aborted_run_id"`
+	Event        inboxEventResponse       `json:"event"`
+}
+
 type abortSessionResponse struct {
 	SessionID string `json:"session_id"`
 	Aborted   bool   `json:"aborted"`
@@ -121,6 +132,8 @@ type runActionsResponse struct {
 func (s *Server) registerRunRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("POST /api/sessions/{session_id}/messages", s.handleSendSessionMessage)
 	mux.HandleFunc("GET /api/inbox/{event_id}", s.handleGetInboxEvent)
+	mux.HandleFunc("POST /api/inbox/{event_id}/cancel", s.handleCancelInboxEvent)
+	mux.HandleFunc("POST /api/inbox/{event_id}/expedite", s.handleExpediteInboxEvent)
 	mux.HandleFunc("POST /api/sessions/{session_id}/pause", s.handlePauseSession)
 	mux.HandleFunc("POST /api/sessions/{session_id}/resume", s.handleResumeSession)
 	mux.HandleFunc("POST /api/sessions/{session_id}/steer", s.handleSteerSession)
@@ -188,6 +201,47 @@ func (s *Server) handleGetInboxEvent(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, toInboxEventResponse(ev))
+}
+
+func inboxActionID(w http.ResponseWriter, r *http.Request) (string, error) {
+	id, err := pathIDParam(r, "event_id")
+	if err != nil {
+		return "", err
+	}
+	_, err = decodeJSONObject[struct{}](w, r)
+	return id, err
+}
+
+func (s *Server) handleCancelInboxEvent(w http.ResponseWriter, r *http.Request) {
+	id, err := inboxActionID(w, r)
+	if err != nil {
+		writeAPIError(w, err)
+		return
+	}
+	ev, canceled, err := s.runtime.CancelInboxEvent(r.Context(), id)
+	if err != nil {
+		writeAPIError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, cancelInboxResponse{
+		Canceled: canceled, Event: toInboxEventResponse(ev),
+	})
+}
+
+func (s *Server) handleExpediteInboxEvent(w http.ResponseWriter, r *http.Request) {
+	id, err := inboxActionID(w, r)
+	if err != nil {
+		writeAPIError(w, err)
+		return
+	}
+	res, err := s.runtime.ExpediteInboxEvent(r.Context(), id)
+	if err != nil {
+		writeAPIError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, expediteInboxResponse{
+		Disposition: res.Disposition, AbortedRunID: res.AbortedRunID, Event: toInboxEventResponse(res.Event),
+	})
 }
 
 func (s *Server) handlePauseSession(w http.ResponseWriter, r *http.Request) {
