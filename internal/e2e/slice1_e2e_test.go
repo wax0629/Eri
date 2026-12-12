@@ -16,6 +16,8 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"reflect"
+	"runtime"
 	"slices"
 	"strconv"
 	"strings"
@@ -72,8 +74,8 @@ func (ct *slice1CountingTool) Inputs() []string {
 	return slices.Clone(ct.inputs)
 }
 
-// gatedReplayProvider wraps a ReplayProvider and pauses turn 0 after emitting gateAfter
-// events until release is closed. This makes mid-stream SSE disconnect/reconnect deterministic.
+// gatedReplayProvider wraps a ReplayProvider and pauses turn 1 after emitting gateAfter
+// events until release is closed. This makes mid-stream SSE disconnect/abort deterministic.
 type gatedReplayProvider struct {
 	inner     *model.ReplayProvider
 	gateAfter int
@@ -115,7 +117,7 @@ func (g *gatedReplayProvider) Stream(ctx context.Context, req *model.GenerateReq
 }
 
 // -----------------------------------------------------------------------------
-// E2E HTTP Client & DTO Helpers
+// E2E HTTP Client, Structured JSON & Lifecycle Cleanup Helpers
 // -----------------------------------------------------------------------------
 
 type e2eAPIClient struct {
@@ -126,6 +128,7 @@ type e2eAPIClient struct {
 func newDirectE2ETransport() *http.Transport {
 	tr := http.DefaultTransport.(*http.Transport).Clone()
 	tr.Proxy = nil
+	tr.ResponseHeaderTimeout = slice1WaitTimeout
 	return tr
 }
 
@@ -137,6 +140,32 @@ func newE2EAPIClient(baseURL string) *e2eAPIClient {
 			Transport: newDirectE2ETransport(),
 		},
 	}
+}
+
+// registerComponentCleanup ensures deterministic shutdown ordering on both normal and failure paths:
+// unblock any gated provider -> close active SSE handlers -> close httptest listener -> close Runtime.
+func registerComponentCleanup(t *testing.T, release chan struct{}, srv *server.Server, ts *httptest.Server, rt *core.Runtime) {
+	t.Helper()
+	t.Cleanup(func() {
+		if release != nil {
+			select {
+			case <-release:
+			default:
+				close(release)
+			}
+		}
+		if srv != nil {
+			srv.Close()
+		}
+		if ts != nil {
+			ts.Close()
+		}
+		if rt != nil {
+			if err := rt.Close(); err != nil {
+				t.Errorf("rt.Close: %v", err)
+			}
+		}
+	})
 }
 
 func (c *e2eAPIClient) doJSON(t *testing.T, method, path string, body any, wantStatus int) ([]byte, http.Header) {
@@ -204,6 +233,59 @@ func mustDecodeJSON[T any](t *testing.T, raw []byte) T {
 	return out
 }
 
+// assertJSONNullAtPath decodes raw as a generic JSON object tree and verifies that every
+// intermediate object exists and the leaf key is explicitly present with JSON value null.
+func assertJSONNullAtPath(t *testing.T, raw []byte, path ...string) {
+	t.Helper()
+	if len(path) == 0 {
+		t.Fatalf("assertJSONNullAtPath requires non-empty path")
+	}
+	var cur any
+	if err := json.Unmarshal(raw, &cur); err != nil {
+		t.Fatalf("decode raw JSON for path %v: %v\nraw=%s", path, err, string(raw))
+	}
+	for i, key := range path {
+		obj, ok := cur.(map[string]any)
+		if !ok {
+			t.Fatalf("JSON path %v: parent before %q is %T, want object\nraw=%s", path, key, cur, string(raw))
+		}
+		val, exists := obj[key]
+		if !exists {
+			t.Fatalf("JSON path %v: missing required key %q\nraw=%s", path, key, string(raw))
+		}
+		if i == len(path)-1 {
+			if val != nil {
+				t.Fatalf("JSON path %v = %#v (%T), want explicit JSON null\nraw=%s", path, val, val, string(raw))
+			}
+			return
+		}
+		cur = val
+	}
+}
+
+// assertFloatNear rejects NaN, Inf, and values outside tolerance.
+func assertFloatNear(t *testing.T, got, want, tol float64, label string) {
+	t.Helper()
+	if !(math.Abs(got-want) <= tol) {
+		t.Fatalf("%s = %v, want %v (±%v)", label, got, want, tol)
+	}
+}
+
+func assertAuthFilePerm0600(t *testing.T, home string) {
+	t.Helper()
+	if runtime.GOOS == "windows" {
+		return
+	}
+	authPath := filepath.Join(home, "auth.json")
+	info, err := os.Stat(authPath)
+	if err != nil {
+		t.Fatalf("stat %s: %v", authPath, err)
+	}
+	if perm := info.Mode().Perm(); perm != 0o600 {
+		t.Fatalf("%s mode = %04o, want 0600", authPath, perm)
+	}
+}
+
 type e2eSessionDTO struct {
 	ID              string     `json:"id"`
 	ProjectID       string     `json:"project_id"`
@@ -238,6 +320,12 @@ type e2eSendMessageDTO struct {
 	Status         store.InboxEventStatus `json:"status"`
 	RunID          string                 `json:"run_id"`
 	Deduplicated   bool                   `json:"deduplicated"`
+}
+
+type e2eAbortRunDTO struct {
+	RunID     string `json:"run_id"`
+	SessionID string `json:"session_id"`
+	Aborted   bool   `json:"aborted"`
 }
 
 type e2eRunDTO struct {
@@ -290,11 +378,19 @@ type e2eLSSessionDTO struct {
 	} `json:"last_run"`
 }
 
+type e2eSessionUpdatedData struct {
+	Action    string `json:"action"`
+	SessionID string `json:"session_id"`
+	Title     string `json:"title"`
+	Version   int64  `json:"version"`
+}
+
 // -----------------------------------------------------------------------------
 // Wire-Level SSE Reader
 // -----------------------------------------------------------------------------
 
 type e2eSSEFrame struct {
+	HasID     bool
 	ID        string
 	EventType string
 	Data      string
@@ -325,21 +421,36 @@ func openE2ESSE(t *testing.T, baseURL string, query url.Values, lastEventID stri
 	if lastEventID != "" {
 		req.Header.Set("Last-Event-ID", lastEventID)
 	}
+	// ResponseHeaderTimeout bounds client.Do without capping long-lived streaming reads.
 	client := &http.Client{Transport: newDirectE2ETransport()}
 	resp, err := client.Do(req)
 	if err != nil {
 		cancel()
 		t.Fatalf("open SSE %s failed: %v", u, err)
 	}
+
+	// Register failure cleanup immediately so header validation errors never leak an active handler.
+	handedOff := false
+	t.Cleanup(func() {
+		if !handedOff {
+			cancel()
+			_ = resp.Body.Close()
+		}
+	})
+
 	if resp.StatusCode != http.StatusOK {
-		raw, _ := io.ReadAll(resp.Body)
+		errTimer := time.AfterFunc(slice1WaitTimeout, cancel)
+		raw, _ := io.ReadAll(io.LimitReader(resp.Body, 64*1024))
+		errTimer.Stop()
 		_ = resp.Body.Close()
 		cancel()
+		handedOff = true
 		t.Fatalf("GET %s status = %d, want 200; body=%s", u, resp.StatusCode, string(raw))
 	}
 	if ct := resp.Header.Get("Content-Type"); !strings.HasPrefix(ct, "text/event-stream") {
 		_ = resp.Body.Close()
 		cancel()
+		handedOff = true
 		t.Fatalf("GET %s Content-Type = %q, want text/event-stream", u, ct)
 	}
 	cursor := parseSnapshotCursor(t, resp.Header)
@@ -350,7 +461,9 @@ func openE2ESSE(t *testing.T, baseURL string, query url.Values, lastEventID stri
 		frames: make(chan e2eSSEFrame, 256),
 		doneCh: make(chan struct{}),
 	}
+	handedOff = true
 	go s.readLoop()
+	t.Cleanup(s.Close)
 	return s, cursor
 }
 
@@ -363,12 +476,16 @@ func (s *e2eSSEStream) readLoop() {
 	scanner.Buffer(make([]byte, 0, 64*1024), 4*1024*1024)
 
 	var (
+		hasID     bool
 		id        string
 		eventType string
 		dataLines []string
 	)
+	hasPending := func() bool {
+		return hasID || eventType != "" || len(dataLines) > 0
+	}
 	flush := func() error {
-		if id == "" && eventType == "" && len(dataLines) == 0 {
+		if !hasPending() {
 			return nil
 		}
 		rawData := strings.Join(dataLines, "\n")
@@ -377,12 +494,13 @@ func (s *e2eSSEStream) readLoop() {
 			return fmt.Errorf("decode SSE frame data %q: %w", rawData, err)
 		}
 		frame := e2eSSEFrame{
+			HasID:     hasID,
 			ID:        id,
 			EventType: eventType,
 			Data:      rawData,
 			Event:     ev,
 		}
-		id, eventType, dataLines = "", "", nil
+		hasID, id, eventType, dataLines = false, "", "", nil
 		s.frames <- frame
 		return nil
 	}
@@ -405,6 +523,7 @@ func (s *e2eSSEStream) readLoop() {
 		}
 		switch field {
 		case "id":
+			hasID = true
 			id = value
 		case "event":
 			eventType = value
@@ -416,8 +535,9 @@ func (s *e2eSSEStream) readLoop() {
 		s.readErr = err
 		return
 	}
-	if err := flush(); err != nil {
-		s.readErr = err
+	// Per SSE spec, frames must terminate on a blank line; pending fields at EOF mean truncation.
+	if hasPending() {
+		s.readErr = fmt.Errorf("truncated SSE frame at EOF (event=%q hasID=%v dataLines=%d)", eventType, hasID, len(dataLines))
 		return
 	}
 	s.readErr = io.EOF
@@ -467,6 +587,77 @@ func (s *e2eSSEStream) Close() {
 	})
 }
 
+// assertResyncWireReason validates resync_required strictly against the wire JSON literal
+// (never relying on shared Go enum constants alone) and enforces absence of SSE `id:`.
+func assertResyncWireReason(t *testing.T, frame e2eSSEFrame, wantWireReason string) {
+	t.Helper()
+	if frame.HasID {
+		t.Fatalf("resync_required frame must NOT emit an SSE id: line (even empty), got id=%q", frame.ID)
+	}
+	if frame.EventType != "resync_required" || frame.Event.Type != core.EventResyncRequired || frame.Event.Seq != 0 {
+		t.Fatalf("unexpected resync frame envelope: %+v", frame)
+	}
+	if frame.Event.Resync == nil {
+		t.Fatalf("resync_required frame missing resync payload: %s", frame.Data)
+	}
+	var wire struct {
+		Type   string `json:"type"`
+		Seq    uint64 `json:"seq"`
+		Resync struct {
+			Reason string `json:"reason"`
+		} `json:"resync"`
+	}
+	if err := json.Unmarshal([]byte(frame.Data), &wire); err != nil {
+		t.Fatalf("decode raw resync frame JSON: %v\nraw=%s", err, frame.Data)
+	}
+	if wire.Type != "resync_required" || wire.Seq != 0 || wire.Resync.Reason != wantWireReason {
+		t.Fatalf("wire resync frame = %+v, want type=resync_required seq=0 reason=%q\nraw=%s",
+			wire, wantWireReason, frame.Data)
+	}
+	if string(frame.Event.Resync.Reason) != wantWireReason {
+		t.Fatalf("decoded resync.reason = %q, want %q", frame.Event.Resync.Reason, wantWireReason)
+	}
+}
+
+// waitForSessionUpdated reads events within a single deadline until the expected PATCH session.updated
+// arrives, tolerating trailing run.finished/message.appended frames emitted right after SQLite commit.
+func waitForSessionUpdated(t *testing.T, sse *e2eSSEStream, afterSeq uint64, wantInstance, wantSession, wantTitle string, wantVersion int64) {
+	t.Helper()
+	deadline := time.Now().Add(slice1WaitTimeout)
+	prevSeq := afterSeq
+	for {
+		remaining := time.Until(deadline)
+		if remaining <= 0 {
+			t.Fatalf("timed out waiting for session.updated (title=%q version=%d)", wantTitle, wantVersion)
+		}
+		frame, ok := sse.nextFrame(t, remaining)
+		if !ok {
+			t.Fatalf("SSE stream closed before session.updated (title=%q version=%d)", wantTitle, wantVersion)
+		}
+		ev := frame.Event
+		if ev.InstanceID != wantInstance {
+			t.Fatalf("SSE event instance_id = %q, want %q", ev.InstanceID, wantInstance)
+		}
+		if ev.SessionID != wantSession {
+			t.Fatalf("SSE event session_id = %q, want %q", ev.SessionID, wantSession)
+		}
+		if ev.Seq <= prevSeq {
+			t.Fatalf("SSE event seq = %d not strictly greater than prev %d", ev.Seq, prevSeq)
+		}
+		prevSeq = ev.Seq
+		if ev.Type != core.EventSessionUpdated {
+			continue
+		}
+		var data e2eSessionUpdatedData
+		if err := json.Unmarshal(ev.Data, &data); err != nil {
+			t.Fatalf("decode session.updated payload: %v", err)
+		}
+		if data.Action == "updated" && data.Title == wantTitle && data.Version == wantVersion {
+			return
+		}
+	}
+}
+
 func waitForCondition(t *testing.T, timeout time.Duration, desc string, fn func() bool) {
 	t.Helper()
 	deadline := time.Now().Add(timeout)
@@ -481,13 +672,16 @@ func waitForCondition(t *testing.T, timeout time.Duration, desc string, fn func(
 	}
 }
 
-func waitLatestSessionRunTerminal(t *testing.T, api *e2eAPIClient, sessionID string) e2eRunDTO {
+func waitLatestSessionRunTerminal(t *testing.T, api *e2eAPIClient, sessionID, excludeRunID string) e2eRunDTO {
 	t.Helper()
 	var got e2eRunDTO
 	waitForCondition(t, slice1WaitTimeout, "latest run for session "+sessionID+" terminal", func() bool {
 		raw, _ := api.doJSON(t, http.MethodGet, "/api/sessions/"+sessionID+"/runs?limit=1", nil, http.StatusOK)
 		page := mustDecodeJSON[server.PageResponse[e2eRunDTO]](t, raw)
 		if len(page.Items) == 0 {
+			return false
+		}
+		if excludeRunID != "" && page.Items[0].ID == excludeRunID {
 			return false
 		}
 		got = page.Items[0]
@@ -511,6 +705,7 @@ type loopbackOpenAITurn struct {
 	Deltas           []string
 	PromptTokens     int64
 	CachedTokens     int64
+	OmitCacheDetails bool
 	CompletionTokens int64
 	ReasoningTokens  int64
 }
@@ -605,21 +800,24 @@ func startLoopbackOpenAIStub(t *testing.T, expectedBearer string, turns []loopba
 		_, _ = fmt.Fprintf(w, "data: %s\n\n", rawFinish)
 		flusher.Flush()
 
+		usageObj := map[string]any{
+			"prompt_tokens":     turn.PromptTokens,
+			"completion_tokens": turn.CompletionTokens,
+			"completion_tokens_details": map[string]any{
+				"reasoning_tokens": turn.ReasoningTokens,
+			},
+		}
+		if !turn.OmitCacheDetails {
+			usageObj["prompt_tokens_details"] = map[string]any{
+				"cached_tokens": turn.CachedTokens,
+			}
+		}
 		usageChunk := map[string]any{
 			"id":      "chatcmpl-loopback",
 			"object":  "chat.completion.chunk",
 			"model":   payload.Model,
 			"choices": []any{},
-			"usage": map[string]any{
-				"prompt_tokens":     turn.PromptTokens,
-				"completion_tokens": turn.CompletionTokens,
-				"prompt_tokens_details": map[string]any{
-					"cached_tokens": turn.CachedTokens,
-				},
-				"completion_tokens_details": map[string]any{
-					"reasoning_tokens": turn.ReasoningTokens,
-				},
-			},
+			"usage":   usageObj,
 		}
 		rawUsage, _ := json.Marshal(usageChunk)
 		_, _ = fmt.Fprintf(w, "data: %s\n\n", rawUsage)
@@ -649,6 +847,10 @@ type runningServeHandle struct {
 	doneCh   chan int
 	stdout   *lockedBuffer
 	stderr   *lockedBuffer
+
+	stopOnce sync.Once
+	exitCode int
+	timedOut bool
 }
 
 type lockedBuffer struct {
@@ -675,17 +877,35 @@ func startRealServe(t *testing.T, home string) *runningServeHandle {
 	stderr := &lockedBuffer{}
 	doneCh := make(chan int, 1)
 
+	h := &runningServeHandle{
+		cancel: cancel,
+		doneCh: doneCh,
+		stdout: stdout,
+		stderr: stderr,
+	}
+
 	go func() {
 		doneCh <- cli.Run(ctx, []string{"serve", "--home", home, "--addr", "127.0.0.1:0"}, stdout, stderr)
 	}()
 
-	var ep core.ServerEndpoint
-	var baseURL string
-	probeClient := &http.Client{Timeout: 500 * time.Millisecond, Transport: newDirectE2ETransport()}
+	// Register bounded shutdown cleanup immediately so readiness probe timeouts never leak serve/locks.
+	t.Cleanup(func() {
+		code, timedOut := h.stop()
+		if timedOut {
+			t.Errorf("cleanup: timed out waiting for eri serve shutdown; stderr=%q", h.stderr.String())
+		} else if code != 0 {
+			t.Errorf("cleanup: eri serve exited code=%d; stdout=%q stderr=%q", code, h.stdout.String(), h.stderr.String())
+		}
+	})
 
+	probeClient := &http.Client{Timeout: 500 * time.Millisecond, Transport: newDirectE2ETransport()}
 	waitForCondition(t, slice1WaitTimeout, "real eri serve ready", func() bool {
 		select {
 		case code := <-doneCh:
+			// Record early exit so t.Cleanup will not block waiting on doneCh.
+			h.stopOnce.Do(func() {
+				h.exitCode = code
+			})
 			t.Fatalf("eri serve exited prematurely with code=%d stdout=%q stderr=%q", code, stdout.String(), stderr.String())
 		default:
 		}
@@ -710,32 +930,35 @@ func startRealServe(t *testing.T, home string) *runningServeHandle {
 		if err := json.NewDecoder(resp.Body).Decode(&health); err != nil || health.Status != "ok" {
 			return false
 		}
-		ep = readEP
-		baseURL = candidate
+		h.endpoint = readEP
+		h.baseURL = candidate
 		return true
 	})
 
-	h := &runningServeHandle{
-		endpoint: ep,
-		baseURL:  baseURL,
-		cancel:   cancel,
-		doneCh:   doneCh,
-		stdout:   stdout,
-		stderr:   stderr,
-	}
 	return h
+}
+
+func (h *runningServeHandle) stop() (int, bool) {
+	h.stopOnce.Do(func() {
+		h.cancel()
+		select {
+		case code := <-h.doneCh:
+			h.exitCode = code
+		case <-time.After(slice1WaitTimeout):
+			h.timedOut = true
+		}
+	})
+	return h.exitCode, h.timedOut
 }
 
 func (h *runningServeHandle) Stop(t *testing.T) {
 	t.Helper()
-	h.cancel()
-	select {
-	case code := <-h.doneCh:
-		if code != 0 {
-			t.Fatalf("eri serve graceful shutdown exited code=%d, want 0; stdout=%q stderr=%q", code, h.stdout.String(), h.stderr.String())
-		}
-	case <-time.After(slice1WaitTimeout):
+	code, timedOut := h.stop()
+	if timedOut {
 		t.Fatalf("timed out waiting for eri serve graceful shutdown; stderr=%q", h.stderr.String())
+	}
+	if code != 0 {
+		t.Fatalf("eri serve graceful shutdown exited code=%d, want 0; stdout=%q stderr=%q", code, h.stdout.String(), h.stderr.String())
 	}
 }
 
@@ -768,10 +991,12 @@ func TestSlice1ComponentClosedLoop(t *testing.T) {
 	readTool := &slice1CountingTool{name: "slice1_read", sideEffect: tool.SideEffectReadOnly, prefix: "read"}
 	mutateTool := &slice1CountingTool{name: "slice1_mutate", sideEffect: tool.SideEffectMutating, prefix: "mutated"}
 
-	// Priced provider runs a 3-step loop: Step 1 read-only tool -> Step 2 mutating tool -> Step 3 final text.
+	// Priced provider runs a 3-step loop (with distinct non-zero cache_write across all 3 steps)
+	// plus a 4th turn used to verify independent continuation on the forked child session.
 	step1Usage := testkit.UsageWithCache(1000, 500, 200, 100, 50)
-	step2Usage := testkit.UsageWithCache(400, 600, 0, 150, 0)
-	step3Usage := testkit.UsageWithCache(300, 900, 0, 250, 50)
+	step2Usage := testkit.UsageWithCache(400, 600, 100, 150, 0)
+	step3Usage := testkit.UsageWithCache(300, 900, 50, 250, 50)
+	forkFollowUsage := testkit.UsageWithCache(500, 200, 150, 80, 20)
 
 	replayPriced := model.NewReplayProvider([]model.ReplayTurn{
 		{
@@ -800,9 +1025,16 @@ func TestSlice1ComponentClosedLoop(t *testing.T) {
 				{Type: model.StreamEventDone, StopReason: model.StopReasonStop},
 			},
 		},
+		{
+			Events: []model.StreamEvent{
+				{Type: model.StreamEventTextDelta, Delta: "fork-child-reply"},
+				{Type: model.StreamEventUsage, Usage: forkFollowUsage},
+				{Type: model.StreamEventDone, StopReason: model.StopReasonStop},
+			},
+		},
 	}, model.WithReplayName("priced"))
 
-	// Unpriced provider runs 1 step with usage but no configured pricing -> cost_usd MUST be null, never 0.
+	// Unpriced provider runs 1 step with usage but no configured pricing -> cost_usd MUST be JSON null, never 0.
 	unpricedUsage := testkit.UsageWithCache(2000, 1000, 0, 400, 100)
 	replayUnpriced := model.NewReplayProvider([]model.ReplayTurn{
 		{
@@ -825,26 +1057,21 @@ func TestSlice1ComponentClosedLoop(t *testing.T) {
 	if err != nil {
 		t.Fatalf("core.New: %v", err)
 	}
-	t.Cleanup(func() {
-		if err := rt.Close(); err != nil {
-			t.Errorf("rt.Close: %v", err)
-		}
-	})
 	if err := rt.Start(context.Background()); err != nil {
+		_ = rt.Close()
 		t.Fatalf("rt.Start: %v", err)
 	}
 
 	srv, err := server.New(rt)
 	if err != nil {
+		_ = rt.Close()
 		t.Fatalf("server.New: %v", err)
 	}
-	t.Cleanup(srv.Close)
-
 	ts := httptest.NewServer(srv.Handler())
-	t.Cleanup(ts.Close)
+	registerComponentCleanup(t, nil, srv, ts, rt)
 	api := newE2EAPIClient(ts.URL)
 
-	// --- Stage 1: Configure providers, plaintext + ${ENV_VAR} auth, verify redaction & probes ---
+	// --- Stage 1: Configure providers, plaintext + ${ENV_VAR} auth, verify redaction, permissions & probes ---
 	pricing := testkit.WithReasoningRate(testkit.Pricing(model.PricingSourceConfigured, 2.0, 0.5, 1.0, 8.0), 12.0)
 
 	api.doJSON(t, http.MethodPut, "/api/providers/priced", map[string]any{
@@ -923,16 +1150,24 @@ func TestSlice1ComponentClosedLoop(t *testing.T) {
 		t.Fatalf("unexpected redacted view for missing env var: %+v", v)
 	}
 
-	// Verify auth.json on disk keeps ${ENV_VAR} placeholder verbatim and never writes expanded env value.
+	// Structurally validate persisted auth.json schema, placeholder preservation, and 0600 permissions.
+	assertAuthFilePerm0600(t, home)
 	diskAuth, err := os.ReadFile(filepath.Join(home, "auth.json"))
 	if err != nil {
 		t.Fatalf("read auth.json: %v", err)
 	}
-	if !strings.Contains(string(diskAuth), "${"+envVarName+"}") || strings.Contains(string(diskAuth), envSecret) {
-		t.Fatalf("auth.json must preserve ${ENV_VAR} placeholder and never persist expanded value: %s", string(diskAuth))
+	if strings.Contains(string(diskAuth), envSecret) {
+		t.Fatalf("auth.json must never persist expanded env secret: %s", string(diskAuth))
+	}
+	authCfg := mustDecodeJSON[model.AuthConfig](t, diskAuth)
+	if c := authCfg.Providers["unpriced"]; c.Type != model.AuthTypeBearer || c.Token != "${"+envVarName+"}" {
+		t.Fatalf("auth.json unpriced entry = %+v, want bearer token %q", c, "${"+envVarName+"}")
+	}
+	if c := authCfg.Providers["priced"]; c.Type != model.AuthTypeAPIKey || c.Key != plainSecret || c.Header != "x-api-key" {
+		t.Fatalf("auth.json priced entry = %+v, want api_key with expected header", c)
 	}
 
-	// Verify GET /api/models contract: favorites are pinned at top and excluded from remaining provider groups.
+	// Verify GET /api/models contract: favorites pinned at top and excluded from remaining provider groups.
 	rawModels, _ := api.doJSON(t, http.MethodGet, "/api/models", nil, http.StatusOK)
 	grouped := mustDecodeJSON[model.GroupedModels](t, rawModels)
 	if len(grouped.Favorites) != 1 || grouped.Favorites[0].Ref != "priced/m-priced" {
@@ -971,7 +1206,6 @@ func TestSlice1ComponentClosedLoop(t *testing.T) {
 		"instance_id": {snapCursor.InstanceID},
 		"session_id":  {sess.ID},
 	}, "")
-	defer sseStream.Close()
 
 	// Submit user message with explicit idempotency key and verify deduplicated retry.
 	rawSend1, _ := api.doJSON(t, http.MethodPost, "/api/sessions/"+sess.ID+"/messages", map[string]any{
@@ -991,15 +1225,17 @@ func TestSlice1ComponentClosedLoop(t *testing.T) {
 		t.Fatalf("idempotent retry mismatch: got %+v, want event_id=%s deduplicated=true", sendDup, send1.EventID)
 	}
 
-	// Collect SSE events until run.finished and validate strict monotonic ordering & composite IDs.
+	// Collect SSE events until run.finished and validate strict monotonic ordering,
+	// per-action state transitions, and complete message.appended coverage.
 	var (
-		prevSeq     = snapCursor.Seq
-		runID       string
-		stepNos     []int
-		streamText  strings.Builder
-		actionCount int
-		msgAppends  int
-		finished    bool
+		prevSeq      = snapCursor.Seq
+		runID        string
+		stepNos      []int
+		streamText   strings.Builder
+		actionStates = make(map[string][]store.ActionState)
+		actionSteps  = make(map[string]int)
+		appendedSeqs []int64
+		finished     bool
 	)
 	for !finished {
 		frame, ok := sseStream.nextFrame(t, slice1WaitTimeout)
@@ -1014,8 +1250,8 @@ func TestSlice1ComponentClosedLoop(t *testing.T) {
 			t.Fatalf("SSE event seq = %d not strictly greater than prev %d (type=%s)", ev.Seq, prevSeq, ev.Type)
 		}
 		wantFrameID := core.EventCursor{InstanceID: ev.InstanceID, Seq: ev.Seq}.String()
-		if frame.ID != wantFrameID {
-			t.Fatalf("SSE frame id = %q, want %q", frame.ID, wantFrameID)
+		if !frame.HasID || frame.ID != wantFrameID {
+			t.Fatalf("SSE frame id = (%q, hasID=%v), want %q", frame.ID, frame.HasID, wantFrameID)
 		}
 		if frame.EventType != string(ev.Type) {
 			t.Fatalf("SSE event header = %q, want %q", frame.EventType, ev.Type)
@@ -1032,9 +1268,18 @@ func TestSlice1ComponentClosedLoop(t *testing.T) {
 				streamText.WriteString(ev.Stream.Delta)
 			}
 		case core.EventActionUpdated:
-			actionCount++
+			var actEv core.ActionEventData
+			if err := json.Unmarshal(ev.Data, &actEv); err != nil {
+				t.Fatalf("decode action.updated: %v", err)
+			}
+			actionStates[actEv.ToolUseID] = append(actionStates[actEv.ToolUseID], actEv.State)
+			actionSteps[actEv.ToolUseID] = ev.StepNo
 		case core.EventMessageAppended:
-			msgAppends++
+			var msgEv core.MessageEventData
+			if err := json.Unmarshal(ev.Data, &msgEv); err != nil {
+				t.Fatalf("decode message.appended: %v", err)
+			}
+			appendedSeqs = append(appendedSeqs, msgEv.Seq)
 		case core.EventRunFinished:
 			var fin core.RunEventData
 			if err := json.Unmarshal(ev.Data, &fin); err != nil {
@@ -1059,8 +1304,19 @@ func TestSlice1ComponentClosedLoop(t *testing.T) {
 	if streamText.String() != "step1-inspectingstep2-mutatingstep3-complete" {
 		t.Fatalf("combined SSE text_delta = %q, want %q", streamText.String(), "step1-inspectingstep2-mutatingstep3-complete")
 	}
-	if actionCount == 0 || msgAppends < 5 {
-		t.Fatalf("unexpected event counts: action.updated=%d message.appended=%d", actionCount, msgAppends)
+	if !slices.Equal(appendedSeqs, []int64{1, 2, 3, 4, 5, 6}) {
+		t.Fatalf("SSE message.appended seqs = %v, want [1 2 3 4 5 6]", appendedSeqs)
+	}
+	for toolUseID, wantStep := range map[string]int{"call_read_1": 1, "call_mutate_1": 2} {
+		if actionSteps[toolUseID] != wantStep {
+			t.Fatalf("SSE action.updated step for %s = %d, want %d", toolUseID, actionSteps[toolUseID], wantStep)
+		}
+		states := actionStates[toolUseID]
+		runIdx := slices.Index(states, store.ActionStateRunning)
+		accIdx := slices.Index(states, store.ActionStateAccepted)
+		if runIdx < 0 || accIdx < 0 || runIdx >= accIdx {
+			t.Fatalf("SSE action.updated transitions for %s = %v, want running before ACCEPTED", toolUseID, states)
+		}
 	}
 	if readTool.calls.Load() != 1 || mutateTool.calls.Load() != 1 {
 		t.Fatalf("tool call counts = (read=%d, mutate=%d), want (1, 1)", readTool.calls.Load(), mutateTool.calls.Load())
@@ -1086,13 +1342,13 @@ func TestSlice1ComponentClosedLoop(t *testing.T) {
 		t.Fatalf("unexpected action[1]: %+v", a1)
 	}
 
-	// --- Stage 3: 5-Bucket Usage Accounting (Exact Pricing + Unknown Cost == null) ---
+	// --- Stage 3: 5-Bucket Usage Accounting (Exact Pricing + Unknown Cost == JSON null) ---
 	rawRun, _ := api.doJSON(t, http.MethodGet, "/api/runs/"+runID, nil, http.StatusOK)
 	runObj := mustDecodeJSON[e2eRunDTO](t, rawRun)
 	wantTokens := model.TokenTotals{
 		UncachedInputTokens: 1000 + 400 + 300,
 		CacheReadTokens:     500 + 600 + 900,
-		CacheWriteTokens:    200 + 0 + 0,
+		CacheWriteTokens:    200 + 100 + 50,
 		OutputTokens:        100 + 150 + 250,
 		ReasoningTokens:     50 + 0 + 50,
 	}
@@ -1102,20 +1358,21 @@ func TestSlice1ComponentClosedLoop(t *testing.T) {
 	if runObj.UsageTotal.CallCount != 3 || runObj.UsageTotal.UnknownCostCount != 0 {
 		t.Fatalf("run usage_total call/unknown counts = (%d, %d), want (3, 0)", runObj.UsageTotal.CallCount, runObj.UsageTotal.UnknownCostCount)
 	}
-	// Exact USD: (1700*2.0 + 2000*0.5 + 200*1.0 + 500*8.0 + 100*12.0) / 1e6 = 9800 / 1e6 = 0.0098.
-	const wantExactCost = 0.0098
-	if runObj.UsageTotal.Cost.Status != model.CostStatusExact || runObj.UsageTotal.Cost.CostUSD == nil || math.Abs(*runObj.UsageTotal.Cost.CostUSD-wantExactCost) > 1e-12 {
+	// Exact USD: (1700*2.0 + 2000*0.5 + 350*1.0 + 500*8.0 + 100*12.0) / 1e6 = 9950 / 1e6 = 0.00995.
+	const wantExactCost = 0.00995
+	if runObj.UsageTotal.Cost.Status != model.CostStatusExact || runObj.UsageTotal.Cost.CostUSD == nil {
 		t.Fatalf("run usage_total.cost = %+v, want exact %v", runObj.UsageTotal.Cost, wantExactCost)
 	}
-	// Main cache hit rate: cache_read=2000 / total_input=(1700+2000+200)=3900.
-	wantHitRate := 2000.0 / 3900.0
-	if runObj.UsageTotal.MainCacheReadTokens != 2000 || runObj.UsageTotal.MainCacheInputTokens != 3900 ||
-		runObj.UsageTotal.MainCacheHitRate == nil || math.Abs(*runObj.UsageTotal.MainCacheHitRate-wantHitRate) > 1e-12 {
+	assertFloatNear(t, *runObj.UsageTotal.Cost.CostUSD, wantExactCost, 1e-12, "run usage_total.cost.cost_usd")
+	// Main cache hit rate: cache_read=2000 / total_input=(1700+2000+350)=4050.
+	wantHitRate := 2000.0 / 4050.0
+	if runObj.UsageTotal.MainCacheReadTokens != 2000 || runObj.UsageTotal.MainCacheInputTokens != 4050 || runObj.UsageTotal.MainCacheHitRate == nil {
 		t.Fatalf("unexpected main cache metrics: read=%d input=%d rate=%v",
 			runObj.UsageTotal.MainCacheReadTokens, runObj.UsageTotal.MainCacheInputTokens, runObj.UsageTotal.MainCacheHitRate)
 	}
+	assertFloatNear(t, *runObj.UsageTotal.MainCacheHitRate, wantHitRate, 1e-12, "run usage_total.main_cache_hit_rate")
 
-	// Verify unknown pricing strictly reports cost_usd == null (never 0) on both Run and Message.
+	// Verify unknown pricing strictly reports explicit JSON `"cost_usd": null` (never omitted or 0) on both Run detail and Message.
 	rawUnpricedSess, _ := api.doJSON(t, http.MethodPost, "/api/sessions", map[string]any{
 		"title":        "slice1-unpriced-session",
 		"active_model": "unpriced/m-unpriced",
@@ -1125,17 +1382,16 @@ func TestSlice1ComponentClosedLoop(t *testing.T) {
 	api.doJSON(t, http.MethodPost, "/api/sessions/"+unpricedSess.ID+"/messages", map[string]any{
 		"text": "check unknown cost invariant",
 	}, http.StatusAccepted)
-	unpricedRun := waitLatestSessionRunTerminal(t, api, unpricedSess.ID)
-	if unpricedRun.Status != store.RunStatusCompleted {
-		t.Fatalf("unpriced run status = %q, want completed", unpricedRun.Status)
+	unpricedRunListed := waitLatestSessionRunTerminal(t, api, unpricedSess.ID, "")
+	if unpricedRunListed.Status != store.RunStatusCompleted {
+		t.Fatalf("unpriced run status = %q, want completed", unpricedRunListed.Status)
 	}
 
-	rawUnpricedRun, _ := api.doJSON(t, http.MethodGet, "/api/runs/"+unpricedRun.ID, nil, http.StatusOK)
-	if !bytes.Contains(rawUnpricedRun, []byte(`"cost_usd":null`)) {
-		t.Fatalf("unpriced run JSON must explicitly encode \"cost_usd\":null, got: %s", string(rawUnpricedRun))
-	}
+	rawUnpricedRun, _ := api.doJSON(t, http.MethodGet, "/api/runs/"+unpricedRunListed.ID, nil, http.StatusOK)
+	assertJSONNullAtPath(t, rawUnpricedRun, "usage_total", "cost", "cost_usd")
+	unpricedRun := mustDecodeJSON[e2eRunDTO](t, rawUnpricedRun)
 	if unpricedRun.UsageTotal.Cost.Status != model.CostStatusUnknown || unpricedRun.UsageTotal.Cost.CostUSD != nil {
-		t.Fatalf("unpriced run cost = %+v, want status=unknown cost_usd=nil", unpricedRun.UsageTotal.Cost)
+		t.Fatalf("unpriced run detail cost = %+v, want status=unknown cost_usd=nil", unpricedRun.UsageTotal.Cost)
 	}
 	if unpricedRun.UsageTotal.UnknownCostCount != 1 || unpricedRun.UsageTotal.KnownCostUSD != 0 {
 		t.Fatalf("unpriced run unknown_cost_count=%d known_cost_usd=%v, want (1, 0)",
@@ -1151,21 +1407,26 @@ func TestSlice1ComponentClosedLoop(t *testing.T) {
 	if len(unpricedMsgs.Items) != 2 {
 		t.Fatalf("unpriced session message count = %d, want 2", len(unpricedMsgs.Items))
 	}
+	var rawMsgPage struct {
+		Items []json.RawMessage `json:"items"`
+	}
+	if err := json.Unmarshal(rawUnpricedMsgs, &rawMsgPage); err != nil || len(rawMsgPage.Items) != 2 {
+		t.Fatalf("decode raw unpriced messages page failed: %v", err)
+	}
+	assertJSONNullAtPath(t, rawMsgPage.Items[1], "cost", "cost_usd")
 	assistMsg := unpricedMsgs.Items[1]
 	if assistMsg.Role != model.RoleAssistant || assistMsg.Cost.Status != model.CostStatusUnknown || assistMsg.Cost.CostUSD != nil {
 		t.Fatalf("unpriced assistant message cost = %+v, want unknown/nil", assistMsg.Cost)
 	}
 
-	// --- Stage 4: Exact Fork Truncation by (run_id, step_no) + Incomplete-Step Rejection ---
+	// --- Stage 4: Exact Fork Truncation by (run_id, step_no), Paired Content Check & Child Continuation ---
 	rawSrcMsgs, _ := api.doJSON(t, http.MethodGet, "/api/sessions/"+sess.ID+"/messages", nil, http.StatusOK)
 	srcMsgs := mustDecodeJSON[server.PageResponse[e2eMessageDTO]](t, rawSrcMsgs)
-	// Expected source history: seq 1 user, seq 2 step1 assistant(tool_use), seq 3 step1 tool_result,
-	// seq 4 step2 assistant(tool_use), seq 5 step2 tool_result, seq 6 step3 assistant(final).
 	if len(srcMsgs.Items) != 6 {
 		t.Fatalf("source session messages = %d, want 6", len(srcMsgs.Items))
 	}
 
-	// Attempting to split step 1 assistant(tool_use) at seq=2 without its paired tool_result at seq=3 must fail with 409.
+	// Splitting step 1 assistant(tool_use) at seq=2 without its paired tool_result at seq=3 must fail with 409.
 	rawBadFork, _ := api.doJSON(t, http.MethodPost, "/api/sessions/"+sess.ID+"/fork", map[string]any{
 		"up_to_seq": 2,
 	}, http.StatusConflict)
@@ -1174,7 +1435,7 @@ func TestSlice1ComponentClosedLoop(t *testing.T) {
 		t.Fatalf("incomplete-step fork error code = %q, want %q", badForkErr.Error.Code, server.ErrCodeConflict)
 	}
 
-	// Fork exactly at (run_id, step_no=1): keeps seq 1..3 (user + step1 assistant + step1 tool_result) and truncates step 2 & 3.
+	// Fork exactly at (run_id, step_no=1): keeps seq 1..3 (user + step1 assistant + step1 tool_result).
 	rawFork, _ := api.doJSON(t, http.MethodPost, "/api/sessions/"+sess.ID+"/fork", map[string]any{
 		"run_id":  runID,
 		"step_no": 1,
@@ -1190,15 +1451,38 @@ func TestSlice1ComponentClosedLoop(t *testing.T) {
 	if len(forkMsgs.Items) != 3 {
 		t.Fatalf("forked session messages = %d, want 3", len(forkMsgs.Items))
 	}
-	wantRoles := []model.Role{model.RoleUser, model.RoleAssistant, model.RoleToolResult}
-	for i, wantRole := range wantRoles {
-		if forkMsgs.Items[i].Seq != int64(i+1) || forkMsgs.Items[i].Role != wantRole {
-			t.Fatalf("fork message[%d] = (seq=%d, role=%q), want (%d, %q)",
-				i, forkMsgs.Items[i].Seq, forkMsgs.Items[i].Role, i+1, wantRole)
+	for i := range 3 {
+		src, dst := srcMsgs.Items[i], forkMsgs.Items[i]
+		if dst.Seq != int64(i+1) || dst.Role != src.Role || dst.SessionID != forked.ID {
+			t.Fatalf("fork message[%d] metadata mismatch: got (seq=%d, role=%q, sess=%q), want (%d, %q, %q)",
+				i, dst.Seq, dst.Role, dst.SessionID, i+1, src.Role, forked.ID)
+		}
+		if !reflect.DeepEqual(dst.Content, src.Content) {
+			t.Fatalf("fork message[%d] content diverged from source:\ngot:  %+v\nwant: %+v", i, dst.Content, src.Content)
 		}
 	}
-	if forkMsgs.Items[2].Content[0].ToolOutput != `read:{"path":"go.mod"}` {
-		t.Fatalf("forked step1 tool_result output = %q, want read:{\"path\":\"go.mod\"}", forkMsgs.Items[2].Content[0].ToolOutput)
+
+	// Continue running independently on the forked child session and prove parent history stays untouched.
+	api.doJSON(t, http.MethodPost, "/api/sessions/"+forked.ID+"/messages", map[string]any{
+		"text": "continue on child branch",
+	}, http.StatusAccepted)
+	forkRun := waitLatestSessionRunTerminal(t, api, forked.ID, "")
+	if forkRun.Status != store.RunStatusCompleted {
+		t.Fatalf("forked child run status = %q, want completed", forkRun.Status)
+	}
+
+	rawForkMsgsAfter, _ := api.doJSON(t, http.MethodGet, "/api/sessions/"+forked.ID+"/messages", nil, http.StatusOK)
+	forkMsgsAfter := mustDecodeJSON[server.PageResponse[e2eMessageDTO]](t, rawForkMsgsAfter)
+	if len(forkMsgsAfter.Items) != 5 ||
+		forkMsgsAfter.Items[3].Seq != 4 || forkMsgsAfter.Items[3].Role != model.RoleUser || forkMsgsAfter.Items[3].Content[0].Text != "continue on child branch" ||
+		forkMsgsAfter.Items[4].Seq != 5 || forkMsgsAfter.Items[4].Role != model.RoleAssistant || forkMsgsAfter.Items[4].Content[0].Text != "fork-child-reply" {
+		t.Fatalf("unexpected forked child history after continuation: %+v", forkMsgsAfter.Items)
+	}
+
+	rawParentMsgsAfter, _ := api.doJSON(t, http.MethodGet, "/api/sessions/"+sess.ID+"/messages", nil, http.StatusOK)
+	parentMsgsAfter := mustDecodeJSON[server.PageResponse[e2eMessageDTO]](t, rawParentMsgsAfter)
+	if !reflect.DeepEqual(parentMsgsAfter.Items, srcMsgs.Items) {
+		t.Fatalf("parent session history was mutated by child branch execution")
 	}
 }
 
@@ -1240,24 +1524,17 @@ func TestSlice1SSEReconnectAndResync(t *testing.T) {
 		if err != nil {
 			t.Fatalf("core.New: %v", err)
 		}
-		t.Cleanup(func() {
-			select {
-			case <-release:
-			default:
-				close(release)
-			}
-			_ = rt.Close()
-		})
 		if err := rt.Start(context.Background()); err != nil {
+			_ = rt.Close()
 			t.Fatalf("rt.Start: %v", err)
 		}
 		srv, err := server.New(rt)
 		if err != nil {
+			_ = rt.Close()
 			t.Fatalf("server.New: %v", err)
 		}
-		t.Cleanup(srv.Close)
 		ts := httptest.NewServer(srv.Handler())
-		t.Cleanup(ts.Close)
+		registerComponentCleanup(t, release, srv, ts, rt)
 		api := newE2EAPIClient(ts.URL)
 
 		api.doJSON(t, http.MethodPut, "/api/providers/replay", map[string]any{
@@ -1278,6 +1555,7 @@ func TestSlice1SSEReconnectAndResync(t *testing.T) {
 			"instance_id": {snapCursor.InstanceID},
 			"session_id":  {sess.ID},
 		}, "")
+		defer sse1.Close()
 
 		api.doJSON(t, http.MethodPost, "/api/sessions/"+sess.ID+"/messages", map[string]any{
 			"text": "stream four chunks",
@@ -1309,7 +1587,7 @@ func TestSlice1SSEReconnectAndResync(t *testing.T) {
 
 		// Let the remaining chunks and run completion emit while disconnected.
 		close(release)
-		runObj := waitLatestSessionRunTerminal(t, api, sess.ID)
+		runObj := waitLatestSessionRunTerminal(t, api, sess.ID, "")
 		if runObj.Status != store.RunStatusCompleted {
 			t.Fatalf("run status = %q, want completed", runObj.Status)
 		}
@@ -1321,7 +1599,6 @@ func TestSlice1SSEReconnectAndResync(t *testing.T) {
 			"instance_id": {snapCursor.InstanceID},
 			"session_id":  {sess.ID},
 		}, lastFrameID)
-		defer sse2.Close()
 
 		var part2Events []core.Event
 		for {
@@ -1366,7 +1643,6 @@ func TestSlice1SSEReconnectAndResync(t *testing.T) {
 			"instance_id": {midCursor.InstanceID},
 			"session_id":  {sess.ID},
 		}, "")
-		defer sse3.Close()
 
 		var queryTail strings.Builder
 		var querySeqs []uint64
@@ -1423,17 +1699,17 @@ func TestSlice1SSEReconnectAndResync(t *testing.T) {
 		if err != nil {
 			t.Fatalf("core.New: %v", err)
 		}
-		t.Cleanup(func() { _ = rt.Close() })
 		if err := rt.Start(context.Background()); err != nil {
+			_ = rt.Close()
 			t.Fatalf("rt.Start: %v", err)
 		}
 		srv, err := server.New(rt)
 		if err != nil {
+			_ = rt.Close()
 			t.Fatalf("server.New: %v", err)
 		}
-		t.Cleanup(srv.Close)
 		ts := httptest.NewServer(srv.Handler())
-		t.Cleanup(ts.Close)
+		registerComponentCleanup(t, nil, srv, ts, rt)
 		api := newE2EAPIClient(ts.URL)
 
 		api.doJSON(t, http.MethodPut, "/api/providers/replay", map[string]any{
@@ -1451,32 +1727,24 @@ func TestSlice1SSEReconnectAndResync(t *testing.T) {
 		api.doJSON(t, http.MethodPost, "/api/sessions/"+sess.ID+"/messages", map[string]any{
 			"text": "overflow ring buffer",
 		}, http.StatusAccepted)
-		runObj := waitLatestSessionRunTerminal(t, api, sess.ID)
+		runObj := waitLatestSessionRunTerminal(t, api, sess.ID, "")
 		if runObj.Status != store.RunStatusCompleted {
 			t.Fatalf("run status = %q, want completed", runObj.Status)
 		}
 
-		// Reconnect with evicted cursor -> must emit resync_required(cursor_evicted) with no id: line and close.
+		// Reconnect with evicted cursor -> must emit resync_required("cursor_evicted") with no id: line and close.
 		sseEvicted, _ := openE2ESSE(t, ts.URL, url.Values{
 			"after_seq":   {strconv.FormatUint(oldCursor.Seq, 10)},
 			"instance_id": {oldCursor.InstanceID},
 			"session_id":  {sess.ID},
 		}, "")
-		defer sseEvicted.Close()
 
 		frame, ok := sseEvicted.nextFrame(t, slice1WaitTimeout)
 		if !ok {
 			t.Fatalf("expected resync_required frame, got EOF")
 		}
-		if frame.ID != "" {
-			t.Fatalf("resync_required frame must NOT carry SSE id:, got %q", frame.ID)
-		}
-		if frame.EventType != string(core.EventResyncRequired) || frame.Event.Type != core.EventResyncRequired || frame.Event.Seq != 0 {
-			t.Fatalf("unexpected resync frame envelope: %+v", frame)
-		}
-		if frame.Event.Resync == nil ||
-			frame.Event.Resync.Reason != core.ResyncReasonCursorEvicted ||
-			frame.Event.Resync.RequestedAfterSeq != oldCursor.Seq ||
+		assertResyncWireReason(t, frame, "cursor_evicted")
+		if frame.Event.Resync.RequestedAfterSeq != oldCursor.Seq ||
 			frame.Event.Resync.OldestBufferedSeq <= oldCursor.Seq+1 ||
 			frame.Event.Resync.CurrentInstanceID != oldCursor.InstanceID {
 			t.Fatalf("unexpected cursor_evicted payload: %+v", frame.Event.Resync)
@@ -1496,17 +1764,13 @@ func TestSlice1SSEReconnectAndResync(t *testing.T) {
 			"instance_id": {resyncCursor.InstanceID},
 			"session_id":  {sess.ID},
 		}, "")
-		defer sseLive.Close()
 
 		api.doJSON(t, http.MethodPatch, "/api/sessions/"+sess.ID, map[string]any{
 			"version": sess.Version,
 			"title":   "resynced-ok",
 		}, http.StatusOK)
 
-		liveFrame, ok := sseLive.nextFrame(t, slice1WaitTimeout)
-		if !ok || liveFrame.Event.Type != core.EventSessionUpdated || liveFrame.Event.Seq <= resyncCursor.Seq {
-			t.Fatalf("expected live session.updated after resync, got (%+v, ok=%v)", liveFrame, ok)
-		}
+		waitForSessionUpdated(t, sseLive, resyncCursor.Seq, resyncCursor.InstanceID, sess.ID, "resynced-ok", sess.Version+1)
 	})
 
 	t.Run("ServerRestart_NewSeqOvertakesOldCursor_TriggersServerRestarted", func(t *testing.T) {
@@ -1520,13 +1784,23 @@ func TestSlice1SSEReconnectAndResync(t *testing.T) {
 			t.Fatalf("core.New (inst1): %v", err)
 		}
 		if err := rt1.Start(context.Background()); err != nil {
+			_ = rt1.Close()
 			t.Fatalf("rt1.Start: %v", err)
 		}
 		srv1, err := server.New(rt1)
 		if err != nil {
+			_ = rt1.Close()
 			t.Fatalf("server.New (inst1): %v", err)
 		}
 		ts1 := httptest.NewServer(srv1.Handler())
+		inst1Closed := false
+		t.Cleanup(func() {
+			if !inst1Closed {
+				srv1.Close()
+				ts1.Close()
+				_ = rt1.Close()
+			}
+		})
 		api1 := newE2EAPIClient(ts1.URL)
 
 		api1.doJSON(t, http.MethodPut, "/api/providers/replay", map[string]any{
@@ -1549,12 +1823,14 @@ func TestSlice1SSEReconnectAndResync(t *testing.T) {
 		}
 		oldLastEventID := oldCursor.String()
 
-		// Cleanly shut down Instance 1.
+		// Cleanly shut down Instance 1 before launching Instance 2 on the same home.
 		srv1.Close()
 		ts1.Close()
 		if err := rt1.Close(); err != nil {
+			inst1Closed = true
 			t.Fatalf("rt1.Close: %v", err)
 		}
+		inst1Closed = true
 
 		// --- Instance 2: restart on the same home, advance seq well PAST oldCursor.Seq ---
 		replay2 := model.NewReplayProvider([]model.ReplayTurn{
@@ -1575,24 +1851,24 @@ func TestSlice1SSEReconnectAndResync(t *testing.T) {
 		if err != nil {
 			t.Fatalf("core.New (inst2): %v", err)
 		}
-		t.Cleanup(func() { _ = rt2.Close() })
 		if err := rt2.Start(context.Background()); err != nil {
+			_ = rt2.Close()
 			t.Fatalf("rt2.Start: %v", err)
 		}
 		srv2, err := server.New(rt2)
 		if err != nil {
+			_ = rt2.Close()
 			t.Fatalf("server.New (inst2): %v", err)
 		}
-		t.Cleanup(srv2.Close)
 		ts2 := httptest.NewServer(srv2.Handler())
-		t.Cleanup(ts2.Close)
+		registerComponentCleanup(t, nil, srv2, ts2, rt2)
 		api2 := newE2EAPIClient(ts2.URL)
 
 		// Drive a full run on Instance 2 so its latest_seq strictly overtakes oldCursor.Seq.
 		api2.doJSON(t, http.MethodPost, "/api/sessions/"+sess1.ID+"/messages", map[string]any{
 			"text": "advance sequence past old cursor",
 		}, http.StatusAccepted)
-		run2 := waitLatestSessionRunTerminal(t, api2, sess1.ID)
+		run2 := waitLatestSessionRunTerminal(t, api2, sess1.ID, "")
 		if run2.Status != store.RunStatusCompleted {
 			t.Fatalf("inst2 run status = %q, want completed", run2.Status)
 		}
@@ -1607,25 +1883,17 @@ func TestSlice1SSEReconnectAndResync(t *testing.T) {
 		}
 
 		// Reconnect with old composite Last-Event-ID even though inst2 latest_seq > oldCursor.Seq:
-		// MUST 100% emit resync_required(server_restarted).
+		// MUST 100% emit wire JSON resync_required("server_restarted").
 		sseRestarted, _ := openE2ESSE(t, ts2.URL, url.Values{
 			"session_id": {sess1.ID},
 		}, oldLastEventID)
-		defer sseRestarted.Close()
 
 		frame, ok := sseRestarted.nextFrame(t, slice1WaitTimeout)
 		if !ok {
 			t.Fatalf("expected resync_required(server_restarted), got EOF")
 		}
-		if frame.ID != "" {
-			t.Fatalf("resync_required frame must NOT carry SSE id:, got %q", frame.ID)
-		}
-		if frame.EventType != string(core.EventResyncRequired) || frame.Event.Type != core.EventResyncRequired || frame.Event.Seq != 0 {
-			t.Fatalf("unexpected resync frame: %+v", frame)
-		}
-		if frame.Event.Resync == nil ||
-			frame.Event.Resync.Reason != core.ResyncReasonFutureCursor ||
-			frame.Event.Resync.RequestedAfterSeq != oldCursor.Seq ||
+		assertResyncWireReason(t, frame, "server_restarted")
+		if frame.Event.Resync.RequestedAfterSeq != oldCursor.Seq ||
 			frame.Event.Resync.LatestSeq <= oldCursor.Seq ||
 			frame.Event.Resync.ExpectedInstanceID != oldCursor.InstanceID ||
 			frame.Event.Resync.CurrentInstanceID != inst2Cursor.InstanceID {
@@ -1634,19 +1902,20 @@ func TestSlice1SSEReconnectAndResync(t *testing.T) {
 		}
 		sseRestarted.waitClosed(t, slice1WaitTimeout)
 
-		// Verify stale query cursor (after_seq + old instance_id) also triggers server_restarted.
+		// Verify stale query cursor (after_seq + old instance_id) also triggers wire "server_restarted".
 		sseQueryRestarted, _ := openE2ESSE(t, ts2.URL, url.Values{
 			"after_seq":   {strconv.FormatUint(oldCursor.Seq, 10)},
 			"instance_id": {oldCursor.InstanceID},
 			"session_id":  {sess1.ID},
 		}, "")
-		defer sseQueryRestarted.Close()
 		qFrame, qOK := sseQueryRestarted.nextFrame(t, slice1WaitTimeout)
-		if !qOK || qFrame.ID != "" || qFrame.Event.Type != core.EventResyncRequired || qFrame.Event.Resync == nil ||
-			qFrame.Event.Resync.Reason != core.ResyncReasonFutureCursor ||
-			qFrame.Event.Resync.ExpectedInstanceID != oldCursor.InstanceID ||
+		if !qOK {
+			t.Fatalf("expected query resync_required(server_restarted), got EOF")
+		}
+		assertResyncWireReason(t, qFrame, "server_restarted")
+		if qFrame.Event.Resync.ExpectedInstanceID != oldCursor.InstanceID ||
 			qFrame.Event.Resync.CurrentInstanceID != inst2Cursor.InstanceID {
-			t.Fatalf("unexpected query server_restarted frame: (%+v, ok=%v)", qFrame, qOK)
+			t.Fatalf("unexpected query server_restarted payload: %+v", qFrame.Event.Resync)
 		}
 		sseQueryRestarted.waitClosed(t, slice1WaitTimeout)
 
@@ -1663,35 +1932,381 @@ func TestSlice1SSEReconnectAndResync(t *testing.T) {
 			"instance_id": {freshCursor.InstanceID},
 			"session_id":  {sess1.ID},
 		}, "")
-		defer sseFresh.Close()
 
 		api2.doJSON(t, http.MethodPatch, "/api/sessions/"+sess1.ID, map[string]any{
 			"version": sess1.Version,
 			"title":   "after-restart-resynced",
 		}, http.StatusOK)
-		nextFrame, ok := sseFresh.nextFrame(t, slice1WaitTimeout)
-		if !ok || nextFrame.Event.Type != core.EventSessionUpdated || nextFrame.Event.InstanceID != inst2Cursor.InstanceID {
-			t.Fatalf("expected live event on new instance after resync, got (%+v, ok=%v)", nextFrame, ok)
+		waitForSessionUpdated(t, sseFresh, freshCursor.Seq, inst2Cursor.InstanceID, sess1.ID, "after-restart-resynced", sess1.Version+1)
+	})
+}
+
+// =============================================================================
+// 3. Slice 1 Invariants & Control-Plane End-to-End Matrix
+//    (Invariant #1 length zero-exec, Invariant #6 null hit-rate & mixed pricing,
+//     Invariant #7 mid-stream Abort & session recovery)
+// =============================================================================
+
+func TestSlice1InvariantsAndControlPlane(t *testing.T) {
+	t.Parallel()
+
+	t.Run("NoCacheBreakdownNullHitRate_AndMixedKnownUnknownPricingCostNull", func(t *testing.T) {
+		t.Parallel()
+
+		home := filepath.Join(t.TempDir(), "inv6-home")
+		readTool := &slice1CountingTool{name: "inv6_read", sideEffect: tool.SideEffectReadOnly, prefix: "ok"}
+
+		// Model "partial" has exact rates for uncached/cache_read/output but omits CacheWritePer1M:
+		// - Run 1: single no-cache-breakdown call -> main_cache_hit_rate MUST be explicit JSON null; exact cost computed.
+		// - Run 2: step 1 has cache_write=0 (exact $0.003), step 2 has cache_write=300 (missing rate -> unknown);
+		//   Run 2 rollup MUST keep known_cost_usd=$0.003 while setting cost.status="unknown" and JSON cost.cost_usd=null.
+		replay := model.NewReplayProvider([]model.ReplayTurn{
+			{
+				Events: []model.StreamEvent{
+					{Type: model.StreamEventTextDelta, Delta: "no-cache-reply"},
+					{Type: model.StreamEventUsage, Usage: testkit.UsageNoCache(1000, 200, 0)},
+					{Type: model.StreamEventDone, StopReason: model.StopReasonStop},
+				},
+			},
+			{
+				Events: []model.StreamEvent{
+					{Type: model.StreamEventToolUseStart, ToolUseID: "call_mix_1", ToolName: "inv6_read"},
+					{Type: model.StreamEventToolUseEnd, ToolUseID: "call_mix_1", ToolName: "inv6_read", ToolInput: json.RawMessage(`{"k":1}`)},
+					// Known step: 1000*2.0 + 0*0.5 + 250*4.0 = 3000 / 1e6 = $0.003.
+					{Type: model.StreamEventUsage, Usage: testkit.UsageWithCache(1000, 0, 0, 250, 0)},
+					{Type: model.StreamEventDone, StopReason: model.StopReasonToolUse},
+				},
+			},
+			{
+				Events: []model.StreamEvent{
+					{Type: model.StreamEventTextDelta, Delta: "mixed-done"},
+					// Unknown step: non-zero cache_write (300) on a model without CacheWritePer1M.
+					{Type: model.StreamEventUsage, Usage: testkit.UsageWithCache(500, 200, 300, 100, 0)},
+					{Type: model.StreamEventDone, StopReason: model.StopReasonStop},
+				},
+			},
+		}, model.WithReplayName("partial"))
+
+		rt, err := core.New(
+			core.WithHome(home),
+			core.WithTools(readTool),
+			core.WithProvider("partial", replay),
+			core.WithPollInterval(20*time.Millisecond),
+		)
+		if err != nil {
+			t.Fatalf("core.New: %v", err)
+		}
+		if err := rt.Start(context.Background()); err != nil {
+			_ = rt.Close()
+			t.Fatalf("rt.Start: %v", err)
+		}
+		srv, err := server.New(rt)
+		if err != nil {
+			_ = rt.Close()
+			t.Fatalf("server.New: %v", err)
+		}
+		ts := httptest.NewServer(srv.Handler())
+		registerComponentCleanup(t, nil, srv, ts, rt)
+		api := newE2EAPIClient(ts.URL)
+
+		partialPricing := &model.Pricing{
+			Source:             model.PricingSourceConfigured,
+			InputUncachedPer1M: testkit.Ptr(2.0),
+			CacheReadPer1M:     testkit.Ptr(0.5),
+			OutputPer1M:        testkit.Ptr(4.0),
+		}
+		api.doJSON(t, http.MethodPut, "/api/providers/partial", map[string]any{
+			"name":     "Partial Pricing Provider",
+			"wire_api": model.WireAPIOpenAICompletions,
+			"models": []model.ModelConfig{
+				testkit.ModelCfg("m-partial", func(c *model.ModelConfig) { c.Pricing = partialPricing }),
+			},
+		}, http.StatusOK)
+
+		rawSess, _ := api.doJSON(t, http.MethodPost, "/api/sessions", map[string]any{
+			"active_model": "partial/m-partial",
+		}, http.StatusCreated)
+		sess := mustDecodeJSON[e2eSessionDTO](t, rawSess)
+
+		// Run 1: HasCacheBreakdown=false -> main_cache_hit_rate MUST be JSON null (never 0).
+		api.doJSON(t, http.MethodPost, "/api/sessions/"+sess.ID+"/messages", map[string]any{
+			"text": "no cache breakdown",
+		}, http.StatusAccepted)
+		run1Listed := waitLatestSessionRunTerminal(t, api, sess.ID, "")
+		if run1Listed.Status != store.RunStatusCompleted {
+			t.Fatalf("run1 status = %q, want completed", run1Listed.Status)
+		}
+		rawRun1, _ := api.doJSON(t, http.MethodGet, "/api/runs/"+run1Listed.ID, nil, http.StatusOK)
+		assertJSONNullAtPath(t, rawRun1, "usage_total", "main_cache_hit_rate")
+		run1 := mustDecodeJSON[e2eRunDTO](t, rawRun1)
+		if run1.UsageTotal.Tokens.UncachedInputTokens != 1000 || run1.UsageTotal.Tokens.OutputTokens != 200 ||
+			run1.UsageTotal.MainCacheHitRate != nil {
+			t.Fatalf("unexpected run1 usage_total: %+v", run1.UsageTotal)
+		}
+
+		// Run 2: mixed known + unknown cost within a single Run.
+		api.doJSON(t, http.MethodPost, "/api/sessions/"+sess.ID+"/messages", map[string]any{
+			"text": "trigger mixed known and unknown pricing",
+		}, http.StatusAccepted)
+		run2Listed := waitLatestSessionRunTerminal(t, api, sess.ID, run1.ID)
+		if run2Listed.Status != store.RunStatusCompleted {
+			t.Fatalf("run2 status = %q, want completed", run2Listed.Status)
+		}
+		rawRun2, _ := api.doJSON(t, http.MethodGet, "/api/runs/"+run2Listed.ID, nil, http.StatusOK)
+		assertJSONNullAtPath(t, rawRun2, "usage_total", "cost", "cost_usd")
+		run2 := mustDecodeJSON[e2eRunDTO](t, rawRun2)
+		if run2.UsageTotal.CallCount != 2 || run2.UsageTotal.UnknownCostCount != 1 ||
+			run2.UsageTotal.Cost.Status != model.CostStatusUnknown || run2.UsageTotal.Cost.CostUSD != nil {
+			t.Fatalf("unexpected mixed-pricing run2 summary: %+v", run2.UsageTotal)
+		}
+		assertFloatNear(t, run2.UsageTotal.KnownCostUSD, 0.003, 1e-12, "run2 known_cost_usd")
+		if run2.UsageTotal.Tokens.CacheWriteTokens != 300 {
+			t.Fatalf("run2 cache_write_tokens = %d, want 300 (non-zero in step 2)", run2.UsageTotal.Tokens.CacheWriteTokens)
+		}
+	})
+
+	t.Run("StopReasonLength_TruncatedToolUse_ZeroExecution", func(t *testing.T) {
+		t.Parallel()
+
+		home := filepath.Join(t.TempDir(), "inv1-length-home")
+		mutateTool := &slice1CountingTool{name: "danger_mutate", sideEffect: tool.SideEffectMutating, prefix: "mutated"}
+
+		replay := model.NewReplayProvider([]model.ReplayTurn{
+			{
+				// Step 1: truncated tool_use with StopReasonLength -> MUST NOT execute danger_mutate.
+				Events: []model.StreamEvent{
+					{Type: model.StreamEventTextDelta, Delta: "attempting truncated call"},
+					{Type: model.StreamEventToolUseStart, ToolUseID: "call_trunc_1", ToolName: "danger_mutate"},
+					{Type: model.StreamEventToolUseEnd, ToolUseID: "call_trunc_1", ToolName: "danger_mutate", ToolInput: json.RawMessage(`{"op":"rm"}`)},
+					{Type: model.StreamEventDone, StopReason: model.StopReasonLength},
+				},
+			},
+			{
+				// Step 2: model receives synthetic truncation error tool_result and finishes cleanly with text.
+				Events: []model.StreamEvent{
+					{Type: model.StreamEventTextDelta, Delta: "split-and-recovered"},
+					{Type: model.StreamEventDone, StopReason: model.StopReasonStop},
+				},
+			},
+		}, model.WithReplayName("replay"))
+
+		rt, err := core.New(
+			core.WithHome(home),
+			core.WithTools(mutateTool),
+			core.WithProvider("replay", replay),
+			core.WithPollInterval(20*time.Millisecond),
+		)
+		if err != nil {
+			t.Fatalf("core.New: %v", err)
+		}
+		if err := rt.Start(context.Background()); err != nil {
+			_ = rt.Close()
+			t.Fatalf("rt.Start: %v", err)
+		}
+		srv, err := server.New(rt)
+		if err != nil {
+			_ = rt.Close()
+			t.Fatalf("server.New: %v", err)
+		}
+		ts := httptest.NewServer(srv.Handler())
+		registerComponentCleanup(t, nil, srv, ts, rt)
+		api := newE2EAPIClient(ts.URL)
+
+		api.doJSON(t, http.MethodPut, "/api/providers/replay", map[string]any{
+			"name":     "Replay",
+			"wire_api": model.WireAPIOpenAICompletions,
+			"models":   []model.ModelConfig{testkit.ModelCfg("r1")},
+		}, http.StatusOK)
+
+		rawSess, _ := api.doJSON(t, http.MethodPost, "/api/sessions", map[string]any{
+			"active_model": "replay/r1",
+		}, http.StatusCreated)
+		sess := mustDecodeJSON[e2eSessionDTO](t, rawSess)
+
+		api.doJSON(t, http.MethodPost, "/api/sessions/"+sess.ID+"/messages", map[string]any{
+			"text": "run truncated tool test",
+		}, http.StatusAccepted)
+		runObj := waitLatestSessionRunTerminal(t, api, sess.ID, "")
+		if runObj.Status != store.RunStatusCompleted || runObj.CurrentStep != 2 {
+			t.Fatalf("run = (status=%q, step=%d), want (completed, 2) after synthetic length recovery",
+				runObj.Status, runObj.CurrentStep)
+		}
+		if mutateTool.calls.Load() != 0 {
+			t.Fatalf("truncated tool_use MUST NOT execute: danger_mutate calls = %d, want 0", mutateTool.calls.Load())
+		}
+
+		rawActions, _ := api.doJSON(t, http.MethodGet, "/api/runs/"+runObj.ID+"/actions", nil, http.StatusOK)
+		actionsResp := mustDecodeJSON[e2eRunActionsDTO](t, rawActions)
+		if len(actionsResp.Actions) != 0 {
+			t.Fatalf("expected 0 executed actions for truncated tool_use, got %+v", actionsResp.Actions)
+		}
+
+		rawMsgs, _ := api.doJSON(t, http.MethodGet, "/api/sessions/"+sess.ID+"/messages", nil, http.StatusOK)
+		msgs := mustDecodeJSON[server.PageResponse[e2eMessageDTO]](t, rawMsgs)
+		if len(msgs.Items) != 4 {
+			t.Fatalf("expected 4 messages [user, assistant(length), synthetic tool_result, assistant(stop)], got %d", len(msgs.Items))
+		}
+		if msgs.Items[1].Role != model.RoleAssistant || msgs.Items[1].StopReason != model.StopReasonLength {
+			t.Fatalf("message[1] = (role=%q, stop=%q), want (assistant, length)", msgs.Items[1].Role, msgs.Items[1].StopReason)
+		}
+		synth := msgs.Items[2]
+		if synth.Role != model.RoleToolResult || len(synth.Content) != 1 ||
+			synth.Content[0].ToolUseID != "call_trunc_1" || !synth.Content[0].IsError {
+			t.Fatalf("expected synthetic error tool_result paired with call_trunc_1, got %+v", synth)
+		}
+		if msgs.Items[3].Role != model.RoleAssistant || msgs.Items[3].Content[0].Text != "split-and-recovered" {
+			t.Fatalf("unexpected recovery message[3]: %+v", msgs.Items[3])
+		}
+	})
+
+	t.Run("MidStreamAbort_ReleasesSessionAndAllowsNextRun", func(t *testing.T) {
+		t.Parallel()
+
+		home := filepath.Join(t.TempDir(), "inv7-abort-home")
+		release := make(chan struct{})
+		replay := model.NewReplayProvider([]model.ReplayTurn{
+			{
+				Events: []model.StreamEvent{
+					{Type: model.StreamEventTextDelta, Delta: "abort-part-1-"},
+					{Type: model.StreamEventTextDelta, Delta: "abort-part-2-"},
+					{Type: model.StreamEventTextDelta, Delta: "never-reached"},
+					{Type: model.StreamEventDone, StopReason: model.StopReasonStop},
+				},
+			},
+			{
+				Events: []model.StreamEvent{
+					{Type: model.StreamEventTextDelta, Delta: "recovered-next-run"},
+					{Type: model.StreamEventDone, StopReason: model.StopReasonStop},
+				},
+			},
+		}, model.WithReplayName("replay"))
+		gated := &gatedReplayProvider{inner: replay, gateAfter: 2, release: release}
+
+		rt, err := core.New(
+			core.WithHome(home),
+			core.WithProvider("replay", gated),
+			core.WithPollInterval(20*time.Millisecond),
+		)
+		if err != nil {
+			t.Fatalf("core.New: %v", err)
+		}
+		if err := rt.Start(context.Background()); err != nil {
+			_ = rt.Close()
+			t.Fatalf("rt.Start: %v", err)
+		}
+		srv, err := server.New(rt)
+		if err != nil {
+			_ = rt.Close()
+			t.Fatalf("server.New: %v", err)
+		}
+		ts := httptest.NewServer(srv.Handler())
+		registerComponentCleanup(t, release, srv, ts, rt)
+		api := newE2EAPIClient(ts.URL)
+
+		api.doJSON(t, http.MethodPut, "/api/providers/replay", map[string]any{
+			"name":     "Replay",
+			"wire_api": model.WireAPIOpenAICompletions,
+			"models":   []model.ModelConfig{testkit.ModelCfg("r1")},
+		}, http.StatusOK)
+
+		rawSess, sessHdr := api.doJSON(t, http.MethodPost, "/api/sessions", map[string]any{
+			"active_model": "replay/r1",
+		}, http.StatusCreated)
+		sess := mustDecodeJSON[e2eSessionDTO](t, rawSess)
+		snapCursor := parseSnapshotCursor(t, sessHdr)
+
+		sse, _ := openE2ESSE(t, ts.URL, url.Values{
+			"after_seq":   {strconv.FormatUint(snapCursor.Seq, 10)},
+			"instance_id": {snapCursor.InstanceID},
+			"session_id":  {sess.ID},
+		}, "")
+
+		api.doJSON(t, http.MethodPost, "/api/sessions/"+sess.ID+"/messages", map[string]any{
+			"text": "run to abort mid-stream",
+		}, http.StatusAccepted)
+
+		var (
+			abortedRunID string
+			deltaCount   int
+		)
+		for deltaCount < 2 {
+			frame, ok := sse.nextFrame(t, slice1WaitTimeout)
+			if !ok {
+				t.Fatalf("SSE closed before 2nd delta arrived")
+			}
+			if frame.Event.RunID != "" && abortedRunID == "" {
+				abortedRunID = frame.Event.RunID
+			}
+			if frame.Event.Type == core.EventStreamEvent && frame.Event.Stream != nil && frame.Event.Stream.Type == model.StreamEventTextDelta {
+				deltaCount++
+			}
+		}
+		if abortedRunID == "" {
+			t.Fatalf("expected non-empty runID before abort")
+		}
+
+		// Issue precise POST /api/runs/{id}/abort while stream is paused at the gate, then unblock gate.
+		rawAbort, _ := api.doJSON(t, http.MethodPost, "/api/runs/"+abortedRunID+"/abort", map[string]any{}, http.StatusOK)
+		abortResp := mustDecodeJSON[e2eAbortRunDTO](t, rawAbort)
+		if !abortResp.Aborted || abortResp.RunID != abortedRunID {
+			t.Fatalf("unexpected abort response: %+v", abortResp)
+		}
+		close(release)
+
+		for {
+			frame, ok := sse.nextFrame(t, slice1WaitTimeout)
+			if !ok {
+				t.Fatalf("SSE closed before run.finished(aborted)")
+			}
+			if frame.Event.Type == core.EventRunFinished && frame.Event.RunID == abortedRunID {
+				var fin core.RunEventData
+				if err := json.Unmarshal(frame.Event.Data, &fin); err != nil {
+					t.Fatalf("decode aborted run.finished: %v", err)
+				}
+				if fin.Status != store.RunStatusAborted {
+					t.Fatalf("aborted run.finished status = %q, want aborted", fin.Status)
+				}
+				break
+			}
+		}
+
+		rawAbortedRun, _ := api.doJSON(t, http.MethodGet, "/api/runs/"+abortedRunID, nil, http.StatusOK)
+		abortedRun := mustDecodeJSON[e2eRunDTO](t, rawAbortedRun)
+		if abortedRun.Status != store.RunStatusAborted {
+			t.Fatalf("GET /api/runs/%s status = %q, want aborted", abortedRunID, abortedRun.Status)
+		}
+
+		// Submit a new message on the same session and verify normal execution resumes cleanly.
+		api.doJSON(t, http.MethodPost, "/api/sessions/"+sess.ID+"/messages", map[string]any{
+			"text": "next turn after abort",
+		}, http.StatusAccepted)
+		nextRun := waitLatestSessionRunTerminal(t, api, sess.ID, abortedRunID)
+		if nextRun.Status != store.RunStatusCompleted {
+			t.Fatalf("post-abort run status = %q, want completed", nextRun.Status)
 		}
 	})
 }
 
 // =============================================================================
-// 3. Real Process-Entry Layer
+// 4. Real Process-Entry Layer
 //    (Real cli.Run(serve) + cli.Run(run/ls) + Loopback OpenAI SSE Protocol Stub)
 // =============================================================================
 
 func TestSlice1RealServeAndCLIProcessLoop(t *testing.T) {
-	// Not t.Parallel(): exercises real cli.Run(serve) expanding an actual OS environment variable via t.Setenv.
+	// Not t.Parallel(): uses t.Setenv for OS env expansion & loopback proxy isolation.
 	const (
 		stubEnvVar = "ERI_E2E_LOOPBACK_API_KEY"
 		stubAPIKey = "sk-loopback-e2e-99887766"
 	)
 	t.Setenv(stubEnvVar, stubAPIKey)
+	t.Setenv("NO_PROXY", "127.0.0.1,localhost")
+	t.Setenv("no_proxy", "127.0.0.1,localhost")
 
 	home := filepath.Join(t.TempDir(), "real-serve-home")
 
 	// Start a deterministic local loopback OpenAI Chat Completions SSE protocol stub ($0, zero internet).
+	// Turn 1: prompt=1200 (cached=200 => uncached=1000), completion=150 (reasoning=50 => output=100).
+	// Turn 2: prompt=1600 (cached=600 => uncached=1000), completion=200 (reasoning=0 => output=200).
 	stub := startLoopbackOpenAIStub(t, stubAPIKey, []loopbackOpenAITurn{
 		{
 			Deltas:           []string{"hello ", "from ", "loopback!"},
@@ -1711,13 +2326,6 @@ func TestSlice1RealServeAndCLIProcessLoop(t *testing.T) {
 
 	// Launch real `eri serve --home <temp> --addr 127.0.0.1:0`.
 	serve1 := startRealServe(t, home)
-	serve1Stopped := false
-	t.Cleanup(func() {
-		if !serve1Stopped {
-			serve1.Stop(t)
-		}
-	})
-
 	api1 := newE2EAPIClient(serve1.baseURL)
 
 	// Configure loopback provider (with exact pricing) and ${ENV_VAR} auth via the live serve HTTP API.
@@ -1745,6 +2353,7 @@ func TestSlice1RealServeAndCLIProcessLoop(t *testing.T) {
 	if !authView.Configured || authView.MaskedValue != "sk-****7766" || !slices.Equal(authView.EnvVars, []string{stubEnvVar}) {
 		t.Fatalf("unexpected loopback auth view: %+v", authView)
 	}
+	assertAuthFilePerm0600(t, home)
 
 	// Confirm the live `eri serve` process holds runtime.lock exclusively.
 	if lock, err := core.AcquireSchedulerLock(home); err == nil {
@@ -1754,9 +2363,11 @@ func TestSlice1RealServeAndCLIProcessLoop(t *testing.T) {
 		t.Fatalf("AcquireSchedulerLock error = %v, want ErrSchedulerLocked", err)
 	}
 
-	// Run turn 1 via real `eri run --home <home> ...` -> must proxy over HTTP/SSE without stealing runtime.lock.
+	// Run turn 1 via real `eri run --home <home> ...` with bounded context timeout.
+	runCtx1, runCancel1 := context.WithTimeout(context.Background(), slice1WaitTimeout)
+	defer runCancel1()
 	var runOut1, runErr1 bytes.Buffer
-	if code := cli.Run(context.Background(), []string{"run", "--home", home, "--model", "loopback/gpt-stub", "hello loopback"}, &runOut1, &runErr1); code != 0 {
+	if code := cli.Run(runCtx1, []string{"run", "--home", home, "--model", "loopback/gpt-stub", "hello loopback"}, &runOut1, &runErr1); code != 0 {
 		t.Fatalf("eri run turn 1 failed: code=%d stderr=%q", code, runErr1.String())
 	}
 	if runOut1.String() != "hello from loopback!\n" {
@@ -1770,8 +2381,10 @@ func TestSlice1RealServeAndCLIProcessLoop(t *testing.T) {
 	}
 
 	// While `eri serve` is running, verify read-only `eri ls --json` works without lock contention.
+	lsCtx1, lsCancel1 := context.WithTimeout(context.Background(), slice1WaitTimeout)
+	defer lsCancel1()
 	var lsOut1, lsErr1 bytes.Buffer
-	if code := cli.Run(context.Background(), []string{"ls", "--home", home, "--json"}, &lsOut1, &lsErr1); code != 0 {
+	if code := cli.Run(lsCtx1, []string{"ls", "--home", home, "--json"}, &lsOut1, &lsErr1); code != 0 {
 		t.Fatalf("eri ls while serve running failed: code=%d stderr=%q", code, lsErr1.String())
 	}
 	sessions1 := mustDecodeJSON[[]e2eLSSessionDTO](t, lsOut1.Bytes())
@@ -1780,14 +2393,18 @@ func TestSlice1RealServeAndCLIProcessLoop(t *testing.T) {
 		t.Fatalf("unexpected eri ls output after turn 1: %s", lsOut1.String())
 	}
 	sessionID := sessions1[0].ID
+	turn1RunID := sessions1[0].LastRun.ID
 
 	// Run turn 2 with `--session <id> --json` and prove every NDJSON event originated from serve1's EventBus instance.
+	runCtx2, runCancel2 := context.WithTimeout(context.Background(), slice1WaitTimeout)
+	defer runCancel2()
 	var runOut2, runErr2 bytes.Buffer
-	if code := cli.Run(context.Background(), []string{"run", "--home", home, "--session", sessionID, "--json", "follow up"}, &runOut2, &runErr2); code != 0 {
+	if code := cli.Run(runCtx2, []string{"run", "--home", home, "--session", sessionID, "--json", "follow up"}, &runOut2, &runErr2); code != 0 {
 		t.Fatalf("eri run turn 2 failed: code=%d stderr=%q", code, runErr2.String())
 	}
 	var (
 		turn2Finished   bool
+		turn2RunID      string
 		turn2LastCursor core.EventCursor
 	)
 	for line := range bytes.SplitSeq(bytes.TrimSpace(runOut2.Bytes()), []byte("\n")) {
@@ -1810,26 +2427,58 @@ func TestSlice1RealServeAndCLIProcessLoop(t *testing.T) {
 			if fin.Status != store.RunStatusCompleted {
 				t.Fatalf("turn 2 run.finished status = %q, want completed", fin.Status)
 			}
+			turn2RunID = ev.RunID
 			turn2Finished = true
 		}
 	}
-	if !turn2Finished || turn2LastCursor.Seq == 0 {
-		t.Fatalf("turn 2 NDJSON incomplete: finished=%v cursor=%+v\nraw=%s", turn2Finished, turn2LastCursor, runOut2.String())
+	if !turn2Finished || turn2RunID == "" || turn2LastCursor.Seq == 0 {
+		t.Fatalf("turn 2 NDJSON incomplete: finished=%v runID=%q cursor=%+v\nraw=%s",
+			turn2Finished, turn2RunID, turn2LastCursor, runOut2.String())
 	}
-	if gotReqs := stub.Requests(); len(gotReqs) != 2 {
+
+	// Verify turn 2 upstream OpenAI request carried persisted turn 1 user+assistant context before "follow up".
+	gotReqs := stub.Requests()
+	if len(gotReqs) != 2 {
 		t.Fatalf("loopback stub request count = %d, want 2", len(gotReqs))
+	}
+	var convMsgs []struct {
+		role    string
+		content string
+	}
+	for _, m := range gotReqs[1].Messages {
+		role, _ := m["role"].(string)
+		if role == "system" || role == "developer" {
+			continue
+		}
+		content, _ := m["content"].(string)
+		convMsgs = append(convMsgs, struct {
+			role    string
+			content string
+		}{role: role, content: content})
+	}
+	wantConv := []struct {
+		role    string
+		content string
+	}{
+		{role: "user", content: "hello loopback"},
+		{role: "assistant", content: "hello from loopback!"},
+		{role: "user", content: "follow up"},
+	}
+	if !reflect.DeepEqual(convMsgs, wantConv) {
+		t.Fatalf("turn 2 upstream conversation messages = %+v, want %+v", convMsgs, wantConv)
 	}
 
 	// Graceful shutdown of serve1; verify server.json is retired cleanly.
 	serve1.Stop(t)
-	serve1Stopped = true
 	if _, err := core.ReadServerEndpoint(home); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("expected server.json to be removed on graceful shutdown, got err=%v", err)
 	}
 
 	// Verify offline read-only `eri ls --json` still reads persisted session/run state after shutdown.
+	lsOffCtx, lsOffCancel := context.WithTimeout(context.Background(), slice1WaitTimeout)
+	defer lsOffCancel()
 	var lsOfflineOut, lsOfflineErr bytes.Buffer
-	if code := cli.Run(context.Background(), []string{"ls", "--home", home, "--json"}, &lsOfflineOut, &lsOfflineErr); code != 0 {
+	if code := cli.Run(lsOffCtx, []string{"ls", "--home", home, "--json"}, &lsOfflineOut, &lsOfflineErr); code != 0 {
 		t.Fatalf("offline eri ls failed: code=%d stderr=%q", code, lsOfflineErr.String())
 	}
 	offlineSessions := mustDecodeJSON[[]e2eLSSessionDTO](t, lsOfflineOut.Bytes())
@@ -1840,8 +2489,6 @@ func TestSlice1RealServeAndCLIProcessLoop(t *testing.T) {
 
 	// Restart real `eri serve` on the same home and verify full persistence via HTTP + `eri ls --json`.
 	serve2 := startRealServe(t, home)
-	defer serve2.Stop(t)
-
 	if serve2.endpoint.InstanceID == serve1.endpoint.InstanceID {
 		t.Fatalf("restarted eri serve reused old instance_id %q", serve2.endpoint.InstanceID)
 	}
@@ -1866,34 +2513,57 @@ func TestSlice1RealServeAndCLIProcessLoop(t *testing.T) {
 		}
 	}
 
+	// Verify exact OpenAI wire-protocol 5-bucket deduplication and exact USD costs survived restart.
 	rawRunsAfter, _ := api2.doJSON(t, http.MethodGet, "/api/sessions/"+sessionID+"/runs", nil, http.StatusOK)
 	runsAfter := mustDecodeJSON[server.PageResponse[e2eRunDTO]](t, rawRunsAfter)
 	if len(runsAfter.Items) != 2 {
 		t.Fatalf("persisted runs after restart = %d, want 2", len(runsAfter.Items))
 	}
-	for i, r := range runsAfter.Items {
-		if r.Status != store.RunStatusCompleted {
-			t.Fatalf("persisted run[%d] status = %q, want completed", i, r.Status)
-		}
-		if r.UsageTotal.Cost.Status != model.CostStatusExact || r.UsageTotal.Cost.CostUSD == nil || *r.UsageTotal.Cost.CostUSD <= 0 {
-			t.Fatalf("persisted run[%d] usage cost = %+v, want positive exact USD", i, r.UsageTotal.Cost)
-		}
+	runsByID := make(map[string]e2eRunDTO, 2)
+	for _, r := range runsAfter.Items {
+		runsByID[r.ID] = r
 	}
+	// Turn 1: uncached=1200-200=1000, cache_read=200, output=150-50=100, reasoning=50
+	// Cost = (1000*1.0 + 200*0.25 + 100*4.0 + 50*6.0) / 1e6 = 1750 / 1e6 = $0.00175.
+	r1, ok1 := runsByID[turn1RunID]
+	if !ok1 || r1.Status != store.RunStatusCompleted {
+		t.Fatalf("persisted turn 1 run missing or incomplete: %+v", runsAfter.Items)
+	}
+	wantT1Tokens := model.TokenTotals{UncachedInputTokens: 1000, CacheReadTokens: 200, OutputTokens: 100, ReasoningTokens: 50}
+	if r1.UsageTotal.Tokens != wantT1Tokens || r1.UsageTotal.Cost.Status != model.CostStatusExact || r1.UsageTotal.Cost.CostUSD == nil {
+		t.Fatalf("persisted turn 1 usage_total = %+v, want tokens=%+v exact", r1.UsageTotal, wantT1Tokens)
+	}
+	assertFloatNear(t, *r1.UsageTotal.Cost.CostUSD, 0.00175, 1e-12, "persisted turn 1 cost_usd")
 
-	// Verify restarted real `eri serve` also rejects stale Last-Event-ID from serve1 with server_restarted.
+	// Turn 2: uncached=1600-600=1000, cache_read=600, output=200, reasoning=0
+	// Cost = (1000*1.0 + 600*0.25 + 200*4.0) / 1e6 = 1950 / 1e6 = $0.00195.
+	r2, ok2 := runsByID[turn2RunID]
+	if !ok2 || r2.Status != store.RunStatusCompleted {
+		t.Fatalf("persisted turn 2 run missing or incomplete: %+v", runsAfter.Items)
+	}
+	wantT2Tokens := model.TokenTotals{UncachedInputTokens: 1000, CacheReadTokens: 600, OutputTokens: 200}
+	if r2.UsageTotal.Tokens != wantT2Tokens || r2.UsageTotal.Cost.Status != model.CostStatusExact || r2.UsageTotal.Cost.CostUSD == nil {
+		t.Fatalf("persisted turn 2 usage_total = %+v, want tokens=%+v exact", r2.UsageTotal, wantT2Tokens)
+	}
+	assertFloatNear(t, *r2.UsageTotal.Cost.CostUSD, 0.00195, 1e-12, "persisted turn 2 cost_usd")
+
+	// Verify restarted real `eri serve` rejects stale Last-Event-ID from serve1 with wire "server_restarted".
 	sseStale, _ := openE2ESSE(t, serve2.baseURL, url.Values{"session_id": {sessionID}}, turn2LastCursor.String())
-	defer sseStale.Close()
 	resyncFrame, ok := sseStale.nextFrame(t, slice1WaitTimeout)
-	if !ok || resyncFrame.Event.Type != core.EventResyncRequired || resyncFrame.Event.Resync == nil ||
-		resyncFrame.Event.Resync.Reason != core.ResyncReasonFutureCursor ||
-		resyncFrame.Event.Resync.ExpectedInstanceID != serve1.endpoint.InstanceID ||
+	if !ok {
+		t.Fatalf("expected resync_required(server_restarted) from restarted real serve, got EOF")
+	}
+	assertResyncWireReason(t, resyncFrame, "server_restarted")
+	if resyncFrame.Event.Resync.ExpectedInstanceID != serve1.endpoint.InstanceID ||
 		resyncFrame.Event.Resync.CurrentInstanceID != serve2.endpoint.InstanceID {
-		t.Fatalf("expected server_restarted from restarted real serve, got (%+v, ok=%v)", resyncFrame, ok)
+		t.Fatalf("unexpected server_restarted instance IDs from restarted real serve: %+v", resyncFrame.Event.Resync)
 	}
 	sseStale.waitClosed(t, slice1WaitTimeout)
 
+	lsAfterCtx, lsAfterCancel := context.WithTimeout(context.Background(), slice1WaitTimeout)
+	defer lsAfterCancel()
 	var lsAfterOut, lsAfterErr bytes.Buffer
-	if code := cli.Run(context.Background(), []string{"ls", "--home", home, "--json"}, &lsAfterOut, &lsAfterErr); code != 0 {
+	if code := cli.Run(lsAfterCtx, []string{"ls", "--home", home, "--json"}, &lsAfterOut, &lsAfterErr); code != 0 {
 		t.Fatalf("eri ls after restart failed: code=%d stderr=%q", code, lsAfterErr.String())
 	}
 	afterSessions := mustDecodeJSON[[]e2eLSSessionDTO](t, lsAfterOut.Bytes())
@@ -1901,4 +2571,6 @@ func TestSlice1RealServeAndCLIProcessLoop(t *testing.T) {
 		afterSessions[0].LastRun == nil || afterSessions[0].LastRun.Status != store.RunStatusCompleted {
 		t.Fatalf("unexpected eri ls after restart: %s", lsAfterOut.String())
 	}
+
+	serve2.Stop(t)
 }
