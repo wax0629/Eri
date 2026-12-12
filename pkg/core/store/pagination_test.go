@@ -306,3 +306,135 @@ func TestStoreKeysetPaginationMessagesAndMarkers(t *testing.T) {
 		t.Fatalf("closed ListMessagesPage err = %v, want ErrClosed", err)
 	}
 }
+
+func TestStoreKeysetPaginationRunsAndMarkers(t *testing.T) {
+	t.Parallel()
+
+	ctx := context.Background()
+	dbPath := filepath.Join(t.TempDir(), "state.db")
+	st, err := store.Open(dbPath)
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+
+	if _, err := st.ListRunsPage(ctx, "", store.PageParams{}); !errors.Is(err, store.ErrInvalidInput) {
+		t.Fatalf("empty sessionID err = %v, want ErrInvalidInput", err)
+	}
+	if _, err := st.ListRunsPage(ctx, "ses_missing", store.PageParams{Marker: "run_missing"}); !errors.Is(err, store.ErrNotFound) {
+		t.Fatalf("missing sessionID err = %v, want ErrNotFound", err)
+	}
+
+	_, sess := seedProjectSession(t, st)
+	otherSess, err := st.CreateSession(ctx, store.Session{Title: "OtherRuns"})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	for _, badLimit := range []int{-1, store.MaxPageLimit + 1} {
+		if _, err := st.ListRunsPage(ctx, sess.ID, store.PageParams{Limit: badLimit}); !errors.Is(err, store.ErrInvalidInput) {
+			t.Fatalf("ListRunsPage(limit=%d) err = %v, want ErrInvalidInput", badLimit, err)
+		}
+	}
+
+	emptyRuns, err := st.ListRunsPage(ctx, sess.ID, store.PageParams{})
+	if err != nil || emptyRuns.Items == nil || len(emptyRuns.Items) != 0 || emptyRuns.HasMore || emptyRuns.NextMarker != "" {
+		t.Fatalf("empty ListRunsPage = (%+v, %v)", emptyRuns, err)
+	}
+
+	// Seed 5 runs in sess with tied created_at on runLow/runHigh to verify (created_at DESC, id DESC) keyset order.
+	runLow := "run_000000000000000000000001"
+	runHigh := "run_000000000000000000000002"
+	rOldest, err := st.CreateRun(ctx, store.Run{SessionID: sess.ID, Status: store.RunStatusQueued})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.CreateRun(ctx, store.Run{ID: runLow, SessionID: sess.ID, Status: store.RunStatusQueued}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.CreateRun(ctx, store.Run{ID: runHigh, SessionID: sess.ID, Status: store.RunStatusQueued}); err != nil {
+		t.Fatal(err)
+	}
+	rMid, err := st.CreateRun(ctx, store.Run{SessionID: sess.ID, Status: store.RunStatusQueued})
+	if err != nil {
+		t.Fatal(err)
+	}
+	rNewest, err := st.CreateRun(ctx, store.Run{SessionID: sess.ID, Status: store.RunStatusQueued})
+	if err != nil {
+		t.Fatal(err)
+	}
+	otherRun, err := st.CreateRun(ctx, store.Run{SessionID: otherSess.ID, Status: store.RunStatusQueued})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	base := time.Date(2026, 2, 1, 0, 0, 0, 0, time.UTC)
+	for id, off := range map[string]time.Duration{
+		rOldest.ID: 0,
+		runLow:     time.Second,
+		runHigh:    time.Second,
+		rMid.ID:    2 * time.Second,
+		rNewest.ID: 3 * time.Second,
+	} {
+		ts := base.Add(off).Format("2006-01-02T15:04:05.000000000Z")
+		if _, err := st.DB().ExecContext(ctx, `UPDATE runs SET created_at = ? WHERE id = ?`, ts, id); err != nil {
+			t.Fatalf("pin run created_at(%s): %v", id, err)
+		}
+	}
+
+	wantOrder := []string{rNewest.ID, rMid.ID, runHigh, runLow, rOldest.ID}
+	var gotOrder []string
+	marker := ""
+	for {
+		page, err := st.ListRunsPage(ctx, sess.ID, store.PageParams{Marker: marker, Limit: 2})
+		if err != nil {
+			t.Fatalf("ListRunsPage(marker=%q): %v", marker, err)
+		}
+		for _, item := range page.Items {
+			gotOrder = append(gotOrder, item.ID)
+		}
+		if !page.HasMore {
+			if page.NextMarker != "" {
+				t.Fatalf("final run page NextMarker = %q, want empty", page.NextMarker)
+			}
+			break
+		}
+		marker = page.NextMarker
+	}
+	if !reflect.DeepEqual(gotOrder, wantOrder) {
+		t.Fatalf("ListRunsPage walked %v, want %v", gotOrder, wantOrder)
+	}
+
+	tied, err := st.ListRunsPage(ctx, sess.ID, store.PageParams{Marker: runHigh, Limit: 2})
+	if err != nil || len(tied.Items) != 2 || tied.Items[0].ID != runLow || tied.Items[1].ID != rOldest.ID || tied.HasMore || tied.NextMarker != "" {
+		t.Fatalf("page after tied marker = (%+v, %v), want runLow then oldest", tied, err)
+	}
+
+	tail, err := st.ListRunsPage(ctx, sess.ID, store.PageParams{Marker: rOldest.ID, Limit: 2})
+	if err != nil || tail.Items == nil || len(tail.Items) != 0 || tail.HasMore || tail.NextMarker != "" {
+		t.Fatalf("tail ListRunsPage = (%+v, %v), want empty non-nil page", tail, err)
+	}
+
+	for _, badMarker := range []string{"run_missing", otherRun.ID} {
+		if _, err := st.ListRunsPage(ctx, sess.ID, store.PageParams{Marker: badMarker}); !errors.Is(err, store.ErrInvalidMarker) || !errors.Is(err, store.ErrInvalidInput) {
+			t.Fatalf("ListRunsPage(marker=%q) err = %v, want ErrInvalidMarker/ErrInvalidInput", badMarker, err)
+		}
+	}
+
+	ro, err := store.OpenReadOnly(dbPath)
+	if err != nil {
+		t.Fatalf("OpenReadOnly: %v", err)
+	}
+	t.Cleanup(func() { _ = ro.Close() })
+	roPage, err := ro.ListRunsPage(ctx, sess.ID, store.PageParams{Marker: rMid.ID, Limit: 2})
+	if err != nil || len(roPage.Items) != 2 || roPage.Items[0].ID != runHigh || roPage.Items[1].ID != runLow || !roPage.HasMore {
+		t.Fatalf("OpenReadOnly ListRunsPage = (%+v, %v)", roPage, err)
+	}
+
+	if err := st.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.ListRunsPage(ctx, sess.ID, store.PageParams{}); !errors.Is(err, store.ErrClosed) {
+		t.Fatalf("closed ListRunsPage err = %v, want ErrClosed", err)
+	}
+}

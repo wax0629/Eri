@@ -409,6 +409,12 @@ func TestSchedulerInternalResumeWakeupAndStrandedRunFinalizer(t *testing.T) {
 	}); err != nil || !inserted {
 		t.Fatalf("SendUserMessage = (%v, %v)", inserted, err)
 	}
+	// Consume the pre-start enqueue signal so only Resume can wake the idle worker.
+	select {
+	case <-rt.wakeupCh:
+	default:
+		t.Fatal("missing enqueue signal")
+	}
 	if err := rt.Start(ctx); err != nil {
 		t.Fatalf("Start: %v", err)
 	}
@@ -897,5 +903,90 @@ func TestFinishTerminalCompletedSurvivesCanceledRunCtx(t *testing.T) {
 	done, err := rt.finishTerminal(canceledCtx, run, store.RunStatusCompleted, model.StopReasonStop, "", &run.CurrentStep, nil)
 	if err != nil || done.Status != store.RunStatusCompleted || done.StopReason != model.StopReasonStop {
 		t.Fatalf("finishTerminal(completed, canceledCtx) = (%+v, %v), want completed", done, err)
+	}
+}
+
+func TestAbortDuringClaimToSlotHandoff(t *testing.T) {
+	t.Parallel()
+	for _, by := range []string{"run", "session"} {
+		t.Run(by, func(t *testing.T) {
+			ctx := context.Background()
+			rt, err := New(WithHome(t.TempDir()), WithWorkerCount(1), WithPollInterval(time.Minute))
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _ = rt.Close() })
+			sess, err := rt.Store().CreateSession(ctx, store.Session{Title: "abort handoff"})
+			if err != nil {
+				t.Fatal(err)
+			}
+			ev, _, err := rt.SendUserMessage(ctx, SendUserMessageRequest{SessionID: sess.ID, IdempotencyKey: "claim", Text: "cancel me"})
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			claimed, release := make(chan struct{}), make(chan struct{})
+			resume := sync.OnceFunc(func() { close(release) })
+			defer resume()
+			rt.afterClaimBeforeSlot = func() { close(claimed); <-release }
+			if err := rt.Start(ctx); err != nil {
+				t.Fatal(err)
+			}
+			select {
+			case <-claimed:
+			case <-time.After(3 * time.Second):
+				t.Fatal("claim timed out")
+			}
+			event, err := rt.Store().GetEventByID(ctx, ev.ID)
+			if err != nil || event.RunID == "" {
+				t.Fatalf("claimed event = %+v, %v", event, err)
+			}
+
+			// Let the worker register the slot but hold it before execution.
+			rt.inboxOrderMu.RLock()
+			unblock := sync.OnceFunc(rt.inboxOrderMu.RUnlock)
+			defer unblock()
+			abort, id := rt.AbortRun, event.RunID
+			if by == "session" {
+				abort, id = rt.AbortSession, sess.ID
+			}
+			started, done := make(chan struct{}), make(chan struct{})
+			var aborted bool
+			var abortErr error
+			go func() {
+				defer close(done)
+				close(started)
+				aborted, abortErr = abort(ctx, id)
+			}()
+			<-started
+			select {
+			case <-done:
+				t.Fatalf("abort returned before registration: %v, %v", aborted, abortErr)
+			case <-time.After(20 * time.Millisecond):
+			}
+			resume()
+			select {
+			case <-done:
+			case <-time.After(3 * time.Second):
+				t.Fatal("abort timed out")
+			}
+			if !aborted || abortErr != nil {
+				t.Fatalf("abort = %v, %v", aborted, abortErr)
+			}
+			slot := rt.getActiveSlot(sess.ID)
+			if slot == nil || slot.runID != event.RunID {
+				t.Fatal("missing claimed slot")
+			}
+			unblock()
+			select {
+			case <-slot.releasedCh:
+			case <-time.After(3 * time.Second):
+				t.Fatal("slot not released")
+			}
+			run, err := rt.Store().GetRun(ctx, event.RunID)
+			if err != nil || run.Status != store.RunStatusAborted {
+				t.Fatalf("final run = %+v, %v", run, err)
+			}
+		})
 	}
 }

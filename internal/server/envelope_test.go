@@ -7,7 +7,6 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
-	"reflect"
 	"strings"
 	"testing"
 
@@ -282,97 +281,6 @@ func TestParsePageParams(t *testing.T) {
 			}
 		})
 	}
-}
-
-func TestPaginateByKey(t *testing.T) {
-	t.Parallel()
-
-	type item struct {
-		ID string `json:"id"`
-	}
-	idKey := func(v item) string { return v.ID }
-	five := []item{{ID: "i1"}, {ID: "i2"}, {ID: "i3"}, {ID: "i4"}, {ID: "i5"}}
-
-	t.Run("nil input serializes empty array not null", func(t *testing.T) {
-		t.Parallel()
-		page, err := paginateByKey[item](nil, "", DefaultPageLimit, idKey)
-		if err != nil {
-			t.Fatalf("paginateByKey(nil) error: %v", err)
-		}
-		raw, err := json.Marshal(page)
-		if err != nil {
-			t.Fatalf("json.Marshal() error: %v", err)
-		}
-		if got, want := string(raw), `{"items":[],"next_marker":"","has_more":false}`; got != want {
-			t.Fatalf("json = %s, want %s", got, want)
-		}
-	})
-
-	t.Run("exact page boundary and multi-page walk", func(t *testing.T) {
-		t.Parallel()
-		exact, err := paginateByKey(five, "", 5, idKey)
-		if err != nil || !reflect.DeepEqual(exact.Items, five) || exact.HasMore || exact.NextMarker != "" {
-			t.Fatalf("exact page = (%+v, %v)", exact, err)
-		}
-
-		var collected []item
-		marker, pages := "", 0
-		for {
-			page, err := paginateByKey(five, marker, 2, idKey)
-			if err != nil {
-				t.Fatalf("page %d error: %v", pages, err)
-			}
-			collected = append(collected, page.Items...)
-			pages++
-			if !page.HasMore {
-				if page.NextMarker != "" {
-					t.Fatalf("final page next_marker = %q, want empty", page.NextMarker)
-				}
-				break
-			}
-			marker = page.NextMarker
-		}
-		if pages != 3 || !reflect.DeepEqual(collected, five) {
-			t.Fatalf("walk pages=%d collected=%+v, want 3 pages matching %+v", pages, collected, five)
-		}
-
-		tail, err := paginateByKey(five, "i5", 2, idKey)
-		if err != nil || tail.Items == nil || len(tail.Items) != 0 || tail.HasMore || tail.NextMarker != "" {
-			t.Fatalf("tail page = (%+v, %v), want non-nil empty page", tail, err)
-		}
-	})
-
-	t.Run("invalid markers limits and key errors", func(t *testing.T) {
-		t.Parallel()
-		badCases := []struct {
-			name       string
-			items      []item
-			marker     string
-			limit      int
-			keyFn      func(item) string
-			wantStatus int
-			wantCode   string
-		}{
-			{"unknown marker", five, "missing", 2, idKey, http.StatusBadRequest, ErrCodeInvalidInput},
-			{"marker on empty slice", nil, "i1", 2, idKey, http.StatusBadRequest, ErrCodeInvalidInput},
-			{"zero limit", five, "", 0, idKey, http.StatusBadRequest, ErrCodeInvalidInput},
-			{"over max limit", five, "", MaxPageLimit + 1, idKey, http.StatusBadRequest, ErrCodeInvalidInput},
-			{"nil keyFn", five, "", 2, nil, http.StatusInternalServerError, ErrCodeInternalError},
-			{"empty key when hasMore", []item{{ID: ""}, {ID: "i2"}}, "", 1, idKey, http.StatusInternalServerError, ErrCodeInternalError},
-		}
-		for _, tc := range badCases {
-			t.Run(tc.name, func(t *testing.T) {
-				t.Parallel()
-				_, err := paginateByKey(tc.items, tc.marker, tc.limit, tc.keyFn)
-				if err == nil {
-					t.Fatalf("paginateByKey(%s) err = nil, want %d %s", tc.name, tc.wantStatus, tc.wantCode)
-				}
-				rec := httptest.NewRecorder()
-				writeAPIError(rec, err)
-				assertAPIError(t, rec, tc.wantStatus, tc.wantCode)
-			})
-		}
-	})
 }
 
 func TestWithSnapshotSeqHeaderSamplesBeforeHandlerConcurrently(t *testing.T) {

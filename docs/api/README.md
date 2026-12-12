@@ -1,6 +1,6 @@
 # Eri HTTP / SSE API 通用契约
 
-本目录维护随代码版本同步演进的 Eri 对外 HTTP / SSE 接口契约（架构基线见 Issue `#5 §2.3 M5 / §3.2`，工程规范见 Issue `#6 §2.1`）。本文定义全站通用 HTTP 约定、错误信封、游标分页、快照水位线头、单连接 SSE 总纲以及基础探针与能力接口；各资源路由细则将在本目录下按模块展开（如 `projects.md`、`sessions.md`、`runs.md`、`models.md`、`events.md`）。
+本目录维护随代码版本同步演进的 Eri 对外 HTTP / SSE 接口契约（架构基线见 Issue `#5 §2.3 M5 / §3.2`，工程规范见 Issue `#6 §2.1`）。本文定义全站通用 HTTP 约定、错误信封、游标分页、快照水位线头、单连接 SSE 总纲以及基础探针与能力接口；各资源路由细则按模块展开于 [projects.md](./projects.md)、[sessions.md](./sessions.md)、[runs.md](./runs.md)、[models.md](./models.md) 与 [events.md](./events.md)。
 
 ---
 

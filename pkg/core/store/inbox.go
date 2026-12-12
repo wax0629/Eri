@@ -82,6 +82,11 @@ func (s *Store) GetEvent(ctx context.Context, idempotencyKey string) (InboxEvent
 	return readOne(ctx, s, `SELECT `+inboxCols+` FROM event_inbox WHERE idempotency_key = ?`, scanInboxEvent, idempotencyKey)
 }
 
+// GetEventByID loads an InboxEvent by its primary event ID, returning ErrNotFound when absent.
+func (s *Store) GetEventByID(ctx context.Context, id string) (InboxEvent, error) {
+	return readOne(ctx, s, `SELECT `+inboxCols+` FROM event_inbox WHERE id = ?`, scanInboxEvent, id)
+}
+
 // ListPendingEvents returns unclaimed, undiscarded events in FIFO order, optionally filtered by sessionID.
 func (s *Store) ListPendingEvents(ctx context.Context, sessionID string) ([]InboxEvent, error) {
 	if sessionID == "" {

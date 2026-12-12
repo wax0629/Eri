@@ -268,6 +268,9 @@ func (r *Runtime) abortMatchingSlot(ctx context.Context, match func(*activeSessi
 		return false, err
 	}
 
+	// A committed claim is visible to readers before its slot is registered.
+	// Wait for that handoff, then release claimMu before locking the slot.
+	r.claimMu.RLock()
 	r.activeMu.Lock()
 	var slot *activeSessionSlot
 	for _, candidate := range r.activeRuns {
@@ -277,6 +280,10 @@ func (r *Runtime) abortMatchingSlot(ctx context.Context, match func(*activeSessi
 		}
 	}
 	r.activeMu.Unlock()
+	r.claimMu.RUnlock()
+	if err := ctx.Err(); err != nil {
+		return false, err
+	}
 	if slot == nil {
 		return false, nil
 	}

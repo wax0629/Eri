@@ -293,51 +293,6 @@ func parsePageParams(r *http.Request) (PageParams, error) {
 	return params, nil
 }
 
-// paginateByKey slices items starting strictly after the element matching marker.
-// Items is always non-nil (serializing as [] when empty). An unknown or expired
-// marker fails with 400 invalid_input so clients restart cleanly from page 1.
-func paginateByKey[T any](items []T, marker string, limit int, keyFn func(T) string) (PageResponse[T], error) {
-	if limit < 1 || limit > MaxPageLimit {
-		return PageResponse[T]{}, invalidLimitError()
-	}
-	if keyFn == nil {
-		return PageResponse[T]{}, errors.New("pagination key function is nil")
-	}
-
-	start := 0
-	if marker != "" {
-		found := -1
-		for i := range items {
-			if keyFn(items[i]) == marker {
-				found = i
-				break
-			}
-		}
-		if found < 0 {
-			return PageResponse[T]{}, newAPIError(http.StatusBadRequest, ErrCodeInvalidInput, "invalid or expired pagination marker", map[string]any{"field": "marker"})
-		}
-		start = found + 1
-	}
-
-	if start >= len(items) {
-		return PageResponse[T]{Items: []T{}}, nil
-	}
-
-	end := min(start+limit, len(items))
-	page := make([]T, end-start)
-	copy(page, items[start:end])
-
-	hasMore := end < len(items)
-	nextMarker := ""
-	if hasMore {
-		nextMarker = keyFn(page[len(page)-1])
-		if nextMarker == "" {
-			return PageResponse[T]{}, errors.New("pagination key must not be empty")
-		}
-	}
-	return PageResponse[T]{Items: page, NextMarker: nextMarker, HasMore: hasMore}, nil
-}
-
 // SSECursorParams holds parsed SSE reconnect cursor parameters (Last-Event-ID takes precedence
 // over query after_seq + instance_id per WHATWG EventSource semantics).
 type SSECursorParams struct {

@@ -88,6 +88,52 @@ func (s *Store) ListRuns(ctx context.Context, sessionID string) ([]Run, error) {
 	return readList(ctx, s, `SELECT `+runCols+` FROM runs WHERE session_id = ? ORDER BY created_at ASC, id ASC`, scanRun, sessionID)
 }
 
+// ListRunsPage returns a keyset-paginated slice of runs for sessionID ordered by created_at DESC, id DESC.
+// Returns ErrNotFound if sessionID does not exist, and ErrInvalidMarker (wrapping ErrInvalidInput)
+// if a non-empty page.Marker does not match an existing run in that session.
+func (s *Store) ListRunsPage(ctx context.Context, sessionID string, page PageParams) (PageResult[Run], error) {
+	if sessionID == "" {
+		return PageResult[Run]{}, fmt.Errorf("%w: session id is required", ErrInvalidInput)
+	}
+	limit, err := resolvePageLimit(page.Limit)
+	if err != nil {
+		return PageResult[Run]{}, err
+	}
+	c := ctxOrBG(ctx)
+	var rows []Run
+	err = s.WithReadTx(c, func(tx *sql.Tx) error {
+		var sessExists int
+		if err := tx.QueryRowContext(c, `SELECT 1 FROM sessions WHERE id = ?`, sessionID).Scan(&sessExists); err != nil {
+			if errors.Is(err, sql.ErrNoRows) {
+				return ErrNotFound
+			}
+			return err
+		}
+		query := `SELECT ` + runCols + ` FROM runs WHERE session_id = ?`
+		args := []any{sessionID}
+		if page.Marker != "" {
+			var anchorCreatedAt string
+			if err := tx.QueryRowContext(c, `SELECT created_at FROM runs WHERE id = ? AND session_id = ?`, page.Marker, sessionID).Scan(&anchorCreatedAt); err != nil {
+				if errors.Is(err, sql.ErrNoRows) {
+					return ErrInvalidMarker
+				}
+				return err
+			}
+			query += ` AND (created_at < ? OR (created_at = ? AND id < ?))`
+			args = append(args, anchorCreatedAt, anchorCreatedAt, page.Marker)
+		}
+		query += ` ORDER BY created_at DESC, id DESC LIMIT ?`
+		args = append(args, limit+1)
+		var qErr error
+		rows, qErr = listRows(c, tx, query, scanRun, args...)
+		return qErr
+	})
+	if err != nil {
+		return PageResult[Run]{}, err
+	}
+	return buildPageResult(rows, limit, func(r Run) string { return r.ID }), nil
+}
+
 // ListActiveRuns returns all non-terminal (queued or running) runs across all sessions,
 // ordered by creation sequence.
 func (s *Store) ListActiveRuns(ctx context.Context) ([]Run, error) {
