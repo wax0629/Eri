@@ -199,7 +199,16 @@ func parseLSArgs(args []string, stderr io.Writer) (lsOptions, bool, error) {
 // parseInterleavedFlags parses flags placed before or after positional targets
 // while preserving standard flag.FlagSet syntax, values, and "--" handling.
 func parseInterleavedFlags(fs *flag.FlagSet, args []string) ([]string, error) {
+	return parseInterleavedFlagsGuard(fs, args, "project")
+}
+
+func parseInterleavedFlagsGuard(fs *flag.FlagSet, args []string, noDashValueFlags ...string) ([]string, error) {
 	type boolFlag interface{ IsBoolFlag() bool }
+
+	guarded := make(map[string]struct{}, len(noDashValueFlags))
+	for _, name := range noDashValueFlags {
+		guarded[name] = struct{}{}
+	}
 
 	var positional []string
 	for len(args) > 0 {
@@ -218,7 +227,8 @@ func parseInterleavedFlags(fs *flag.FlagSet, args []string) ([]string, error) {
 			name := strings.TrimPrefix(strings.TrimPrefix(arg, "-"), "-")
 			if f := fs.Lookup(name); f != nil {
 				if bf, ok := f.Value.(boolFlag); (!ok || !bf.IsBoolFlag()) && len(args) >= 2 {
-					if name != "project" || !strings.HasPrefix(args[1], "-") {
+					_, isGuarded := guarded[name]
+					if !isGuarded || !strings.HasPrefix(args[1], "-") {
 						consume = 2
 					}
 				}

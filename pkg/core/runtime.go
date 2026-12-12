@@ -69,13 +69,14 @@ type Runtime struct {
 	closers      []capabilityCloser
 	reapers      []func(context.Context) error
 
-	schedStarted   bool
-	schedulerReady <-chan struct{}
-	intakeCtx      context.Context
-	stopIntake     context.CancelFunc
-	workerRunCtx   context.Context
-	wakeupCh       chan struct{}
-	workerWG       sync.WaitGroup
+	schedStarted       bool
+	schedulerReady     <-chan struct{}
+	schedulerSessionID string
+	intakeCtx          context.Context
+	stopIntake         context.CancelFunc
+	workerRunCtx       context.Context
+	wakeupCh           chan struct{}
+	workerWG           sync.WaitGroup
 
 	claimMu      sync.RWMutex
 	activeMu     sync.Mutex
@@ -265,6 +266,7 @@ func New(opts ...Option) (*Runtime, error) {
 		defaultToolProfile: cfg.defaultToolProfile,
 		extSchedLock:       cfg.schedulerLock,
 		schedulerReady:     cfg.schedulerReady,
+		schedulerSessionID: cfg.schedulerSessionID,
 		directRuns:         make(map[context.Context]context.CancelFunc),
 		loopHooks:          slices.Clone(cfg.loopHooks),
 		capabilities:       caps,

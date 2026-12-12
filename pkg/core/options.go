@@ -67,6 +67,7 @@ type Config struct {
 	defaultToolProfile tool.ToolProfile
 	schedulerLock      *SchedulerLock
 	schedulerReady     <-chan struct{}
+	schedulerSessionID string
 	streamClientCfg    model.StreamClientConfig
 	retryOpts          []model.RetryOption
 	providerOverrides  map[string]model.Provider
@@ -295,6 +296,19 @@ func WithSchedulerLock(lock *SchedulerLock) Option {
 func WithSchedulerReady(ready <-chan struct{}) Option {
 	return func(c *Config) error {
 		c.schedulerReady = ready
+		return nil
+	}
+}
+
+// WithSchedulerSession restricts scheduler orphan recovery and inbox claiming strictly
+// to sessionID (used by standalone single-session CLI runs to avoid touching other sessions).
+func WithSchedulerSession(sessionID string) Option {
+	return func(c *Config) error {
+		trimmed := strings.TrimSpace(sessionID)
+		if trimmed == "" || strings.ContainsAny(trimmed, " \t\r\n") {
+			return fmt.Errorf("%w: invalid scheduler session_id %q", ErrInvalidConfig, sessionID)
+		}
+		c.schedulerSessionID = trimmed
 		return nil
 	}
 }

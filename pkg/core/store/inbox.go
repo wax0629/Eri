@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"strings"
 
 	"github.com/wax0629/eri/pkg/core/model"
 )
@@ -166,6 +167,9 @@ func (s *Store) ClaimNextRunnableSession(ctx context.Context, toolProfile string
 // When no runnable event exists, it returns (nil, nil) after a read-only check without acquiring
 // the store write lock.
 func (s *Store) ClaimNextRunnableSessionBatch(ctx context.Context, p ClaimSessionBatchParams) (*ClaimedSessionBatch, error) {
+	if p.SessionID != "" && (strings.TrimSpace(p.SessionID) == "" || strings.ContainsAny(p.SessionID, " \t\r\n")) {
+		return nil, fmt.Errorf("%w: invalid session_id %q", ErrInvalidInput, p.SessionID)
+	}
 	toolProfile := p.ToolProfile
 	if toolProfile == "" {
 		toolProfile = "full"
@@ -178,7 +182,7 @@ func (s *Store) ClaimNextRunnableSessionBatch(ctx context.Context, p ClaimSessio
 	c := ctxOrBG(ctx)
 	var hasCandidate bool
 	if err := s.WithReadTx(c, func(tx *sql.Tx) error {
-		_, found, err := findOldestRunnableEventTx(c, tx)
+		_, found, err := findOldestRunnableEventTx(c, tx, p.SessionID)
 		hasCandidate = found
 		return err
 	}); err != nil {
@@ -189,7 +193,7 @@ func (s *Store) ClaimNextRunnableSessionBatch(ctx context.Context, p ClaimSessio
 	}
 
 	return withTxVal(c, s, func(c context.Context, tx *sql.Tx) (*ClaimedSessionBatch, error) {
-		head, found, err := findOldestRunnableEventTx(c, tx)
+		head, found, err := findOldestRunnableEventTx(c, tx, p.SessionID)
 		if err != nil {
 			return nil, err
 		}
@@ -282,30 +286,54 @@ func (s *Store) ClaimNextRunnableSessionBatch(ctx context.Context, p ClaimSessio
 // it inspects only unpaused, unarchived sessions via idx_event_inbox_pending(session_id,
 // claimed_at, created_at), drops idle sessions before checking active runs, and preserves
 // exact global FIFO ordering without scanning paused session backlogs.
-func findOldestRunnableEventTx(ctx context.Context, tx *sql.Tx) (InboxEvent, bool, error) {
-	ev, err := queryOne(ctx, tx,
-		`WITH candidates AS MATERIALIZED (
-			SELECT (
-				SELECT e.rowid FROM event_inbox e
-				WHERE e.session_id = s.id AND e.claimed_at IS NULL AND e.status = 'pending'
-				ORDER BY e.created_at ASC, e.rowid ASC
-				LIMIT 1
-			) AS head_rowid
-			FROM sessions s
-			WHERE s.paused = 0 AND s.archived_at IS NULL
-		)
-		SELECT e.id, e.idempotency_key, e.session_id, e.type, e.payload_json, e.status, e.run_id, e.claimed_at, e.discarded_at, e.created_at
-		FROM candidates c
-		JOIN event_inbox e ON e.rowid = c.head_rowid
-		WHERE c.head_rowid IS NOT NULL
-		  AND NOT EXISTS (
-			  SELECT 1 FROM runs r
-			  WHERE r.session_id = e.session_id AND r.status IN ('queued', 'running')
-		  )
-		ORDER BY e.created_at ASC, e.rowid ASC
-		LIMIT 1`,
-		scanInboxEvent,
+func findOldestRunnableEventTx(ctx context.Context, tx *sql.Tx, sessionID string) (InboxEvent, bool, error) {
+	var (
+		ev  InboxEvent
+		err error
 	)
+	if sessionID != "" {
+		ev, err = queryOne(ctx, tx,
+			`SELECT e.id, e.idempotency_key, e.session_id, e.type, e.payload_json, e.status, e.run_id, e.claimed_at, e.discarded_at, e.created_at
+			FROM sessions s
+			JOIN event_inbox e ON e.session_id = s.id
+			WHERE s.id = ?
+			  AND s.paused = 0
+			  AND s.archived_at IS NULL
+			  AND e.claimed_at IS NULL
+			  AND e.status = 'pending'
+			  AND NOT EXISTS (
+				  SELECT 1 FROM runs r
+				  WHERE r.session_id = s.id AND r.status IN ('queued', 'running')
+			  )
+			ORDER BY e.created_at ASC, e.rowid ASC
+			LIMIT 1`,
+			scanInboxEvent, sessionID,
+		)
+	} else {
+		ev, err = queryOne(ctx, tx,
+			`WITH candidates AS MATERIALIZED (
+				SELECT (
+					SELECT e.rowid FROM event_inbox e
+					WHERE e.session_id = s.id AND e.claimed_at IS NULL AND e.status = 'pending'
+					ORDER BY e.created_at ASC, e.rowid ASC
+					LIMIT 1
+				) AS head_rowid
+				FROM sessions s
+				WHERE s.paused = 0 AND s.archived_at IS NULL
+			)
+			SELECT e.id, e.idempotency_key, e.session_id, e.type, e.payload_json, e.status, e.run_id, e.claimed_at, e.discarded_at, e.created_at
+			FROM candidates c
+			JOIN event_inbox e ON e.rowid = c.head_rowid
+			WHERE c.head_rowid IS NOT NULL
+			  AND NOT EXISTS (
+				  SELECT 1 FROM runs r
+				  WHERE r.session_id = e.session_id AND r.status IN ('queued', 'running')
+			  )
+			ORDER BY e.created_at ASC, e.rowid ASC
+			LIMIT 1`,
+			scanInboxEvent,
+		)
+	}
 	if errors.Is(err, ErrNotFound) {
 		return InboxEvent{}, false, nil
 	}

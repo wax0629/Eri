@@ -424,3 +424,78 @@ func TestClaimNextRunnableSessionBatchAtomicityPausedBacklogAndRunningList(t *te
 		t.Fatalf("ListActiveRuns statuses = %+v, want %s=running and %s=queued", activeIDs, batchA.Run.ID, queuedRun.ID)
 	}
 }
+
+func TestClaimNextRunnableSessionBatchScopedToSessionAndListActiveRunsBySession(t *testing.T) {
+	t.Parallel()
+
+	st := openTestStore(t)
+	ctx := context.Background()
+
+	sessA, err := st.CreateSession(ctx, store.Session{Title: "ScopedA"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	sessB, err := st.CreateSession(ctx, store.Session{Title: "ScopedB"})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Enqueue B first (older) and A second (newer), plus an active run on B.
+	if _, _, err := st.EnqueueEvent(ctx, store.InboxEvent{
+		IdempotencyKey: "scoped-b-1", SessionID: sessB.ID, Type: "user_message",
+		Payload: json.RawMessage(`{"text":"do not touch B"}`),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := st.EnqueueEvent(ctx, store.InboxEvent{
+		IdempotencyKey: "scoped-a-1", SessionID: sessA.ID, Type: "user_message",
+		Payload: json.RawMessage(`{"text":"run A"}`),
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Whitespace SessionID must fail validation.
+	if _, err := st.ClaimNextRunnableSessionBatch(ctx, store.ClaimSessionBatchParams{SessionID: "  "}); !errors.Is(err, store.ErrInvalidInput) {
+		t.Fatalf("whitespace SessionID err = %v, want ErrInvalidInput", err)
+	}
+	if _, err := st.ListActiveRunsBySession(ctx, "  "); !errors.Is(err, store.ErrInvalidInput) {
+		t.Fatalf("ListActiveRunsBySession whitespace err = %v, want ErrInvalidInput", err)
+	}
+
+	// Scoped claim on A must skip older runnable B and claim only A.
+	batchA, err := st.ClaimNextRunnableSessionBatch(ctx, store.ClaimSessionBatchParams{
+		SessionID:     sessA.ID,
+		CoalesceLimit: 4,
+	})
+	if err != nil || batchA == nil || batchA.Run.SessionID != sessA.ID || len(batchA.Events) != 1 || batchA.Events[0].IdempotencyKey != "scoped-a-1" {
+		t.Fatalf("scoped claim(A) = (%+v, %v), want scoped-a-1", batchA, err)
+	}
+
+	// While A is running and B is still runnable, a second scoped claim on A returns nil without claiming B.
+	againA, err := st.ClaimNextRunnableSessionBatch(ctx, store.ClaimSessionBatchParams{SessionID: sessA.ID, CoalesceLimit: 4})
+	if err != nil || againA != nil {
+		t.Fatalf("second scoped claim(A) while running = (%+v, %v), want (nil, nil)", againA, err)
+	}
+
+	// B's event must remain untouched and pending.
+	evB, err := st.GetEvent(ctx, "scoped-b-1")
+	if err != nil || evB.Status != store.InboxEventStatusPending || evB.RunID != "" || evB.ClaimedAt != nil {
+		t.Fatalf("session B event mutated: (%+v, %v)", evB, err)
+	}
+
+	// Create an active run on B after claim assertions to verify ListActiveRunsBySession isolation.
+	runB, err := st.CreateRun(ctx, store.Run{SessionID: sessB.ID, Status: store.RunStatusQueued})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// ListActiveRunsBySession returns only the requested session's active runs.
+	activeA, err := st.ListActiveRunsBySession(ctx, sessA.ID)
+	if err != nil || len(activeA) != 1 || activeA[0].ID != batchA.Run.ID {
+		t.Fatalf("ListActiveRunsBySession(A) = (%+v, %v), want [%s]", activeA, err, batchA.Run.ID)
+	}
+	activeB, err := st.ListActiveRunsBySession(ctx, sessB.ID)
+	if err != nil || len(activeB) != 1 || activeB[0].ID != runB.ID {
+		t.Fatalf("ListActiveRunsBySession(B) = (%+v, %v), want [%s]", activeB, err, runB.ID)
+	}
+}

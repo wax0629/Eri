@@ -353,6 +353,7 @@ func (r *Runtime) claimAndExecuteOne() (bool, error) {
 		return false, ErrRuntimeClosed
 	}
 	claimed, err := r.store.ClaimNextRunnableSessionBatch(claimCtx, store.ClaimSessionBatchParams{
+		SessionID:     r.schedulerSessionID,
 		ToolProfile:   string(r.defaultToolProfile),
 		CoalesceLimit: r.coalesceLimit,
 		BuildMessage:  inboxEventToStoredMessage,
@@ -478,7 +479,15 @@ const orphanCrashErrMsg = "run interrupted by unexpected process termination bef
 // crashed process, reconciling tool-step actions and pairing any unpaired tool_use blocks
 // without replaying old Runs or re-executing unknown side-effect actions.
 func (r *Runtime) recoverOrphanActiveRuns(ctx context.Context) error {
-	orphans, err := r.store.ListActiveRuns(ctx)
+	var (
+		orphans []store.Run
+		err     error
+	)
+	if r.schedulerSessionID != "" {
+		orphans, err = r.store.ListActiveRunsBySession(ctx, r.schedulerSessionID)
+	} else {
+		orphans, err = r.store.ListActiveRuns(ctx)
+	}
 	if err != nil {
 		return fmt.Errorf("list orphan active runs: %w", err)
 	}

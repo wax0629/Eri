@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -184,6 +185,8 @@ func TestSchedulerOptionsLockAndLifecycle(t *testing.T) {
 			{name: "nil scheduler lock", opt: core.WithSchedulerLock(nil), wantErr: core.ErrInvalidConfig},
 			{name: "released scheduler lock", opt: core.WithSchedulerLock(releasedLock), wantErr: core.ErrInvalidConfig},
 			{name: "mismatched home scheduler lock", opt: core.WithSchedulerLock(otherHomeLock), wantErr: core.ErrInvalidConfig},
+			{name: "empty scheduler session", opt: core.WithSchedulerSession(""), wantErr: core.ErrInvalidConfig},
+			{name: "whitespace scheduler session", opt: core.WithSchedulerSession("ses bad"), wantErr: core.ErrInvalidConfig},
 		}
 		for _, tc := range cases {
 			t.Run(tc.name, func(t *testing.T) {
@@ -1681,5 +1684,106 @@ func TestRuntimeIdempotencyKeyCrossTypeConflictSymmetric(t *testing.T) {
 	pending, err := rt.Store().ListPendingEvents(ctx, sess.ID)
 	if err != nil || len(pending) != 2 {
 		t.Fatalf("pending events = (%+v, %v), want exactly 2 original events", pending, err)
+	}
+}
+
+func TestWithSchedulerSessionIsolatesClaimAndOrphanRecovery(t *testing.T) {
+	t.Parallel()
+
+	ctx := context.Background()
+	home := t.TempDir()
+
+	// Seed Session A (with a queued orphan run + a new message) and Session B
+	// (with an orphan running run + pending inbox task requesting a counted tool).
+	seedRT, err := core.New(core.WithHome(home))
+	if err != nil {
+		t.Fatal(err)
+	}
+	sessA := mustCreateSession(t, seedRT, store.Session{Title: "SessionA", ActiveModel: "anthropic/claude-sonnet-4-5"})
+	sessB := mustCreateSession(t, seedRT, store.Session{Title: "SessionB", ActiveModel: "anthropic/claude-sonnet-4-5"})
+
+	orphanA, err := seedRT.Store().CreateRun(ctx, store.Run{SessionID: sessA.ID, Status: store.RunStatusQueued})
+	if err != nil {
+		t.Fatal(err)
+	}
+	orphanB, err := seedRT.Store().CreateRun(ctx, store.Run{SessionID: sessB.ID, Status: store.RunStatusQueued})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := seedRT.Store().EnqueueEvent(ctx, store.InboxEvent{
+		IdempotencyKey: "iso-b-pending",
+		SessionID:      sessB.ID,
+		Type:           core.InboxEventTypeUserMessage,
+		Payload:        json.RawMessage(`{"text":"trigger B tool"}`),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := seedRT.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	var llmCallsB atomic.Int32
+	countedTool := &testTool{
+		name:       "counted_tool",
+		sideEffect: tool.SideEffectMutating,
+	}
+	prov := &funcStreamProvider{
+		name: "anthropic",
+		streamFn: func(_ context.Context, req *model.GenerateRequest) (<-chan model.StreamEvent, error) {
+			ch := make(chan model.StreamEvent, 3)
+			for _, m := range req.Messages {
+				for _, b := range m.Content {
+					if strings.Contains(b.Text, "trigger B tool") {
+						llmCallsB.Add(1)
+						ch <- model.StreamEvent{Type: model.StreamEventToolUseStart, ToolUseID: "tu_b", ToolName: "counted_tool"}
+						ch <- model.StreamEvent{Type: model.StreamEventToolUseEnd, ToolUseID: "tu_b", ToolName: "counted_tool", ToolInput: json.RawMessage(`{}`)}
+						ch <- model.StreamEvent{Type: model.StreamEventDone, StopReason: model.StopReasonToolUse}
+						close(ch)
+						return ch, nil
+					}
+				}
+			}
+			ch <- model.StreamEvent{Type: model.StreamEventTextDelta, Delta: "A-done"}
+			ch <- model.StreamEvent{Type: model.StreamEventDone, StopReason: model.StopReasonStop}
+			close(ch)
+			return ch, nil
+		},
+	}
+
+	spec := testkit.Spec("anthropic", model.WireAPIAnthropicMessages, "claude-sonnet-4-5")
+	rt := newTestRuntime(t,
+		core.WithHome(home),
+		core.WithDefaultModel("anthropic/claude-sonnet-4-5"),
+		core.WithModelSpec("anthropic/claude-sonnet-4-5", spec),
+		core.WithProvider("anthropic", prov),
+		core.WithTools(countedTool),
+		core.WithSchedulerSession(sessA.ID),
+		core.WithPollInterval(20*time.Millisecond),
+	)
+	mustStartScheduler(t, rt)
+	mustSendMsg(t, rt, sessA.ID, "iso-a-msg", "run A only")
+
+	// Session A orphan run finalized as failed, and new run completed.
+	runsA := waitForRunCount(t, rt, sessA.ID, store.RunStatusCompleted, 1)
+	if len(runsA) != 2 || runsA[0].ID != orphanA.ID || runsA[0].Status != store.RunStatusFailed {
+		t.Fatalf("Session A runs = %+v, want [orphanA=failed, new=completed]", runsA)
+	}
+
+	// Allow a brief poll interval to confirm idle workers never touch Session B.
+	time.Sleep(80 * time.Millisecond)
+
+	if got := countedTool.calls.Load(); got != 0 {
+		t.Fatalf("Session B counted_tool executed %d times, want 0", got)
+	}
+	if got := llmCallsB.Load(); got != 0 {
+		t.Fatalf("Session B LLM invoked %d times, want 0", got)
+	}
+	evB, err := rt.Store().GetEvent(ctx, "iso-b-pending")
+	if err != nil || evB.Status != store.InboxEventStatusPending || evB.RunID != "" || evB.ClaimedAt != nil {
+		t.Fatalf("Session B inbox event modified: (%+v, %v)", evB, err)
+	}
+	gotOrphanB, err := rt.Store().GetRun(ctx, orphanB.ID)
+	if err != nil || gotOrphanB.Status != store.RunStatusQueued {
+		t.Fatalf("Session B orphan run touched by Session A scoped runtime: (%+v, %v)", gotOrphanB, err)
 	}
 }
