@@ -11,6 +11,7 @@ import (
 	"net"
 	"net/http"
 	"os"
+	"strings"
 	"time"
 
 	"github.com/wax0629/eri/internal/server"
@@ -52,6 +53,9 @@ func Run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 }
 
 func runServe(ctx context.Context, args []string, stdout, stderr io.Writer) int {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	fs := flag.NewFlagSet("serve", flag.ContinueOnError)
 	fs.SetOutput(stderr)
 
@@ -59,6 +63,17 @@ func runServe(ctx context.Context, args []string, stdout, stderr io.Writer) int 
 	addrFlag := fs.String("addr", defaultListenAddr, "HTTP listen address")
 
 	if err := fs.Parse(args); err != nil {
+		return 2
+	}
+
+	homeExplicit := false
+	fs.Visit(func(f *flag.Flag) {
+		if f.Name == "home" {
+			homeExplicit = true
+		}
+	})
+	if homeExplicit && strings.TrimSpace(*homeFlag) == "" {
+		_, _ = fmt.Fprintln(stderr, "flag --home requires a non-empty directory path")
 		return 2
 	}
 
@@ -74,8 +89,9 @@ func runServe(ctx context.Context, args []string, stdout, stderr io.Writer) int 
 	}
 	defer func() { _ = schedLock.Release() }()
 
-	rt, err := core.New(core.WithHome(homeDir))
+	rt, err := core.New(core.WithHome(homeDir), core.WithSchedulerLock(schedLock))
 	if err != nil {
+		_ = core.RemoveServerEndpoint(homeDir, 0)
 		_, _ = fmt.Fprintf(stderr, "init runtime failed: %v\n", err)
 		return 1
 	}
@@ -83,6 +99,7 @@ func runServe(ctx context.Context, args []string, stdout, stderr io.Writer) int 
 
 	srv, err := server.New(rt)
 	if err != nil {
+		_ = core.RemoveServerEndpoint(rt.HomeDir(), 0)
 		_, _ = fmt.Fprintf(stderr, "init server failed: %v\n", err)
 		return 1
 	}
@@ -91,7 +108,14 @@ func runServe(ctx context.Context, args []string, stdout, stderr io.Writer) int 
 	var lc net.ListenConfig
 	ln, err := lc.Listen(ctx, "tcp", *addrFlag)
 	if err != nil {
+		_ = core.RemoveServerEndpoint(rt.HomeDir(), 0)
 		_, _ = fmt.Fprintf(stderr, "listen %s failed: %v\n", *addrFlag, err)
+		return 1
+	}
+	if err := rt.Start(ctx); err != nil {
+		_ = ln.Close()
+		_ = core.RemoveServerEndpoint(rt.HomeDir(), 0)
+		_, _ = fmt.Fprintf(stderr, "start runtime failed: %v\n", err)
 		return 1
 	}
 	if err := core.WriteServerEndpoint(rt.HomeDir(), core.ServerEndpoint{
@@ -101,6 +125,7 @@ func runServe(ctx context.Context, args []string, stdout, stderr io.Writer) int 
 		StartedAt:  time.Now().UTC(),
 	}); err != nil {
 		_ = ln.Close()
+		_ = core.RemoveServerEndpoint(rt.HomeDir(), 0)
 		_, _ = fmt.Fprintf(stderr, "write server endpoint failed: %v\n", err)
 		return 1
 	}
@@ -129,6 +154,7 @@ func runServe(ctx context.Context, args []string, stdout, stderr io.Writer) int 
 		if httpErr != nil {
 			_ = httpServer.Close()
 		}
+		srv.Close()
 		if serveErr := <-errCh; httpErr == nil && serveErr != nil && !errors.Is(serveErr, http.ErrServerClosed) {
 			httpErr = serveErr
 		}
@@ -145,12 +171,15 @@ func runServe(ctx context.Context, args []string, stdout, stderr io.Writer) int 
 		}
 		return 0
 	case err := <-errCh:
+		srv.Close()
 		if err != nil && !errors.Is(err, http.ErrServerClosed) {
 			_, _ = fmt.Fprintf(stderr, "server error: %v\n", err)
 			return 1
 		}
-		if rtErr := rt.Close(); rtErr != nil {
-			_, _ = fmt.Fprintf(stderr, "runtime close error: %v\n", rtErr)
+		rtShutdownCtx, rtCancel := context.WithTimeout(context.Background(), shutdownTimeout)
+		defer rtCancel()
+		if rtErr := rt.Shutdown(rtShutdownCtx); rtErr != nil {
+			_, _ = fmt.Fprintf(stderr, "runtime shutdown error: %v\n", rtErr)
 			return 1
 		}
 		return 0

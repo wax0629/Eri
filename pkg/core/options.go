@@ -1,6 +1,7 @@
 package core
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"reflect"
@@ -72,6 +73,7 @@ type Config struct {
 	loopHooks          []LoopHook
 	contextHooks       []ContextHook
 	capabilities       []CapabilityRegistration
+	subprocessReapers  []func(context.Context) error
 }
 
 // Option configures a core Runtime during construction.
@@ -383,6 +385,18 @@ func WithCapability(reg CapabilityRegistration) Option {
 			return fmt.Errorf("%w: capability registration requires module, pack, or close hook", ErrInvalidConfig)
 		}
 		c.capabilities = append(c.capabilities, reg)
+		return nil
+	}
+}
+
+// WithSubprocessReaper registers a cleanup callback invoked during Runtime.Shutdown
+// in registration order (nil functions are ignored). Reapers run in Step 2 after active
+// Runs are canceled and before waiting for in-flight workers to finish persisting terminal state.
+func WithSubprocessReaper(fn func(context.Context) error) Option {
+	return func(c *Config) error {
+		if fn != nil {
+			c.subprocessReapers = append(c.subprocessReapers, fn)
+		}
 		return nil
 	}
 }

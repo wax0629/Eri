@@ -341,6 +341,10 @@ func (r *Runtime) claimAndExecuteOne() (bool, error) {
 	// concurrent Steer calls see an atomic handoff: steers enqueued before claim join this
 	// batch, and steers arriving after claim observe the newly registered active slot.
 	r.claimMu.Lock()
+	if r.isIntakeStopped() {
+		r.claimMu.Unlock()
+		return false, ErrRuntimeClosed
+	}
 	claimed, err := r.store.ClaimNextRunnableSessionBatch(claimCtx, store.ClaimSessionBatchParams{
 		ToolProfile:   string(r.defaultToolProfile),
 		CoalesceLimit: r.coalesceLimit,
@@ -820,25 +824,6 @@ func (r *Runtime) isIntakeStopped() bool {
 	default:
 		return false
 	}
-}
-
-// stopSchedulerLocked must be called while holding r.closeMu.
-func (r *Runtime) stopSchedulerLocked() {
-	if r.stopIntakeCh != nil {
-		r.stopIntakeOnce.Do(func() {
-			close(r.stopIntakeCh)
-		})
-	}
-	if r.workerRunCancel != nil {
-		r.workerRunCancel()
-	}
-	r.activeMu.Lock()
-	for _, slot := range r.activeRuns {
-		if slot != nil && slot.runCancel != nil {
-			slot.runCancel()
-		}
-	}
-	r.activeMu.Unlock()
 }
 
 func validateInjectedSchedulerLock(homeDir string, lock *SchedulerLock) error {

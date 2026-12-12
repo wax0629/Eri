@@ -5,7 +5,6 @@ package core
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -20,10 +19,7 @@ import (
 	"github.com/wax0629/eri/pkg/core/tool"
 )
 
-const (
-	privateDirPerm         = 0o700
-	defaultShutdownTimeout = 30 * time.Second
-)
+const privateDirPerm = 0o700
 
 // ResolveHome resolves the runtime directory using precedence:
 // explicit flag > $ERI_HOME > ~/.eri.
@@ -71,6 +67,7 @@ type Runtime struct {
 	loopHooks    []LoopHook
 	capabilities RuntimeCapabilities
 	closers      []capabilityCloser
+	reapers      []func(context.Context) error
 
 	schedStarted    bool
 	stopIntakeOnce  sync.Once
@@ -98,7 +95,9 @@ type Runtime struct {
 	onWorkerIdle           func()
 	onSteerSlotWait        func()
 	afterClaimBeforeSlot   func()
+	onShutdownStage        func(shutdownStage)
 	terminalPersistTimeout time.Duration
+	shutdownCleanupTimeout time.Duration
 }
 
 // New constructs a core Runtime with the provided functional options.
@@ -266,6 +265,7 @@ func New(opts ...Option) (*Runtime, error) {
 		loopHooks:          slices.Clone(cfg.loopHooks),
 		capabilities:       caps,
 		closers:            closers,
+		reapers:            slices.Clone(cfg.subprocessReapers),
 		wakeupCh:           make(chan struct{}, 1),
 		activeRuns:         make(map[string]*activeSessionSlot),
 		closeDone:          make(chan struct{}),
@@ -305,118 +305,5 @@ func (r *Runtime) beginOp() error {
 		return ErrRuntimeClosed
 	}
 	r.opWG.Add(1)
-	return nil
-}
-
-// Close idempotently shuts down the runtime using a bounded default timeout.
-func (r *Runtime) Close() error {
-	if r == nil {
-		return nil
-	}
-	ctx, cancel := context.WithTimeout(context.Background(), defaultShutdownTimeout)
-	defer cancel()
-	return r.Shutdown(ctx)
-}
-
-// Shutdown idempotently stops the runtime: rejects new operations, waits for in-flight
-// operations to complete, invokes registered capability closers in registration order,
-// closes any runtime-owned EventBus, and finally closes any runtime-owned Store.
-// Externally injected resources (WithStore, WithEventBus) are never closed.
-//
-// Both the first caller and concurrent callers respect ctx's deadline/cancellation.
-// If ctx expires while in-flight operations or capability closers are still running,
-// Shutdown returns ctx.Err() without closing in-use resources; the single background
-// shutdown worker retains ownership of cleanup and closes owned EventBus/Store once
-// in-flight operations finish. Callers may invoke Shutdown again to wait for completion.
-func (r *Runtime) Shutdown(ctx context.Context) error {
-	if r == nil {
-		return nil
-	}
-	if ctx == nil {
-		ctx = context.Background()
-	}
-
-	r.closeMu.Lock()
-	if r.closeDone == nil {
-		r.closeDone = make(chan struct{})
-	}
-	done := r.closeDone
-	isFirst := !r.closed.Swap(true)
-	if isFirst {
-		r.stopSchedulerLocked()
-		go r.runShutdown(ctx, done)
-	}
-	r.closeMu.Unlock()
-
-	select {
-	case <-done:
-		if isFirst {
-			return r.closeErr
-		}
-		return nil
-	default:
-	}
-
-	select {
-	case <-done:
-		if isFirst {
-			return r.closeErr
-		}
-		return nil
-	case <-ctx.Done():
-		return ctx.Err()
-	}
-}
-
-func (r *Runtime) runShutdown(ctx context.Context, done chan struct{}) {
-	defer close(done)
-
-	r.workerWG.Wait()
-	r.opWG.Wait()
-
-	var errs []error
-	for _, c := range r.closers {
-		if err := invokeCapabilityCloser(ctx, c); err != nil {
-			errs = append(errs, err)
-		}
-	}
-	if r.ownedEventBus && r.events != nil {
-		if err := r.events.Close(); err != nil {
-			errs = append(errs, fmt.Errorf("close event bus: %w", err))
-		}
-	}
-	if r.ownedStore && r.store != nil {
-		if err := r.store.Close(); err != nil {
-			errs = append(errs, fmt.Errorf("close store: %w", err))
-		}
-	}
-	r.closeMu.Lock()
-	ownedLock := r.ownedSchedLock
-	r.ownedSchedLock = nil
-	borrowedExt := r.borrowedExtLock
-	r.borrowedExtLock = false
-	extLock := r.extSchedLock
-	r.closeMu.Unlock()
-
-	if ownedLock != nil {
-		if err := ownedLock.Release(); err != nil {
-			errs = append(errs, fmt.Errorf("release scheduler lock: %w", err))
-		}
-	}
-	if borrowedExt && extLock != nil {
-		extLock.releaseBorrow()
-	}
-	r.closeErr = errors.Join(errs...)
-}
-
-func invokeCapabilityCloser(ctx context.Context, c capabilityCloser) (retErr error) {
-	defer func() {
-		if rec := recover(); rec != nil {
-			retErr = fmt.Errorf("close capability %s panicked: %v", c.label, rec)
-		}
-	}()
-	if err := c.closeFn(ctx); err != nil {
-		return fmt.Errorf("close capability %s: %w", c.label, err)
-	}
 	return nil
 }
