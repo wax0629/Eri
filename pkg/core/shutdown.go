@@ -51,6 +51,8 @@ func (r *Runtime) Close() error {
 // If ctx expires before shutdown completes, Shutdown returns ctx.Err() without aborting
 // background cleanup; the single background shutdown worker retains ownership and finishes
 // all 4 steps safely. Callers may invoke Shutdown again to wait for completion.
+// Cleanup callbacks run synchronously with independent deadlines. If one ignores
+// its deadline, cleanup retains the resources and lock until the callback returns.
 func (r *Runtime) Shutdown(ctx context.Context) error {
 	if r == nil {
 		return nil
@@ -66,9 +68,10 @@ func (r *Runtime) Shutdown(ctx context.Context) error {
 	done := r.closeDone
 	isFirst := !r.closed.Swap(true)
 	if isFirst {
-		// Step 1: Stop Intake synchronously under closeMu so new writes/starts immediately fail
-		// with ErrRuntimeClosed and idle workers exit without claiming new events.
-		r.stopIntakeLocked()
+		// Reject new work immediately and interrupt claims waiting on SQLite.
+		if r.stopIntake != nil {
+			r.stopIntake()
+		}
 		go r.runShutdown(ctx, done)
 	}
 	r.closeMu.Unlock()
@@ -96,12 +99,13 @@ func (r *Runtime) Shutdown(ctx context.Context) error {
 func (r *Runtime) runShutdown(callerCtx context.Context, done chan struct{}) {
 	defer close(done)
 
+	slots := r.drainClaims()
 	r.notifyShutdownStage(shutdownStageAfterStopIntake)
 
 	// Step 2: Cancel active Runs, reap subprocesses, and wait for workers & in-flight ops
 	// to finish persisting terminal states (aborted) before closing any module/bus/store.
 	var errs []error
-	r.cancelActiveRuns()
+	r.cancelActiveRuns(slots)
 	r.notifyShutdownStage(shutdownStageAfterCancelRuns)
 
 	errs = append(errs, r.reapSubprocesses(callerCtx)...)
@@ -109,6 +113,7 @@ func (r *Runtime) runShutdown(callerCtx context.Context, done chan struct{}) {
 
 	r.workerWG.Wait()
 	r.opWG.Wait()
+	errs = append(errs, r.drainErr)
 	r.notifyShutdownStage(shutdownStageAfterWorkersDrained)
 
 	// Step 3: Close extension modules in registration order, then close runtime-owned EventBus.
@@ -137,33 +142,42 @@ func (r *Runtime) runShutdown(callerCtx context.Context, done chan struct{}) {
 	r.notifyShutdownStage(shutdownStageAfterReleaseLock)
 }
 
-// stopIntakeLocked must be called while holding r.closeMu.
-func (r *Runtime) stopIntakeLocked() {
-	if r.stopIntakeCh != nil {
-		r.stopIntakeOnce.Do(func() {
-			close(r.stopIntakeCh)
-		})
+// recordDrainError runs before the corresponding operation leaves opWG.
+func (r *Runtime) recordDrainError(runID string, err error) {
+	r.closeMu.Lock()
+	defer r.closeMu.Unlock()
+	if r.closed.Load() {
+		r.drainErr = errors.Join(r.drainErr, fmt.Errorf("persist terminal state of run %s: %w", runID, err))
 	}
 }
 
-func (r *Runtime) cancelActiveRuns() {
-	r.closeMu.Lock()
-	cancelWorkers := r.workerRunCancel
-	r.closeMu.Unlock()
-	if cancelWorkers != nil {
-		cancelWorkers()
-	}
+// Finish Step 1 behind the last claim transaction and slot registration.
+// Waiting here, outside closeMu, keeps caller deadlines effective.
+func (r *Runtime) drainClaims() []*activeSessionSlot {
+	r.claimMu.Lock()
+	defer r.claimMu.Unlock()
 
 	r.activeMu.Lock()
-	cancels := make([]context.CancelFunc, 0, len(r.activeRuns))
+	defer r.activeMu.Unlock()
+	slots := make([]*activeSessionSlot, 0, len(r.activeRuns))
 	for _, slot := range r.activeRuns {
-		if slot != nil && slot.runCancel != nil {
-			cancels = append(cancels, slot.runCancel)
+		if slot != nil {
+			slots = append(slots, slot)
 		}
 	}
-	r.activeMu.Unlock()
-	for _, cancel := range cancels {
+	return slots
+}
+
+func (r *Runtime) cancelActiveRuns(slots []*activeSessionSlot) {
+	r.closeMu.Lock()
+	direct := r.directRuns
+	r.directRuns = nil
+	r.closeMu.Unlock()
+	for _, cancel := range direct {
 		cancel()
+	}
+	for _, slot := range slots {
+		slot.abort()
 	}
 }
 

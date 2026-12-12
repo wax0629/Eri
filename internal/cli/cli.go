@@ -11,6 +11,7 @@ import (
 	"net"
 	"net/http"
 	"os"
+	"path/filepath"
 	"strings"
 	"time"
 
@@ -52,7 +53,7 @@ func Run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 	}
 }
 
-func runServe(ctx context.Context, args []string, stdout, stderr io.Writer) int {
+func runServe(ctx context.Context, args []string, stdout, stderr io.Writer) (code int) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -87,19 +88,31 @@ func runServe(ctx context.Context, args []string, stdout, stderr io.Writer) int 
 		_, _ = fmt.Fprintf(stderr, "acquire scheduler lock failed: %v\n", err)
 		return 1
 	}
-	defer func() { _ = schedLock.Release() }()
+	var rt *core.Runtime
+	defer func() {
+		if err := shutdownServeRuntime(rt, schedLock, shutdownTimeout); err != nil {
+			_, _ = fmt.Fprintf(stderr, "runtime shutdown error: %v\n", err)
+			code = 1
+		}
+	}()
 
-	rt, err := core.New(core.WithHome(homeDir), core.WithSchedulerLock(schedLock))
+	// Only the lock owner can retire a stale endpoint. Leave directories alone:
+	// publication must fail if an unexpected directory occupies server.json.
+	if info, err := os.Lstat(filepath.Join(homeDir, core.ServerEndpointFileName)); err == nil && !info.IsDir() {
+		if err := core.RemoveServerEndpoint(homeDir, 0); err != nil {
+			_, _ = fmt.Fprintf(stderr, "remove stale server endpoint failed: %v\n", err)
+			return 1
+		}
+	}
+	ready := make(chan struct{})
+	rt, err = core.New(core.WithHome(homeDir), core.WithSchedulerLock(schedLock), core.WithSchedulerReady(ready))
 	if err != nil {
-		_ = core.RemoveServerEndpoint(homeDir, 0)
 		_, _ = fmt.Fprintf(stderr, "init runtime failed: %v\n", err)
 		return 1
 	}
-	defer func() { _ = rt.Close() }()
 
 	srv, err := server.New(rt)
 	if err != nil {
-		_ = core.RemoveServerEndpoint(rt.HomeDir(), 0)
 		_, _ = fmt.Fprintf(stderr, "init server failed: %v\n", err)
 		return 1
 	}
@@ -108,13 +121,11 @@ func runServe(ctx context.Context, args []string, stdout, stderr io.Writer) int 
 	var lc net.ListenConfig
 	ln, err := lc.Listen(ctx, "tcp", *addrFlag)
 	if err != nil {
-		_ = core.RemoveServerEndpoint(rt.HomeDir(), 0)
 		_, _ = fmt.Fprintf(stderr, "listen %s failed: %v\n", *addrFlag, err)
 		return 1
 	}
 	if err := rt.Start(ctx); err != nil {
 		_ = ln.Close()
-		_ = core.RemoveServerEndpoint(rt.HomeDir(), 0)
 		_, _ = fmt.Fprintf(stderr, "start runtime failed: %v\n", err)
 		return 1
 	}
@@ -125,11 +136,10 @@ func runServe(ctx context.Context, args []string, stdout, stderr io.Writer) int 
 		StartedAt:  time.Now().UTC(),
 	}); err != nil {
 		_ = ln.Close()
-		_ = core.RemoveServerEndpoint(rt.HomeDir(), 0)
 		_, _ = fmt.Fprintf(stderr, "write server endpoint failed: %v\n", err)
 		return 1
 	}
-	defer func() { _ = core.RemoveServerEndpoint(rt.HomeDir(), os.Getpid()) }()
+	close(ready)
 
 	httpServer := &http.Server{
 		Handler:           srv.Handler(),
@@ -139,51 +149,54 @@ func runServe(ctx context.Context, args []string, stdout, stderr io.Writer) int 
 	// listeners stop accepting new traffic first while in-flight short requests drain cleanly.
 	httpServer.RegisterOnShutdown(srv.Close)
 
-	errCh := make(chan error, 1)
+	serveDone := make(chan struct{})
+	var serveErr error
 	go func() {
-		errCh <- httpServer.Serve(ln)
+		defer close(serveDone)
+		serveErr = httpServer.Serve(ln)
 	}()
 
 	_, _ = fmt.Fprintf(stdout, "eri listening on http://%s (home=%s)\n", ln.Addr().String(), rt.HomeDir())
 
 	select {
 	case <-ctx.Done():
-		httpShutdownCtx, httpCancel := context.WithTimeout(context.Background(), shutdownTimeout)
-		defer httpCancel()
-		httpErr := httpServer.Shutdown(httpShutdownCtx)
-		if httpErr != nil {
-			_ = httpServer.Close()
-		}
-		srv.Close()
-		if serveErr := <-errCh; httpErr == nil && serveErr != nil && !errors.Is(serveErr, http.ErrServerClosed) {
-			httpErr = serveErr
-		}
-		rtShutdownCtx, rtCancel := context.WithTimeout(context.Background(), shutdownTimeout)
-		defer rtCancel()
-		rtErr := rt.Shutdown(rtShutdownCtx)
-		if httpErr != nil {
-			_, _ = fmt.Fprintf(stderr, "shutdown error: %v\n", httpErr)
-			return 1
-		}
-		if rtErr != nil {
-			_, _ = fmt.Fprintf(stderr, "runtime shutdown error: %v\n", rtErr)
-			return 1
-		}
-		return 0
-	case err := <-errCh:
-		srv.Close()
-		if err != nil && !errors.Is(err, http.ErrServerClosed) {
-			_, _ = fmt.Fprintf(stderr, "server error: %v\n", err)
-			return 1
-		}
-		rtShutdownCtx, rtCancel := context.WithTimeout(context.Background(), shutdownTimeout)
-		defer rtCancel()
-		if rtErr := rt.Shutdown(rtShutdownCtx); rtErr != nil {
-			_, _ = fmt.Fprintf(stderr, "runtime shutdown error: %v\n", rtErr)
-			return 1
-		}
-		return 0
+	case <-serveDone:
 	}
+	endpointErr := core.RemoveServerEndpoint(rt.HomeDir(), os.Getpid())
+	httpCtx, cancel := context.WithTimeout(context.Background(), shutdownTimeout)
+	defer cancel()
+	httpErr := httpServer.Shutdown(httpCtx)
+	if httpErr != nil {
+		_ = httpServer.Close()
+	}
+	<-serveDone
+	if errors.Is(serveErr, http.ErrServerClosed) {
+		serveErr = nil
+	}
+	if err := errors.Join(serveErr, endpointErr, httpErr); err != nil {
+		_, _ = fmt.Fprintf(stderr, "server shutdown error: %v\n", err)
+		return 1
+	}
+	return 0
+}
+
+func shutdownServeRuntime(rt *core.Runtime, lock *core.SchedulerLock, timeout time.Duration) error {
+	if rt == nil {
+		return lock.Release()
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+	defer cancel()
+	err := rt.Shutdown(ctx)
+	if ctx.Err() != nil && errors.Is(err, ctx.Err()) {
+		// The caller can leave, but the lock must outlive all background writes.
+		// If the process exits first, the OS releases the lock.
+		go func() {
+			_ = rt.Shutdown(context.Background())
+			_ = lock.Release()
+		}()
+		return err
+	}
+	return errors.Join(err, lock.Release())
 }
 
 func printUsage(w io.Writer) {

@@ -20,6 +20,7 @@ type shutdownBarrierProvider struct {
 	name          string
 	streamStarted chan context.Context
 	reapRelease   <-chan struct{}
+	exited        chan struct{}
 }
 
 func (p *shutdownBarrierProvider) Name() string { return p.name }
@@ -28,6 +29,7 @@ func (p *shutdownBarrierProvider) Stream(ctx context.Context, _ *model.GenerateR
 	p.streamStarted <- ctx
 	ch := make(chan model.StreamEvent, 2)
 	go func() {
+		defer close(p.exited)
 		defer close(ch)
 		ch <- model.StreamEvent{Type: model.StreamEventTextDelta, Delta: "partial-before-shutdown"}
 		<-p.reapRelease
@@ -93,7 +95,9 @@ func TestShutdownStrictFourStepSequenceWithBarrier(t *testing.T) {
 		name:          "anthropic",
 		streamStarted: make(chan context.Context, 1),
 		reapRelease:   reapPipeClosed,
+		exited:        make(chan struct{}),
 	}
+	releasePipe := sync.OnceFunc(func() { close(reapPipeClosed) })
 
 	var mu sync.Mutex
 	var trace []string
@@ -125,7 +129,12 @@ func TestShutdownStrictFourStepSequenceWithBarrier(t *testing.T) {
 			}
 			activeRunCtxErrInReaper = activeRunCtx.Err()
 			appendTrace("reaper-1")
-			close(reapPipeClosed)
+			releasePipe()
+			select {
+			case <-prov.exited:
+			case <-cbCtx.Done():
+				return cbCtx.Err()
+			}
 			return nil
 		}),
 		WithSubprocessReaper(func(cbCtx context.Context) error {
@@ -159,7 +168,17 @@ func TestShutdownStrictFourStepSequenceWithBarrier(t *testing.T) {
 	if err != nil {
 		t.Fatalf("New: %v", err)
 	}
-	t.Cleanup(func() { _ = rt.Close() })
+	t.Cleanup(func() {
+		releasePipe()
+		_ = rt.Close()
+		if activeRunCtx != nil {
+			select {
+			case <-prov.exited:
+			case <-time.After(5 * time.Second):
+				t.Error("simulated subprocess did not exit")
+			}
+		}
+	})
 
 	ctx := context.Background()
 	sess1, err := rt.Store().CreateSession(ctx, store.Session{Title: "ActiveRun"})
@@ -289,6 +308,11 @@ func TestShutdownStrictFourStepSequenceWithBarrier(t *testing.T) {
 
 	// Step 2b: Reap Subprocesses.
 	barrier.waitAndAssert(t, shutdownStageAfterReapSubprocesses, func() {
+		select {
+		case <-prov.exited:
+		default:
+			t.Fatal("reaping completed before simulated subprocess exited")
+		}
 		if activeRunCtxErrInReaper == nil {
 			t.Fatal("reaper ran before active runCtx was canceled")
 		}
@@ -414,6 +438,113 @@ func stageLabel(s shutdownStage) string {
 	}
 }
 
+// Pause a real Steer after admission and before taking claimMu.
+type pausedSteerContext struct {
+	context.Context
+	pause func()
+}
+
+func (c pausedSteerContext) Err() error {
+	c.pause()
+	return c.Context.Err()
+}
+
+func TestShutdownFencesClaimHandoffSteerAndFinalize(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	rt, err := New(WithHome(t.TempDir()), WithWorkerCount(1))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = rt.Close() })
+	sess, err := rt.Store().CreateSession(ctx, store.Session{Title: "handoff"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := rt.SendUserMessage(ctx, SendUserMessageRequest{
+		SessionID: sess.ID, IdempotencyKey: "seed", Text: "start",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	claimed, register := make(chan struct{}), make(chan struct{})
+	allowRegister := sync.OnceFunc(func() { close(register) })
+	t.Cleanup(allowRegister)
+	rt.afterClaimBeforeSlot = func() {
+		close(claimed)
+		<-register
+	}
+	b := newShutdownStageBarrier(t, shutdownStageAfterStopIntake, shutdownStageAfterCancelRuns, shutdownStageAfterWorkersDrained)
+	rt.onShutdownStage = b.hook
+	// Block publication of the claim so worker finalization cannot hide a missing slot transition.
+	rt.inboxOrderMu.Lock()
+	publish := sync.OnceFunc(rt.inboxOrderMu.Unlock)
+	t.Cleanup(publish)
+	if err := rt.Start(ctx); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-claimed:
+	case <-time.After(5 * time.Second):
+		t.Fatal("claim did not commit")
+	}
+	entered, resume := make(chan struct{}), make(chan struct{})
+	allowSteer := sync.OnceFunc(func() { close(resume) })
+	t.Cleanup(allowSteer)
+	steerCtx := pausedSteerContext{ctx, sync.OnceFunc(func() { close(entered); <-resume })}
+	steered := make(chan error, 1)
+	go func() {
+		_, err := rt.Steer(steerCtx, SteerRequest{SessionID: sess.ID, IdempotencyKey: "late", Text: "late"})
+		steered <- err
+	}()
+	select {
+	case <-entered:
+	case <-time.After(5 * time.Second):
+		t.Fatal("steer did not reach routing")
+	}
+	expired, cancel := context.WithCancel(ctx)
+	cancel()
+	if err := rt.Shutdown(expired); !errors.Is(err, context.Canceled) {
+		t.Fatalf("shutdown waiting on claim returned %v", err)
+	}
+	if rt.intakeCtx.Err() == nil {
+		t.Fatal("shutdown did not interrupt outstanding claims")
+	}
+	allowRegister()
+	b.waitAndAssert(t, shutdownStageAfterStopIntake, func() {
+		if rt.getActiveSlot(sess.ID) == nil {
+			t.Fatal("stop intake overtook registration of a committed claim")
+		}
+	})
+	b.waitAndAssert(t, shutdownStageAfterCancelRuns, func() {
+		slot := rt.getActiveSlot(sess.ID)
+		if _, ok := slot.tryBeginFinalize(); ok || rt.tryFinalizeAtMaxSteps(slot.runID) {
+			t.Fatal("canceled slot still allowed completion")
+		}
+		allowSteer()
+		select {
+		case err := <-steered:
+			if !errors.Is(err, ErrRuntimeClosed) {
+				t.Fatalf("late Steer = %v, want ErrRuntimeClosed", err)
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatal("late Steer was not rejected")
+		}
+		publish()
+	})
+	b.waitAndAssert(t, shutdownStageAfterWorkersDrained, func() {
+		if _, err := rt.Store().GetEvent(ctx, "late"); !errors.Is(err, store.ErrNotFound) {
+			t.Fatalf("late Steer persisted: %v", err)
+		}
+		runs, err := rt.Store().ListRuns(ctx, sess.ID)
+		if err != nil || len(runs) != 1 || runs[0].Status != store.RunStatusAborted {
+			t.Fatalf("runs = (%v, %v), want aborted", runs, err)
+		}
+	})
+	if err := rt.Shutdown(ctx); err != nil {
+		t.Fatal(err)
+	}
+}
+
 func TestShutdownCleanupBoundedWindowOnExpiredAndHungCallbacks(t *testing.T) {
 	t.Parallel()
 
@@ -484,10 +615,15 @@ func TestShutdownCleanupBoundedWindowOnExpiredAndHungCallbacks(t *testing.T) {
 		}()
 		<-inFork
 
-		// Caller ctx expires while opWG.Wait() is blocked on ForkSession, BEFORE Step 3 runs.
+		// Both callbacks must start after the caller's deadline.
 		baseCtx := context.WithValue(context.Background(), traceKey, "req-42")
 		shortCtx, cancel := context.WithTimeout(baseCtx, 20*time.Millisecond)
 		defer cancel()
+		rt.onShutdownStage = func(stage shutdownStage) {
+			if stage == shutdownStageAfterCancelRuns {
+				<-shortCtx.Done()
+			}
+		}
 
 		if err := rt.Shutdown(shortCtx); !errors.Is(err, context.DeadlineExceeded) {
 			t.Fatalf("Shutdown(shortCtx) = %v, want DeadlineExceeded", err)
@@ -519,20 +655,30 @@ func TestShutdownCleanupBoundedWindowOnExpiredAndHungCallbacks(t *testing.T) {
 		t.Parallel()
 
 		home := filepath.Join(t.TempDir(), "hung-callbacks")
+		checkDeadline := func(cbCtx context.Context) error {
+			if err := cbCtx.Err(); err != nil {
+				t.Errorf("cleanup started with canceled context: %v", err)
+			}
+			<-cbCtx.Done()
+			if !errors.Is(cbCtx.Err(), context.DeadlineExceeded) {
+				t.Errorf("cleanup ended with %v, want its own deadline", cbCtx.Err())
+			}
+			return cbCtx.Err()
+		}
 		var reaperFinished, closerFinished atomic.Bool
 		rt, err := New(
 			WithHome(home),
 			WithSubprocessReaper(func(cbCtx context.Context) error {
-				<-cbCtx.Done()
+				err := checkDeadline(cbCtx)
 				reaperFinished.Store(true)
-				return cbCtx.Err()
+				return err
 			}),
 			WithCapability(CapabilityRegistration{
 				Module: "hung-mod",
 				Close: func(cbCtx context.Context) error {
-					<-cbCtx.Done()
+					err := checkDeadline(cbCtx)
 					closerFinished.Store(true)
-					return cbCtx.Err()
+					return err
 				},
 			}),
 		)

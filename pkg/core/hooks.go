@@ -99,6 +99,8 @@ type ContextHook interface {
 
 // CapabilityRegistration declares an attached Runtime Module and/or Pack together with
 // an optional shutdown callback invoked during Runtime.Shutdown.
+// Close must respect its context or bound its own waits. The runtime waits for
+// it to return before closing the event bus and store.
 type CapabilityRegistration struct {
 	Module string
 	Pack   string

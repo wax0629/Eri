@@ -66,6 +66,7 @@ type Config struct {
 	coalesceLimit      int
 	defaultToolProfile tool.ToolProfile
 	schedulerLock      *SchedulerLock
+	schedulerReady     <-chan struct{}
 	streamClientCfg    model.StreamClientConfig
 	retryOpts          []model.RetryOption
 	providerOverrides  map[string]model.Provider
@@ -289,6 +290,15 @@ func WithSchedulerLock(lock *SchedulerLock) Option {
 	}
 }
 
+// WithSchedulerReady defers the first inbox claim until ready is closed. Start still
+// acquires the lock and recovers orphans. A nil channel allows claims immediately.
+func WithSchedulerReady(ready <-chan struct{}) Option {
+	return func(c *Config) error {
+		c.schedulerReady = ready
+		return nil
+	}
+}
+
 // WithStreamClientConfig configures the outbound streaming HTTP client parameters.
 func WithStreamClientConfig(cfg model.StreamClientConfig) Option {
 	return func(c *Config) error {
@@ -392,6 +402,8 @@ func WithCapability(reg CapabilityRegistration) Option {
 // WithSubprocessReaper registers a cleanup callback invoked during Runtime.Shutdown
 // in registration order (nil functions are ignored). Reapers run in Step 2 after active
 // Runs are canceled and before waiting for in-flight workers to finish persisting terminal state.
+// Each callback must honor its context or bound its own waits. Shutdown cannot safely
+// close shared resources while a callback is still using them.
 func WithSubprocessReaper(fn func(context.Context) error) Option {
 	return func(c *Config) error {
 		if fn != nil {

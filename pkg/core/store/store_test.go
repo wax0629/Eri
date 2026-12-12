@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -68,6 +69,35 @@ func TestOpenPragmasAndLifecycle(t *testing.T) {
 	_, err = st.GetProject(context.Background(), "missing")
 	assertErrIs(t, err, store.ErrClosed)
 	assertErrIs(t, st.RegisterMigration("ext/x", []string{"CREATE TABLE x(id TEXT);"}), store.ErrClosed)
+}
+
+func TestCanceledReadDoesNotLeavePooledConnectionReadOnly(t *testing.T) {
+	t.Parallel()
+	st, err := store.Open(filepath.Join(t.TempDir(), "state.db"), store.WithMaxOpenConns(1))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = st.Close() }()
+	// Race cancellation with enabling query_only, then reuse the very same pool
+	// for a shutdown write. A connection-local pragma survives transaction rollback.
+	for i := range 200 {
+		ctx, cancel := context.WithCancel(context.Background())
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			runtime.Gosched()
+			cancel()
+		}()
+		_ = st.WithReadTx(ctx, func(*sql.Tx) error { return nil })
+		<-done
+		var readOnly int
+		if err := st.DB().QueryRow("PRAGMA query_only").Scan(&readOnly); err != nil || readOnly != 0 {
+			t.Fatalf("read %d left query_only=%d, err=%v", i, readOnly, err)
+		}
+	}
+	if _, err := st.CreateSession(context.Background(), store.Session{Title: "after cancel"}); err != nil {
+		t.Fatal(err)
+	}
 }
 
 func TestOpenValidationErrors(t *testing.T) {

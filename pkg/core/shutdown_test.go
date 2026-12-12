@@ -12,9 +12,136 @@ import (
 	"testing"
 	"time"
 
+	"github.com/wax0629/eri/internal/testkit"
 	"github.com/wax0629/eri/pkg/core"
+	"github.com/wax0629/eri/pkg/core/model"
 	"github.com/wax0629/eri/pkg/core/store"
+	"github.com/wax0629/eri/pkg/core/tool"
 )
+
+func TestShutdownAbortsInFlightToolWithoutReplayingSideEffects(t *testing.T) {
+	for _, entry := range []string{"worker", "ExecuteRun"} {
+		t.Run(entry, func(t *testing.T) {
+			t.Parallel()
+			ctx := context.Background()
+			st, err := store.Open(filepath.Join(t.TempDir(), "state.db"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _ = st.Close() })
+			started := make(chan struct{})
+			pipe := make(chan struct{})
+			reap := sync.OnceFunc(func() { close(pipe) })
+			var toolCtx context.Context
+			mut := &countTool{name: "slow_write", sideEffect: tool.SideEffectMutating,
+				execFn: func(ctx context.Context, _ tool.Call) (tool.Result, error) {
+					toolCtx = ctx
+					close(started)
+					<-pipe
+					return tool.Result{}, ctx.Err()
+				}}
+			pending := &countTool{name: "next_write", sideEffect: tool.SideEffectMutating}
+			prov := model.NewReplayProvider([]model.ReplayTurn{
+				turnEvents(model.StopReasonToolUse, nil,
+					testkit.ToolUseBlock("a", mut.name, `{}`), testkit.ToolUseBlock("b", pending.name, `{}`)),
+			})
+			rt := newSchedulerTestRuntime(t, prov, core.WithStore(st), core.WithTools(mut, pending),
+				core.WithSubprocessReaper(func(context.Context) error {
+					defer reap()
+					if toolCtx == nil || !errors.Is(toolCtx.Err(), context.Canceled) {
+						return errors.New("reaper ran before Run cancellation")
+					}
+					return nil
+				}))
+			t.Cleanup(reap)
+			var sess store.Session
+			var executed chan error
+			if entry == "worker" {
+				sess = mustCreateSession(t, rt, store.Session{Title: entry})
+				if _, _, err := rt.SendUserMessage(ctx, core.SendUserMessageRequest{
+					SessionID: sess.ID, IdempotencyKey: "start", Text: "write",
+				}); err != nil {
+					t.Fatal(err)
+				}
+				if err := rt.Start(ctx); err != nil {
+					t.Fatal(err)
+				}
+			} else {
+				var run store.Run
+				sess, run = seedLoopSessionAndRun(t, rt, "", store.RunStatusQueued, "write")
+				executed = make(chan error, 1)
+				go func() {
+					_, err := rt.ExecuteRun(ctx, run, core.RunExecOptions{})
+					executed <- err
+				}()
+			}
+			waitForChan(t, started, "mutating tool")
+			if err := rt.Shutdown(ctx); err != nil {
+				t.Fatal(err)
+			}
+			if executed != nil {
+				if err := <-executed; err != nil {
+					t.Fatal(err)
+				}
+			}
+			runs, err := st.ListRuns(ctx, sess.ID)
+			if err != nil || len(runs) != 1 || runs[0].Status != store.RunStatusAborted {
+				t.Fatalf("runs = (%v, %v), want one aborted", runs, err)
+			}
+			acts, err := st.ListActionsByRun(ctx, runs[0].ID)
+			if err != nil || len(acts) != 2 || acts[0].State != store.ActionStateUnknown ||
+				acts[1].State != store.ActionStateBlocked || mut.calls.Load() != 1 || pending.calls.Load() != 0 {
+				t.Fatalf("unexpected actions after shutdown: %v, %v", acts, err)
+			}
+			msgs, err := st.ListMessages(ctx, sess.ID)
+			if err != nil || len(msgs) != 3 || msgs[2].Role != model.RoleToolResult || len(msgs[2].Content) != 2 {
+				t.Fatalf("missing paired tool results: %v, %v", msgs, err)
+			}
+			for i, block := range msgs[2].Content {
+				if !block.IsError || block.ToolUseID != acts[i].ToolUseID {
+					t.Fatalf("result %d = %+v", i, block)
+				}
+			}
+		})
+	}
+}
+
+func TestShutdownReportsFailedAbortedWriteAndStillReleasesLock(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	started := make(chan struct{})
+	prov := &funcStreamProvider{name: "anthropic", streamFn: func(ctx context.Context, _ *model.GenerateRequest) (<-chan model.StreamEvent, error) {
+		close(started)
+		<-ctx.Done()
+		return nil, ctx.Err()
+	}}
+	rt := newSchedulerTestRuntime(t, prov)
+	sess := mustCreateSession(t, rt, store.Session{Title: "failure"})
+	if _, err := rt.Store().DB().Exec(`CREATE TRIGGER fail_abort BEFORE UPDATE OF status ON runs
+		WHEN NEW.status = 'aborted' BEGIN SELECT RAISE(FAIL, 'abort write failed'); END`); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := rt.SendUserMessage(ctx, core.SendUserMessageRequest{
+		SessionID: sess.ID, IdempotencyKey: "start", Text: "start",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := rt.Start(ctx); err != nil {
+		t.Fatal(err)
+	}
+	waitForChan(t, started, "in-flight run")
+	if err := rt.Shutdown(ctx); err == nil || !strings.Contains(err.Error(), "abort write failed") {
+		t.Fatalf("Shutdown = %v, want failed abort persistence", err)
+	}
+	if rt.Store().DB() != nil {
+		t.Fatal("runtime-owned store still open")
+	}
+	lock, err := core.AcquireSchedulerLock(rt.HomeDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = lock.Release()
+}
 
 func TestShutdownSubprocessReaperPanicAndErrorIsolation(t *testing.T) {
 	t.Parallel()

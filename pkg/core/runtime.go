@@ -69,24 +69,26 @@ type Runtime struct {
 	closers      []capabilityCloser
 	reapers      []func(context.Context) error
 
-	schedStarted    bool
-	stopIntakeOnce  sync.Once
-	stopIntakeCh    chan struct{}
-	workerRunCtx    context.Context
-	workerRunCancel context.CancelFunc
-	wakeupCh        chan struct{}
-	workerWG        sync.WaitGroup
+	schedStarted   bool
+	schedulerReady <-chan struct{}
+	intakeCtx      context.Context
+	stopIntake     context.CancelFunc
+	workerRunCtx   context.Context
+	wakeupCh       chan struct{}
+	workerWG       sync.WaitGroup
 
 	claimMu      sync.RWMutex
 	activeMu     sync.Mutex
 	activeRuns   map[string]*activeSessionSlot
 	inboxOrderMu sync.RWMutex
 
-	closeMu   sync.Mutex
-	closed    atomic.Bool
-	closeDone chan struct{}
-	closeErr  error
-	opWG      sync.WaitGroup
+	closeMu    sync.Mutex
+	closed     atomic.Bool
+	closeDone  chan struct{}
+	closeErr   error
+	drainErr   error
+	directRuns map[context.Context]context.CancelFunc
+	opWG       sync.WaitGroup
 
 	// Test-only hooks (nil/zero in production) used by internal concurrency tests.
 	beforeForkStore        func()
@@ -262,6 +264,8 @@ func New(opts ...Option) (*Runtime, error) {
 		coalesceLimit:      cfg.coalesceLimit,
 		defaultToolProfile: cfg.defaultToolProfile,
 		extSchedLock:       cfg.schedulerLock,
+		schedulerReady:     cfg.schedulerReady,
+		directRuns:         make(map[context.Context]context.CancelFunc),
 		loopHooks:          slices.Clone(cfg.loopHooks),
 		capabilities:       caps,
 		closers:            closers,
@@ -301,6 +305,10 @@ func (r *Runtime) beginOp() error {
 	}
 	r.closeMu.Lock()
 	defer r.closeMu.Unlock()
+	return r.beginOpLocked()
+}
+
+func (r *Runtime) beginOpLocked() error {
 	if r.closed.Load() {
 		return ErrRuntimeClosed
 	}

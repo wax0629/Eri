@@ -330,6 +330,27 @@ func httpGetJSON[T any](t *testing.T, client *http.Client, url string) (int, T) 
 	return resp.StatusCode, out
 }
 
+// An assistant message is visible one transaction before the Run is completed.
+func waitForCompletedRun(home, sessionID, runID string) error {
+	for deadline := time.Now().Add(5 * time.Second); time.Now().Before(deadline); {
+		code, out, stderr := runCLI(context.Background(), "ls", "--home", home, "--json")
+		if code != 0 {
+			return errors.New(stderr)
+		}
+		var sessions []lsSessionJSON
+		if err := json.Unmarshal([]byte(out), &sessions); err != nil {
+			return err
+		}
+		for _, s := range sessions {
+			if s.ID == sessionID && s.LastRun != nil && s.LastRun.ID == runID && runID != "" && s.LastRun.Status == store.RunStatusCompleted {
+				return nil
+			}
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	return errors.New("ls did not report last_run.status=completed for run " + runID)
+}
+
 func TestRunServeEndToEndSingleInstanceClaimsInboxAndCompletesRun(t *testing.T) {
 	t.Parallel()
 
@@ -386,6 +407,7 @@ func TestRunServeEndToEndSingleInstanceClaimsInboxAndCompletesRun(t *testing.T) 
 	}
 
 	type msgItem struct {
+		RunID      string               `json:"run_id"`
 		Role       string               `json:"role"`
 		StopReason string               `json:"stop_reason"`
 		Content    []model.ContentBlock `json:"content"`
@@ -394,12 +416,13 @@ func TestRunServeEndToEndSingleInstanceClaimsInboxAndCompletesRun(t *testing.T) 
 		Items []msgItem `json:"items"`
 	}
 	deadline := time.Now().Add(5 * time.Second)
-	var assistantText string
+	var assistantText, runID string
 	for time.Now().Before(deadline) {
 		code, page := httpGetJSON[msgPage](t, client, "http://"+ep.Addr+"/api/sessions/"+sess.ID+"/messages")
 		if code == http.StatusOK && len(page.Items) == 2 && page.Items[1].Role == string(model.RoleAssistant) && page.Items[1].StopReason == string(model.StopReasonStop) {
 			if len(page.Items[1].Content) > 0 {
 				assistantText = page.Items[1].Content[0].Text
+				runID = page.Items[1].RunID
 			}
 			break
 		}
@@ -416,17 +439,10 @@ func TestRunServeEndToEndSingleInstanceClaimsInboxAndCompletesRun(t *testing.T) 
 		t.Fatalf("mock LLM calls = %d, want 1", llmCalls.Load())
 	}
 
-	// Verify `eri ls --json` observes the completed Run while serve is live.
-	var lsOut, lsErr bytes.Buffer
-	if code := cli.Run(ctx, []string{"ls", "--home", home, "--json"}, &lsOut, &lsErr); code != 0 {
+	if err := waitForCompletedRun(home, sess.ID, runID); err != nil {
 		cancelServe()
 		<-doneCh
-		t.Fatalf("eri ls --json failed: code=%d stderr=%q", code, lsErr.String())
-	}
-	if !strings.Contains(lsOut.String(), `"status": "completed"`) {
-		cancelServe()
-		<-doneCh
-		t.Fatalf("eri ls --json missing completed run: %s", lsOut.String())
+		t.Fatal(err)
 	}
 
 	cancelServe()
@@ -457,6 +473,46 @@ func TestRunServeEndToEndSingleInstanceClaimsInboxAndCompletesRun(t *testing.T) 
 
 func TestRunServeFailureLeavesNoServerJSONAndReleasesLock(t *testing.T) {
 	t.Parallel()
+
+	t.Run("endpoint publication failure leaves inbox untouched", func(t *testing.T) {
+		t.Parallel()
+		ctx := context.Background()
+		home := t.TempDir()
+		st, err := store.Open(filepath.Join(home, "state.db"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = st.Close() }()
+		sess, err := st.CreateSession(ctx, store.Session{Title: "unpublished"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, _, err := st.EnqueueEvent(ctx, store.InboxEvent{
+			IdempotencyKey: "keep", SessionID: sess.ID, Type: core.InboxEventTypeUserMessage,
+			Payload: json.RawMessage(`{"text":"keep me"}`),
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Mkdir(filepath.Join(home, core.ServerEndpointFileName), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		code, out, stderr := runCLI(ctx, "serve", "--home", home, "--addr", "127.0.0.1:0")
+		if code != 1 || out != "" || !strings.Contains(stderr, "write server endpoint failed") {
+			t.Fatalf("serve = (%d, %q, %q)", code, out, stderr)
+		}
+		ev, err := st.GetEvent(ctx, "keep")
+		if err != nil || ev.Status != store.InboxEventStatusPending || ev.RunID != "" || ev.ClaimedAt != nil {
+			t.Fatalf("event = (%+v, %v), want untouched pending event", ev, err)
+		}
+		if runs, err := st.ListRuns(ctx, sess.ID); err != nil || len(runs) != 0 {
+			t.Fatalf("runs before publication = (%v, %v)", runs, err)
+		}
+		lock, err := core.AcquireSchedulerLock(home)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_ = lock.Release()
+	})
 
 	t.Run("listen failure leaves no server.json and releases scheduler lock", func(t *testing.T) {
 		t.Parallel()
@@ -548,6 +604,27 @@ func TestRunServeFailureLeavesNoServerJSONAndReleasesLock(t *testing.T) {
 			t.Fatalf("serve --home '' code = %d, want 2 (stderr=%q)", code, stderr.String())
 		}
 	})
+}
+
+func hasRestartFrame(body []byte) bool {
+	for _, frame := range strings.Split(strings.ReplaceAll(string(body), "\r\n", "\n"), "\n\n") {
+		var name, data string
+		for _, line := range strings.Split(frame, "\n") {
+			field, value, _ := strings.Cut(line, ":")
+			switch field {
+			case "event":
+				name = strings.TrimSpace(value)
+			case "data":
+				data += value + "\n"
+			}
+		}
+		if name == string(core.EventResyncRequired) {
+			var ev core.Event
+			return json.Unmarshal([]byte(data), &ev) == nil && ev.Type == core.EventResyncRequired &&
+				ev.Resync != nil && ev.Resync.Reason == core.ResyncReasonFutureCursor
+		}
+	}
+	return false
 }
 
 func TestRunServeRestartRecoversAbortedAndOrphanRunsAndResumesInbox(t *testing.T) {
@@ -733,13 +810,14 @@ func TestRunServeRestartRecoversAbortedAndOrphanRunsAndResumesInbox(t *testing.T
 	}
 	sseBytes, readErr := io.ReadAll(sseResp.Body)
 	_ = sseResp.Body.Close()
-	if readErr != nil || !strings.Contains(string(sseBytes), "event: resync_required") || !strings.Contains(string(sseBytes), "server_restarted") {
+	if readErr != nil || sseResp.StatusCode != http.StatusOK || !hasRestartFrame(sseBytes) {
 		cancel2()
 		<-done2
 		t.Fatalf("expected resync_required(server_restarted), got (%q, %v)", string(sseBytes), readErr)
 	}
 
 	type msgItem struct {
+		RunID      string               `json:"run_id"`
 		Role       string               `json:"role"`
 		StopReason string               `json:"stop_reason"`
 		Content    []model.ContentBlock `json:"content"`
@@ -749,12 +827,13 @@ func TestRunServeRestartRecoversAbortedAndOrphanRunsAndResumesInbox(t *testing.T
 	}
 	client := &http.Client{Timeout: 2 * time.Second}
 	deadline := time.Now().Add(5 * time.Second)
-	var recoveredText string
+	var recoveredText, recoveredRunID string
 	for time.Now().Before(deadline) {
 		code, page := httpGetJSON[msgPage](t, client, "http://"+ep2.Addr+"/api/sessions/"+sess.ID+"/messages")
 		if code == http.StatusOK && len(page.Items) == 4 && page.Items[3].Role == string(model.RoleAssistant) && page.Items[3].StopReason == string(model.StopReasonStop) {
 			if len(page.Items[3].Content) > 0 {
 				recoveredText = page.Items[3].Content[0].Text
+				recoveredRunID = page.Items[3].RunID
 			}
 			break
 		}
@@ -766,6 +845,11 @@ func TestRunServeRestartRecoversAbortedAndOrphanRunsAndResumesInbox(t *testing.T
 		t.Fatalf("expected resumed inbox message to complete with \"recovered-reply\", got %q", recoveredText)
 	}
 
+	if err := waitForCompletedRun(home, sess.ID, recoveredRunID); err != nil {
+		cancel2()
+		<-done2
+		t.Fatal(err)
+	}
 	cancel2()
 	if code := <-done2; code != 0 {
 		t.Fatalf("serve #2 shutdown code = %d, want 0 (stderr=%q)", code, stderr2.String())
