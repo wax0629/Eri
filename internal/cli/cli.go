@@ -1,5 +1,5 @@
 // Package cli implements the command-line interface for cmd/eri
-// (serve, ls, version, and future run / timer subcommands).
+// (run, serve, ls, version, and future timer subcommands).
 package cli
 
 import (
@@ -30,12 +30,19 @@ const (
 
 // Run executes the Eri CLI and returns a process exit code.
 func Run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
+	return RunWithInput(ctx, args, os.Stdin, stdout, stderr)
+}
+
+// RunWithInput executes the Eri CLI with an explicit stdin reader and returns a process exit code.
+func RunWithInput(ctx context.Context, args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 	if len(args) == 0 {
 		printUsage(stderr)
 		return 2
 	}
 
 	switch args[0] {
+	case "run":
+		return runRun(ctx, args[1:], stdin, stdout, stderr)
 	case "version":
 		_, _ = fmt.Fprintf(stdout, "eri %s\n", Version)
 		return 0
@@ -202,6 +209,7 @@ func shutdownServeRuntime(rt *core.Runtime, lock *core.SchedulerLock, timeout ti
 func printUsage(w io.Writer) {
 	_, _ = fmt.Fprintln(w, "Usage: eri <command> [flags]")
 	_, _ = fmt.Fprintln(w, "Commands:")
+	_, _ = fmt.Fprintln(w, "  run      Run a prompt in a new or existing session")
 	_, _ = fmt.Fprintln(w, "  serve    Start the local Eri HTTP/SSE runtime server")
 	_, _ = fmt.Fprintln(w, "  ls       List projects, sessions, and latest run status")
 	_, _ = fmt.Fprintln(w, "  version  Print Eri version")

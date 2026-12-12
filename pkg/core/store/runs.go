@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/wax0629/eri/pkg/core/model"
@@ -138,6 +139,15 @@ func (s *Store) ListRunsPage(ctx context.Context, sessionID string, page PagePar
 // ordered by creation sequence.
 func (s *Store) ListActiveRuns(ctx context.Context) ([]Run, error) {
 	return readList(ctx, s, `SELECT `+runCols+` FROM runs WHERE status IN ('queued', 'running') ORDER BY created_at ASC, id ASC`, scanRun)
+}
+
+// ListActiveRunsBySession returns all non-terminal (queued or running) runs for sessionID,
+// ordered by creation sequence.
+func (s *Store) ListActiveRunsBySession(ctx context.Context, sessionID string) ([]Run, error) {
+	if strings.TrimSpace(sessionID) == "" {
+		return nil, fmt.Errorf("%w: session id is required", ErrInvalidInput)
+	}
+	return readList(ctx, s, `SELECT `+runCols+` FROM runs WHERE session_id = ? AND status IN ('queued', 'running') ORDER BY created_at ASC, id ASC`, scanRun, sessionID)
 }
 
 // AcquireRunLease transitions a non-terminal Run to running and increments its monotonic lease epoch.

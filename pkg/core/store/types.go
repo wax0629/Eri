@@ -277,8 +277,10 @@ type ClaimedSessionRun struct {
 }
 
 // ClaimSessionBatchParams configures atomic single-transaction session claim, event coalescing,
-// and optional initial message persistence.
+// and optional initial message persistence. When SessionID is non-empty, claiming is restricted
+// strictly to that session.
 type ClaimSessionBatchParams struct {
+	SessionID     string
 	ToolProfile   string
 	CoalesceLimit int
 	BuildMessage  func(InboxEvent) (StoredMessage, error)
