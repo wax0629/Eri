@@ -97,6 +97,10 @@ func (r *Runtime) Steer(ctx context.Context, req SteerRequest) (SteerResult, err
 		// registerActiveSlot so a Steer arriving right after batch claim sees the new slot
 		// instead of being stranded in event_inbox behind the active Run.
 		r.claimMu.RLock()
+		if r.IsClosed() {
+			r.claimMu.RUnlock()
+			return SteerResult{}, ErrRuntimeClosed
+		}
 		slot := r.getActiveSlot(req.SessionID)
 		if slot == nil {
 			res, err := r.submitQueuedSteer(ctx, inboxIn)
@@ -106,6 +110,10 @@ func (r *Runtime) Steer(ctx context.Context, req SteerRequest) (SteerResult, err
 		r.claimMu.RUnlock()
 
 		slot.mu.Lock()
+		if r.IsClosed() {
+			slot.mu.Unlock()
+			return SteerResult{}, ErrRuntimeClosed
+		}
 		if slot.phase == slotPhaseActive {
 			// Hold slot.mu across EnqueueEvent so the active Run cannot enter finalization
 			// or commit terminal state while this steer is persisted and queued.
@@ -273,28 +281,22 @@ func (r *Runtime) abortMatchingSlot(ctx context.Context, match func(*activeSessi
 		return false, nil
 	}
 
-	slot.mu.Lock()
-	switch slot.phase {
-	case slotPhaseCompleting, slotPhaseCommitted:
-		slot.mu.Unlock()
-		return false, nil
-	case slotPhaseAborting:
-		if slot.runCancel != nil {
-			slot.runCancel()
-		}
-		slot.mu.Unlock()
-		return true, nil
-	default:
-		slot.phase = slotPhaseAborting
-		slot.steerQueue = nil
-		// Invoke runCancel before releasing slot.mu so any concurrent tryBeginFinalize
-		// observing slotPhaseAborting also sees runCtx.Err() != nil immediately.
-		if slot.runCancel != nil {
-			slot.runCancel()
-		}
-		slot.mu.Unlock()
-		return true, nil
+	return slot.abort(), nil
+}
+
+func (s *activeSessionSlot) abort() bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.phase == slotPhaseCompleting || s.phase == slotPhaseCommitted {
+		return false
 	}
+	s.phase = slotPhaseAborting
+	s.steerQueue = nil
+	// A finalizer observing aborting must also see the canceled context.
+	if s.runCancel != nil {
+		s.runCancel()
+	}
+	return true
 }
 
 func (s *activeSessionSlot) drainSteers() []SteerInput {

@@ -5,6 +5,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"database/sql"
+	"database/sql/driver"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -366,12 +367,16 @@ func (s *Store) WithReadTx(ctx context.Context, fn func(tx *sql.Tx) error) error
 	}
 	defer func() { _ = conn.Close() }()
 	if !s.readOnly {
+		// SQLite may have applied ON even if the driver reports cancellation.
+		// Install the reset first and never pool a connection we cannot reset.
+		defer func() {
+			if _, err := conn.ExecContext(context.Background(), "PRAGMA query_only = OFF;"); err != nil {
+				_ = conn.Raw(func(any) error { return driver.ErrBadConn })
+			}
+		}()
 		if _, err := conn.ExecContext(ctx, "PRAGMA query_only = ON;"); err != nil {
 			return mapSQLiteErr(err)
 		}
-		defer func() {
-			_, _ = conn.ExecContext(context.Background(), "PRAGMA query_only = OFF;")
-		}()
 	}
 	tx, err := conn.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
 	if err != nil {

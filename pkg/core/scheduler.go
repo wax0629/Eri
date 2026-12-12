@@ -130,9 +130,8 @@ func (r *Runtime) Start(ctx context.Context) error {
 	r.ownedSchedLock = acquiredOwnedLock
 	r.borrowedExtLock = acquiredExtBorrow
 
-	r.stopIntakeOnce = sync.Once{}
-	r.stopIntakeCh = make(chan struct{})
-	r.workerRunCtx, r.workerRunCancel = context.WithCancel(context.WithoutCancel(ctx))
+	r.workerRunCtx = context.WithoutCancel(ctx)
+	r.intakeCtx, r.stopIntake = context.WithCancel(r.workerRunCtx)
 	r.schedStarted = true
 
 	for range r.workerCount {
@@ -294,17 +293,25 @@ func (r *Runtime) publishSessionLifecycleEvent(action string, sess store.Session
 func (r *Runtime) workerLoop() {
 	defer r.workerWG.Done()
 
+	if r.schedulerReady != nil {
+		select {
+		case <-r.schedulerReady:
+		case <-r.intakeCtx.Done():
+			return
+		}
+	}
+
 	poll := r.pollInterval
 	timer := time.NewTimer(poll)
 	defer timer.Stop()
 
 	for {
-		if r.isIntakeStopped() {
+		if r.IsClosed() {
 			return
 		}
 
 		claimedMore, err := r.claimAndExecuteOne()
-		if r.isIntakeStopped() || errors.Is(err, store.ErrClosed) {
+		if r.IsClosed() || errors.Is(err, store.ErrClosed) {
 			return
 		}
 		if claimedMore {
@@ -316,7 +323,7 @@ func (r *Runtime) workerLoop() {
 			r.onWorkerIdle()
 		}
 		select {
-		case <-r.stopIntakeCh:
+		case <-r.intakeCtx.Done():
 			return
 		case <-r.wakeupCh:
 		case <-timer.C:
@@ -330,17 +337,21 @@ func (r *Runtime) claimAndExecuteOne() (bool, error) {
 	}
 	defer r.opWG.Done()
 
-	if r.isIntakeStopped() {
+	if r.IsClosed() {
 		return false, ErrRuntimeClosed
 	}
 
-	claimCtx, claimCancel := context.WithTimeout(r.workerRunCtx, r.abortPersistTimeout())
+	claimCtx, claimCancel := context.WithTimeout(r.intakeCtx, r.abortPersistTimeout())
 	defer claimCancel()
 
 	// Hold claimMu exclusively across ClaimNextRunnableSessionBatch + registerActiveSlot so
 	// concurrent Steer calls see an atomic handoff: steers enqueued before claim join this
 	// batch, and steers arriving after claim observe the newly registered active slot.
 	r.claimMu.Lock()
+	if r.IsClosed() {
+		r.claimMu.Unlock()
+		return false, ErrRuntimeClosed
+	}
 	claimed, err := r.store.ClaimNextRunnableSessionBatch(claimCtx, store.ClaimSessionBatchParams{
 		ToolProfile:   string(r.defaultToolProfile),
 		CoalesceLimit: r.coalesceLimit,
@@ -412,16 +423,16 @@ func (r *Runtime) executeClaimedSessionBatch(
 		TryBeginFinalize: slot.tryBeginFinalize,
 	}
 	if _, err := r.executeRun(runCtx, run, execOpts); err != nil {
-		r.finalizeStrandedRun(runCtx, run, err)
+		if persistErr := r.finalizeStrandedRun(runCtx, run, err); persistErr != nil {
+			r.recordDrainError(run.ID, persistErr)
+		}
 	}
 }
 
-func (r *Runtime) finalizeStrandedRun(runCtx context.Context, run store.Run, runErr error) {
+func (r *Runtime) finalizeStrandedRun(runCtx context.Context, run store.Run, runErr error) error {
 	if errors.Is(runErr, store.ErrStaleEpoch) ||
-		errors.Is(runErr, store.ErrInvalidTransition) ||
-		errors.Is(runErr, store.ErrNotFound) ||
-		errors.Is(runErr, store.ErrClosed) {
-		return
+		errors.Is(runErr, store.ErrNotFound) {
+		return nil
 	}
 	isAbort := runCtx.Err() != nil || isContextErr(runErr)
 	toStatus := store.RunStatusFailed
@@ -434,36 +445,30 @@ func (r *Runtime) finalizeStrandedRun(runCtx context.Context, run store.Run, run
 	}
 
 	const maxAttempts = 2
+	var lastErr error
 	for attempt := range maxAttempts {
 		writeCtx, cancel := context.WithTimeout(context.Background(), r.abortPersistTimeout())
 		current, err := r.store.GetRun(writeCtx, run.ID)
-		if err != nil {
-			cancel()
-			if errors.Is(err, store.ErrNotFound) || errors.Is(err, store.ErrClosed) {
-				return
+		if err == nil {
+			if current.Status != store.RunStatusRunning || current.Epoch != run.Epoch {
+				cancel()
+				return nil
 			}
-			if attempt+1 < maxAttempts {
-				time.Sleep(20 * time.Millisecond)
-			}
-			continue
+			_, err = r.reconcileAndFinalizeRun(writeCtx, current, isAbort, toStatus, stopReason, errMsg)
 		}
-		if current.Status != store.RunStatusRunning || current.Epoch != run.Epoch {
-			cancel()
-			return
-		}
-		_, ferr := r.reconcileAndFinalizeRun(writeCtx, current, isAbort, toStatus, stopReason, errMsg)
 		cancel()
-		if ferr == nil ||
-			errors.Is(ferr, store.ErrStaleEpoch) ||
-			errors.Is(ferr, store.ErrInvalidTransition) ||
-			errors.Is(ferr, store.ErrNotFound) ||
-			errors.Is(ferr, store.ErrClosed) {
-			return
+		if err == nil || errors.Is(err, store.ErrStaleEpoch) || errors.Is(err, store.ErrNotFound) {
+			return nil
+		}
+		lastErr = err
+		if errors.Is(err, store.ErrClosed) {
+			break
 		}
 		if attempt+1 < maxAttempts {
 			time.Sleep(20 * time.Millisecond)
 		}
 	}
+	return lastErr
 }
 
 const orphanCrashErrMsg = "run interrupted by unexpected process termination before completion"
@@ -805,40 +810,6 @@ func (r *Runtime) signalWakeup() {
 	case r.wakeupCh <- struct{}{}:
 	default:
 	}
-}
-
-func (r *Runtime) isIntakeStopped() bool {
-	if r.closed.Load() {
-		return true
-	}
-	if r.stopIntakeCh == nil {
-		return false
-	}
-	select {
-	case <-r.stopIntakeCh:
-		return true
-	default:
-		return false
-	}
-}
-
-// stopSchedulerLocked must be called while holding r.closeMu.
-func (r *Runtime) stopSchedulerLocked() {
-	if r.stopIntakeCh != nil {
-		r.stopIntakeOnce.Do(func() {
-			close(r.stopIntakeCh)
-		})
-	}
-	if r.workerRunCancel != nil {
-		r.workerRunCancel()
-	}
-	r.activeMu.Lock()
-	for _, slot := range r.activeRuns {
-		if slot != nil && slot.runCancel != nil {
-			slot.runCancel()
-		}
-	}
-	r.activeMu.Unlock()
 }
 
 func validateInjectedSchedulerLock(homeDir string, lock *SchedulerLock) error {

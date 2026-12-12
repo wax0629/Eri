@@ -450,14 +450,18 @@ func TestSchedulerInternalResumeWakeupAndStrandedRunFinalizer(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	rt.finalizeStrandedRun(ctx, ownedRun, errors.New("transient verifyRunningLease error"))
+	if err := rt.finalizeStrandedRun(ctx, ownedRun, errors.New("transient verifyRunningLease error")); err != nil {
+		t.Fatal(err)
+	}
 	afterOwned, err := rt.Store().GetRun(ctx, ownedRun.ID)
 	if err != nil || afterOwned.Status != store.RunStatusFailed {
 		t.Fatalf("stranded owned run = (%+v, %v), want failed", afterOwned, err)
 	}
 
 	// Already terminal run must remain completed.
-	rt.finalizeStrandedRun(ctx, afterOwned, errors.New("should not overwrite terminal"))
+	if err := rt.finalizeStrandedRun(ctx, afterOwned, errors.New("should not overwrite terminal")); err != nil {
+		t.Fatal(err)
+	}
 	if stillFailed, err := rt.Store().GetRun(ctx, ownedRun.ID); err != nil || stillFailed.Status != store.RunStatusFailed || stillFailed.ErrorMessage != afterOwned.ErrorMessage {
 		t.Fatalf("terminal run overwritten: %+v (err=%v)", stillFailed, err)
 	}
@@ -471,7 +475,9 @@ func TestSchedulerInternalResumeWakeupAndStrandedRunFinalizer(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	rt.finalizeStrandedRun(ctx, stolenRun, errors.New("stale worker error"))
+	if err := rt.finalizeStrandedRun(ctx, stolenRun, errors.New("stale worker error")); err != nil {
+		t.Fatal(err)
+	}
 	currentStolen, err := rt.Store().GetRun(ctx, stolenRun.ID)
 	if err != nil || currentStolen.Status != store.RunStatusRunning || currentStolen.Epoch != newerOwner.Epoch {
 		t.Fatalf("stale finalizer touched newer epoch run: %+v (err=%v)", currentStolen, err)

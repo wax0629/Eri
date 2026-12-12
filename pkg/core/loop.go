@@ -94,12 +94,35 @@ type MessageEventData struct {
 // ExecuteRun drives a single Run through multi-step inference, tool execution, LoopHooks,
 // boundary steers, and explicit 5-branch stop_reason transitions until terminal persistence.
 func (r *Runtime) ExecuteRun(ctx context.Context, run store.Run, opts RunExecOptions) (store.Run, error) {
-	if err := r.beginOp(); err != nil {
+	if r == nil || r.store == nil {
+		return store.Run{}, ErrRuntimeClosed
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	// Admission and cancellation registration must be atomic with Shutdown.
+	runCtx, cancel := context.WithCancel(ctx)
+	r.closeMu.Lock()
+	if err := r.beginOpLocked(); err != nil {
+		r.closeMu.Unlock()
+		cancel()
 		return store.Run{}, err
 	}
-	defer r.opWG.Done()
+	r.directRuns[runCtx] = cancel
+	r.closeMu.Unlock()
+	defer func() {
+		cancel()
+		r.closeMu.Lock()
+		delete(r.directRuns, runCtx)
+		r.closeMu.Unlock()
+		r.opWG.Done()
+	}()
 
-	return r.executeRun(ctx, run, opts)
+	out, err := r.executeRun(runCtx, run, opts)
+	if err != nil && runCtx.Err() != nil && out.ID != "" && !out.Status.IsTerminal() {
+		r.recordDrainError(run.ID, err)
+	}
+	return out, err
 }
 
 func (r *Runtime) executeRun(ctx context.Context, run store.Run, opts RunExecOptions) (store.Run, error) {
