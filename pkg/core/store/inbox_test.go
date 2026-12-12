@@ -64,8 +64,14 @@ func TestEventInboxIdempotentDedup(t *testing.T) {
 	if err != nil || gotEv.SessionID != sess1.ID {
 		t.Fatalf("GetEvent() = (%+v, %v)", gotEv, err)
 	}
+	gotByID, err := st.GetEventByID(ctx, gotEv.ID)
+	if err != nil || gotByID.ID != gotEv.ID || gotByID.IdempotencyKey != gotEv.IdempotencyKey || gotByID.SessionID != sess1.ID || gotByID.Status != store.InboxEventStatusPending {
+		t.Fatalf("GetEventByID() = (%+v, %v)", gotByID, err)
+	}
 	_, missingEvErr := st.GetEvent(ctx, "missing_evt")
 	assertErrIs(t, missingEvErr, store.ErrNotFound)
+	_, missingByIDErr := st.GetEventByID(ctx, "evt_missing")
+	assertErrIs(t, missingByIDErr, store.ErrNotFound)
 
 	// Reusing the same IdempotencyKey across a different session fails with ErrConflict.
 	_, _, err = st.EnqueueEvent(ctx, store.InboxEvent{
