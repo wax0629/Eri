@@ -38,7 +38,6 @@ export function LeftNav({
   isOverlay = false,
 }: LeftNavProps = {}) {
   const {
-    theme,
     projects,
     sessions,
     activeSessionId,
@@ -232,7 +231,7 @@ export function LeftNav({
         </button>
 
         {!isOverlay && (
-          <div className="absolute right-[6px] top-1/2 -translate-y-1/2 opacity-0 transition-opacity group-hover:opacity-100 group-focus-within:opacity-100">
+          <div className="absolute right-[4px] top-1/2 -translate-y-1/2 opacity-0 transition-opacity group-hover:opacity-100 group-focus-within:opacity-100">
             <DropdownMenu.Root>
               <DropdownMenu.Trigger asChild>
                 <button
@@ -243,7 +242,7 @@ export function LeftNav({
                   aria-label={`会话操作：${session.title}`}
                   title="更多操作"
                 >
-                  <MoreHorizontal size={13} />
+                  <MoreHorizontal size={14} />
                 </button>
               </DropdownMenu.Trigger>
 
@@ -260,7 +259,7 @@ export function LeftNav({
                     }}
                     className="flex cursor-pointer items-center gap-2 rounded-md px-2.5 py-1.5 text-[12.5px] outline-none hover:bg-[var(--bg-hover)] focus:bg-[var(--bg-hover)]"
                   >
-                    <Pencil size={12.5} style={{ color: 'var(--text-muted)' }} />
+                    <Pencil size={14} style={{ color: 'var(--text-muted)' }} />
                     <span>重命名</span>
                   </DropdownMenu.Item>
 
@@ -269,9 +268,9 @@ export function LeftNav({
                     className="flex cursor-pointer items-center gap-2 rounded-md px-2.5 py-1.5 text-[12.5px] outline-none hover:bg-[var(--bg-hover)] focus:bg-[var(--bg-hover)]"
                   >
                     {isPaused ? (
-                      <Play size={12.5} style={{ color: 'var(--text-muted)' }} />
+                      <Play size={14} style={{ color: 'var(--text-muted)' }} />
                     ) : (
-                      <Pause size={12.5} style={{ color: 'var(--text-muted)' }} />
+                      <Pause size={14} style={{ color: 'var(--text-muted)' }} />
                     )}
                     <span>{isPaused ? '恢复队列接收' : '暂停队列接收'}</span>
                   </DropdownMenu.Item>
@@ -281,7 +280,7 @@ export function LeftNav({
                       onSelect={() => void archiveSession(session.id)}
                       className="flex cursor-pointer items-center gap-2 rounded-md px-2.5 py-1.5 text-[12.5px] outline-none hover:bg-[var(--bg-hover)] focus:bg-[var(--bg-hover)]"
                     >
-                      <Archive size={12.5} style={{ color: 'var(--text-muted)' }} />
+                      <Archive size={14} style={{ color: 'var(--text-muted)' }} />
                       <span>归档会话</span>
                     </DropdownMenu.Item>
                   )}
@@ -292,7 +291,7 @@ export function LeftNav({
                       className="flex cursor-pointer items-center gap-2 rounded-md px-2.5 py-1.5 text-[12.5px] outline-none hover:bg-[var(--bg-hover)] focus:bg-[var(--bg-hover)]"
                       style={{ color: 'var(--status-danger-text)' }}
                     >
-                      <Trash2 size={12.5} />
+                      <Trash2 size={14} />
                       <span>删除会话</span>
                     </DropdownMenu.Item>
                   )}
@@ -305,8 +304,7 @@ export function LeftNav({
     );
   };
 
-  const brandMarkSrc =
-    theme === 'dark' ? '/brand/svg/eri-icon-macos.svg' : '/brand/svg/eri-mark.svg';
+  const brandMarkSrc = '/brand/svg/eri-mark.svg';
 
   const unassignedCollapsed = Boolean(collapsedProjects[UNASSIGNED_GROUP_KEY]);
 
@@ -316,27 +314,27 @@ export function LeftNav({
       style={{ backgroundColor: 'var(--bg-app)' }}
       aria-label="项目与会话导航"
     >
-      {/* 左上角纯肖像标识（72px × 72px，纯透明底，舒展顶部呼吸空间让下方操作区视觉平衡） */}
+      {/* 左上角纯肖像标识（72px × 72px，纯透明底，深色模式自动反色线稿） */}
       <div className="flex items-center px-[16px] pt-[24px] pb-[22px]">
         <img
           src={brandMarkSrc}
           alt="Eri"
           width={72}
           height={72}
-          className="w-[72px] h-[72px] object-contain bg-transparent shrink-0"
+          className="eri-brand-mark w-[72px] h-[72px] object-contain bg-transparent shrink-0"
           draggable={false}
         />
       </div>
 
-      {/* 顶部单一主操作：新建会话（进入空白草稿态，首条消息发送时才落库） */}
+      {/* 顶部单一主操作：新建会话（1px 边框 + 9px 内边距严格对齐 x=22px 图标轴线与 x=44px 文本轴线） */}
       <div className="px-[12px] pb-[14px]">
         <button
           type="button"
           onClick={() => handleStartDraftSession('')}
-          className="eri-pressable eri-btn-new-chat flex w-full items-center gap-[8px] rounded-lg px-[10px] py-[7px] text-[13px] font-medium"
+          className="eri-pressable eri-btn-new-chat flex h-9 w-full items-center gap-[8px] rounded-lg px-[9px] text-[13px] font-medium"
         >
           <Plus size={14} className="shrink-0" style={{ color: 'var(--text-secondary)' }} />
-          <span>新建会话</span>
+          <span className="leading-none">新建会话</span>
         </button>
       </div>
 
@@ -351,7 +349,7 @@ export function LeftNav({
         className="flex-1 overflow-y-auto px-[12px] py-1 space-y-3"
       >
         <div className="space-y-1">
-          <div className="flex items-center justify-between px-[10px] py-[2px]">
+          <div className="flex items-center justify-between pl-[10px] pr-[4px] py-[2px]">
             <span
               className="text-[11.5px] font-medium"
               style={{ color: 'var(--text-faint)' }}
@@ -362,12 +360,12 @@ export function LeftNav({
               <button
                 type="button"
                 onClick={() => setCreatingProject(true)}
-                className="eri-pressable-icon inline-flex h-5 w-5 items-center justify-center rounded hover:bg-[var(--bg-hover)]"
+                className="eri-pressable-icon inline-flex h-6 w-6 items-center justify-center rounded-md hover:bg-[var(--bg-hover)]"
                 style={{ color: 'var(--text-muted)' }}
                 title="新建项目"
                 aria-label="新建项目"
               >
-                <Plus size={12.5} />
+                <Plus size={14} />
               </button>
             )}
           </div>
@@ -428,12 +426,12 @@ export function LeftNav({
                         />
                       </div>
                     ) : (
-                      <div className="group relative flex items-center rounded-md hover:bg-[var(--bg-hover)]">
+                      <div className="group relative flex items-center rounded-lg hover:bg-[var(--bg-hover)]">
                         <button
                           type="button"
                           onClick={() => toggleProject(project.id)}
                           aria-expanded={!isCollapsed}
-                          className="eri-pressable flex min-w-0 flex-1 items-center gap-[8px] rounded-md px-[10px] py-[5px] text-left"
+                          className="eri-pressable flex min-w-0 flex-1 items-center gap-[8px] rounded-lg px-[10px] py-[6px] text-left group-hover:pr-[56px] group-focus-within:pr-[56px]"
                         >
                           <ChevronRight
                             size={14}
@@ -453,28 +451,28 @@ export function LeftNav({
                         </button>
 
                         {!isOverlay && (
-                          <div className="flex items-center gap-0.5 pr-[4px] opacity-0 transition-opacity group-hover:opacity-100 group-focus-within:opacity-100">
+                          <div className="absolute right-[4px] top-1/2 flex -translate-y-1/2 items-center gap-0.5 opacity-0 transition-opacity group-hover:opacity-100 group-focus-within:opacity-100">
                             <button
                               type="button"
                               onClick={() => handleStartDraftSession(project.id)}
-                              className="eri-pressable-icon inline-flex h-5 w-5 items-center justify-center rounded hover:bg-[var(--bg-subtle)]"
+                              className="eri-pressable-icon inline-flex h-6 w-6 items-center justify-center rounded-md hover:bg-[var(--bg-subtle)]"
                               style={{ color: 'var(--text-muted)' }}
                               title={`在「${project.name}」中新建会话`}
                               aria-label={`在 ${project.name} 中新建会话`}
                             >
-                              <Plus size={12.5} />
+                              <Plus size={14} />
                             </button>
 
                             <DropdownMenu.Root>
                               <DropdownMenu.Trigger asChild>
                                 <button
                                   type="button"
-                                  className="eri-pressable-icon inline-flex h-5 w-5 items-center justify-center rounded hover:bg-[var(--bg-subtle)]"
+                                  className="eri-pressable-icon inline-flex h-6 w-6 items-center justify-center rounded-md hover:bg-[var(--bg-subtle)]"
                                   style={{ color: 'var(--text-muted)' }}
                                   aria-label={`项目操作：${project.name}`}
                                   title="项目操作"
                                 >
-                                  <MoreHorizontal size={12.5} />
+                                  <MoreHorizontal size={14} />
                                 </button>
                               </DropdownMenu.Trigger>
 
@@ -488,7 +486,7 @@ export function LeftNav({
                                     onSelect={() => handleStartDraftSession(project.id)}
                                     className="flex cursor-pointer items-center gap-2 rounded-md px-2.5 py-1.5 text-[12.5px] outline-none hover:bg-[var(--bg-hover)] focus:bg-[var(--bg-hover)]"
                                   >
-                                    <Plus size={12.5} style={{ color: 'var(--text-muted)' }} />
+                                    <Plus size={14} style={{ color: 'var(--text-muted)' }} />
                                     <span>新建项目会话</span>
                                   </DropdownMenu.Item>
 
@@ -500,7 +498,7 @@ export function LeftNav({
                                       }}
                                       className="flex cursor-pointer items-center gap-2 rounded-md px-2.5 py-1.5 text-[12.5px] outline-none hover:bg-[var(--bg-hover)] focus:bg-[var(--bg-hover)]"
                                     >
-                                      <Pencil size={12.5} style={{ color: 'var(--text-muted)' }} />
+                                      <Pencil size={14} style={{ color: 'var(--text-muted)' }} />
                                       <span>重命名项目</span>
                                     </DropdownMenu.Item>
                                   )}
@@ -511,7 +509,7 @@ export function LeftNav({
                                       className="flex cursor-pointer items-center gap-2 rounded-md px-2.5 py-1.5 text-[12.5px] outline-none hover:bg-[var(--bg-hover)] focus:bg-[var(--bg-hover)]"
                                       style={{ color: 'var(--status-danger-text)' }}
                                     >
-                                      <Trash2 size={12.5} />
+                                      <Trash2 size={14} />
                                       <span>删除项目</span>
                                     </DropdownMenu.Item>
                                   )}
@@ -551,12 +549,12 @@ export function LeftNav({
         {/* 未归属项目的独立会话分组（保持相同 x=22px / x=44px 轴线） */}
         {unassignedSessions.length > 0 && (
           <div className="space-y-0.5">
-            <div className="group relative flex items-center rounded-md hover:bg-[var(--bg-hover)]">
+            <div className="group relative flex items-center rounded-lg hover:bg-[var(--bg-hover)]">
               <button
                 type="button"
                 onClick={() => toggleProject(UNASSIGNED_GROUP_KEY)}
                 aria-expanded={!unassignedCollapsed}
-                className="eri-pressable flex min-w-0 flex-1 items-center gap-[8px] rounded-md px-[10px] py-[5px] text-left"
+                className="eri-pressable flex min-w-0 flex-1 items-center gap-[8px] rounded-lg px-[10px] py-[6px] text-left group-hover:pr-[32px] group-focus-within:pr-[32px]"
               >
                 <ChevronRight
                   size={14}
@@ -575,16 +573,16 @@ export function LeftNav({
               </button>
 
               {!isOverlay && (
-                <div className="flex items-center pr-[4px] opacity-0 transition-opacity group-hover:opacity-100 group-focus-within:opacity-100">
+                <div className="absolute right-[4px] top-1/2 flex -translate-y-1/2 items-center opacity-0 transition-opacity group-hover:opacity-100 group-focus-within:opacity-100">
                   <button
                     type="button"
                     onClick={() => handleStartDraftSession('')}
-                    className="eri-pressable-icon inline-flex h-5 w-5 items-center justify-center rounded hover:bg-[var(--bg-subtle)]"
+                    className="eri-pressable-icon inline-flex h-6 w-6 items-center justify-center rounded-md hover:bg-[var(--bg-subtle)]"
                     style={{ color: 'var(--text-muted)' }}
                     title="新建独立会话"
                     aria-label="新建独立会话"
                   >
-                    <Plus size={12.5} />
+                    <Plus size={14} />
                   </button>
                 </div>
               )}
@@ -617,11 +615,11 @@ export function LeftNav({
         <button
           type="button"
           onClick={() => openSettings('models')}
-          className="eri-pressable flex w-full items-center gap-[8px] rounded-lg px-[10px] py-[6px] text-[12.5px] hover:bg-[var(--bg-hover)]"
+          className="eri-pressable flex h-8 w-full items-center gap-[8px] rounded-lg px-[10px] text-[12.5px] hover:bg-[var(--bg-hover)]"
           style={{ color: 'var(--text-secondary)' }}
         >
           <SlidersHorizontal size={14} className="shrink-0" />
-          <span>工作台设置</span>
+          <span className="leading-none">工作台设置</span>
         </button>
       </div>
     </aside>

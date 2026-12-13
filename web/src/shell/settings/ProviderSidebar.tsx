@@ -100,15 +100,15 @@ export function ProviderSidebar({
           disabled={disabled}
           onClick={onStartCreate}
           aria-current={isCreating ? 'true' : undefined}
-          className="eri-pressable mt-1 flex w-full items-center gap-1.5 rounded-md px-2 py-1.5 text-left text-[12.5px] hover:bg-[var(--bg-hover)]"
+          className="eri-pressable mt-1 flex h-8 w-full items-center gap-1.5 rounded-md px-2 text-left text-[12.5px] hover:bg-[var(--bg-hover)]"
           style={{
             backgroundColor: isCreating ? 'var(--bg-active)' : 'transparent',
             color: isCreating ? 'var(--text-primary)' : 'var(--text-secondary)',
             fontWeight: isCreating ? 500 : 400,
           }}
         >
-          <Plus size={13} className="shrink-0" />
-          <span>添加 API</span>
+          <Plus size={14} className="shrink-0" />
+          <span className="leading-none">添加 API</span>
         </button>
       </div>
 

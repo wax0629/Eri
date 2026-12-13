@@ -319,7 +319,7 @@ function SessionFiles() {
           >
             <div className="relative flex-1 min-w-0">
               <Search
-                size={12.5}
+                size={12}
                 className="pointer-events-none absolute left-2 top-1/2 -translate-y-1/2"
                 style={{ color: 'var(--text-muted)' }}
               />
@@ -337,11 +337,11 @@ function SessionFiles() {
                 <button
                   type="button"
                   onClick={() => treeModel.closeSearch()}
-                  className="eri-pressable-icon absolute right-1.5 top-1/2 -translate-y-1/2 inline-flex h-4 w-4 items-center justify-center rounded hover:bg-[var(--bg-hover)]"
+                  className="eri-pressable-icon absolute right-1 top-1/2 -translate-y-1/2 inline-flex h-5 w-5 items-center justify-center rounded-md hover:bg-[var(--bg-hover)]"
                   style={{ color: 'var(--text-muted)' }}
                   aria-label="清空搜索"
                 >
-                  <X size={11} />
+                  <X size={12} />
                 </button>
               )}
             </div>
@@ -354,7 +354,7 @@ function SessionFiles() {
               style={{ color: 'var(--text-muted)' }}
             >
               <ChevronUp
-                size={12.5}
+                size={12}
                 className="eri-chevron"
                 style={{
                   transform: treeCollapsed ? 'rotate(180deg)' : 'rotate(0deg)',

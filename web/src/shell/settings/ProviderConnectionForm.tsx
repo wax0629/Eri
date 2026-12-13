@@ -150,10 +150,10 @@ export function ProviderConnectionForm({
                 setDetailExpanded(false);
                 onDismissFeedback();
               }}
-              className="eri-pressable-icon shrink-0 rounded p-0.5"
+              className="eri-pressable-icon inline-flex h-5 w-5 shrink-0 items-center justify-center rounded-md hover:bg-[var(--bg-hover)]"
               aria-label="关闭提示"
             >
-              <X size={13} />
+              <X size={14} />
             </button>
           </div>
           {error.detail && (
@@ -201,10 +201,10 @@ export function ProviderConnectionForm({
           <button
             type="button"
             onClick={onDismissFeedback}
-            className="eri-pressable-icon shrink-0 rounded p-0.5"
+            className="eri-pressable-icon inline-flex h-5 w-5 shrink-0 items-center justify-center rounded-md hover:bg-[var(--bg-hover)]"
             aria-label="关闭提示"
           >
-            <X size={13} />
+            <X size={14} />
           </button>
         </div>
       )}

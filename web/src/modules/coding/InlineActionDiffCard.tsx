@@ -52,7 +52,7 @@ function BlockedWriteRow({ action }: { action: ActionItem }) {
         aria-expanded={open}
       >
         <ChevronRight
-          size={13.5}
+          size={14}
           className="eri-chevron shrink-0"
           style={{
             color: 'var(--text-muted)',
@@ -60,7 +60,7 @@ function BlockedWriteRow({ action }: { action: ActionItem }) {
           }}
         />
         <ShieldAlert
-          size={13.5}
+          size={14}
           className="shrink-0"
           style={{ color: 'var(--status-danger-text)' }}
         />
@@ -210,7 +210,7 @@ export function InlineActionDiffCard({ action }: InlineActionDiffCardProps) {
             style={{ color: 'var(--accent-text)' }}
           >
             <span>在 Files 中查看</span>
-            <ArrowUpRight size={12.5} />
+            <ArrowUpRight size={12} />
           </button>
         </div>
       </div>
@@ -255,7 +255,7 @@ export function InlineActionDiffCard({ action }: InlineActionDiffCardProps) {
           aria-expanded={expanded}
         >
           <ChevronDown
-            size={12.5}
+            size={12}
             className="eri-chevron"
             style={{ transform: expanded ? 'rotate(180deg)' : 'rotate(0deg)' }}
           />

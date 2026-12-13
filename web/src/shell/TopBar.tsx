@@ -69,8 +69,7 @@ export function TopBar({
     activeStageMode === 'dialogue' &&
     (rightSidebarCollapsed || visibleSidebarCount === 0);
 
-  const collapsedMarkSrc =
-    theme === 'dark' ? '/brand/svg/eri-icon-macos.svg' : '/brand/svg/eri-mark.svg';
+  const collapsedMarkSrc = '/brand/svg/eri-mark.svg';
 
   const hasLiveSession = Boolean(activeSession.id);
   const isQueuePaused = Boolean(hasLiveSession && inboxPausedBySession?.[activeSession.id]);
@@ -111,7 +110,7 @@ export function TopBar({
           title={leftCollapsed ? '展开项目侧栏' : '收起项目侧栏'}
           aria-label="切换项目侧栏"
         >
-          <PanelLeft size={15} />
+          <PanelLeft size={16} />
         </button>
 
         {leftCollapsed && (
@@ -120,7 +119,7 @@ export function TopBar({
             alt="Eri"
             width={24}
             height={24}
-            className="eri-mark-enter w-[24px] h-[24px] object-contain bg-transparent shrink-0"
+            className="eri-brand-mark eri-mark-enter w-[24px] h-[24px] object-contain bg-transparent shrink-0"
             draggable={false}
           />
         )}
@@ -158,12 +157,12 @@ export function TopBar({
               <button
                 type="button"
                 onClick={startRename}
-                className="eri-pressable-icon inline-flex h-5 w-5 items-center justify-center rounded opacity-0 transition-opacity hover:bg-[var(--bg-hover)] group-hover:opacity-100 focus:opacity-100 shrink-0"
+                className="eri-pressable-icon inline-flex h-6 w-6 items-center justify-center rounded-md opacity-0 transition-opacity hover:bg-[var(--bg-hover)] group-hover:opacity-100 focus:opacity-100 shrink-0"
                 style={{ color: 'var(--text-muted)' }}
                 title="重命名当前会话"
                 aria-label="重命名当前会话"
               >
-                <Pencil size={11.5} />
+                <Pencil size={12} />
               </button>
             )}
           </div>
@@ -243,7 +242,7 @@ export function TopBar({
                 title="当前会话操作"
                 aria-label="当前会话操作"
               >
-                <MoreHorizontal size={15} />
+                <MoreHorizontal size={16} />
               </button>
             </DropdownMenu.Trigger>
 
@@ -267,7 +266,7 @@ export function TopBar({
                     }}
                     className="flex cursor-pointer items-center gap-2 rounded-md px-2.5 py-1.5 text-[12.5px] outline-none hover:bg-[var(--bg-hover)] focus:bg-[var(--bg-hover)]"
                   >
-                    <Pencil size={12.5} style={{ color: 'var(--text-muted)' }} />
+                    <Pencil size={14} style={{ color: 'var(--text-muted)' }} />
                     <span>重命名</span>
                   </DropdownMenu.Item>
                 )}
@@ -278,9 +277,9 @@ export function TopBar({
                     className="flex cursor-pointer items-center gap-2 rounded-md px-2.5 py-1.5 text-[12.5px] outline-none hover:bg-[var(--bg-hover)] focus:bg-[var(--bg-hover)]"
                   >
                     {isQueuePaused ? (
-                      <Play size={12.5} style={{ color: 'var(--text-muted)' }} />
+                      <Play size={14} style={{ color: 'var(--text-muted)' }} />
                     ) : (
-                      <Pause size={12.5} style={{ color: 'var(--text-muted)' }} />
+                      <Pause size={14} style={{ color: 'var(--text-muted)' }} />
                     )}
                     <span>{isQueuePaused ? '恢复队列接收' : '暂停队列接收'}</span>
                   </DropdownMenu.Item>
@@ -291,7 +290,7 @@ export function TopBar({
                     onSelect={() => void archiveSession(activeSession.id)}
                     className="flex cursor-pointer items-center gap-2 rounded-md px-2.5 py-1.5 text-[12.5px] outline-none hover:bg-[var(--bg-hover)] focus:bg-[var(--bg-hover)]"
                   >
-                    <Archive size={12.5} style={{ color: 'var(--text-muted)' }} />
+                    <Archive size={14} style={{ color: 'var(--text-muted)' }} />
                     <span>归档会话</span>
                   </DropdownMenu.Item>
                 )}
@@ -302,7 +301,7 @@ export function TopBar({
                     className="flex cursor-pointer items-center gap-2 rounded-md px-2.5 py-1.5 text-[12.5px] outline-none hover:bg-[var(--bg-hover)] focus:bg-[var(--bg-hover)]"
                     style={{ color: 'var(--status-danger-text)' }}
                   >
-                    <Trash2 size={12.5} />
+                    <Trash2 size={14} />
                     <span>删除会话</span>
                   </DropdownMenu.Item>
                 )}
@@ -319,7 +318,7 @@ export function TopBar({
           title={theme === 'dark' ? '切换为冷瓷白浅色外观' : '切换为曜石黑深色外观'}
           aria-label={theme === 'dark' ? '切换为浅色外观' : '切换为深色外观'}
         >
-          {theme === 'dark' ? <Sun size={15} /> : <Moon size={15} />}
+          {theme === 'dark' ? <Sun size={16} /> : <Moon size={16} />}
         </button>
 
         {leftCollapsed && (
@@ -331,7 +330,7 @@ export function TopBar({
             title="工作台设置"
             aria-label="打开工作台设置"
           >
-            <Settings size={15} />
+            <Settings size={16} />
           </button>
         )}
       </div>

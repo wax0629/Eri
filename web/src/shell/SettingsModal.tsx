@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import * as Dialog from '@radix-ui/react-dialog';
 import { Clock, Cpu, SlidersHorizontal, X } from 'lucide-react';
 import { isPackReady } from '../modules/packAvailability';
@@ -47,7 +47,6 @@ export function SettingsModal({
   probeClient,
 }: SettingsModalProps = {}) {
   const {
-    theme,
     settingsOpen,
     settingsInitialTab,
     closeSettings,
@@ -58,8 +57,8 @@ export function SettingsModal({
     notify,
   } = useWorkbench();
 
-  const brandMarkSrc =
-    theme === 'dark' ? '/brand/svg/eri-icon-macos.svg' : '/brand/svg/eri-mark.svg';
+  const contentRef = useRef<HTMLDivElement | null>(null);
+  const brandMarkSrc = '/brand/svg/eri-mark.svg';
 
   const packSettingsTabs = packs
     .filter((p) => enabledPacks[p.id] && isPackReady(p, runtimeCapabilities?.modules) && p.settingsTab)
@@ -83,6 +82,12 @@ export function SettingsModal({
           style={{ backgroundColor: 'var(--bg-overlay)' }}
         />
         <Dialog.Content
+          ref={contentRef}
+          tabIndex={-1}
+          onOpenAutoFocus={(e) => {
+            e.preventDefault();
+            contentRef.current?.focus();
+          }}
           className="eri-dialog-content fixed left-1/2 top-1/2 z-50 flex h-[600px] max-h-[86vh] w-[840px] max-w-[94vw] -translate-x-1/2 -translate-y-1/2 flex-col overflow-hidden rounded-xl focus:outline-none"
           style={{
             backgroundColor: 'var(--bg-elevated)',
@@ -97,7 +102,7 @@ export function SettingsModal({
                 alt="Eri"
                 width={24}
                 height={24}
-                className="h-[24px] w-[24px] shrink-0 bg-transparent object-contain"
+                className="eri-brand-mark h-[24px] w-[24px] shrink-0 bg-transparent object-contain"
               />
               <Dialog.Title
                 className="text-[14px] font-medium tracking-[-0.012em]"
@@ -116,7 +121,7 @@ export function SettingsModal({
                 style={{ color: 'var(--text-muted)' }}
                 aria-label="关闭设置"
               >
-                <X size={15} />
+                <X size={16} />
               </button>
             </Dialog.Close>
           </div>
@@ -130,7 +135,7 @@ export function SettingsModal({
               <button
                 type="button"
                 onClick={() => setActiveTab('models')}
-                className="eri-pressable flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left text-[13px] hover:bg-[var(--bg-hover)]"
+                className="eri-pressable flex h-8 w-full items-center gap-2 rounded-lg px-2.5 text-left text-[13px] hover:bg-[var(--bg-hover)]"
                 style={{
                   backgroundColor: activeTab === 'models' ? 'var(--bg-active)' : 'transparent',
                   color: activeTab === 'models' ? 'var(--text-primary)' : 'var(--text-secondary)',
@@ -138,12 +143,12 @@ export function SettingsModal({
                 }}
               >
                 <Cpu size={14} className="shrink-0" />
-                <span>模型服务</span>
+                <span className="leading-none">模型服务</span>
               </button>
               <button
                 type="button"
                 onClick={() => setActiveTab('storage')}
-                className="eri-pressable flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left text-[13px] hover:bg-[var(--bg-hover)]"
+                className="eri-pressable flex h-8 w-full items-center gap-2 rounded-lg px-2.5 text-left text-[13px] hover:bg-[var(--bg-hover)]"
                 style={{
                   backgroundColor: activeTab === 'storage' ? 'var(--bg-active)' : 'transparent',
                   color: activeTab === 'storage' ? 'var(--text-primary)' : 'var(--text-secondary)',
@@ -151,7 +156,7 @@ export function SettingsModal({
                 }}
               >
                 <SlidersHorizontal size={14} className="shrink-0" />
-                <span>常规与连接</span>
+                <span className="leading-none">常规与连接</span>
               </button>
 
               {packSettingsTabs.map((tab) => (
@@ -159,7 +164,7 @@ export function SettingsModal({
                   key={tab.id}
                   type="button"
                   onClick={() => setActiveTab(tab.id)}
-                  className="eri-pressable flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left text-[13px] hover:bg-[var(--bg-hover)]"
+                  className="eri-pressable flex h-8 w-full items-center gap-2 rounded-lg px-2.5 text-left text-[13px] hover:bg-[var(--bg-hover)]"
                   style={{
                     backgroundColor: activeTab === tab.id ? 'var(--bg-active)' : 'transparent',
                     color: activeTab === tab.id ? 'var(--text-primary)' : 'var(--text-secondary)',
@@ -167,7 +172,7 @@ export function SettingsModal({
                   }}
                 >
                   <Clock size={14} className="shrink-0" />
-                  <span className="truncate">{tab.title}</span>
+                  <span className="truncate leading-none">{tab.title}</span>
                 </button>
               ))}
             </nav>

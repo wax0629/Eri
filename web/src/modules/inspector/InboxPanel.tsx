@@ -40,7 +40,6 @@ function getStatusDisplay(status: InboxEvent['status']): {
 
 export function InboxPanel() {
   const {
-    theme,
     inboxEvents,
     activeSession,
     inboxPausedBySession,
@@ -106,13 +105,9 @@ export function InboxPanel() {
       {filteredEvents.length === 0 ? (
         <div className="flex flex-1 flex-col items-center justify-center px-6 py-12 text-center space-y-3">
           <img
-            src={
-              theme === 'dark'
-                ? '/brand/svg/eri-icon-macos.svg'
-                : '/brand/svg/eri-mark.svg'
-            }
+            src="/brand/svg/eri-mark.svg"
             alt="Eri"
-            className="h-10 w-10 object-contain opacity-75"
+            className="eri-brand-mark h-10 w-10 object-contain opacity-75"
             draggable={false}
           />
           <div className="text-[13px] font-medium" style={{ color: 'var(--text-secondary)' }}>

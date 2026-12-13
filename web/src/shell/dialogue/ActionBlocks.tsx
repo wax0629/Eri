@@ -370,7 +370,7 @@ export function GenericActionCard({
   if (isBlocked) {
     stateIcon = (
       <ShieldAlert
-        size={13.5}
+        size={14}
         className="shrink-0"
         style={{ color: 'var(--status-danger-text)' }}
       />

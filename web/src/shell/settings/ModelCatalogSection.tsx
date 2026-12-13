@@ -101,10 +101,10 @@ export function ModelCatalogSection({
                 type="button"
                 onClick={() => onSearchChange('')}
                 aria-label="清空搜索"
-                className="eri-pressable-icon absolute right-1.5 top-1/2 inline-flex h-4 w-4 -translate-y-1/2 items-center justify-center rounded"
+                className="eri-pressable-icon absolute right-1 top-1/2 inline-flex h-5 w-5 -translate-y-1/2 items-center justify-center rounded-md hover:bg-[var(--bg-hover)]"
                 style={{ color: 'var(--text-muted)' }}
               >
-                <X size={11} />
+                <X size={12} />
               </button>
             )}
           </div>

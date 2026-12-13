@@ -201,7 +201,7 @@ export function ComposerBar({ isDocked = false }: { isDocked?: boolean }) {
                 >
                   <div className="flex min-w-0 flex-1 items-center gap-2">
                     <CornerDownRight
-                      size={12.5}
+                      size={14}
                       className="shrink-0"
                       style={{ color: 'var(--accent-primary)' }}
                     />
@@ -225,23 +225,23 @@ export function ComposerBar({ isDocked = false }: { isDocked?: boolean }) {
                       type="button"
                       disabled={isBusy}
                       onClick={() => void handleExpediteSteer(steer)}
-                      className="eri-pressable-icon inline-flex h-5 w-5 items-center justify-center rounded-md hover:bg-[var(--bg-hover)]"
+                      className="eri-pressable-icon inline-flex h-6 w-6 items-center justify-center rounded-md hover:bg-[var(--bg-hover)]"
                       style={{ color: 'var(--text-secondary)' }}
                       title="立即打断当前步骤并切入执行此 Steer"
                       aria-label="立即打断并切入执行此 Steer"
                     >
-                      <CornerDownLeft size={12.5} />
+                      <CornerDownLeft size={14} />
                     </button>
                     <button
                       type="button"
                       disabled={isBusy}
                       onClick={() => void handleCancelSteer(steer)}
-                      className="eri-pressable-icon inline-flex h-5 w-5 items-center justify-center rounded-md hover:bg-[var(--bg-hover)]"
+                      className="eri-pressable-icon inline-flex h-6 w-6 items-center justify-center rounded-md hover:bg-[var(--bg-hover)]"
                       style={{ color: 'var(--text-muted)' }}
                       title="撤回此 Steer 并回填至输入框"
                       aria-label="撤回此 Steer 并回填至输入框"
                     >
-                      <X size={12} />
+                      <X size={14} />
                     </button>
                   </div>
                 </div>
@@ -365,7 +365,7 @@ export function ComposerBar({ isDocked = false }: { isDocked?: boolean }) {
                                   className="flex items-center gap-1 px-2.5 py-1 text-[11px] font-medium"
                                   style={{ color: 'var(--text-muted)' }}
                                 >
-                                  <Star size={10.5} />
+                                  <Star size={12} />
                                   <span>收藏模型</span>
                                 </div>
                                 {favorites.map((entry) => {
@@ -406,7 +406,7 @@ export function ComposerBar({ isDocked = false }: { isDocked?: boolean }) {
 
                                       {selected && (
                                         <Check
-                                          size={13.5}
+                                          size={14}
                                           className="shrink-0"
                                           style={{ color: 'var(--accent-text)' }}
                                         />
@@ -463,7 +463,7 @@ export function ComposerBar({ isDocked = false }: { isDocked?: boolean }) {
 
                                       {selected && (
                                         <Check
-                                          size={13.5}
+                                          size={14}
                                           className="shrink-0"
                                           style={{ color: 'var(--accent-text)' }}
                                         />
@@ -509,7 +509,7 @@ export function ComposerBar({ isDocked = false }: { isDocked?: boolean }) {
 
                                   {selected && (
                                     <Check
-                                      size={13.5}
+                                      size={14}
                                       className="shrink-0"
                                       style={{ color: 'var(--accent-text)' }}
                                     />
@@ -575,7 +575,7 @@ export function ComposerBar({ isDocked = false }: { isDocked?: boolean }) {
                   title={isRunActive ? '发送 Steer 插话' : '发送消息'}
                   aria-label={isRunActive ? '发送 Steer 插话' : '发送消息'}
                 >
-                  <ArrowUp size={14.5} strokeWidth={2.2} />
+                  <ArrowUp size={16} strokeWidth={2.2} />
                 </button>
               )}
             </div>
