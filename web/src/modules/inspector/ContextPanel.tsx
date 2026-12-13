@@ -1,13 +1,12 @@
-import { useEffect, useMemo, useState } from 'react';
+import { useMemo, useState } from 'react';
 import ReactMarkdown from 'react-markdown';
 import remarkGfm from 'remark-gfm';
-import { ArrowUpRight, ChevronRight } from 'lucide-react';
+import { ChevronRight } from 'lucide-react';
 import {
   useWorkbench,
-  type ContextDynamicTailEntry,
   type ContextManifestData,
 } from '../../types/eri';
-import { MOCK_CONTEXT_MANIFESTS } from '../../mock/data';
+import { PanelEmpty } from '../PanelState';
 
 function formatNum(n: number): string {
   return n.toLocaleString('en-US');
@@ -21,26 +20,15 @@ function formatBytes(bytes: number): string {
 }
 
 export function ContextPanel() {
-  const { activeSession, activeMessages, queuedSteers, inspectActionInFiles } = useWorkbench();
+  const { activeSession } = useWorkbench();
+  const manifests = activeSession.contextManifests?.filter((m) => m.sessionId === activeSession.id);
+  if (!manifests?.length) return <PanelEmpty>当前会话暂无上下文快照</PanelEmpty>;
+  return <ContextDetails key={activeSession.id} manifests={manifests} />;
+}
 
-  const [selectedCallId, setSelectedCallId] = useState<string>(() => {
-    const match = MOCK_CONTEXT_MANIFESTS.find((m) => m.sessionId === activeSession.id);
-    return match ? match.callId : MOCK_CONTEXT_MANIFESTS[0].callId;
-  });
-
-  useEffect(() => {
-    const match = MOCK_CONTEXT_MANIFESTS.find((m) => m.sessionId === activeSession.id);
-    if (match) {
-      setSelectedCallId(match.callId);
-    }
-  }, [activeSession.id]);
-
-  const manifest: ContextManifestData = useMemo(
-    () =>
-      MOCK_CONTEXT_MANIFESTS.find((m) => m.callId === selectedCallId) ??
-      MOCK_CONTEXT_MANIFESTS[0],
-    [selectedCallId]
-  );
+function ContextDetails({ manifests }: { manifests: ContextManifestData[] }) {
+  const [selectedCallId, setSelectedCallId] = useState(manifests[0].callId);
+  const manifest = manifests.find((m) => m.callId === selectedCallId) ?? manifests[0];
 
   const [openLayers, setOpenLayers] = useState<Record<number, boolean>>({
     1: true,
@@ -58,40 +46,7 @@ export function ContextPanel() {
     setOpenLayers((prev) => ({ ...prev, [layer]: !prev[layer] }));
   };
 
-  // 动态捕获主对话中已注入及排队待注入的 Steer 插话
-  const liveSteerEntries: ContextDynamicTailEntry[] = useMemo(() => {
-    const queued: ContextDynamicTailEntry[] = queuedSteers.map((st) => ({
-      key: `queued_${st.id}`,
-      label: '待注入 Steer 插话',
-      value: st.content,
-      source: 'steer' as const,
-    }));
-
-    const injected: ContextDynamicTailEntry[] = activeMessages
-      .filter(
-        (m) =>
-          m.content.startsWith('[插话引导]') ||
-          m.content.startsWith('[Steer') ||
-          m.content.startsWith('**[Steer')
-      )
-      .map((m) => ({
-        key: `live_${m.id}`,
-        label: '实时 Steer 插话',
-        value: m.content
-          .replace(/^\[插话引导\]\s*/, '')
-          .replace(/^\*\*\[Steer[^\]]*\]\*\*\s*/, '')
-          .replace(/^\[Steer[^\]]*\]\s*/, '')
-          .trim(),
-        source: 'steer' as const,
-      }));
-
-    return [...injected, ...queued];
-  }, [activeMessages, queuedSteers]);
-
-  const tailEntries = useMemo(
-    () => [...manifest.layer4DynamicTail.entries, ...liveSteerEntries],
-    [manifest.layer4DynamicTail.entries, liveSteerEntries]
-  );
+  const tailEntries = manifest.layer4DynamicTail.entries;
 
   const windowPct = Math.min(
     100,
@@ -121,7 +76,7 @@ export function ContextPanel() {
           role="tablist"
           aria-label="选择 LLM 调用快照"
         >
-          {MOCK_CONTEXT_MANIFESTS.map((item) => {
+          {manifests.map((item) => {
             const selected = item.callId === manifest.callId;
             return (
               <button
@@ -193,9 +148,13 @@ export function ContextPanel() {
             </div>
             <div
               className="mt-0.5 text-[13.5px] font-medium truncate"
-              style={{ color: 'var(--status-success-text)' }}
+              style={{
+                color: manifest.localPrefixStability.isStable
+                  ? 'var(--status-success-text)'
+                  : 'var(--text-secondary)',
+              }}
             >
-              SHA-256 一致
+              {manifest.localPrefixStability.statusLabel}
             </div>
             <div
               className="mt-0.5 text-[11.5px] font-mono tabular-nums truncate"
@@ -223,7 +182,9 @@ export function ContextPanel() {
                   className="mt-0.5 text-[11.5px] font-mono tabular-nums truncate"
                   style={{ color: 'var(--text-muted)' }}
                 >
-                  命中 {formatNum(manifest.providerReportedCache.cachedTokens ?? 0)} Tokens
+                  {manifest.providerReportedCache.cachedTokens == null
+                    ? '命中 Token 数未上报'
+                    : '命中 ' + formatNum(manifest.providerReportedCache.cachedTokens) + ' Tokens'}
                 </div>
               </>
             ) : (
@@ -232,13 +193,13 @@ export function ContextPanel() {
                   className="mt-0.5 text-[13.5px] font-medium truncate"
                   style={{ color: 'var(--status-warning-text)' }}
                 >
-                  未上报
+                  {manifest.providerReportedCache.status === 'miss' ? '未命中' : '未上报'}
                 </div>
                 <div
                   className="mt-0.5 text-[11.5px] truncate"
                   style={{ color: 'var(--text-muted)' }}
                 >
-                  网关未返回 Cache 统计
+                  {manifest.providerReportedCache.note}
                 </div>
               </>
             )}
@@ -280,9 +241,13 @@ export function ContextPanel() {
             <div className="flex items-center gap-2 shrink-0">
               <span
                 className="text-[11px] font-mono"
-                style={{ color: 'var(--status-success-text)' }}
+                style={{
+                  color: manifest.layer1StaticPrefix.isByteStable
+                    ? 'var(--status-success-text)'
+                    : 'var(--status-warning-text)',
+                }}
               >
-                SHA-256 一致
+                {manifest.layer1StaticPrefix.isByteStable ? 'SHA-256 一致' : 'SHA-256 已变化'}
               </span>
               <span
                 className="text-[12px] font-mono tabular-nums"
@@ -472,19 +437,6 @@ export function ContextPanel() {
                             [{ptr.blobId} -&gt; {ptr.retrievalTool}]（原{' '}
                             {formatBytes(ptr.originalBytes)}）
                           </button>
-
-                          {ptr.blobId === 'blob:act_04' && (
-                            <button
-                              type="button"
-                              onClick={() =>
-                                inspectActionInFiles('act_04', 'pkg/core/loop/runner.go')
-                              }
-                              className="eri-text-action inline-flex items-center gap-0.5 text-[11.5px] shrink-0"
-                            >
-                              <span>打开 Files Diff</span>
-                              <ArrowUpRight size={11.5} />
-                            </button>
-                          )}
                         </div>
 
                         {isExpanded && (

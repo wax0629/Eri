@@ -64,6 +64,10 @@ export interface Session {
   gitBranch?: string;
   workspaceTrusted: boolean;
   activeRunId: string;
+  files?: FileNode[];
+  gitChanges?: ActionDiff[];
+  traceRuns?: RunTraceData[];
+  contextManifests?: ContextManifestData[];
   parentSessionId?: string;
   forkedFromStep?: number;
 }
@@ -351,6 +355,7 @@ export interface WorkbenchStateContextValue {
   selectSession: (sessionId: string) => void;
   setSessionBindingMode: (sessionId: string, mode: WorkspaceBindingMode) => void;
   setSessionModel: (sessionId: string, modelId: string) => void;
+  inboxEvents?: InboxEvent[];
   inboxPausedBySession: Record<string, boolean>;
   toggleSessionPause: (sessionId: string) => void;
 

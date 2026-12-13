@@ -1,7 +1,10 @@
 import type { PackDefinition } from '../../types/eri';
-import { TracePanel } from './TracePanel';
-import { ContextPanel } from './ContextPanel';
-import { InboxPanel } from './InboxPanel';
+import { lazy, Suspense } from 'react';
+import { PanelSkeleton } from '../PanelState';
+
+const TracePanel = lazy(() => import('./TracePanel').then((m) => ({ default: m.TracePanel })));
+const ContextPanel = lazy(() => import('./ContextPanel').then((m) => ({ default: m.ContextPanel })));
+const InboxPanel = lazy(() => import('./InboxPanel').then((m) => ({ default: m.InboxPanel })));
 
 /**
  * Inspector Pack（零跨包依赖）：
@@ -19,17 +22,29 @@ export const inspectorPack: PackDefinition = {
     {
       id: 'trace',
       title: 'Trace',
-      render: () => <TracePanel />,
+      render: () => (
+        <Suspense fallback={<PanelSkeleton />}>
+          <TracePanel />
+        </Suspense>
+      ),
     },
     {
       id: 'context',
       title: 'Context',
-      render: () => <ContextPanel />,
+      render: () => (
+        <Suspense fallback={<PanelSkeleton />}>
+          <ContextPanel />
+        </Suspense>
+      ),
     },
     {
       id: 'inbox',
       title: 'Inbox',
-      render: () => <InboxPanel />,
+      render: () => (
+        <Suspense fallback={<PanelSkeleton />}>
+          <InboxPanel />
+        </Suspense>
+      ),
     },
   ],
 };
