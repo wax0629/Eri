@@ -11,6 +11,7 @@ import { GenericActionCard } from '../dialogue/ActionBlocks';
 import { ComposerBar } from '../dialogue/ComposerBar';
 import { DialogueView } from '../dialogue/DialogueView';
 import { LeftNav } from '../LeftNav';
+import { TopBar } from '../TopBar';
 import { buildDialogueMessages } from './adapters';
 import { EMPTY_DRAFT_SESSION, EMPTY_GROUPED_MODELS } from './defaults';
 
@@ -41,7 +42,13 @@ function makeWorkbench(
     sessions: activeSession.id ? [activeSession] : [],
     activeSessionId: activeSession.id,
     activeSession,
+    draftProjectId: '',
     selectSession: vi.fn(),
+    startDraftSession: vi.fn(),
+    createProject: vi.fn(),
+    renameSession: vi.fn(),
+    archiveSession: vi.fn(),
+    deleteSession: vi.fn(),
     setSessionBindingMode: vi.fn(),
     setSessionModel: vi.fn(),
     inboxPausedBySession: {},
@@ -148,15 +155,42 @@ describe('Core Shell UI invariants', () => {
     expect(html).not.toContain('放弃并跳过');
   });
 
-  it('renders empty-model guidance, accurate fork lineage banner, and 720px stable-gutter geometry', () => {
+  it('renders centered welcome canvas regardless of model setup, shows optional project hint, fork lineage, and 720px stable-gutter geometry', () => {
     const emptyModelsHtml = renderWithWorkbench(
       { models: [], activeSession: EMPTY_DRAFT_SESSION, activeSessionId: '', sessions: [] },
       <DialogueView />
     );
-    expect(emptyModelsHtml).toContain('尚未配置可用模型');
-    expect(emptyModelsHtml).toContain('前往配置模型与协议');
+    expect(emptyModelsHtml).toContain('data-empty-state="welcome"');
+    expect(emptyModelsHtml).toContain('justify-center');
+    expect(emptyModelsHtml).toContain('今天想做点什么？');
+    expect(emptyModelsHtml).not.toContain('尚未配置可用模型');
+    expect(emptyModelsHtml).not.toContain('>配置模型<');
+    expect(emptyModelsHtml).not.toContain('新建会话');
     expect(emptyModelsHtml).toContain('max-w-[720px]');
     expect(emptyModelsHtml).toContain('scrollbar-gutter:stable');
+
+    const readyDraftHtml = renderWithWorkbench(
+      {
+        projects: [
+          {
+            id: 'prj_1',
+            name: 'Eri Core',
+            syncStatus: 'local_only',
+            originDevice: '本机',
+            defaultLocalDir: null,
+          },
+        ],
+        activeSession: EMPTY_DRAFT_SESSION,
+        activeSessionId: '',
+        draftProjectId: 'prj_1',
+        sessions: [],
+      },
+      <DialogueView />
+    );
+    expect(readyDraftHtml).toContain('data-empty-state="welcome"');
+    expect(readyDraftHtml).toContain('今天想做点什么？');
+    expect(readyDraftHtml).toContain('归属项目 · Eri Core');
+    expect(readyDraftHtml).not.toContain('新建会话');
 
     const parent = { ...EMPTY_DRAFT_SESSION, id: 'ses_parent', title: '原始架构会话' };
     const forked = {
@@ -172,6 +206,48 @@ describe('Core Shell UI invariants', () => {
     );
     expect(forkHtml).toContain('原始架构会话');
     expect(forkHtml).toContain('消息 #4');
+  });
+
+  it('slims TopBar controls: no Pause Queue button, no Packs button, session overflow menu only on live session, settings icon only when left nav is collapsed', () => {
+    const expandedDraftHtml = renderWithWorkbench(
+      { activeSession: EMPTY_DRAFT_SESSION, activeSessionId: '', sessions: [] },
+      <TopBar
+        leftCollapsed={false}
+        onToggleLeft={vi.fn()}
+        availableSidebarCount={0}
+        visibleSidebarCount={0}
+      />
+    );
+    expect(expandedDraftHtml).not.toContain('暂停队列');
+    expect(expandedDraftHtml).not.toContain('扩展 Packs');
+    expect(expandedDraftHtml).not.toContain('aria-label="当前会话操作"');
+    expect(expandedDraftHtml).not.toContain('aria-label="打开工作台设置"');
+
+    const expandedLiveHtml = renderWithWorkbench(
+      {},
+      <TopBar
+        leftCollapsed={false}
+        onToggleLeft={vi.fn()}
+        availableSidebarCount={0}
+        visibleSidebarCount={0}
+      />
+    );
+    expect(expandedLiveHtml).not.toContain('暂停队列');
+    expect(expandedLiveHtml).not.toContain('扩展 Packs');
+    expect(expandedLiveHtml).toContain('aria-label="当前会话操作"');
+    expect(expandedLiveHtml).not.toContain('aria-label="打开工作台设置"');
+
+    const collapsedLiveHtml = renderWithWorkbench(
+      {},
+      <TopBar
+        leftCollapsed
+        onToggleLeft={vi.fn()}
+        availableSidebarCount={0}
+        visibleSidebarCount={0}
+      />
+    );
+    expect(collapsedLiveHtml).toContain('aria-label="当前会话操作"');
+    expect(collapsedLiveHtml).toContain('aria-label="打开工作台设置"');
   });
 
   it('renders real Abort stop button (no fake Play resume) and event_id-bound floating Steer chips in ComposerBar', () => {
@@ -198,10 +274,13 @@ describe('Core Shell UI invariants', () => {
     expect(html).toContain('优先处理边界用例');
     expect(html).toContain('aria-label="立即打断并切入执行此 Steer"');
     expect(html).toContain('aria-label="撤回此 Steer 并回填至输入框"');
+    expect(html).toContain('会话队列已暂停，新消息与定时任务将暂缓执行');
+    expect(html).not.toContain('WAL Inbox');
+    expect(html).not.toContain('TransformMessages');
     expect(html).toContain('恢复队列');
   });
 
-  it('renders projects and unassigned sessions in LeftNav with x=22px / x=44px axis classes preserved', () => {
+  it('renders projects section header with inline add icon and preserves x=22px / x=44px axis classes in LeftNav', () => {
     const html = renderWithWorkbench(
       {
         projects: [
@@ -221,6 +300,10 @@ describe('Core Shell UI invariants', () => {
       },
       <LeftNav />
     );
+    expect(html).toContain('新建会话');
+    expect(html).toContain('>项目<');
+    expect(html).toContain('aria-label="新建项目"');
+    expect(html).not.toContain('>新建项目<');
     expect(html).toContain('Eri Core');
     expect(html).toContain('项目内会话');
     expect(html).toContain('独立会话');

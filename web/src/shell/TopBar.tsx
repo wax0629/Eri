@@ -1,6 +1,9 @@
-import { Fragment, useEffect, useState, type KeyboardEvent } from 'react';
+import { Fragment, useEffect, useRef, useState, type KeyboardEvent } from 'react';
+import * as DropdownMenu from '@radix-ui/react-dropdown-menu';
 import {
+  Archive,
   Moon,
+  MoreHorizontal,
   PanelLeft,
   PanelRightOpen,
   Pause,
@@ -8,9 +11,10 @@ import {
   Play,
   Settings,
   Sun,
+  Trash2,
 } from 'lucide-react';
 import { useWorkbench } from '../types/eri';
-import { PackManagerPopover, SidebarViewControls } from './packs/PackManager';
+import { SidebarViewControls } from './packs/PackManager';
 
 interface TopBarProps {
   leftCollapsed: boolean;
@@ -30,6 +34,8 @@ export function TopBar({
     toggleTheme,
     activeSession,
     renameSession,
+    archiveSession,
+    deleteSession,
     inboxPausedBySession,
     toggleSessionPause,
     packs,
@@ -43,6 +49,7 @@ export function TopBar({
 
   const [editingTitle, setEditingTitle] = useState(false);
   const [titleDraft, setTitleDraft] = useState('');
+  const pendingRenameFocusRef = useRef(false);
 
   useEffect(() => {
     setEditingTitle(false);
@@ -67,6 +74,9 @@ export function TopBar({
 
   const hasLiveSession = Boolean(activeSession.id);
   const isQueuePaused = Boolean(hasLiveSession && inboxPausedBySession?.[activeSession.id]);
+  const hasSessionActions = Boolean(
+    hasLiveSession && (renameSession || toggleSessionPause || archiveSession || deleteSession)
+  );
 
   const startRename = () => {
     if (!hasLiveSession || !renameSession) return;
@@ -168,31 +178,11 @@ export function TopBar({
         )}
       </div>
 
-      {/* 右侧：队列暂停开关、主舞台切换（仅开启画布扩展包时出现）、扩展包开关与主题切换 */}
-      <div className="flex items-center gap-2 shrink-0">
-        {hasLiveSession && toggleSessionPause && (
-          <button
-            type="button"
-            onClick={() => void toggleSessionPause(activeSession.id)}
-            className="eri-pressable inline-flex h-7 items-center gap-1.5 rounded-md px-2 text-[12.5px] hover:bg-[var(--bg-hover)]"
-            style={{
-              color: isQueuePaused ? 'var(--status-warning-text)' : 'var(--text-secondary)',
-            }}
-            title={
-              isQueuePaused
-                ? '会话队列已暂停，点击恢复接单'
-                : '暂停会话后台队列接单（不影响已在途运行）'
-            }
-            aria-label={isQueuePaused ? '恢复会话队列' : '暂停会话队列'}
-          >
-            {isQueuePaused ? <Play size={12.5} /> : <Pause size={12.5} />}
-            <span>{isQueuePaused ? '队列已暂停' : '暂停队列'}</span>
-          </button>
-        )}
-
+      {/* 右侧：按需主舞台/侧栏入口 + 极简图标操作组（会话 ···、主题切换；左栏收起时补设置图标） */}
+      <div className="flex items-center gap-1.5 shrink-0">
         {activeWorkspaces.length > 0 && (
           <div
-            className="inline-flex items-center rounded-lg p-0.5"
+            className="inline-flex items-center rounded-lg p-0.5 mr-0.5"
             style={{ backgroundColor: 'var(--bg-subtle)' }}
             role="tablist"
             aria-label="主视图模式"
@@ -225,7 +215,7 @@ export function TopBar({
         )}
 
         {rightPanelHiddenButHasPackViews && (
-          <div className="flex items-center">
+          <div className="flex items-center mr-0.5">
             {rightSidebarCollapsed && visibleSidebarCount > 0 ? (
               <button
                 type="button"
@@ -243,7 +233,83 @@ export function TopBar({
           </div>
         )}
 
-        <PackManagerPopover />
+        {hasSessionActions && (
+          <DropdownMenu.Root>
+            <DropdownMenu.Trigger asChild>
+              <button
+                type="button"
+                className="eri-pressable-icon inline-flex h-7 w-7 items-center justify-center rounded-md hover:bg-[var(--bg-hover)]"
+                style={{ color: 'var(--text-secondary)' }}
+                title="当前会话操作"
+                aria-label="当前会话操作"
+              >
+                <MoreHorizontal size={15} />
+              </button>
+            </DropdownMenu.Trigger>
+
+            <DropdownMenu.Portal>
+              <DropdownMenu.Content
+                align="end"
+                sideOffset={6}
+                onCloseAutoFocus={(e) => {
+                  if (pendingRenameFocusRef.current) {
+                    e.preventDefault();
+                    pendingRenameFocusRef.current = false;
+                  }
+                }}
+                className="eri-popover-surface w-[164px] p-1 focus:outline-none"
+              >
+                {renameSession && (
+                  <DropdownMenu.Item
+                    onSelect={() => {
+                      pendingRenameFocusRef.current = true;
+                      startRename();
+                    }}
+                    className="flex cursor-pointer items-center gap-2 rounded-md px-2.5 py-1.5 text-[12.5px] outline-none hover:bg-[var(--bg-hover)] focus:bg-[var(--bg-hover)]"
+                  >
+                    <Pencil size={12.5} style={{ color: 'var(--text-muted)' }} />
+                    <span>重命名</span>
+                  </DropdownMenu.Item>
+                )}
+
+                {toggleSessionPause && (
+                  <DropdownMenu.Item
+                    onSelect={() => void toggleSessionPause(activeSession.id)}
+                    className="flex cursor-pointer items-center gap-2 rounded-md px-2.5 py-1.5 text-[12.5px] outline-none hover:bg-[var(--bg-hover)] focus:bg-[var(--bg-hover)]"
+                  >
+                    {isQueuePaused ? (
+                      <Play size={12.5} style={{ color: 'var(--text-muted)' }} />
+                    ) : (
+                      <Pause size={12.5} style={{ color: 'var(--text-muted)' }} />
+                    )}
+                    <span>{isQueuePaused ? '恢复队列接收' : '暂停队列接收'}</span>
+                  </DropdownMenu.Item>
+                )}
+
+                {archiveSession && (
+                  <DropdownMenu.Item
+                    onSelect={() => void archiveSession(activeSession.id)}
+                    className="flex cursor-pointer items-center gap-2 rounded-md px-2.5 py-1.5 text-[12.5px] outline-none hover:bg-[var(--bg-hover)] focus:bg-[var(--bg-hover)]"
+                  >
+                    <Archive size={12.5} style={{ color: 'var(--text-muted)' }} />
+                    <span>归档会话</span>
+                  </DropdownMenu.Item>
+                )}
+
+                {deleteSession && (
+                  <DropdownMenu.Item
+                    onSelect={() => void deleteSession(activeSession.id)}
+                    className="flex cursor-pointer items-center gap-2 rounded-md px-2.5 py-1.5 text-[12.5px] outline-none hover:bg-[var(--bg-hover)] focus:bg-[var(--bg-hover)]"
+                    style={{ color: 'var(--status-danger-text)' }}
+                  >
+                    <Trash2 size={12.5} />
+                    <span>删除会话</span>
+                  </DropdownMenu.Item>
+                )}
+              </DropdownMenu.Content>
+            </DropdownMenu.Portal>
+          </DropdownMenu.Root>
+        )}
 
         <button
           type="button"
@@ -256,16 +322,18 @@ export function TopBar({
           {theme === 'dark' ? <Sun size={15} /> : <Moon size={15} />}
         </button>
 
-        <button
-          type="button"
-          onClick={() => openSettings('models')}
-          className="eri-pressable-icon inline-flex h-7 w-7 items-center justify-center rounded-md hover:bg-[var(--bg-hover)]"
-          style={{ color: 'var(--text-secondary)' }}
-          title="工作台设置"
-          aria-label="打开工作台设置"
-        >
-          <Settings size={15} />
-        </button>
+        {leftCollapsed && (
+          <button
+            type="button"
+            onClick={() => openSettings('models')}
+            className="eri-pressable-icon inline-flex h-7 w-7 items-center justify-center rounded-md hover:bg-[var(--bg-hover)]"
+            style={{ color: 'var(--text-secondary)' }}
+            title="工作台设置"
+            aria-label="打开工作台设置"
+          >
+            <Settings size={15} />
+          </button>
+        )}
       </div>
     </header>
   );

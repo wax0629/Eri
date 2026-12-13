@@ -1,5 +1,5 @@
-import { useEffect, useRef, useState, type ReactNode } from 'react';
-import { AlertCircle, GitFork, Plus, SlidersHorizontal } from 'lucide-react';
+import { useEffect, useRef, type ReactNode } from 'react';
+import { AlertCircle, GitFork } from 'lucide-react';
 import { useWorkbench, type Message } from '../../types/eri';
 import { MarkdownContent } from './MarkdownContent';
 import { ThinkingBlock, TurnActionsList } from './ActionBlocks';
@@ -213,13 +213,12 @@ function MessageTurnView({ message }: { message: Message }) {
 export function DialogueView() {
   const {
     theme,
-    models,
+    projects,
     sessions,
     activeSession,
+    draftProjectId,
     activeMessages,
     selectSession,
-    createSession,
-    openSettings,
     initialLoading,
     sessionLoading,
     resyncing,
@@ -231,26 +230,12 @@ export function DialogueView() {
   const scrollContainerRef = useRef<HTMLDivElement | null>(null);
   const scrollContentRef = useRef<HTMLDivElement | null>(null);
   const isNearBottomRef = useRef(true);
-  const creatingSessionRef = useRef(false);
-  const [creatingSession, setCreatingSession] = useState(false);
 
   const hasStreamingDraft = activeMessages.some((m) => m.isStreaming);
   const lastMsg = activeMessages.at(-1);
   const streamSignature = lastMsg
     ? `${lastMsg.content.length}:${lastMsg.thinking?.content.length ?? 0}:${lastMsg.actions?.length ?? 0}:${(lastMsg.actions ?? []).reduce((sum, a) => sum + (a.outputPreview?.length ?? 0) + a.argsSummary.length, 0)}`
     : '';
-
-  const handleCreateSession = async () => {
-    if (!createSession || creatingSessionRef.current) return;
-    creatingSessionRef.current = true;
-    setCreatingSession(true);
-    try {
-      await createSession();
-    } finally {
-      creatingSessionRef.current = false;
-      setCreatingSession(false);
-    }
-  };
 
   const handleScroll = () => {
     const el = scrollContainerRef.current;
@@ -304,6 +289,14 @@ export function DialogueView() {
 
   const emptyMarkSrc =
     theme === 'dark' ? '/brand/svg/eri-icon-macos.svg' : '/brand/svg/eri-mark.svg';
+
+  const isEmptyState = activeMessages.length === 0 && !isRunActive;
+  const targetProjectId = activeSession.id
+    ? activeSession.projectId
+    : (draftProjectId || activeSession.projectId);
+  const targetProject = targetProjectId
+    ? projects.find((p) => p.id === targetProjectId)
+    : undefined;
 
   const parentSession = activeSession.parentSessionId
     ? sessions.find((s) => s.id === activeSession.parentSessionId)
@@ -398,7 +391,7 @@ export function DialogueView() {
         <div
           ref={scrollContainerRef}
           onScroll={handleScroll}
-          className={`flex-1 min-h-0 overflow-y-auto ${
+          className={`flex-1 min-h-0 overflow-y-auto flex flex-col ${
             isDocked ? 'px-4 py-6' : 'px-6 py-8'
           }`}
           style={{ scrollbarGutter: 'stable' }}
@@ -407,95 +400,52 @@ export function DialogueView() {
             ref={scrollContentRef}
             data-flip-stage="true"
             className={
-              isDocked
-                ? 'w-full space-y-6'
-                : 'mx-auto w-full max-w-[720px] space-y-8'
+              isEmptyState
+                ? isDocked
+                  ? 'w-full flex-1 flex flex-col items-center justify-center pb-16 text-center'
+                  : 'mx-auto w-full max-w-[720px] flex-1 flex flex-col items-center justify-center pb-24 text-center'
+                : isDocked
+                  ? 'w-full space-y-6'
+                  : 'mx-auto w-full max-w-[720px] space-y-8'
             }
           >
-            {activeMessages.length === 0 && !isRunActive ? (
+            {isEmptyState ? (
               initialLoading || sessionLoading ? (
-                <div className="flex flex-col items-center justify-center py-20 text-center space-y-2">
+                <div className="space-y-2">
                   <p className="text-[13.5px]" style={{ color: 'var(--text-muted)' }}>
                     正在同步会话历史...
                   </p>
                 </div>
-              ) : models.length === 0 ? (
-                <div className="flex flex-col items-center justify-center py-16 text-center space-y-3.5">
+              ) : (
+                <div
+                  data-empty-state="welcome"
+                  className="flex flex-col items-center text-center space-y-5"
+                >
                   <img
                     src={emptyMarkSrc}
                     alt="Eri"
-                    className="h-12 w-12 object-contain bg-transparent opacity-90 select-none"
+                    width={136}
+                    height={136}
+                    className="h-[136px] w-[136px] object-contain bg-transparent select-none"
+                    draggable={false}
                   />
-                  <div className="space-y-1">
+                  <div className="space-y-2">
                     <p
-                      className="text-[14.5px] font-medium"
+                      className="text-[22px] font-medium tracking-[-0.02em] leading-snug"
                       style={{ color: 'var(--text-primary)' }}
                     >
-                      尚未配置可用模型
+                      今天想做点什么？
                     </p>
-                    <p
-                      className="text-[13px] max-w-[360px]"
-                      style={{ color: 'var(--text-muted)' }}
-                    >
-                      请先添加模型 Provider 与 API 凭据，配置完成后即可开始对话。
-                    </p>
+                    {targetProject && (
+                      <p
+                        className="text-[13px] max-w-[460px] truncate"
+                        style={{ color: 'var(--text-muted)' }}
+                        title={targetProject.name}
+                      >
+                        归属项目 · {targetProject.name}
+                      </p>
+                    )}
                   </div>
-                  <button
-                    type="button"
-                    onClick={() => openSettings('models')}
-                    className="eri-pressable inline-flex items-center gap-1.5 rounded-lg px-3.5 py-1.5 text-[13px] font-medium hover:bg-[var(--bg-hover)]"
-                    style={{
-                      backgroundColor: 'var(--bg-elevated)',
-                      border: '1px solid var(--border-default)',
-                      color: 'var(--text-primary)',
-                    }}
-                  >
-                    <SlidersHorizontal size={13.5} style={{ color: 'var(--text-secondary)' }} />
-                    <span>前往配置模型与协议</span>
-                  </button>
-                </div>
-              ) : !activeSession.id ? (
-                <div className="flex flex-col items-center justify-center py-16 text-center space-y-3.5">
-                  <img
-                    src={emptyMarkSrc}
-                    alt="Eri"
-                    className="h-12 w-12 object-contain bg-transparent opacity-90 select-none"
-                  />
-                  <div className="space-y-1">
-                    <p className="text-[14.5px] font-medium" style={{ color: 'var(--text-primary)' }}>
-                      开始新的对话或分析任务
-                    </p>
-                    <p className="text-[13px]" style={{ color: 'var(--text-muted)' }}>
-                      直接输入首条消息将自动创建会话，或先新建一个空白会话。
-                    </p>
-                  </div>
-                  {createSession && (
-                    <button
-                      type="button"
-                      disabled={creatingSession}
-                      onClick={() => void handleCreateSession()}
-                      className="eri-pressable inline-flex items-center gap-1.5 rounded-lg px-3.5 py-1.5 text-[13px] font-medium hover:bg-[var(--bg-hover)] disabled:opacity-50"
-                      style={{
-                        backgroundColor: 'var(--bg-elevated)',
-                        border: '1px solid var(--border-default)',
-                        color: 'var(--text-primary)',
-                      }}
-                    >
-                      <Plus size={13.5} style={{ color: 'var(--text-secondary)' }} />
-                      <span>{creatingSession ? '正在创建...' : '新建会话'}</span>
-                    </button>
-                  )}
-                </div>
-              ) : (
-                <div className="flex flex-col items-center justify-center py-16 text-center space-y-3">
-                  <img
-                    src={emptyMarkSrc}
-                    alt="Eri"
-                    className="h-12 w-12 object-contain bg-transparent opacity-90 select-none"
-                  />
-                  <p className="text-[14px]" style={{ color: 'var(--text-secondary)' }}>
-                    开始新的对话或分析任务
-                  </p>
                 </div>
               )
             ) : (

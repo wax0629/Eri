@@ -129,6 +129,7 @@ export interface WorkbenchLiveSnapshot {
   sessions: Session[];
   activeSessionId: string;
   activeSession: Session;
+  draftProjectId: string;
   messagesBySession: Record<string, Message[]>;
   activeMessages: Message[];
   runStateBySession: Record<string, 'idle' | 'running' | 'paused'>;
@@ -173,6 +174,8 @@ export class WorkbenchController {
   private trackedSteers = new Map<string, QueuedSteer[]>();
 
   private activeSessionId = '';
+  private draftProjectId = '';
+  private explicitDraft = false;
   private draftModelId = '';
   private hydrateToken = 0;
   private snapshotEpoch = 0;
@@ -238,8 +241,9 @@ export class WorkbenchController {
     ]);
 
     const preferredId = this.activeSessionId;
-    const loadedSessionId =
-      preferredId && sessions.some((s) => s.id === preferredId && !s.archived_at)
+    const loadedSessionId = this.explicitDraft
+      ? ''
+      : preferredId && sessions.some((s) => s.id === preferredId && !s.archived_at)
         ? preferredId
         : (sessions[0]?.id ?? '');
 
@@ -413,12 +417,18 @@ export class WorkbenchController {
       else this.trackedSteers.delete(sid);
     }
 
+    if (this.draftProjectId && !nextProjectMap.has(this.draftProjectId)) {
+      this.draftProjectId = '';
+    }
+
     const selectionChangedDuringSnapshot = this.selectionEpoch !== snap.selectionEpochAtStart;
     const currentSelection = this.activeSessionId;
     const currentLiveSession = currentSelection ? state.sessions.get(currentSelection) : undefined;
     let sessionToHydrate = '';
 
-    if (
+    if (this.explicitDraft) {
+      this.activeSessionId = '';
+    } else if (
       selectionChangedDuringSnapshot &&
       currentSelection &&
       currentLiveSession &&
@@ -642,10 +652,16 @@ export class WorkbenchController {
       ? sessions.find((s) => s.id === this.activeSessionId)
       : undefined;
 
+    const resolvedDraftProjectId =
+      this.draftProjectId && projects.some((p) => p.id === this.draftProjectId)
+        ? this.draftProjectId
+        : '';
+
     const activeSession: Session = foundActive
       ? foundActive
       : {
           ...EMPTY_DRAFT_SESSION,
+          projectId: resolvedDraftProjectId,
           modelId: this.draftModelId || models[0]?.id || '',
         };
     const resolvedActiveId = foundActive ? foundActive.id : '';
@@ -685,6 +701,7 @@ export class WorkbenchController {
       sessions,
       activeSessionId: resolvedActiveId,
       activeSession,
+      draftProjectId: resolvedActiveId ? '' : resolvedDraftProjectId,
       messagesBySession,
       activeMessages,
       runStateBySession,
@@ -709,10 +726,28 @@ export class WorkbenchController {
     }
   };
 
+  startDraftSession = (projectId = ''): void => {
+    const normalizedProjectId =
+      projectId && this.rawProjects.some((p) => p.id === projectId) ? projectId : '';
+    if (!this.draftModelId && this.cachedSnapshot.activeSession.modelId) {
+      this.draftModelId = this.cachedSnapshot.activeSession.modelId;
+    }
+    this.selectionEpoch += 1;
+    this.explicitDraft = true;
+    this.activeSessionId = '';
+    this.draftProjectId = normalizedProjectId;
+    this.sessionLoading = false;
+    this.emit();
+  };
+
   selectSession = (sessionId: string): void => {
+    if (!sessionId) {
+      this.startDraftSession('');
+      return;
+    }
+    this.explicitDraft = false;
     if (sessionId === this.activeSessionId) {
       if (
-        !sessionId ||
         this.hydratedSessionIds.has(sessionId) ||
         this.hydratingSessionIds.has(sessionId)
       ) {
@@ -725,7 +760,7 @@ export class WorkbenchController {
     }
     this.selectionEpoch += 1;
     this.activeSessionId = sessionId;
-    if (sessionId && !this.hydratedSessionIds.has(sessionId)) {
+    if (!this.hydratedSessionIds.has(sessionId)) {
       this.sessionLoading = true;
       this.emit();
       void this.hydrateSession(sessionId);
@@ -815,6 +850,9 @@ export class WorkbenchController {
       const epoch = ++this.projectMutationEpoch;
       this.pendingProjectMutations.set(projectId, { type: 'delete', epoch });
       this.rawProjects = this.rawProjects.filter((p) => p.id !== projectId);
+      if (this.draftProjectId === projectId) {
+        this.draftProjectId = '';
+      }
       // Backend unbinds sessions from deleted project (ON DELETE SET NULL).
       for (const [id, sess] of this.collectMergedSessions().entries()) {
         if (sess.project_id === projectId) {
@@ -863,6 +901,8 @@ export class WorkbenchController {
       this.hydratedBySession.set(created.id, { messages: [], runs: [], actions: [] });
       this.hydratedSessionIds.add(created.id);
       this.selectionEpoch += 1;
+      this.explicitDraft = false;
+      this.draftProjectId = '';
       this.activeSessionId = created.id;
       this.sessionLoading = false;
       this.emit();
@@ -973,7 +1013,7 @@ export class WorkbenchController {
     }
     try {
       await this.patchSessionWithRetry(sessionId, { active_model: modelId });
-      this.notify(`已切换至 ${label}，将在下一步自动通过 TransformMessages 无损规整历史`);
+      this.notify(`已切换至 ${label}`);
     } catch (error) {
       this.notify(formatApiError(error, '切换模型失败'));
     }
@@ -991,7 +1031,7 @@ export class WorkbenchController {
       this.emit();
       this.notify(
         updated.paused
-          ? '会话队列已暂停（在途运行不受影响，后续事件将暂存于 WAL Inbox）'
+          ? '会话队列已暂停，不影响当前执行'
           : '会话队列已恢复，待处理事件将自动执行'
       );
     } catch (error) {
@@ -1009,6 +1049,7 @@ export class WorkbenchController {
     let sid = this.cachedSnapshot.activeSessionId;
     if (!sid) {
       const created = await this.createSession({
+        projectId: this.cachedSnapshot.draftProjectId || undefined,
         title: deriveInitialTitle(trimmed),
         modelId: this.draftModelId || this.cachedSnapshot.models[0]?.id || undefined,
       });
@@ -1093,7 +1134,7 @@ export class WorkbenchController {
       });
       this.pendingRetrySubmission.delete(sid);
       if (this.cachedSnapshot.inboxPausedBySession[sid]) {
-        this.notify('消息已暂存至 WAL Inbox，恢复会话队列后将自动执行');
+        this.notify('消息已加入待执行队列，恢复会话队列后将自动处理');
       }
       return true;
     } catch (error) {
@@ -1260,6 +1301,8 @@ export class WorkbenchController {
       this.deletedSessionIds.delete(forked.id);
       this.sessionMutations.set(forked.id, forked);
       this.selectionEpoch += 1;
+      this.explicitDraft = false;
+      this.draftProjectId = '';
       this.activeSessionId = forked.id;
       this.sessionLoading = true;
       this.emit();
