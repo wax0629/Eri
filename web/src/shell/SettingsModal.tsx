@@ -3,6 +3,9 @@ import * as Dialog from '@radix-ui/react-dialog';
 import * as Switch from '@radix-ui/react-switch';
 import { Clock, Cpu, Database, X } from 'lucide-react';
 import { useWorkbench, type PackDefinition } from '../types/eri';
+import { ModelsSettingsTab } from './settings/ModelsSettingsTab';
+import { StorageSettingsTab } from './settings/StorageSettingsTab';
+import type { RuntimeProbeClient, SettingsApi } from './settings/controller';
 
 function AutomationSettingsView() {
   const [dreamEnabled, setDreamEnabled] = useState(true);
@@ -102,17 +105,27 @@ export const automationPack: PackDefinition = {
   },
 };
 
-export function SettingsModal() {
+export interface SettingsModalProps {
+  onModelsChanged?: () => void;
+  apiClient?: SettingsApi;
+  probeClient?: RuntimeProbeClient;
+}
+
+export function SettingsModal({
+  onModelsChanged,
+  apiClient,
+  probeClient,
+}: SettingsModalProps = {}) {
   const {
     theme,
     settingsOpen,
     settingsInitialTab,
     closeSettings,
-    models,
     packs,
     enabledPacks,
     runtimeCapabilities,
     runtimeConnected,
+    notify,
   } = useWorkbench();
 
   const brandMarkSrc =
@@ -139,21 +152,21 @@ export function SettingsModal() {
           style={{ backgroundColor: 'var(--bg-overlay)' }}
         />
         <Dialog.Content
-          className="eri-dialog-content fixed left-1/2 top-1/2 z-50 w-[640px] max-w-[94vw] -translate-x-1/2 -translate-y-1/2 overflow-hidden rounded-xl focus:outline-none"
+          className="eri-dialog-content fixed left-1/2 top-1/2 z-50 flex max-h-[84vh] w-[760px] max-w-[94vw] -translate-x-1/2 -translate-y-1/2 flex-col overflow-hidden rounded-xl focus:outline-none"
           style={{
             backgroundColor: 'var(--bg-elevated)',
             border: '1px solid var(--border-default)',
             boxShadow: 'var(--shadow-popover)',
           }}
         >
-          <div className="flex items-center justify-between px-5 py-3.5 eri-hairline-b">
+          <div className="flex shrink-0 items-center justify-between px-5 py-3.5 eri-hairline-b">
             <div className="flex items-center gap-2.5">
               <img
                 src={brandMarkSrc}
                 alt="Eri"
                 width={24}
                 height={24}
-                className="w-[24px] h-[24px] object-contain bg-transparent shrink-0"
+                className="h-[24px] w-[24px] shrink-0 bg-transparent object-contain"
               />
               <div>
                 <Dialog.Title
@@ -166,7 +179,7 @@ export function SettingsModal() {
                   className="text-[12px]"
                   style={{ color: 'var(--text-muted)' }}
                 >
-                  Wire 协议适配、SQLite WAL 本地存储与已启用的 Pack 扩展项
+                  Provider 协议与模型清单、脱敏凭据管理、SQLite WAL 探针与已启用 Pack 扩展项
                 </Dialog.Description>
               </div>
             </div>
@@ -182,15 +195,15 @@ export function SettingsModal() {
             </Dialog.Close>
           </div>
 
-          <div className="flex min-h-[340px]">
+          <div className="flex min-h-[420px] flex-1 overflow-hidden">
             <nav
-              className="w-[168px] shrink-0 p-3 space-y-1 eri-hairline-r"
+              className="w-[168px] shrink-0 space-y-1 p-3 eri-hairline-r"
               style={{ backgroundColor: 'var(--bg-panel)' }}
             >
               <button
                 type="button"
                 onClick={() => setActiveTab('models')}
-                className="eri-pressable flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-[13px] text-left hover:bg-[var(--bg-hover)]"
+                className="eri-pressable flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left text-[13px] hover:bg-[var(--bg-hover)]"
                 style={{
                   backgroundColor: activeTab === 'models' ? 'var(--bg-active)' : 'transparent',
                   color: activeTab === 'models' ? 'var(--text-primary)' : 'var(--text-secondary)',
@@ -203,7 +216,7 @@ export function SettingsModal() {
               <button
                 type="button"
                 onClick={() => setActiveTab('storage')}
-                className="eri-pressable flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-[13px] text-left hover:bg-[var(--bg-hover)]"
+                className="eri-pressable flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left text-[13px] hover:bg-[var(--bg-hover)]"
                 style={{
                   backgroundColor: activeTab === 'storage' ? 'var(--bg-active)' : 'transparent',
                   color: activeTab === 'storage' ? 'var(--text-primary)' : 'var(--text-secondary)',
@@ -219,7 +232,7 @@ export function SettingsModal() {
                   key={tab.id}
                   type="button"
                   onClick={() => setActiveTab(tab.id)}
-                  className="eri-pressable flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-[13px] text-left hover:bg-[var(--bg-hover)]"
+                  className="eri-pressable flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left text-[13px] hover:bg-[var(--bg-hover)]"
                   style={{
                     backgroundColor: activeTab === tab.id ? 'var(--bg-active)' : 'transparent',
                     color: activeTab === tab.id ? 'var(--text-primary)' : 'var(--text-secondary)',
@@ -232,107 +245,23 @@ export function SettingsModal() {
               ))}
             </nav>
 
-            <div className="flex-1 p-5 overflow-y-auto">
+            <div className="flex-1 overflow-y-auto p-5">
               {activeTab === 'models' && (
-                <div className="space-y-4">
-                  <div>
-                    <h3
-                      className="text-[14px] font-medium"
-                      style={{ color: 'var(--text-primary)' }}
-                    >
-                      三大原生 Wire 协议适配
-                    </h3>
-                    <p className="mt-1 text-[12.5px]" style={{ color: 'var(--text-muted)' }}>
-                      会话中途跨厂商切换模型时，自动通过 <code className="font-mono">TransformMessages</code> 无损规整历史消息。
-                    </p>
-                  </div>
-
-                  <div
-                    className="divide-y"
-                    style={{ borderTop: '1px solid var(--border-subtle)' }}
-                  >
-                    {models.map((m) => (
-                      <div
-                        key={m.id}
-                        className="flex items-center justify-between py-3"
-                      >
-                        <div>
-                          <div
-                            className="text-[13.5px] font-medium"
-                            style={{ color: 'var(--text-primary)' }}
-                          >
-                            {m.label}
-                          </div>
-                          <div
-                            className="mt-0.5 text-[12px]"
-                            style={{ color: 'var(--text-muted)' }}
-                          >
-                            {m.wireProtocol} · Context Window {m.contextWindow}
-                          </div>
-                        </div>
-                        <span
-                          className="text-[12px]"
-                          style={{ color: 'var(--status-success-text)' }}
-                        >
-                          已就绪
-                        </span>
-                      </div>
-                    ))}
-                  </div>
-                </div>
+                <ModelsSettingsTab
+                  open={settingsOpen}
+                  apiClient={apiClient}
+                  onModelsChanged={onModelsChanged}
+                  notify={notify}
+                />
               )}
 
               {activeTab === 'storage' && (
-                <div className="space-y-4">
-                  <div>
-                    <h3
-                      className="text-[14px] font-medium"
-                      style={{ color: 'var(--text-primary)' }}
-                    >
-                      SQLite WAL 状态库与 eri-sync 边界
-                    </h3>
-                    <p className="mt-1 text-[12.5px]" style={{ color: 'var(--text-muted)' }}>
-                      Project、会话与 <code className="font-mono">MEMORY.md</code> 支持跨设备同步，本机目录与 Worktree 绑定始终留在本地。
-                    </p>
-                  </div>
-
-                  <div
-                    className="divide-y text-[13px]"
-                    style={{ borderTop: '1px solid var(--border-subtle)' }}
-                  >
-                    <div className="flex items-center justify-between py-3">
-                      <span style={{ color: 'var(--text-secondary)' }}>Go Runtime 连接状态</span>
-                      <span
-                        className="font-mono text-[12px]"
-                        style={{
-                          color: runtimeConnected
-                            ? 'var(--status-success-text)'
-                            : 'var(--text-muted)',
-                        }}
-                      >
-                        {runtimeConnected && runtimeCapabilities
-                          ? `已连接 · v${runtimeCapabilities.version} (${runtimeCapabilities.modules.join(', ')})`
-                          : '离线预览（未检测到本地 API）'}
-                      </span>
-                    </div>
-                    <div className="flex items-center justify-between py-3">
-                      <span style={{ color: 'var(--text-secondary)' }}>本地状态存储</span>
-                      <code className="font-mono text-[12px]" style={{ color: 'var(--text-primary)' }}>
-                        .runtime/state.db (SQLite WAL · 0 CGO)
-                      </code>
-                    </div>
-                    <div className="flex items-center justify-between py-3">
-                      <span style={{ color: 'var(--text-secondary)' }}>$0 Cassette 离线录制回放</span>
-                      <span style={{ color: 'var(--status-success-text)' }}>已启用</span>
-                    </div>
-                    <div className="flex items-center justify-between py-3">
-                      <span style={{ color: 'var(--text-secondary)' }}>凭据加密同步</span>
-                      <span className="font-mono text-[12px]" style={{ color: 'var(--text-muted)' }}>
-                        E2EE auth.json
-                      </span>
-                    </div>
-                  </div>
-                </div>
+                <StorageSettingsTab
+                  open={settingsOpen}
+                  initialCapabilities={runtimeCapabilities}
+                  initialConnected={runtimeConnected}
+                  probeClient={probeClient}
+                />
               )}
 
               {packSettingsTabs.map(
