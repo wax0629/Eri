@@ -5,7 +5,6 @@ export const MODELS_CHANGED_EVENT = 'eri:models-changed';
 export interface WireApiMeta {
   value: WireAPI;
   label: string;
-  shortLabel: string;
   defaultAuthType: AuthInput['type'];
   defaultHeader: string;
   defaultBaseUrl: string;
@@ -14,36 +13,32 @@ export interface WireApiMeta {
 
 export const WIRE_API_OPTIONS: readonly WireApiMeta[] = [
   {
+    value: 'openai-completions',
+    label: 'OpenAI Completions',
+    defaultAuthType: 'bearer',
+    defaultHeader: '',
+    defaultBaseUrl: 'https://api.openai.com/v1',
+    defaultEnvVar: '${OPENAI_API_KEY}',
+  },
+  {
+    value: 'openai-responses',
+    label: 'OpenAI Responses',
+    defaultAuthType: 'bearer',
+    defaultHeader: '',
+    defaultBaseUrl: 'https://api.openai.com/v1',
+    defaultEnvVar: '${OPENAI_API_KEY}',
+  },
+  {
     value: 'anthropic-messages',
     label: 'Anthropic Messages',
-    shortLabel: 'anthropic-messages',
     defaultAuthType: 'api_key',
     defaultHeader: 'x-api-key',
     defaultBaseUrl: 'https://api.anthropic.com',
     defaultEnvVar: '${ANTHROPIC_API_KEY}',
   },
   {
-    value: 'openai-responses',
-    label: 'OpenAI Responses',
-    shortLabel: 'openai-responses',
-    defaultAuthType: 'bearer',
-    defaultHeader: '',
-    defaultBaseUrl: 'https://api.openai.com/v1',
-    defaultEnvVar: '${OPENAI_API_KEY}',
-  },
-  {
-    value: 'openai-completions',
-    label: 'OpenAI Completions (兼容协议)',
-    shortLabel: 'openai-completions',
-    defaultAuthType: 'bearer',
-    defaultHeader: '',
-    defaultBaseUrl: 'https://api.openai.com/v1',
-    defaultEnvVar: '${OPENAI_API_KEY}',
-  },
-  {
     value: 'google-gemini',
     label: 'Google Gemini',
-    shortLabel: 'google-gemini',
     defaultAuthType: 'api_key',
     defaultHeader: 'x-goog-api-key',
     defaultBaseUrl: 'https://generativelanguage.googleapis.com/v1beta',
@@ -51,78 +46,63 @@ export const WIRE_API_OPTIONS: readonly WireApiMeta[] = [
   },
 ];
 
-export interface ProviderTemplate {
-  key: string;
-  label: string;
-  provider_id: string;
-  name: string;
-  wire_api: WireAPI;
-  base_url: string;
-  auth_type: AuthInput['type'];
-  auth_header: string;
-  env_placeholder: string;
-}
-
-export const PROVIDER_TEMPLATES: readonly ProviderTemplate[] = [
-  {
-    key: 'anthropic',
-    label: 'Anthropic',
-    provider_id: 'anthropic',
-    name: 'Anthropic',
-    wire_api: 'anthropic-messages',
-    base_url: 'https://api.anthropic.com',
-    auth_type: 'api_key',
-    auth_header: 'x-api-key',
-    env_placeholder: '${ANTHROPIC_API_KEY}',
-  },
-  {
-    key: 'openai',
-    label: 'OpenAI',
-    provider_id: 'openai',
-    name: 'OpenAI',
-    wire_api: 'openai-responses',
-    base_url: 'https://api.openai.com/v1',
-    auth_type: 'bearer',
-    auth_header: '',
-    env_placeholder: '${OPENAI_API_KEY}',
-  },
-  {
-    key: 'gemini',
-    label: 'Google Gemini',
-    provider_id: 'gemini',
-    name: 'Google Gemini',
-    wire_api: 'google-gemini',
-    base_url: 'https://generativelanguage.googleapis.com/v1beta',
-    auth_type: 'api_key',
-    auth_header: 'x-goog-api-key',
-    env_placeholder: '${GEMINI_API_KEY}',
-  },
-  {
-    key: 'openai-compat',
-    label: 'OpenAI 兼容端点',
-    provider_id: 'openrouter',
-    name: 'OpenRouter',
-    wire_api: 'openai-completions',
-    base_url: 'https://openrouter.ai/api/v1',
-    auth_type: 'bearer',
-    auth_header: '',
-    env_placeholder: '${OPENROUTER_API_KEY}',
-  },
-];
-
 export const THINKING_LEVEL_OPTIONS: readonly { value: '' | ThinkingLevel; label: string }[] = [
-  { value: '', label: '默认（未指定）' },
-  { value: 'off', label: 'off（关闭）' },
-  { value: 'low', label: 'low' },
-  { value: 'medium', label: 'medium' },
-  { value: 'high', label: 'high' },
-  { value: 'xhigh', label: 'xhigh' },
-  { value: 'max', label: 'max' },
-  { value: 'ultra', label: 'ultra' },
+  { value: '', label: '默认（跟随模型）' },
+  { value: 'off', label: '关闭 (off)' },
+  { value: 'low', label: '低 (low)' },
+  { value: 'medium', label: '中 (medium)' },
+  { value: 'high', label: '高 (high)' },
+  { value: 'xhigh', label: '极高 (xhigh)' },
+  { value: 'max', label: '最大 (max)' },
+  { value: 'ultra', label: '极限 (ultra)' },
 ];
+
+const RESERVED_PROVIDER_IDS = new Set([
+  '.',
+  '..',
+  '__proto__',
+  'constructor',
+  'prototype',
+  'tostring',
+  'valueof',
+  'hasownproperty',
+]);
 
 export function getWireApiMeta(wireApi: WireAPI): WireApiMeta {
-  return WIRE_API_OPTIONS.find((item) => item.value === wireApi) ?? WIRE_API_OPTIONS[1];
+  return WIRE_API_OPTIONS.find((item) => item.value === wireApi) ?? WIRE_API_OPTIONS[0];
+}
+
+/**
+ * Derives a valid, collision-free internal provider_id from a user-entered display name.
+ * Non-ASCII names gracefully fall back to "api" (or "api-2", "api-3", ...).
+ */
+export function deriveProviderId(name: string, existingIds: Iterable<string>): string {
+  const taken = new Set<string>();
+  for (const id of existingIds) {
+    taken.add(id.toLowerCase());
+  }
+
+  let base = name
+    .trim()
+    .toLowerCase()
+    .replace(/[^a-z0-9_-]+/g, '-')
+    .replace(/-+/g, '-')
+    .replace(/^[-_]+|[-_]+$/g, '')
+    .slice(0, 48);
+
+  if (!base || RESERVED_PROVIDER_IDS.has(base)) {
+    base = 'api';
+  }
+
+  if (!taken.has(base)) {
+    return base;
+  }
+
+  let suffix = 2;
+  while (taken.has(`${base}-${suffix}`)) {
+    suffix += 1;
+  }
+  return `${base}-${suffix}`;
 }
 
 export function formatTokenCount(tokens?: number): string | null {

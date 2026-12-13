@@ -1,91 +1,21 @@
 import { useEffect, useState } from 'react';
 import * as Dialog from '@radix-ui/react-dialog';
-import * as Switch from '@radix-ui/react-switch';
-import { Clock, Cpu, Database, X } from 'lucide-react';
+import { Clock, Cpu, SlidersHorizontal, X } from 'lucide-react';
+import { isPackReady } from '../modules/packAvailability';
 import { useWorkbench, type PackDefinition } from '../types/eri';
 import { ModelsSettingsTab } from './settings/ModelsSettingsTab';
 import { StorageSettingsTab } from './settings/StorageSettingsTab';
 import type { RuntimeProbeClient, SettingsApi } from './settings/controller';
 
 function AutomationSettingsView() {
-  const [dreamEnabled, setDreamEnabled] = useState(true);
-  const [raceCronEnabled, setRaceCronEnabled] = useState(true);
-  const [telegramEnabled, setTelegramEnabled] = useState(false);
-
-  const items = [
-    {
-      id: 'dream',
-      title: '夜间 Dream 记忆整理',
-      schedule: 'cron: 0 3 * * * · 空闲窗口执行',
-      desc: '将已完成会话的经验沉淀为可直接编辑的 MEMORY.md 条目。',
-      checked: dreamEnabled,
-      onChange: setDreamEnabled,
-    },
-    {
-      id: 'race',
-      title: 'Go Race Detector 定时巡检',
-      schedule: 'every 30m · 会话暂停时自动挂起',
-      desc: '后台运行只读 go test -race 并将异常投递至当前会话 WAL Inbox。',
-      checked: raceCronEnabled,
-      onChange: setRaceCronEnabled,
-    },
-    {
-      id: 'im',
-      title: 'Telegram / Webhook IM 桥接',
-      schedule: 'loopback 本机鉴权',
-      desc: '允许通过已授权移动端通道向指定非特权会话投递消息。',
-      checked: telegramEnabled,
-      onChange: setTelegramEnabled,
-    },
-  ];
-
   return (
-    <div className="space-y-4">
-      <div>
-        <h3 className="text-[14px] font-medium" style={{ color: 'var(--text-primary)' }}>
-          Cron 定时任务与 IM 通道
-        </h3>
-        <p className="mt-1 text-[12.5px]" style={{ color: 'var(--text-muted)' }}>
-          由 Automation Pack 提供，所有触发事件统一进入本地 SQLite WAL Inbox 并遵循会话暂停锁。
-        </p>
-      </div>
-
-      <div className="divide-y" style={{ borderTop: '1px solid var(--border-subtle)' }}>
-        {items.map((item) => (
-          <div key={item.id} className="flex items-center justify-between gap-4 py-3.5">
-            <div className="min-w-0">
-              <div className="flex items-center gap-2.5">
-                <span className="text-[13.5px] font-medium" style={{ color: 'var(--text-primary)' }}>
-                  {item.title}
-                </span>
-                <span className="text-[12px] font-mono" style={{ color: 'var(--text-muted)' }}>
-                  {item.schedule}
-                </span>
-              </div>
-              <p className="mt-0.5 text-[12.5px]" style={{ color: 'var(--text-secondary)' }}>
-                {item.desc}
-              </p>
-            </div>
-            <Switch.Root
-              checked={item.checked}
-              onCheckedChange={item.onChange}
-              className="eri-switch-root relative h-5 w-9 shrink-0 rounded-full"
-              style={{
-                backgroundColor: item.checked ? 'var(--btn-primary-bg)' : 'var(--bg-subtle)',
-                border: '1px solid var(--border-default)',
-              }}
-            >
-              <Switch.Thumb
-                className="eri-switch-thumb block h-3.5 w-3.5 rounded-full"
-                style={{
-                  backgroundColor: item.checked ? 'var(--btn-primary-text)' : 'var(--text-muted)',
-                  transform: item.checked ? 'translateX(17px)' : 'translateX(2px)',
-                }}
-              />
-            </Switch.Root>
-          </div>
-        ))}
-      </div>
+    <div className="space-y-2">
+      <h3 className="text-[14px] font-medium" style={{ color: 'var(--text-primary)' }}>
+        自动化与定时任务
+      </h3>
+      <p className="text-[12.5px]" style={{ color: 'var(--text-muted)' }}>
+        自动化计划与外部通道配置将在后续版本开放。
+      </p>
     </div>
   );
 }
@@ -93,14 +23,14 @@ function AutomationSettingsView() {
 export const automationPack: PackDefinition = {
   id: 'automation',
   name: 'Automation Pack',
-  tagline: 'Cron 定时巡检、夜间 Dream 记忆整理与外部 IM 通道',
-  description: '提供 Cron 定时任务与外部 IM 通道配置，零跨包依赖。',
+  tagline: '定时任务、记忆整理与外部通道',
+  description: '提供定时任务与外部消息通道配置。',
   category: 'builtin',
   backendModules: ['pkg/ext/automation'],
   contributedSlots: ['settings'],
   settingsTab: {
     id: 'automation-timers',
-    title: 'Cron 与通道',
+    title: '自动化',
     render: () => <AutomationSettingsView />,
   },
 };
@@ -132,15 +62,16 @@ export function SettingsModal({
     theme === 'dark' ? '/brand/svg/eri-icon-macos.svg' : '/brand/svg/eri-mark.svg';
 
   const packSettingsTabs = packs
-    .filter((p) => enabledPacks[p.id] && p.settingsTab)
+    .filter((p) => enabledPacks[p.id] && isPackReady(p, runtimeCapabilities?.modules) && p.settingsTab)
     .map((p) => ({ packName: p.name, ...p.settingsTab! }));
 
   const [activeTab, setActiveTab] = useState<string>('models');
 
   useEffect(() => {
     if (settingsOpen) {
+      const normalized = settingsInitialTab === 'general' ? 'storage' : settingsInitialTab;
       const validIds = ['models', 'storage', ...packSettingsTabs.map((t) => t.id)];
-      setActiveTab(validIds.includes(settingsInitialTab) ? settingsInitialTab : 'models');
+      setActiveTab(validIds.includes(normalized) ? normalized : 'models');
     }
   }, [settingsOpen, settingsInitialTab, packSettingsTabs.length]);
 
@@ -152,14 +83,14 @@ export function SettingsModal({
           style={{ backgroundColor: 'var(--bg-overlay)' }}
         />
         <Dialog.Content
-          className="eri-dialog-content fixed left-1/2 top-1/2 z-50 flex max-h-[84vh] w-[760px] max-w-[94vw] -translate-x-1/2 -translate-y-1/2 flex-col overflow-hidden rounded-xl focus:outline-none"
+          className="eri-dialog-content fixed left-1/2 top-1/2 z-50 flex h-[600px] max-h-[86vh] w-[840px] max-w-[94vw] -translate-x-1/2 -translate-y-1/2 flex-col overflow-hidden rounded-xl focus:outline-none"
           style={{
             backgroundColor: 'var(--bg-elevated)',
             border: '1px solid var(--border-default)',
             boxShadow: 'var(--shadow-popover)',
           }}
         >
-          <div className="flex shrink-0 items-center justify-between px-5 py-3.5 eri-hairline-b">
+          <div className="flex shrink-0 items-center justify-between px-5 py-3 eri-hairline-b">
             <div className="flex items-center gap-2.5">
               <img
                 src={brandMarkSrc}
@@ -168,20 +99,15 @@ export function SettingsModal({
                 height={24}
                 className="h-[24px] w-[24px] shrink-0 bg-transparent object-contain"
               />
-              <div>
-                <Dialog.Title
-                  className="text-[14px] font-medium tracking-[-0.012em]"
-                  style={{ color: 'var(--text-primary)' }}
-                >
-                  工作台设置
-                </Dialog.Title>
-                <Dialog.Description
-                  className="text-[12px]"
-                  style={{ color: 'var(--text-muted)' }}
-                >
-                  Provider 协议与模型清单、脱敏凭据管理、SQLite WAL 探针与已启用 Pack 扩展项
-                </Dialog.Description>
-              </div>
+              <Dialog.Title
+                className="text-[14px] font-medium tracking-[-0.012em]"
+                style={{ color: 'var(--text-primary)' }}
+              >
+                工作台设置
+              </Dialog.Title>
+              <Dialog.Description className="sr-only">
+                管理模型服务、连接状态与工作台基础设置
+              </Dialog.Description>
             </div>
             <Dialog.Close asChild>
               <button
@@ -197,7 +123,8 @@ export function SettingsModal({
 
           <div className="flex min-h-0 flex-1 overflow-hidden">
             <nav
-              className="w-[168px] shrink-0 space-y-1 overflow-y-auto p-3 eri-hairline-r"
+              aria-label="设置分类"
+              className="w-[152px] shrink-0 space-y-0.5 overflow-y-auto p-2.5 eri-hairline-r"
               style={{ backgroundColor: 'var(--bg-panel)' }}
             >
               <button
@@ -210,8 +137,8 @@ export function SettingsModal({
                   fontWeight: activeTab === 'models' ? 500 : 400,
                 }}
               >
-                <Cpu size={14} />
-                <span>模型与协议</span>
+                <Cpu size={14} className="shrink-0" />
+                <span>模型服务</span>
               </button>
               <button
                 type="button"
@@ -223,8 +150,8 @@ export function SettingsModal({
                   fontWeight: activeTab === 'storage' ? 500 : 400,
                 }}
               >
-                <Database size={14} />
-                <span>WAL 与同步</span>
+                <SlidersHorizontal size={14} className="shrink-0" />
+                <span>常规与连接</span>
               </button>
 
               {packSettingsTabs.map((tab) => (
@@ -239,13 +166,13 @@ export function SettingsModal({
                     fontWeight: activeTab === tab.id ? 500 : 400,
                   }}
                 >
-                  <Clock size={14} />
+                  <Clock size={14} className="shrink-0" />
                   <span className="truncate">{tab.title}</span>
                 </button>
               ))}
             </nav>
 
-            <div className="flex-1 overflow-y-auto p-5">
+            <div className="flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden">
               {activeTab === 'models' && (
                 <ModelsSettingsTab
                   open={settingsOpen}
@@ -256,16 +183,23 @@ export function SettingsModal({
               )}
 
               {activeTab === 'storage' && (
-                <StorageSettingsTab
-                  open={settingsOpen}
-                  initialCapabilities={runtimeCapabilities}
-                  initialConnected={runtimeConnected}
-                  probeClient={probeClient}
-                />
+                <div className="flex-1 overflow-y-auto px-6 py-5">
+                  <StorageSettingsTab
+                    open={settingsOpen}
+                    initialCapabilities={runtimeCapabilities}
+                    initialConnected={runtimeConnected}
+                    probeClient={probeClient}
+                  />
+                </div>
               )}
 
               {packSettingsTabs.map(
-                (tab) => activeTab === tab.id && <div key={tab.id}>{tab.render()}</div>
+                (tab) =>
+                  activeTab === tab.id && (
+                    <div key={tab.id} className="flex-1 overflow-y-auto px-6 py-5">
+                      {tab.render()}
+                    </div>
+                  ),
               )}
             </div>
           </div>

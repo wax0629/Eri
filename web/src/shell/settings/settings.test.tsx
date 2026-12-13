@@ -14,20 +14,22 @@ import {
 } from '../../api/client';
 import { WorkbenchStateContext, type WorkbenchStateContextValue } from '../../types/eri';
 import { SettingsModal, automationPack } from '../SettingsModal';
-import { MODELS_CHANGED_EVENT, PROVIDER_TEMPLATES } from './constants';
+import { MODELS_CHANGED_EVENT, deriveProviderId, getWireApiMeta } from './constants';
 import {
-  buildAuthInput,
-  createEmptyModelDraft,
-  createEmptyProviderDraft,
+  buildAuthInputForWireApi,
+  buildModelInput,
+  createEmptyConnectionDraft,
   createInitialModelsSettingsState,
+  createModelDraftFromConfig,
   createSettingsController,
   getAuthCredential,
-  getOrphanedAuthCredentials,
+  mergeProviderModels,
   probeRuntime,
   type ModelsSettingsState,
   type SettingsApi,
 } from './controller';
-import { formatSettingsError } from './errors';
+import { formatSettingsErrorInfo } from './errors';
+import { ModelInlineEditor } from './ModelInlineEditor';
 import { ModelsSettingsView } from './ModelsSettingsTab';
 import { StorageSettingsView } from './StorageSettingsTab';
 
@@ -40,42 +42,28 @@ function renderModelsView(
   return renderToStaticMarkup(
     <ModelsSettingsView
       state={state}
-      providerFormMode={null}
-      providerDraft={createEmptyProviderDraft()}
-      modelFormMode={null}
-      modelDraft={createEmptyModelDraft()}
-      confirmDeleteProviderId={null}
-      confirmDeleteAuthProviderId={null}
-      confirmDeleteModelKey={null}
-      onRefresh={noop}
-      onDismissFeedback={noop}
+      isCreating={false}
+      connectionDraft={createEmptyConnectionDraft()}
+      searchQuery=""
+      expandedModelId={null}
+      modelDraft={null}
+      confirmDeleteProvider={false}
+      confirmDeleteAuth={false}
       onSelectProvider={noop}
-      onOpenCreateProvider={noop}
-      onOpenEditProvider={noop}
-      onCancelProviderForm={noop}
-      onChangeProviderDraft={noop}
-      onApplyTemplate={noop}
-      onSubmitProvider={noop}
+      onStartCreate={noop}
+      onChangeConnectionDraft={noop}
+      onSubmitConnection={noop}
+      onDismissFeedback={noop}
       onRequestDeleteProvider={noop}
       onConfirmDeleteProvider={noop}
-      onOpenAuthEditor={noop}
-      onCloseAuthEditor={noop}
-      onChangeAuthDraft={noop}
-      onSubmitAuth={noop}
       onRequestDeleteAuth={noop}
       onConfirmDeleteAuth={noop}
-      onDiscoverPreview={noop}
-      onDiscoverMerge={noop}
-      onCloseDiscoveryPreview={noop}
-      onOpenCreateModel={noop}
-      onOpenEditModel={noop}
-      onCancelModelForm={noop}
+      onSearchChange={noop}
+      onToggleModel={noop}
+      onToggleExpandModel={noop}
       onChangeModelDraft={noop}
-      onSubmitModel={noop}
-      onRequestDeleteModel={noop}
-      onConfirmDeleteModel={noop}
-      onToggleFavorite={noop}
-      onMoveFavorite={noop}
+      onSaveModel={noop}
+      onCancelModelEdit={noop}
       {...overrides}
     />,
   );
@@ -88,9 +76,10 @@ function renderModelsView(
 function createFakeRuntimeBackend() {
   const providers = new Map<string, Provider>();
   const auth = new Map<string, AuthCredentialView>();
-  let favorites: string[] = [];
   let seq = 1;
   const requests: { method: string; path: string; body: unknown }[] = [];
+  const discoverErrors = new Map<string, { status: number; code: string; message: string }>();
+  const discoveredByProvider = new Map<string, Discovery['models']>();
 
   function maskSecret(secret: string): string {
     if (secret.length < 16) return '****';
@@ -98,13 +87,13 @@ function createFakeRuntimeBackend() {
   }
 
   function buildGroupedModels(): GroupedModels {
-    const allEntries = new Map<string, GroupedModels['favorites'][number]>();
     const groups: GroupedModels['providers'] = [];
-
     for (const id of [...providers.keys()].sort()) {
       const p = providers.get(id)!;
-      const entries = p.models.map((m) => {
-        const entry = {
+      groups.push({
+        provider_id: id,
+        provider_name: p.name ?? id,
+        models: p.models.map((m) => ({
           ref: `${id}/${m.id}`,
           provider_id: id,
           spec: {
@@ -114,26 +103,10 @@ function createFakeRuntimeBackend() {
             wire_api: m.wire_api ?? p.wire_api,
             base_url: p.base_url,
           },
-        };
-        allEntries.set(entry.ref, entry);
-        return entry;
-      });
-      groups.push({
-        provider_id: id,
-        provider_name: p.name ?? id,
-        models: entries,
+        })),
       });
     }
-
-    const favEntries = favorites
-      .map((ref) => allEntries.get(ref))
-      .filter((item): item is NonNullable<typeof item> => Boolean(item));
-    const favSet = new Set(favEntries.map((e) => e.ref));
-    for (const g of groups) {
-      g.models = g.models.filter((m) => !favSet.has(m.ref));
-    }
-
-    return { favorites: favEntries, providers: groups };
+    return { favorites: [], providers: groups };
   }
 
   function jsonResponse(body: unknown, status = 200) {
@@ -146,22 +119,34 @@ function createFakeRuntimeBackend() {
     });
   }
 
-  const discoveredByProvider: Record<string, Discovery['models']> = {
-    openrouter: [
-      {
-        raw_id: 'openai/gpt-5',
-        config: {
-          id: 'openai/gpt-5',
-          display_name: 'GPT-5 (OpenRouter)',
-          context_window: 400000,
-          max_output: 128000,
-          supports_tools: true,
-          reasoning: true,
-          default_thinking: 'medium',
-        },
+  discoveredByProvider.set('openrouter', [
+    {
+      raw_id: 'openai/gpt-5',
+      config: {
+        id: 'openai/gpt-5',
+        display_name: 'GPT-5',
+        context_window: 400000,
+        max_output: 128000,
+        supports_tools: true,
+        inputs: ['text', 'image'],
+        reasoning: true,
+        default_thinking: 'medium',
       },
-    ],
-  };
+    },
+    {
+      raw_id: 'anthropic/claude-sonnet-4',
+      config: {
+        id: 'anthropic/claude-sonnet-4',
+        display_name: 'Claude Sonnet 4',
+        context_window: 200000,
+        max_output: 64000,
+        supports_tools: true,
+        inputs: ['text', 'image'],
+        reasoning: true,
+        default_thinking: 'high',
+      },
+    },
+  ]);
 
   const fetchMock = vi.fn(async (input: string | URL | Request, init?: RequestInit) => {
     const path = typeof input === 'string' ? input : input.toString();
@@ -178,11 +163,6 @@ function createFakeRuntimeBackend() {
       return jsonResponse(buildGroupedModels());
     }
 
-    if (method === 'PUT' && path === '/api/models/favorites') {
-      favorites = [...(body as { favorites: string[] }).favorites];
-      return jsonResponse({ favorites });
-    }
-
     if (method === 'GET' && path === '/api/auth') {
       const credentials = [...auth.keys()].sort().map((id) => auth.get(id)!);
       return jsonResponse({ credentials });
@@ -196,7 +176,13 @@ function createFakeRuntimeBackend() {
         const secret = inputBody.type === 'bearer' ? inputBody.token : inputBody.key;
         if (!secret.trim()) {
           return jsonResponse(
-            { error: { code: 'auth_not_configured', message: 'credential secret is empty', details: { field: 'key' } } },
+            {
+              error: {
+                code: 'auth_not_configured',
+                message: 'credential secret is empty',
+                details: { field: 'key' },
+              },
+            },
             422,
           );
         }
@@ -205,14 +191,18 @@ function createFakeRuntimeBackend() {
           ? {
               provider: id,
               type: inputBody.type,
-              ...(inputBody.type === 'api_key' && inputBody.header ? { header: inputBody.header } : {}),
+              ...(inputBody.type === 'api_key' && inputBody.header
+                ? { header: inputBody.header }
+                : {}),
               configured: false,
               env_vars: [envMatch[1]],
             }
           : {
               provider: id,
               type: inputBody.type,
-              ...(inputBody.type === 'api_key' && inputBody.header ? { header: inputBody.header } : {}),
+              ...(inputBody.type === 'api_key' && inputBody.header
+                ? { header: inputBody.header }
+                : {}),
               configured: true,
               masked_value: maskSecret(secret),
             };
@@ -235,20 +225,17 @@ function createFakeRuntimeBackend() {
       if (!p) {
         return jsonResponse({ error: { code: 'not_found', message: 'provider not found' } }, 404);
       }
-      const merge = Boolean((body as { merge?: boolean } | undefined)?.merge);
-      const discovered = discoveredByProvider[id] ?? [];
-      if (merge) {
-        const merged = [...p.models];
-        for (const item of discovered) {
-          if (!merged.some((m) => m.id === item.config.id)) {
-            merged.push(item.config);
-          }
-        }
-        providers.set(id, { ...p, models: merged });
+      const forcedErr = discoverErrors.get(id);
+      if (forcedErr) {
+        return jsonResponse(
+          { error: { code: forcedErr.code, message: forcedErr.message } },
+          forcedErr.status,
+        );
       }
+      const discovered = discoveredByProvider.get(id) ?? [];
       return jsonResponse({
         provider_id: id,
-        merged: merge,
+        merged: false,
         endpoint_url: `${p.base_url ?? 'https://api.example.com'}/models`,
         used_fallback: false,
         models: discovered,
@@ -271,12 +258,17 @@ function createFakeRuntimeBackend() {
         return jsonResponse({
           provider_id: providerId,
           model: cfg,
-          spec: { ...cfg, provider: providerId, model: modelId, wire_api: p.wire_api, base_url: p.base_url },
+          spec: {
+            ...cfg,
+            provider: providerId,
+            model: modelId,
+            wire_api: cfg.wire_api ?? p.wire_api,
+            base_url: p.base_url,
+          },
         });
       }
       if (method === 'DELETE') {
         providers.set(providerId, { ...p, models: p.models.filter((m) => m.id !== modelId) });
-        favorites = favorites.filter((ref) => ref !== `${providerId}/${modelId}`);
         return jsonResponse({ deleted: true, provider_id: providerId, model_id: modelId });
       }
     }
@@ -299,7 +291,6 @@ function createFakeRuntimeBackend() {
       }
       if (method === 'DELETE') {
         providers.delete(id);
-        favorites = favorites.filter((ref) => !ref.startsWith(`${id}/`));
         return jsonResponse({ deleted: true, provider_id: id });
       }
     }
@@ -307,7 +298,7 @@ function createFakeRuntimeBackend() {
     return jsonResponse({ error: { code: 'not_found', message: `unhandled ${method} ${path}` } }, 404);
   });
 
-  return { fetchMock, requests, providers, auth };
+  return { fetchMock, requests, providers, auth, discoverErrors, discoveredByProvider };
 }
 
 afterEach(() => {
@@ -315,8 +306,44 @@ afterEach(() => {
   vi.restoreAllMocks();
 });
 
-describe('Settings models & auth end-to-end lifecycle', () => {
-  it('covers empty start -> add provider -> API key & ${ENV_VAR} (zero plaintext) -> discover -> slash model -> favorites -> delete', async () => {
+describe('Provider ID derivation & protocol auth defaults', () => {
+  it('derives collision-free ASCII IDs and falls back cleanly for non-ASCII or reserved names', () => {
+    expect(deriveProviderId('OpenRouter', [])).toBe('openrouter');
+    expect(deriveProviderId('OpenRouter', ['openrouter'])).toBe('openrouter-2');
+    expect(deriveProviderId('DeepSeek Relay (EU)', ['deepseek-relay-eu', 'deepseek-relay-eu-2'])).toBe(
+      'deepseek-relay-eu-3',
+    );
+    expect(deriveProviderId('本地模型', [])).toBe('api');
+    expect(deriveProviderId('我的中转站', ['api'])).toBe('api-2');
+    expect(deriveProviderId('constructor', [])).toBe('api');
+    expect(deriveProviderId('..', [])).toBe('api');
+  });
+
+  it('infers protocol-appropriate auth type and header automatically', () => {
+    expect(buildAuthInputForWireApi('openai-completions', 'sk-123')).toEqual({
+      type: 'bearer',
+      token: 'sk-123',
+    });
+    expect(buildAuthInputForWireApi('openai-responses', 'sk-456')).toEqual({
+      type: 'bearer',
+      token: 'sk-456',
+    });
+    expect(buildAuthInputForWireApi('anthropic-messages', 'sk-ant-789')).toEqual({
+      type: 'api_key',
+      key: 'sk-ant-789',
+      header: 'x-api-key',
+    });
+    expect(buildAuthInputForWireApi('google-gemini', 'AIza-test')).toEqual({
+      type: 'api_key',
+      key: 'AIza-test',
+      header: 'x-goog-api-key',
+    });
+    expect(getWireApiMeta('anthropic-messages').defaultBaseUrl).toBe('https://api.anthropic.com');
+  });
+});
+
+describe('Unified single-form API & model configuration lifecycle', () => {
+  it('runs empty -> saveAndDiscover -> check/uncheck models -> inline edit preserving hidden config -> keep key on blank -> delete', async () => {
     const backend = createFakeRuntimeBackend();
     vi.stubGlobal('fetch', backend.fetchMock);
 
@@ -332,531 +359,459 @@ describe('Settings models & auth end-to-end lifecycle', () => {
     const notify = vi.fn();
     const controller = createSettingsController({ onModelsChanged, notify });
 
-    // 1. Empty initial load — never mixes mock models
+    // 1. Empty initial load: renders create form directly, quiet subscription placeholder, zero jargon
     expect(await controller.load()).toBe(true);
     expect(controller.getState().providers).toEqual([]);
-    expect(controller.getState().groupedModels.favorites).toEqual([]);
-    expect(renderModelsView(controller.getState())).toContain('尚未配置任何模型 Provider');
+    const emptyHtml = renderModelsView(controller.getState());
+    expect(emptyHtml).toContain('添加 API 服务');
+    expect(emptyHtml).toContain('保存并获取模型');
+    expect(emptyHtml).toContain('暂未开放，后续支持');
+    expect(emptyHtml).not.toContain('models.json');
+    expect(emptyHtml).not.toContain('auth.json');
+    expect(emptyHtml).not.toContain('高级认证头');
+    expect(emptyHtml).not.toContain('手动添加');
+    expect(emptyHtml).not.toContain('置顶收藏');
+    expect(emptyHtml).not.toContain('Provider ID');
 
-    // 2. Add OpenRouter (OpenAI compatible) provider from template
-    const openrouterTpl = PROVIDER_TEMPLATES.find((t) => t.key === 'openai-compat')!;
-    expect(
-      await controller.saveProvider(
-        {
-          provider_id: openrouterTpl.provider_id,
-          name: openrouterTpl.name,
-          wire_api: openrouterTpl.wire_api,
-          base_url: openrouterTpl.base_url,
-        },
-        'create',
-      ),
-    ).toBe(true);
-    expect(controller.getState().selectedProviderId).toBe('openrouter');
-    expect(onModelsChanged).toHaveBeenCalledTimes(1);
-    expect(dispatchedEvents).toEqual([MODELS_CHANGED_EVENT]);
-
-    // 3. Save plaintext API key -> immediately cleared from state & zero plaintext in DOM (#5 §3.2 #9)
+    // 2. One-click saveAndDiscover creates provider, stores masked key, fetches candidates (merge=false)
     const rawSecret = 'sk-or-v1-super-secret-plaintext-9a2b';
-    controller.openAuthEditor('openrouter');
-    controller.updateAuthDraft({ type: 'bearer', secret: rawSecret });
-    expect(await controller.saveAuth('openrouter')).toBe(true);
+    const createRes = await controller.saveAndDiscover(
+      {
+        provider_id: '',
+        name: 'OpenRouter',
+        wire_api: 'openai-completions',
+        base_url: 'https://openrouter.ai/api/v1',
+        secret: rawSecret,
+      },
+      true,
+    );
+    expect(createRes).toEqual({
+      providerSaved: true,
+      credentialSaved: true,
+      discovered: true,
+      providerId: 'openrouter',
+    });
 
-    const afterAuthState = controller.getState();
-    expect(afterAuthState.authEditorOpen).toBe(false);
-    expect(afterAuthState.authDraft.secret).toBe('');
-    expect(afterAuthState.authByProvider.openrouter).toMatchObject({
+    const afterCreate = controller.getState();
+    expect(afterCreate.selectedProviderId).toBe('openrouter');
+    expect(afterCreate.discoveryByProvider.openrouter?.models).toHaveLength(2);
+    expect(afterCreate.providers[0].models).toHaveLength(0);
+    expect(afterCreate.authByProvider.openrouter).toMatchObject({
       provider: 'openrouter',
       type: 'bearer',
       configured: true,
       masked_value: 'sk-****9a2b',
     });
-    expect(JSON.stringify(afterAuthState)).not.toContain(rawSecret);
+    expect(JSON.stringify(afterCreate)).not.toContain(rawSecret);
 
-    const authHtml = renderModelsView(afterAuthState);
-    expect(authHtml).toContain('sk-****9a2b');
-    expect(authHtml).not.toContain(rawSecret);
-    expect(onModelsChanged).toHaveBeenCalledTimes(2);
+    const afterCreateHtml = renderModelsView(afterCreate);
+    expect(afterCreateHtml).toContain('sk-****9a2b');
+    expect(afterCreateHtml).not.toContain(rawSecret);
+    expect(afterCreateHtml).toContain('openai/gpt-5');
+    expect(afterCreateHtml).toContain('anthropic/claude-sonnet-4');
 
-    // 4. Switch to ${ENV_VAR} placeholder (unset env -> configured: false)
-    controller.openAuthEditor('openrouter');
-    controller.updateAuthDraft({ type: 'bearer', secret: '${OPENROUTER_API_KEY}' });
-    expect(await controller.saveAuth('openrouter')).toBe(true);
-    expect(controller.getState().authDraft.secret).toBe('');
-    expect(controller.getState().authByProvider.openrouter).toMatchObject({
-      configured: false,
-      env_vars: ['OPENROUTER_API_KEY'],
-    });
-    const envHtml = renderModelsView(controller.getState());
-    expect(envHtml).toContain('环境变量未生效');
-    expect(envHtml).toContain('${OPENROUTER_API_KEY}');
-
-    // 5. Free discovery preview (merge=false) -> populates preview without mutating models.json
-    const changedBeforePreview = onModelsChanged.mock.calls.length;
-    expect(await controller.discoverModels('openrouter', false)).toBe(true);
-    expect(controller.getState().discoveryPreview?.models).toHaveLength(1);
-    expect(controller.getState().providers[0].models).toHaveLength(0);
-    expect(onModelsChanged).toHaveBeenCalledTimes(changedBeforePreview);
-    expect(renderModelsView(controller.getState())).toContain('免费发现预览 · 1 个模型');
-
-    // 6. Discovery merge (merge=true) -> writes models & fires eri:models-changed
-    expect(await controller.discoverModels('openrouter', true)).toBe(true);
-    expect(controller.getState().discoveryPreview).toBeNull();
-    expect(controller.getState().providers[0].models.map((m) => m.id)).toEqual(['openai/gpt-5']);
-    expect(onModelsChanged).toHaveBeenCalledTimes(changedBeforePreview + 1);
-
-    // 7. Manually add a model with '/' -> path is URL-encoded with encodeURIComponent
-    expect(
-      await controller.saveModel(
-        'openrouter',
-        {
-          id: 'anthropic/claude-sonnet-4',
-          display_name: 'Claude Sonnet 4',
-          context_window: '200000',
-          max_output: '64000',
-          supports_tools: true,
-          reasoning: true,
-          default_thinking: 'high',
-        },
-        'create',
-      ),
-    ).toBe(true);
+    // 3. Checking a discovered model calls putModel with prefilled discovery metadata & URL-encoded '/'
+    const discoveredClaude = afterCreate.discoveryByProvider.openrouter!.models[1].config;
+    expect(await controller.enableModel('openrouter', discoveredClaude)).toBe(true);
     const putModelReq = backend.requests.find(
       (r) => r.method === 'PUT' && r.path.includes('/models/anthropic%2Fclaude-sonnet-4'),
     );
     expect(putModelReq).toBeDefined();
+    expect(putModelReq?.body).toMatchObject({
+      id: 'anthropic/claude-sonnet-4',
+      display_name: 'Claude Sonnet 4',
+      context_window: 200000,
+      max_output: 64000,
+      supports_tools: true,
+      inputs: ['text', 'image'],
+      reasoning: true,
+      default_thinking: 'high',
+    });
 
-    // 7b. Editing an existing model preserves untouched fields like thinking_map_source & pricing
-    const currentProv = backend.providers.get('openrouter')!;
+    // 4. Inject hand-edited config fields on backend (pricing, thinking_level_map, compat, wire_api, extra inputs)
+    const savedProv = backend.providers.get('openrouter')!;
     backend.providers.set('openrouter', {
-      ...currentProv,
-      models: currentProv.models.map((m) =>
+      ...savedProv,
+      compat: { supports_store: false, max_tokens_field: 'max_completion_tokens' },
+      models: savedProv.models.map((m) =>
         m.id === 'anthropic/claude-sonnet-4'
           ? {
               ...m,
+              wire_api: 'anthropic-messages',
+              inputs: ['text', 'audio', 'image'],
               thinking_map_source: 'user',
               thinking_level_map: { high: 'high', xhigh: null },
-              pricing: { source: 'configured', input_uncached_per_1m: 3, output_per_1m: 15 },
+              pricing: {
+                source: 'configured',
+                input_uncached_per_1m: 3,
+                output_per_1m: 15,
+              },
+              compat: { supports_developer_role: false },
             }
           : m,
       ),
     });
     await controller.load('openrouter');
+
+    // 5. Updating provider with blank Key keeps existing credential, existing models, and compat
+    const authPutsBefore = backend.requests.filter(
+      (r) => r.method === 'PUT' && r.path.startsWith('/api/auth/'),
+    ).length;
+    const editProvRes = await controller.saveAndDiscover(
+      {
+        provider_id: 'openrouter',
+        name: 'OpenRouter Relay',
+        wire_api: 'openai-completions',
+        base_url: 'https://openrouter.ai/api/v1',
+        secret: '',
+      },
+      false,
+    );
+    expect(editProvRes.providerSaved).toBe(true);
+    expect(editProvRes.credentialSaved).toBe(false);
+    const authPutsAfter = backend.requests.filter(
+      (r) => r.method === 'PUT' && r.path.startsWith('/api/auth/'),
+    ).length;
+    expect(authPutsAfter).toBe(authPutsBefore);
+
+    const updatedProv = controller.getState().providers.find((p) => p.provider_id === 'openrouter')!;
+    expect(updatedProv.name).toBe('OpenRouter Relay');
+    expect(updatedProv.compat).toEqual({
+      supports_store: false,
+      max_tokens_field: 'max_completion_tokens',
+    });
+    expect(updatedProv.models).toHaveLength(1);
+
+    // 6. Inline editing model preserves pricing / thinking_level_map / thinking_map_source / compat / wire_api
+    //    and toggles image input cleanly without dropping other modalities
+    const existingModel = updatedProv.models[0];
+    const draft = createModelDraftFromConfig(existingModel);
+    expect(draft.supports_image).toBe(true);
+    expect(draft.reasoning).toBe(true);
+
     expect(
-      await controller.saveModel(
-        'openrouter',
-        {
-          id: 'anthropic/claude-sonnet-4',
-          display_name: 'Claude Sonnet 4 (Edited)',
-          context_window: '200000',
-          max_output: '64000',
-          supports_tools: true,
-          reasoning: true,
-          default_thinking: 'medium',
-        },
-        'edit',
-      ),
+      await controller.saveModel('openrouter', {
+        ...draft,
+        display_name: 'Claude Sonnet 4 Custom',
+        context_window: '250000',
+        max_output: '32000',
+        supports_image: false,
+        reasoning: true,
+        default_thinking: 'medium',
+      }),
     ).toBe(true);
+
     const editedModel = controller
       .getState()
       .providers.find((p) => p.provider_id === 'openrouter')!
       .models.find((m) => m.id === 'anthropic/claude-sonnet-4')!;
-    expect(editedModel.display_name).toBe('Claude Sonnet 4 (Edited)');
+    expect(editedModel.display_name).toBe('Claude Sonnet 4 Custom');
+    expect(editedModel.context_window).toBe(250000);
+    expect(editedModel.max_output).toBe(32000);
+    expect(editedModel.inputs).toEqual(['text', 'audio']);
+    expect(editedModel.default_thinking).toBe('medium');
+    expect(editedModel.wire_api).toBe('anthropic-messages');
     expect(editedModel.thinking_map_source).toBe('user');
-    expect(editedModel.pricing?.input_uncached_per_1m).toBe(3);
-
-    // 8. Creating duplicate provider_id is blocked to avoid wiping existing models; editing preserves models & compat
-    expect(
-      await controller.saveProvider(
-        {
-          provider_id: 'openrouter',
-          name: 'Duplicate',
-          wire_api: 'openai-completions',
-          base_url: 'https://openrouter.ai/api/v1',
-        },
-        'create',
-      ),
-    ).toBe(false);
-    expect(controller.getState().error).toContain('已存在');
-    expect(backend.providers.get('openrouter')!.models).toHaveLength(2);
-
-    backend.providers.set('openrouter', {
-      ...backend.providers.get('openrouter')!,
-      compat: { supports_store: false },
+    expect(editedModel.thinking_level_map).toEqual({ high: 'high', xhigh: null });
+    expect(editedModel.pricing).toEqual({
+      source: 'configured',
+      input_uncached_per_1m: 3,
+      output_per_1m: 15,
     });
-    await controller.load('openrouter');
-    expect(
-      await controller.saveProvider(
-        {
-          provider_id: 'openrouter',
-          name: 'OpenRouter Relay',
-          wire_api: 'openai-completions',
-          base_url: 'https://openrouter.ai/api/v1',
-        },
-        'edit',
-      ),
-    ).toBe(true);
-    const updatedProvider = controller.getState().providers.find((p) => p.provider_id === 'openrouter')!;
-    expect(updatedProvider.name).toBe('OpenRouter Relay');
-    expect(updatedProvider.models).toHaveLength(2);
-    expect(updatedProvider.compat).toEqual({ supports_store: false });
+    expect(editedModel.compat).toEqual({ supports_developer_role: false });
 
-    // 9. Toggle & reorder Favorites
-    expect(await controller.toggleFavorite('openrouter/openai/gpt-5')).toBe(true);
-    expect(await controller.toggleFavorite('openrouter/anthropic/claude-sonnet-4')).toBe(true);
-    expect(controller.getState().groupedModels.favorites.map((f) => f.ref)).toEqual([
-      'openrouter/openai/gpt-5',
-      'openrouter/anthropic/claude-sonnet-4',
-    ]);
-    expect(await controller.moveFavorite('openrouter/anthropic/claude-sonnet-4', 'up')).toBe(true);
-    expect(controller.getState().groupedModels.favorites.map((f) => f.ref)).toEqual([
-      'openrouter/anthropic/claude-sonnet-4',
-      'openrouter/openai/gpt-5',
-    ]);
-    expect(renderModelsView(controller.getState())).toContain('置顶收藏 (2)');
+    // Turning image back on appends "image", and turning reasoning off removes default_thinking
+    const reEnabledPayload = buildModelInput(
+      {
+        ...createModelDraftFromConfig(editedModel),
+        supports_image: true,
+        reasoning: false,
+      },
+      editedModel,
+    );
+    expect(reEnabledPayload.inputs).toEqual(['text', 'audio', 'image']);
+    expect(reEnabledPayload.reasoning).toBe(false);
+    expect(reEnabledPayload.default_thinking).toBeUndefined();
+    expect(reEnabledPayload.pricing).toEqual(editedModel.pricing);
 
-    // 10. Delete Auth, Delete slash Model, Delete Provider
-    expect(await controller.deleteAuth('openrouter')).toBe(true);
-    expect(controller.getState().authByProvider.openrouter).toBeUndefined();
-
-    expect(await controller.deleteModel('openrouter', 'anthropic/claude-sonnet-4')).toBe(true);
+    // 7. Unchecking model calls DELETE /api/providers/:id/models/:model
+    expect(await controller.disableModel('openrouter', 'anthropic/claude-sonnet-4')).toBe(true);
     const delModelReq = backend.requests.find(
       (r) => r.method === 'DELETE' && r.path.includes('/models/anthropic%2Fclaude-sonnet-4'),
     );
     expect(delModelReq).toBeDefined();
-    expect(controller.getState().groupedModels.favorites.map((f) => f.ref)).toEqual([
-      'openrouter/openai/gpt-5',
-    ]);
+    expect(controller.getState().providers[0].models).toEqual([]);
 
+    // 8. Deleting service also cleans up its companion credential
     expect(await controller.deleteProvider('openrouter')).toBe(true);
     expect(controller.getState().providers).toEqual([]);
-    expect(controller.getState().groupedModels.favorites).toEqual([]);
+    expect(backend.auth.has('openrouter')).toBe(false);
     expect(dispatchedEvents.length).toBe(onModelsChanged.mock.calls.length);
+    expect(dispatchedEvents.length).toBeGreaterThan(0);
+    expect(dispatchedEvents.every((type) => type === MODELS_CHANGED_EVENT)).toBe(true);
   });
 
-  it('clears unsaved secret draft immediately when switching providers or closing editor', async () => {
+  it('supports keyless local providers, ${ENV_VAR} placeholders, and gentle discovery failure details', async () => {
     const backend = createFakeRuntimeBackend();
     vi.stubGlobal('fetch', backend.fetchMock);
+    backend.discoveredByProvider.set('local-ollama', [
+      {
+        raw_id: 'qwen2.5-coder:32b',
+        config: {
+          id: 'qwen2.5-coder:32b',
+          context_window: 32768,
+          supports_tools: true,
+          inputs: ['text'],
+          reasoning: false,
+        },
+      },
+    ]);
+
     const controller = createSettingsController();
+    await controller.load();
 
-    await controller.saveProvider(
-      { provider_id: 'anthropic', name: 'Anthropic', wire_api: 'anthropic-messages', base_url: 'https://api.anthropic.com' },
-      'create',
+    // Local service with blank key skips putAuth and succeeds directly
+    const localRes = await controller.saveAndDiscover(
+      {
+        provider_id: '',
+        name: 'Local Ollama',
+        wire_api: 'openai-completions',
+        base_url: 'http://127.0.0.1:11434/v1',
+        secret: '',
+      },
+      true,
     );
-    await controller.saveProvider(
-      { provider_id: 'openai', name: 'OpenAI', wire_api: 'openai-responses', base_url: 'https://api.openai.com/v1' },
-      'create',
+    expect(localRes).toEqual({
+      providerSaved: true,
+      credentialSaved: false,
+      discovered: true,
+      providerId: 'local-ollama',
+    });
+    expect(backend.requests.filter((r) => r.path.startsWith('/api/auth/'))).toHaveLength(0);
+
+    // Provider with ${ENV_VAR} placeholder + discovery failure preserves saved config and provides expandable detail
+    backend.discoverErrors.set('anthropic', {
+      status: 502,
+      code: 'upstream_error',
+      message: 'upstream 401 unauthorized',
+    });
+    const envRes = await controller.saveAndDiscover(
+      {
+        provider_id: '',
+        name: 'Anthropic',
+        wire_api: 'anthropic-messages',
+        base_url: 'https://api.anthropic.com',
+        secret: '${ANTHROPIC_API_KEY}',
+      },
+      true,
     );
+    expect(envRes).toEqual({
+      providerSaved: true,
+      credentialSaved: true,
+      discovered: false,
+      providerId: 'anthropic',
+    });
 
-    controller.openAuthEditor('openai');
-    controller.updateAuthDraft({ secret: 'sk-unsaved-ephemeral-123456' });
-    controller.selectProvider('anthropic');
-    expect(controller.getState().authDraft.secret).toBe('');
-    expect(controller.getState().authEditorOpen).toBe(false);
+    const state = controller.getState();
+    expect(state.authByProvider.anthropic).toMatchObject({
+      configured: false,
+      env_vars: ['ANTHROPIC_API_KEY'],
+    });
+    expect(state.error?.summary).toContain('配置已保存');
+    expect(state.error?.summary).toContain('检查 URL、协议或 Key');
+    expect(state.error?.detail).toContain('HTTP 502 · upstream_error');
 
-    controller.openAuthEditor('anthropic');
-    controller.updateAuthDraft({ secret: 'sk-ant-ephemeral-999999' });
-    controller.clearSecretMemory();
-    expect(controller.getState().authDraft.secret).toBe('');
-    expect(controller.getState().authEditorOpen).toBe(false);
+    const html = renderModelsView(state);
+    expect(html).toContain('环境变量未生效');
+    expect(html).toContain('${ANTHROPIC_API_KEY}');
+    expect(html).toContain('查看详情');
   });
-});
 
-describe('ApiError mapping and error feedback', () => {
-  it('formats 400, 409, 422, 429, 502, 503 and transport errors accurately without leaking secrets', async () => {
-    expect(
-      formatSettingsError(
-        new ApiError(400, 'invalid_input', 'base_url must be http or https', { field: 'base_url' }),
-        '添加 Provider',
-      ),
-    ).toContain('Base URL（base_url）');
-
-    expect(
-      formatSettingsError(new ApiError(409, 'conflict', 'provider modified concurrently'), '合并发现模型'),
-    ).toContain('409 conflict');
-
-    expect(
-      formatSettingsError(new ApiError(422, 'auth_not_configured', 'secret is empty'), '免费发现模型'),
-    ).toContain('422 auth_not_configured');
-
-    expect(
-      formatSettingsError(new ApiError(429, 'rate_limited', 'too many requests'), '免费发现模型'),
-    ).toContain('429 rate_limited');
-
-    expect(
-      formatSettingsError(new ApiError(502, 'upstream_error', 'upstream 401 unauthorized'), '免费发现模型'),
-    ).toContain('502 upstream_error');
-
-    expect(
-      formatSettingsError(new ApiError(503, 'runtime_closed', 'runtime closed'), '加载配置'),
-    ).toContain('503');
-
-    expect(formatSettingsError(new TypeError('Failed to fetch'), '加载配置')).toContain('eri serve');
-
+  it('guards against prototype-named provider IDs and formats error details without leaking secrets', async () => {
     const secretAttempt = 'sk-never-echo-this-secret-value';
     const stubApi: SettingsApi = {
-      listProviders: async () => ({ providers: [] }),
+      listProviders: async () => ({
+        providers: [
+          {
+            provider_id: 'constructor',
+            name: 'Constructor Service',
+            wire_api: 'openai-responses',
+            base_url: 'https://api.example.com/v1',
+            models: [],
+          },
+        ],
+      }),
       getModels: async () => ({ favorites: [], providers: [] }),
       listAuth: async () => ({ credentials: [] }),
-      putProvider: async () => {
-        throw new ApiError(400, 'invalid_input', 'bad provider', { field: 'provider_id' });
-      },
-      deleteProvider: async () => ({ deleted: true, provider_id: 'a' }),
+      putProvider: async (id, body) => ({
+        provider_id: id,
+        name: body.name,
+        wire_api: body.wire_api,
+        base_url: body.base_url,
+        models: body.models ?? [],
+      }),
+      deleteProvider: async (id) => ({ deleted: true, provider_id: id }),
       putAuth: async () => {
         throw new ApiError(422, 'auth_not_configured', 'credential secret is empty');
       },
-      deleteAuth: async () => ({ deleted: true, provider: 'a' }),
-      discoverModels: async (_, merge) => {
-        if (merge) throw new ApiError(409, 'conflict', 'provider modified');
-        throw new ApiError(502, 'upstream_error', 'upstream rejected request');
-      },
-      putModel: async () => {
-        throw new ApiError(400, 'invalid_input', 'bad model');
-      },
-      deleteModel: async () => ({ deleted: true, provider_id: 'a', model_id: 'm' }),
-      setFavorites: async () => ({ favorites: [] }),
-    };
-
-    const controller = createSettingsController({ apiClient: stubApi });
-
-    // Client-side validation catches invalid provider_id and non-http base_url
-    expect(
-      await controller.saveProvider(
-        { provider_id: 'bad/id', name: 'Bad', wire_api: 'openai-responses', base_url: '' },
-        'create',
-      ),
-    ).toBe(false);
-    expect(controller.getState().error).toContain('斜杠');
-
-    expect(
-      await controller.saveProvider(
-        { provider_id: 'valid', name: 'Valid', wire_api: 'openai-responses', base_url: 'ftp://example.com' },
-        'create',
-      ),
-    ).toBe(false);
-    expect(controller.getState().error).toContain('http://');
-
-    // Failed putAuth displays 422 message and never leaks attempted secret
-    expect(
-      await controller.saveAuth('openai', { type: 'bearer', secret: secretAttempt, header: '', prefix: '' }),
-    ).toBe(false);
-    expect(controller.getState().error).toContain('422 auth_not_configured');
-    expect(controller.getState().error).not.toContain(secretAttempt);
-
-    // 502 on preview and 409 on merge
-    expect(await controller.discoverModels('openai', false)).toBe(false);
-    expect(controller.getState().error).toContain('502 upstream_error');
-
-    expect(await controller.discoverModels('openai', true)).toBe(false);
-    expect(controller.getState().error).toContain('409 conflict');
-  });
-
-  it('preserves trailing space in custom API key prefix, handles prototype-named provider IDs, and clears auth drafts on refresh provider switch', async () => {
-    // 1. Custom API key prefix keeps trailing delimiter whitespace verbatim
-    expect(
-      buildAuthInput({
-        type: 'api_key',
-        secret: 'sk-custom-123',
-        header: ' Authorization ',
-        prefix: 'Bearer ',
-      }),
-    ).toEqual({
-      type: 'api_key',
-      key: 'sk-custom-123',
-      header: 'Authorization',
-      prefix: 'Bearer ',
-    });
-    expect(
-      buildAuthInput({
-        type: 'api_key',
-        secret: 'sk-custom-123',
-        header: 'x-api-key',
-        prefix: '',
-      }),
-    ).toEqual({
-      type: 'api_key',
-      key: 'sk-custom-123',
-      header: 'x-api-key',
-    });
-
-    // 2. Prototype property names like 'constructor' do not trigger false credential presence
-    const backend = createFakeRuntimeBackend();
-    vi.stubGlobal('fetch', backend.fetchMock);
-    const controller = createSettingsController();
-    expect(
-      await controller.saveProvider(
-        {
-          provider_id: 'constructor',
-          name: 'Constructor Provider',
-          wire_api: 'openai-responses',
-          base_url: 'https://api.example.com/v1',
-        },
-        'create',
-      ),
-    ).toBe(true);
-    expect(getAuthCredential(controller.getState().authByProvider, 'constructor')).toBeUndefined();
-    const constructorHtml = renderModelsView(controller.getState());
-    expect(constructorHtml).toContain('配置凭据');
-    expect(constructorHtml).not.toContain('更换凭据');
-
-    // Add a second provider, open auth draft for 'constructor', then remotely remove 'constructor'
-    expect(
-      await controller.saveProvider(
-        {
-          provider_id: 'backup',
-          name: 'Backup Provider',
-          wire_api: 'anthropic-messages',
-          base_url: 'https://api.anthropic.com',
-        },
-        'create',
-      ),
-    ).toBe(true);
-    controller.selectProvider('constructor');
-    controller.openAuthEditor('constructor');
-    controller.updateAuthDraft({ secret: 'sk-for-constructor-only' });
-    expect(controller.getState().authEditorOpen).toBe(true);
-
-    // Refresh while 'constructor' still exists preserves the open draft
-    expect(await controller.load()).toBe(true);
-    expect(controller.getState().selectedProviderId).toBe('constructor');
-    expect(controller.getState().authEditorOpen).toBe(true);
-    expect(controller.getState().authDraft.secret).toBe('sk-for-constructor-only');
-
-    // Remotely delete 'constructor' and refresh -> selection falls back to 'backup', draft is scrubbed
-    backend.providers.delete('constructor');
-    expect(await controller.load()).toBe(true);
-    expect(controller.getState().selectedProviderId).toBe('backup');
-    expect(controller.getState().authEditorOpen).toBe(false);
-    expect(controller.getState().authDraft.secret).toBe('');
-  });
-
-  it('guards favorites against stale overwrite when post-write reload fails and exposes orphaned credentials after provider deletion', async () => {
-    const providerA: Provider = {
-      provider_id: 'alpha',
-      name: 'Alpha',
-      wire_api: 'openai-responses',
-      base_url: 'https://alpha.example.com/v1',
-      models: [
-        { id: 'm1', display_name: 'Model 1', supports_tools: true, reasoning: false },
-        { id: 'm2', display_name: 'Model 2', supports_tools: true, reasoning: false },
-      ],
-    };
-    const providerB: Provider = {
-      provider_id: 'beta',
-      name: 'Beta',
-      wire_api: 'anthropic-messages',
-      base_url: 'https://beta.example.com',
-      models: [],
-    };
-
-    const providers = [providerA, providerB];
-    const authList: AuthCredentialView[] = [
-      { provider: 'alpha', type: 'bearer', configured: true, masked_value: 'sk-a...1111' },
-      { provider: 'beta', type: 'api_key', configured: true, header: 'x-api-key', masked_value: 'sk-b...2222' },
-    ];
-    let savedFavorites: string[] = [];
-    let failNextGetModels = false;
-    const setFavoritesCalls: string[][] = [];
-
-    const mockApi: SettingsApi = {
-      listProviders: async () => ({ providers: providers.map((p) => ({ ...p })) }),
-      getModels: async () => {
-        if (failNextGetModels) {
-          failNextGetModels = false;
-          throw new ApiError(500, 'internal_error', 'temporary read error');
-        }
-        return {
-          favorites: savedFavorites.map((ref) => ({
-            ref,
-            provider_id: 'alpha',
-            spec: {
-              provider: 'alpha',
-              model: ref.slice('alpha/'.length),
-              display_name: ref,
-              wire_api: 'openai-responses' as const,
-            },
-          })),
-          providers: [],
-        };
-      },
-      listAuth: async () => ({ credentials: authList.map((c) => ({ ...c })) }),
-      putProvider: async (_id, body) => ({ provider_id: 'alpha', ...body, models: body.models ?? [] }),
-      deleteProvider: async (id) => {
-        const idx = providers.findIndex((p) => p.provider_id === id);
-        if (idx >= 0) providers.splice(idx, 1);
-        return { deleted: true, provider_id: id };
-      },
-      putAuth: async (id) => ({ provider: id, type: 'bearer', configured: true, masked_value: 'sk-x...9999' }),
-      deleteAuth: async (id) => {
-        const idx = authList.findIndex((c) => c.provider === id);
-        if (idx >= 0) authList.splice(idx, 1);
-        return { deleted: true, provider: id };
-      },
+      deleteAuth: async (id) => ({ deleted: true, provider: id }),
       discoverModels: async (id) => ({
         provider_id: id,
         merged: false,
-        endpoint_url: 'https://alpha.example.com/v1/models',
+        endpoint_url: 'https://api.example.com/v1/models',
         used_fallback: false,
         models: [],
       }),
       putModel: async (id, name) => ({
         provider_id: id,
         model: { id: name },
-        spec: { provider: id, model: name, wire_api: 'openai-responses' as const },
+        spec: { provider: id, model: name, wire_api: 'openai-responses' },
       }),
       deleteModel: async (id, name) => ({ deleted: true, provider_id: id, model_id: name }),
-      setFavorites: async (favorites) => {
-        setFavoritesCalls.push([...favorites]);
-        savedFavorites = [...favorites];
-        return { favorites: [...favorites] };
-      },
     };
 
-    const controller = createSettingsController({ apiClient: mockApi });
-    expect(await controller.load()).toBe(true);
+    const controller = createSettingsController({ apiClient: stubApi });
+    await controller.load();
 
-    // 1. Write favorite A succeeds, but post-write reload fails -> stale guard activates
-    failNextGetModels = true;
-    expect(await controller.toggleFavorite('alpha/m1')).toBe(false);
-    expect(savedFavorites).toEqual(['alpha/m1']);
-    expect(controller.getState().favoritesSyncStale).toBe(true);
-    expect(controller.getState().notice).toBeNull();
-    expect(controller.getState().error).toContain('刷新');
+    expect(getAuthCredential(controller.getState().authByProvider, 'constructor')).toBeUndefined();
 
-    // Subsequent favorite attempt is blocked instead of overwriting ['alpha/m1'] with ['alpha/m2']
-    expect(await controller.toggleFavorite('alpha/m2')).toBe(false);
-    expect(setFavoritesCalls).toEqual([['alpha/m1']]);
-
-    // After manual refresh succeeds, stale guard clears and toggling m2 preserves m1
-    expect(await controller.load()).toBe(true);
-    expect(controller.getState().favoritesSyncStale).toBe(false);
-    expect(await controller.toggleFavorite('alpha/m2')).toBe(true);
-    expect(savedFavorites).toEqual(['alpha/m1', 'alpha/m2']);
-
-    // 2. Delete provider 'alpha' while its auth remains -> orphaned credential renders & can be cleared
-    expect(await controller.deleteProvider('alpha')).toBe(true);
-    expect(controller.getState().selectedProviderId).toBe('beta');
-    expect(controller.getState().notice).toContain('孤立凭据');
-    const orphans = getOrphanedAuthCredentials(
-      controller.getState().providers,
-      controller.getState().authByProvider,
+    // Validation catches missing name and malformed URL
+    const emptyName = await controller.saveAndDiscover(
+      {
+        provider_id: '',
+        name: '   ',
+        wire_api: 'openai-completions',
+        base_url: '',
+        secret: '',
+      },
+      true,
     );
-    expect(orphans.map((c) => c.provider)).toEqual(['alpha']);
+    expect(emptyName.providerSaved).toBe(false);
+    expect(controller.getState().error?.summary).toContain('名称');
 
-    const orphanHtml = renderModelsView(controller.getState());
-    expect(orphanHtml).toContain('未关联的孤立凭据（1）');
-    expect(orphanHtml).toContain('sk-a...1111');
+    const badUrl = await controller.saveAndDiscover(
+      {
+        provider_id: '',
+        name: 'Bad URL',
+        wire_api: 'openai-completions',
+        base_url: 'ftp://example.com',
+        secret: '',
+      },
+      true,
+    );
+    expect(badUrl.providerSaved).toBe(false);
+    expect(controller.getState().error?.summary).toContain('http://');
 
-    // Deleting orphaned credential keeps 'beta' selected and removes orphan section
-    expect(await controller.deleteAuth('alpha')).toBe(true);
-    expect(controller.getState().selectedProviderId).toBe('beta');
-    expect(
-      getOrphanedAuthCredentials(controller.getState().providers, controller.getState().authByProvider),
-    ).toEqual([]);
+    // Failed putAuth never echoes the submitted secret
+    const failedAuth = await controller.saveAndDiscover(
+      {
+        provider_id: 'constructor',
+        name: 'Constructor Service',
+        wire_api: 'openai-responses',
+        base_url: 'https://api.example.com/v1',
+        secret: secretAttempt,
+      },
+      false,
+    );
+    expect(failedAuth.providerSaved).toBe(true);
+    expect(failedAuth.credentialSaved).toBe(false);
+    expect(JSON.stringify(controller.getState().error)).not.toContain(secretAttempt);
+    expect(formatSettingsErrorInfo(new ApiError(429, 'rate_limited', 'slow down')).summary).toContain(
+      '限流',
+    );
+    expect(formatSettingsErrorInfo(new TypeError('Failed to fetch')).summary).toContain('本地服务');
   });
 });
 
-describe('WAL & Sync real runtime probe tab', () => {
-  it('probes /healthz and /api/capabilities and renders real home_dir, version, modules and webui_embedded', async () => {
+describe('Inline model editor & merged catalog rendering', () => {
+  it('merges enabled and discovered models stably and toggles default thinking selector with reasoning', () => {
+    const provider: Provider = {
+      provider_id: 'openai',
+      name: 'OpenAI',
+      wire_api: 'openai-responses',
+      base_url: 'https://api.openai.com/v1',
+      models: [
+        {
+          id: 'gpt-4o-mini',
+          display_name: 'GPT-4o Mini',
+          context_window: 128000,
+          supports_tools: true,
+          inputs: ['text', 'image'],
+          reasoning: false,
+        },
+        {
+          id: 'gpt-5',
+          display_name: 'GPT-5',
+          context_window: 400000,
+          max_output: 128000,
+          supports_tools: true,
+          inputs: ['text', 'image'],
+          reasoning: true,
+          default_thinking: 'medium',
+        },
+      ],
+    };
+    const discovery: Discovery = {
+      provider_id: 'openai',
+      merged: false,
+      endpoint_url: 'https://api.openai.com/v1/models',
+      used_fallback: false,
+      models: [
+        { raw_id: 'gpt-5', config: { id: 'gpt-5', reasoning: true } },
+        { raw_id: 'o3-mini', config: { id: 'o3-mini', reasoning: true, supports_tools: true } },
+      ],
+    };
+
+    const merged = mergeProviderModels(provider, discovery);
+    expect(merged.map((m) => ({ id: m.id, enabled: m.enabled }))).toEqual([
+      { id: 'gpt-4o-mini', enabled: true },
+      { id: 'gpt-5', enabled: true },
+      { id: 'o3-mini', enabled: false },
+    ]);
+
+    const reasoningHtml = renderToStaticMarkup(
+      <ModelInlineEditor
+        draft={createModelDraftFromConfig(provider.models[1])}
+        saving={false}
+        onChange={noop}
+        onSave={noop}
+        onCancel={noop}
+      />,
+    );
+    expect(reasoningHtml).toContain('默认思考档位');
+    expect(reasoningHtml).toContain('图片输入');
+
+    const nonReasoningHtml = renderToStaticMarkup(
+      <ModelInlineEditor
+        draft={createModelDraftFromConfig(provider.models[0])}
+        saving={false}
+        onChange={noop}
+        onSave={noop}
+        onCancel={noop}
+      />,
+    );
+    expect(nonReasoningHtml).not.toContain('默认思考档位');
+    expect(nonReasoningHtml).toContain('图片输入');
+
+    // Expanded model renders inline editor right below row inside ModelsSettingsView
+    const state: ModelsSettingsState = {
+      ...createInitialModelsSettingsState(),
+      loaded: true,
+      providers: [provider],
+      selectedProviderId: 'openai',
+      discoveryByProvider: { openai: discovery },
+    };
+    const expandedHtml = renderModelsView(state, {
+      expandedModelId: 'gpt-5',
+      modelDraft: createModelDraftFromConfig(provider.models[1]),
+    });
+    expect(expandedHtml).toContain('保存参数');
+    expect(expandedHtml).toContain('已启用 2 / 3');
+  });
+});
+
+describe('General & connection settings tab', () => {
+  it('renders plain-language status, version, home_dir and hides technical modules until expanded', async () => {
     const health: RuntimeHealth = { status: 'ok', home_dir: '/Users/dev/.eri-custom-home' };
     const capabilities: RuntimeCapabilities = {
       version: '0.3.1',
@@ -871,10 +826,9 @@ describe('WAL & Sync real runtime probe tab', () => {
     });
 
     expect(probeState.connected).toBe(true);
-    expect(probeState.health).toEqual(health);
-    expect(probeState.capabilities).toEqual(capabilities);
 
-    const html = renderToStaticMarkup(
+    // Collapsed by default: shows core user info without SQLite WAL / modules jargon
+    const collapsedHtml = renderToStaticMarkup(
       <StorageSettingsView
         state={probeState}
         fallbackCapabilities={null}
@@ -882,12 +836,27 @@ describe('WAL & Sync real runtime probe tab', () => {
         onRefresh={noop}
       />,
     );
-    expect(html).toContain('/Users/dev/.eri-custom-home');
-    expect(html).toContain('v0.3.1');
-    expect(html).toContain('core, pkg/ext/coding, pkg/ext/telemetry');
-    expect(html).toContain('true · 单二进制内嵌 (-tags embedweb)');
-    expect(html).not.toContain('.runtime/state.db');
-    expect(html).not.toContain('$0 Cassette');
+    expect(collapsedHtml).toContain('常规与连接');
+    expect(collapsedHtml).toContain('重新检查');
+    expect(collapsedHtml).toContain('已连接');
+    expect(collapsedHtml).toContain('v0.3.1');
+    expect(collapsedHtml).toContain('/Users/dev/.eri-custom-home');
+    expect(collapsedHtml).toContain('技术详情');
+    expect(collapsedHtml).not.toContain('SQLite WAL');
+    expect(collapsedHtml).not.toContain('pkg/ext/coding');
+
+    // Expanded technical details reveals modules, packs, and embedded mode
+    const expandedHtml = renderToStaticMarkup(
+      <StorageSettingsView
+        state={probeState}
+        fallbackCapabilities={null}
+        fallbackConnected={false}
+        onRefresh={noop}
+        defaultDetailsOpen
+      />,
+    );
+    expect(expandedHtml).toContain('core, pkg/ext/coding, pkg/ext/telemetry');
+    expect(expandedHtml).toContain('内嵌单二进制');
 
     const devModeHtml = renderToStaticMarkup(
       <StorageSettingsView
@@ -898,12 +867,13 @@ describe('WAL & Sync real runtime probe tab', () => {
         fallbackCapabilities={null}
         fallbackConnected={false}
         onRefresh={noop}
+        defaultDetailsOpen
       />,
     );
-    expect(devModeHtml).toContain('false · 外部开发服务 (!embedweb)');
+    expect(devModeHtml).toContain('外部开发服务');
   });
 
-  it('reports offline state and probe failures cleanly when local API is unreachable', async () => {
+  it('reports offline state cleanly when local API is unreachable', async () => {
     const probeState = await probeRuntime({
       fetchHealthz: async () => {
         throw new TypeError('Failed to fetch');
@@ -914,8 +884,8 @@ describe('WAL & Sync real runtime probe tab', () => {
     });
 
     expect(probeState.connected).toBe(false);
-    expect(probeState.healthError).toContain('eri serve');
-    expect(probeState.capabilitiesError).toContain('503');
+    expect(probeState.healthError?.summary).toContain('本地服务');
+    expect(probeState.capabilitiesError?.detail).toContain('503');
 
     const html = renderToStaticMarkup(
       <StorageSettingsView
@@ -930,17 +900,21 @@ describe('WAL & Sync real runtime probe tab', () => {
         onRefresh={noop}
       />,
     );
-    expect(html).toContain('离线（未检测到本地 API）');
-    expect(html).toContain('未获取（需连接本地 Runtime）');
+    expect(html).toContain('未连接');
+    expect(html).toContain('查看详情');
     expect(html).not.toContain('0.0.0-stale');
     expect(html).not.toContain('stale_module');
   });
 });
 
 describe('SettingsModal shell integration', () => {
-  it('preserves zero-required-prop SettingsModal signature and automationPack export', () => {
+  it('preserves zero-required-prop SettingsModal signature and clean automationPack export', () => {
     expect(automationPack.id).toBe('automation');
     expect(automationPack.settingsTab?.id).toBe('automation-timers');
+
+    const automationHtml = renderToStaticMarkup(automationPack.settingsTab!.render());
+    expect(automationHtml).not.toContain('Go Race Detector');
+    expect(automationHtml).not.toContain('SQLite WAL');
 
     const mockWorkbench = {
       theme: 'light',
@@ -961,10 +935,5 @@ describe('SettingsModal shell integration', () => {
       </WorkbenchStateContext.Provider>,
     );
     expect(typeof html).toBe('string');
-
-    // Also verify default state renders clean loading/empty view with zero mock models
-    const initialHtml = renderModelsView(createInitialModelsSettingsState());
-    expect(initialHtml).toContain('模型与协议配置');
-    expect(initialHtml).not.toContain('Claude 3.7 Sonnet');
   });
 });
