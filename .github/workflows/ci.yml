@@ -45,6 +45,8 @@ jobs:
         run: |
           npm --prefix web run lint
           npm --prefix web run typecheck
+      - name: Run web unit tests
+        run: npm --prefix web test
 
   test:
     name: Unit & Component Tests (-race)
