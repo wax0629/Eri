@@ -1,5 +1,5 @@
 import { createContext, useContext, type ReactNode } from 'react';
-import type { RuntimeCapabilities } from '../api/client';
+import type { GroupedModels, RuntimeCapabilities } from '../api/client';
 
 /* ============================================================================
  * Eri 4-Layer Architecture Contracts
@@ -29,9 +29,10 @@ export type ActionState = 'pending' | 'running' | 'ACCEPTED' | 'BLOCKED' | 'UNKN
 export interface ModelOption {
   id: string;
   label: string;
-  provider: 'anthropic' | 'openai' | 'gemini';
-  wireProtocol: 'Anthropic Messages' | 'OpenAI Responses' | 'Google Gemini';
+  provider: string;
+  wireProtocol: string;
   contextWindow: string;
+  isFavorite?: boolean;
 }
 
 /**
@@ -42,6 +43,7 @@ export interface Project {
   id: string;
   name: string;
   description?: string;
+  repoRef?: string;
   syncStatus: 'synced' | 'local_only' | 'syncing';
   originDevice: string;
   /** Machine-local directory binding hint (never synced across devices) */
@@ -52,6 +54,7 @@ export interface Session {
   id: string;
   projectId: string;
   title: string;
+  rawTitle?: string;
   subtitle?: string;
   updatedAt: string;
   modelId: string;
@@ -64,12 +67,16 @@ export interface Session {
   gitBranch?: string;
   workspaceTrusted: boolean;
   activeRunId: string;
+  version?: number;
+  paused?: boolean;
+  archivedAt?: string | null;
   files?: FileNode[];
   gitChanges?: ActionDiff[];
   traceRuns?: RunTraceData[];
   contextManifests?: ContextManifestData[];
   parentSessionId?: string;
   forkedFromStep?: number;
+  forkedUpToSeq?: number;
 }
 
 export interface ActionDiff {
@@ -108,26 +115,38 @@ export interface ActionItem {
   blobRef?: string;
 }
 
+export type MessageForkTarget =
+  | { run_id: string; step_no: number }
+  | { up_to_seq: number };
+
 export interface Message {
   id: string;
+  renderKey?: string;
   sessionId: string;
   role: 'user' | 'assistant';
   stepNumber: number;
+  seq?: number;
+  runId?: string;
   timestamp: string;
   modelLabel?: string;
-  provider?: 'anthropic' | 'openai' | 'gemini';
+  provider?: string;
+  isStreaming?: boolean;
+  stopReason?: string;
+  errorMessage?: string;
+  forkTarget?: MessageForkTarget;
   thinking?: {
-    durationSec: number;
+    durationSec?: number;
     content: string;
   };
   content: string;
   actions?: ActionItem[];
   metrics?: {
-    latencyMs: number;
+    latencyMs?: number;
     ttftMs?: number;
-    tokensIn: number;
-    tokensOut: number;
+    tokensIn?: number;
+    tokensOut?: number;
     costUsd?: number | null;
+    costStatus?: 'exact' | 'estimated' | 'unknown';
   };
   coalescedCount?: number;
 }
@@ -338,6 +357,8 @@ export interface QueuedSteer {
   sessionId: string;
   content: string;
   createdAt: string;
+  runId?: string;
+  status?: 'pending' | 'expediting' | 'canceling';
 }
 
 export interface WorkbenchStateContextValue {
@@ -348,35 +369,52 @@ export interface WorkbenchStateContextValue {
 
   /* Projects, Sessions & Models */
   models: ModelOption[];
+  groupedModels?: GroupedModels;
   projects: Project[];
   sessions: Session[];
   activeSessionId: string;
   activeSession: Session;
   selectSession: (sessionId: string) => void;
+  createProject?: (name: string, repoRef?: string) => Promise<Project | null>;
+  renameProject?: (projectId: string, name: string) => Promise<Project | null>;
+  deleteProject?: (projectId: string) => Promise<boolean>;
+  createSession?: (options?: {
+    projectId?: string;
+    title?: string;
+    modelId?: string;
+  }) => Promise<Session | null>;
+  renameSession?: (sessionId: string, title: string) => Promise<Session | null>;
+  archiveSession?: (sessionId: string) => Promise<boolean>;
+  deleteSession?: (sessionId: string) => Promise<boolean>;
+  refreshModels?: () => Promise<void>;
   setSessionBindingMode: (sessionId: string, mode: WorkspaceBindingMode) => void;
-  setSessionModel: (sessionId: string, modelId: string) => void;
+  setSessionModel: (sessionId: string, modelId: string) => void | Promise<void>;
   inboxEvents?: InboxEvent[];
   inboxPausedBySession: Record<string, boolean>;
-  toggleSessionPause: (sessionId: string) => void;
+  toggleSessionPause: (sessionId: string) => void | Promise<void>;
 
   /* Dialogue & Live Run Control */
   messagesBySession: Record<string, Message[]>;
   activeMessages: Message[];
+  initialLoading?: boolean;
+  sessionLoading?: boolean;
+  resyncing?: boolean;
   isRunActive: boolean;
   isRunPaused: boolean;
   runStateBySession: Record<string, 'idle' | 'running' | 'paused'>;
   queuedSteers: QueuedSteer[];
-  cancelQueuedSteer: (steerId: string) => void;
-  flushQueuedSteerNow: (steerId: string) => void;
-  abortActiveRun: () => void;
+  cancelQueuedSteer: (steerId: string) => void | Promise<string | null>;
+  flushQueuedSteerNow: (steerId: string) => void | Promise<void>;
+  abortActiveRun: () => void | Promise<void>;
   resumeActiveRun: () => void;
-  sendUserMessage: (content: string, mode?: 'send' | 'steer') => void;
+  sendUserMessage: (content: string, mode?: 'send' | 'steer') => void | Promise<boolean>;
   resolveUnknownAction: (
     sessionId: string,
     actionId: string,
     resolution: 'verified_accepted' | 'discard_blocked'
   ) => void;
-  forkSessionFromStep: (stepNumber: number) => Session;
+  forkSessionFromStep: (stepNumber: number) => Session | Promise<Session | null>;
+  forkSessionAtMessage?: (message: Message) => Promise<Session | null>;
 
   /* Packs (Capability Toggles — Self-Contained) */
   packs: PackDefinition[];
