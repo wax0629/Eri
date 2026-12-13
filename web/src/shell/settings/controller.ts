@@ -75,6 +75,7 @@ export interface ModelsSettingsState {
   discoveryPreview: Discovery | null;
   authEditorOpen: boolean;
   authDraft: AuthFormDraft;
+  favoritesSyncStale: boolean;
 }
 
 export interface RuntimeProbeState {
@@ -153,11 +154,12 @@ export function createInitialModelsSettingsState(): ModelsSettingsState {
     notice: null,
     providers: [],
     groupedModels: EMPTY_GROUPED_MODELS,
-    authByProvider: {},
+    authByProvider: createEmptyAuthIndex(),
     selectedProviderId: null,
     discoveryPreview: null,
     authEditorOpen: false,
     authDraft: createEmptyAuthDraft(),
+    favoritesSyncStale: false,
   };
 }
 
@@ -226,12 +228,12 @@ export function buildAuthInput(draft: AuthFormDraft): AuthInput {
     return { type: 'bearer', token: secret };
   }
   const header = draft.header.trim();
-  const prefix = draft.prefix.trim();
+  const prefix = draft.prefix;
   return {
     type: 'api_key',
     key: secret,
     ...(header ? { header } : {}),
-    ...(prefix ? { prefix } : {}),
+    ...(prefix.length > 0 ? { prefix } : {}),
   };
 }
 
@@ -268,8 +270,41 @@ export function buildModelInput(draft: ModelFormDraft, existing?: ModelConfig): 
   return base;
 }
 
+function createEmptyAuthIndex(): Record<string, AuthCredentialView> {
+  return Object.create(null) as Record<string, AuthCredentialView>;
+}
+
+function cloneAuthIndex(prev: Record<string, AuthCredentialView>): Record<string, AuthCredentialView> {
+  const next = createEmptyAuthIndex();
+  for (const key of Object.keys(prev)) {
+    next[key] = prev[key];
+  }
+  return next;
+}
+
+export function getAuthCredential(
+  authByProvider: Record<string, AuthCredentialView>,
+  providerId: string | null | undefined,
+): AuthCredentialView | undefined {
+  if (!providerId) return undefined;
+  return Object.prototype.hasOwnProperty.call(authByProvider, providerId)
+    ? authByProvider[providerId]
+    : undefined;
+}
+
+export function getOrphanedAuthCredentials(
+  providers: Provider[],
+  authByProvider: Record<string, AuthCredentialView>,
+): AuthCredentialView[] {
+  const providerIds = new Set(providers.map((p) => p.provider_id));
+  return Object.keys(authByProvider)
+    .filter((id) => !providerIds.has(id))
+    .sort()
+    .map((id) => authByProvider[id]);
+}
+
 function indexAuthCredentials(credentials: AuthCredentialView[]): Record<string, AuthCredentialView> {
-  const map: Record<string, AuthCredentialView> = {};
+  const map = createEmptyAuthIndex();
   for (const cred of credentials) {
     map[cred.provider] = cred;
   }
@@ -390,6 +425,11 @@ export function createSettingsController(options: SettingsControllerOptions = {}
           candidateId && providers.some((p) => p.provider_id === candidateId)
             ? candidateId
             : (providers[0]?.provider_id ?? null);
+        const selectionChanged = nextSelected !== prev.selectedProviderId;
+        const nextProvider = nextSelected
+          ? providers.find((p) => p.provider_id === nextSelected)
+          : undefined;
+        const nextAuth = getAuthCredential(authByProvider, nextSelected);
         const keepPreview =
           prev.discoveryPreview && prev.discoveryPreview.provider_id === nextSelected
             ? prev.discoveryPreview
@@ -403,6 +443,16 @@ export function createSettingsController(options: SettingsControllerOptions = {}
           authByProvider,
           selectedProviderId: nextSelected,
           discoveryPreview: keepPreview,
+          favoritesSyncStale: false,
+          ...(selectionChanged
+            ? {
+                authEditorOpen: false,
+                authDraft: createEmptyAuthDraft(
+                  nextProvider?.wire_api ?? 'openai-responses',
+                  nextAuth,
+                ),
+              }
+            : {}),
         };
       });
       return true;
@@ -421,7 +471,7 @@ export function createSettingsController(options: SettingsControllerOptions = {}
     setState((prev) => {
       if (prev.selectedProviderId === providerId) return prev;
       const target = prev.providers.find((p) => p.provider_id === providerId);
-      const existingAuth = providerId ? prev.authByProvider[providerId] : undefined;
+      const existingAuth = getAuthCredential(prev.authByProvider, providerId);
       return {
         ...prev,
         selectedProviderId: providerId,
@@ -442,7 +492,7 @@ export function createSettingsController(options: SettingsControllerOptions = {}
   function openAuthEditor(providerId?: string) {
     const targetId = providerId ?? state.selectedProviderId;
     const provider = state.providers.find((p) => p.provider_id === targetId);
-    const existingAuth = targetId ? state.authByProvider[targetId] : undefined;
+    const existingAuth = getAuthCredential(state.authByProvider, targetId);
     setState((prev) => ({
       ...prev,
       error: null,
@@ -539,7 +589,10 @@ export function createSettingsController(options: SettingsControllerOptions = {}
         authDraft: { ...prev.authDraft, secret: '' },
       }));
       await load(null);
-      const msg = `已删除 Provider「${providerId}」`;
+      const hasOrphanAuth = Boolean(getAuthCredential(state.authByProvider, providerId));
+      const msg = hasOrphanAuth
+        ? `已删除 Provider「${providerId}」（auth.json 中的同名凭据仍保留，可在下方孤立凭据区清除）`
+        : `已删除 Provider「${providerId}」`;
       setState((prev) => ({ ...prev, busyAction: null, notice: msg }));
       notifySuccess(msg);
       announceModelsChanged();
@@ -562,15 +615,19 @@ export function createSettingsController(options: SettingsControllerOptions = {}
     try {
       const view = await client.putAuth(providerId, payload);
       // Immediately scrub plaintext secret from memory and close the editor (#5 §3.2 #9).
-      setState((prev) => ({
-        ...prev,
-        authByProvider: { ...prev.authByProvider, [providerId]: view },
-        authEditorOpen: false,
-        authDraft: createEmptyAuthDraft(
-          prev.providers.find((p) => p.provider_id === providerId)?.wire_api ?? 'openai-responses',
-          view,
-        ),
-      }));
+      setState((prev) => {
+        const nextAuth = cloneAuthIndex(prev.authByProvider);
+        nextAuth[providerId] = view;
+        return {
+          ...prev,
+          authByProvider: nextAuth,
+          authEditorOpen: false,
+          authDraft: createEmptyAuthDraft(
+            prev.providers.find((p) => p.provider_id === providerId)?.wire_api ?? 'openai-responses',
+            view,
+          ),
+        };
+      });
       await load(providerId);
       const msg = view.configured
         ? `已安全保存「${providerId}」凭据（仅展示脱敏摘要）`
@@ -594,18 +651,24 @@ export function createSettingsController(options: SettingsControllerOptions = {}
     try {
       await client.deleteAuth(providerId);
       setState((prev) => {
-        const nextAuth = { ...prev.authByProvider };
+        const nextAuth = cloneAuthIndex(prev.authByProvider);
         delete nextAuth[providerId];
+        const deletingSelected = prev.selectedProviderId === providerId;
         return {
           ...prev,
           authByProvider: nextAuth,
-          authEditorOpen: false,
-          authDraft: createEmptyAuthDraft(
-            prev.providers.find((p) => p.provider_id === providerId)?.wire_api ?? 'openai-responses',
-          ),
+          ...(deletingSelected
+            ? {
+                authEditorOpen: false,
+                authDraft: createEmptyAuthDraft(
+                  prev.providers.find((p) => p.provider_id === providerId)?.wire_api ??
+                    'openai-responses',
+                ),
+              }
+            : {}),
         };
       });
-      await load(providerId);
+      await load(state.selectedProviderId);
       const msg = `已清除「${providerId}」凭据`;
       setState((prev) => ({ ...prev, busyAction: null, notice: msg }));
       notifySuccess(msg);
@@ -712,13 +775,31 @@ export function createSettingsController(options: SettingsControllerOptions = {}
   }
 
   async function updateFavorites(nextRefs: string[], successMessage: string): Promise<boolean> {
+    if (state.favoritesSyncStale) {
+      setState((prev) => ({
+        ...prev,
+        notice: null,
+        error: '收藏目录尚未同步，请先点击「刷新」获取最新列表后再继续调整收藏。',
+      }));
+      return false;
+    }
     setState((prev) => ({ ...prev, busyAction: 'favorites', error: null, notice: null }));
     try {
       await client.setFavorites(nextRefs);
-      await load(state.selectedProviderId);
-      setState((prev) => ({ ...prev, busyAction: null, notice: successMessage }));
-      notifySuccess(successMessage);
       announceModelsChanged();
+      const synced = await load(state.selectedProviderId);
+      if (!synced) {
+        setState((prev) => ({
+          ...prev,
+          busyAction: null,
+          notice: null,
+          favoritesSyncStale: true,
+          error: `${prev.error ?? '刷新目录失败'}；收藏变更已写入服务端，请点击「刷新」同步后再继续调整收藏。`,
+        }));
+        return false;
+      }
+      setState((prev) => ({ ...prev, busyAction: null, notice: successMessage, favoritesSyncStale: false }));
+      notifySuccess(successMessage);
       return true;
     } catch (err) {
       setState((prev) => ({
@@ -731,6 +812,9 @@ export function createSettingsController(options: SettingsControllerOptions = {}
   }
 
   async function toggleFavorite(ref: string): Promise<boolean> {
+    if (state.favoritesSyncStale) {
+      return updateFavorites([], '');
+    }
     const current = state.groupedModels.favorites.map((entry) => entry.ref);
     const exists = current.includes(ref);
     const next = exists ? current.filter((item) => item !== ref) : [...current, ref];
@@ -738,6 +822,9 @@ export function createSettingsController(options: SettingsControllerOptions = {}
   }
 
   async function moveFavorite(ref: string, direction: 'up' | 'down'): Promise<boolean> {
+    if (state.favoritesSyncStale) {
+      return updateFavorites([], '');
+    }
     const current = state.groupedModels.favorites.map((entry) => entry.ref);
     const idx = current.indexOf(ref);
     if (idx < 0) return false;

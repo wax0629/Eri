@@ -25,6 +25,8 @@ import {
   createModelDraftFromConfig,
   createProviderDraftFromProvider,
   createSettingsController,
+  getAuthCredential,
+  getOrphanedAuthCredentials,
   modelRef,
   type AuthFormDraft,
   type ModelFormDraft,
@@ -146,9 +148,13 @@ export function ModelsSettingsView(props: ModelsSettingsViewProps) {
   } = props;
 
   const isBusy = state.busyAction !== null;
+  const favoritesDisabled = isBusy || state.favoritesSyncStale;
   const selectedProvider =
     state.providers.find((p) => p.provider_id === state.selectedProviderId) ?? null;
-  const selectedAuth = selectedProvider ? state.authByProvider[selectedProvider.provider_id] : undefined;
+  const selectedAuth = selectedProvider
+    ? getAuthCredential(state.authByProvider, selectedProvider.provider_id)
+    : undefined;
+  const orphanedCredentials = getOrphanedAuthCredentials(state.providers, state.authByProvider);
   const favoriteSet = new Set(state.groupedModels.favorites.map((item) => item.ref));
   const registeredModelIds = new Set(selectedProvider?.models.map((m) => m.id) ?? []);
   const activePreview =
@@ -274,7 +280,7 @@ export function ModelsSettingsView(props: ModelsSettingsViewProps) {
                     <>
                       <button
                         type="button"
-                        disabled={isBusy || idx === 0}
+                        disabled={favoritesDisabled || idx === 0}
                         onClick={() => props.onMoveFavorite(entry.ref, 'up')}
                         className="eri-pressable-icon inline-flex h-6 w-6 items-center justify-center rounded hover:bg-[var(--bg-hover)]"
                         style={{ color: 'var(--text-muted)' }}
@@ -284,7 +290,7 @@ export function ModelsSettingsView(props: ModelsSettingsViewProps) {
                       </button>
                       <button
                         type="button"
-                        disabled={isBusy || idx === state.groupedModels.favorites.length - 1}
+                        disabled={favoritesDisabled || idx === state.groupedModels.favorites.length - 1}
                         onClick={() => props.onMoveFavorite(entry.ref, 'down')}
                         className="eri-pressable-icon inline-flex h-6 w-6 items-center justify-center rounded hover:bg-[var(--bg-hover)]"
                         style={{ color: 'var(--text-muted)' }}
@@ -296,7 +302,7 @@ export function ModelsSettingsView(props: ModelsSettingsViewProps) {
                   )}
                   <button
                     type="button"
-                    disabled={isBusy}
+                    disabled={favoritesDisabled}
                     onClick={() => props.onToggleFavorite(entry.ref)}
                     className="eri-text-action px-1.5 text-[11.5px]"
                   >
@@ -306,6 +312,11 @@ export function ModelsSettingsView(props: ModelsSettingsViewProps) {
               </div>
             ))}
           </div>
+          {state.favoritesSyncStale && (
+            <div className="mt-1.5 text-[11.5px]" style={{ color: 'var(--status-warning-text)' }}>
+              收藏目录尚未与服务端同步，请先点击右上角「刷新」后再调整收藏。
+            </div>
+          )}
         </section>
       )}
 
@@ -489,7 +500,9 @@ export function ModelsSettingsView(props: ModelsSettingsViewProps) {
             >
               {state.providers.map((provider) => {
                 const isSelected = provider.provider_id === selectedProvider?.provider_id;
-                const badge = formatCredentialBadge(state.authByProvider[provider.provider_id]);
+                const badge = formatCredentialBadge(
+                  getAuthCredential(state.authByProvider, provider.provider_id),
+                );
                 return (
                   <button
                     key={provider.provider_id}
@@ -600,6 +613,12 @@ export function ModelsSettingsView(props: ModelsSettingsViewProps) {
                     )}
                   </div>
                 </div>
+                {confirmDeleteProviderId === selectedProvider.provider_id && selectedAuth && (
+                  <div className="text-[11.5px]" style={{ color: 'var(--status-warning-text)' }}>
+                    删除 Provider 不会自动清除 <code className="font-mono">auth.json</code>{' '}
+                    中的同名凭据；如不再复用，请在删除后于下方「未关联的孤立凭据」区清理。
+                  </div>
+                )}
               </section>
 
               <section className="space-y-2.5 pt-3 eri-hairline-t">
@@ -1108,7 +1127,7 @@ export function ModelsSettingsView(props: ModelsSettingsViewProps) {
                           <div className="min-w-0 flex items-start gap-2.5">
                             <button
                               type="button"
-                              disabled={isBusy}
+                              disabled={favoritesDisabled}
                               onClick={() => props.onToggleFavorite(ref)}
                               aria-label={isFav ? `取消收藏 ${ref}` : `收藏置顶 ${ref}`}
                               aria-pressed={isFav}
@@ -1192,6 +1211,83 @@ export function ModelsSettingsView(props: ModelsSettingsViewProps) {
           )}
         </div>
       )}
+
+      {orphanedCredentials.length > 0 && (
+        <section className="space-y-2 pt-3 eri-hairline-t">
+          <div>
+            <div className="flex items-center gap-1.5 text-[12.5px] font-medium" style={{ color: 'var(--text-primary)' }}>
+              <KeyRound size={13} />
+              <span>未关联的孤立凭据（{orphanedCredentials.length}）</span>
+            </div>
+            <p className="mt-0.5 text-[11.5px]" style={{ color: 'var(--text-muted)' }}>
+              以下凭据保存在 <code className="font-mono">auth.json</code> 中，但对应 Provider 已不存在；若重新创建同名 Provider 将自动继承旧凭据。
+            </p>
+          </div>
+          <div
+            className="divide-y"
+            style={{
+              borderTop: '1px solid var(--border-subtle)',
+              borderBottom: '1px solid var(--border-subtle)',
+            }}
+          >
+            {orphanedCredentials.map((cred) => {
+              const badge = formatCredentialBadge(cred);
+              return (
+                <div
+                  key={cred.provider}
+                  className="flex items-center justify-between gap-3 py-2 text-[12px]"
+                >
+                  <div className="min-w-0 flex flex-wrap items-center gap-x-2 gap-y-0.5">
+                    <code className="font-mono text-[12px] font-medium" style={{ color: 'var(--text-primary)' }}>
+                      {cred.provider}
+                    </code>
+                    <span className="font-mono text-[11.5px]" style={{ color: toneColor(badge.tone) }}>
+                      {cred.configured ? `已就绪 · ${cred.masked_value ?? '****'}` : '环境变量未生效'}
+                    </span>
+                    <span className="text-[11.5px]" style={{ color: 'var(--text-muted)' }}>
+                      {cred.type === 'bearer'
+                        ? 'Bearer'
+                        : `API Key${cred.header ? ` (${cred.header})` : ''}`}
+                    </span>
+                  </div>
+                  <div className="flex shrink-0 items-center gap-2">
+                    {confirmDeleteAuthProviderId === cred.provider ? (
+                      <span className="inline-flex items-center gap-1.5">
+                        <button
+                          type="button"
+                          disabled={isBusy}
+                          onClick={() => props.onConfirmDeleteAuth(cred.provider)}
+                          className="eri-btn-danger-soft rounded px-2 py-0.5 text-[11.5px] font-medium"
+                        >
+                          确认清除
+                        </button>
+                        <button
+                          type="button"
+                          disabled={isBusy}
+                          onClick={() => props.onRequestDeleteAuth(null)}
+                          className="eri-text-action text-[11.5px]"
+                        >
+                          取消
+                        </button>
+                      </span>
+                    ) : (
+                      <button
+                        type="button"
+                        disabled={isBusy}
+                        onClick={() => props.onRequestDeleteAuth(cred.provider)}
+                        className="eri-text-action"
+                        style={{ color: 'var(--status-danger-text)' }}
+                      >
+                        清除凭据
+                      </button>
+                    )}
+                  </div>
+                </div>
+              );
+            })}
+          </div>
+        </section>
+      )}
     </div>
   );
 }
@@ -1228,6 +1324,19 @@ export function ModelsSettingsTab({
   const [confirmDeleteProviderId, setConfirmDeleteProviderId] = useState<string | null>(null);
   const [confirmDeleteAuthProviderId, setConfirmDeleteAuthProviderId] = useState<string | null>(null);
   const [confirmDeleteModelKey, setConfirmDeleteModelKey] = useState<string | null>(null);
+  const prevSelectedProviderIdRef = useRef<string | null>(state.selectedProviderId);
+
+  useEffect(() => {
+    if (prevSelectedProviderIdRef.current !== state.selectedProviderId) {
+      prevSelectedProviderIdRef.current = state.selectedProviderId;
+      setModelFormMode(null);
+      setModelDraft(createEmptyModelDraft());
+      setProviderFormMode((mode) => (mode === 'edit' ? null : mode));
+      setConfirmDeleteProviderId(null);
+      setConfirmDeleteAuthProviderId(null);
+      setConfirmDeleteModelKey(null);
+    }
+  }, [state.selectedProviderId]);
 
   useEffect(() => {
     if (open) {

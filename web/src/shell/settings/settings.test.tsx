@@ -16,10 +16,13 @@ import { WorkbenchStateContext, type WorkbenchStateContextValue } from '../../ty
 import { SettingsModal, automationPack } from '../SettingsModal';
 import { MODELS_CHANGED_EVENT, PROVIDER_TEMPLATES } from './constants';
 import {
+  buildAuthInput,
   createEmptyModelDraft,
   createEmptyProviderDraft,
   createInitialModelsSettingsState,
   createSettingsController,
+  getAuthCredential,
+  getOrphanedAuthCredentials,
   probeRuntime,
   type ModelsSettingsState,
   type SettingsApi,
@@ -645,6 +648,210 @@ describe('ApiError mapping and error feedback', () => {
 
     expect(await controller.discoverModels('openai', true)).toBe(false);
     expect(controller.getState().error).toContain('409 conflict');
+  });
+
+  it('preserves trailing space in custom API key prefix, handles prototype-named provider IDs, and clears auth drafts on refresh provider switch', async () => {
+    // 1. Custom API key prefix keeps trailing delimiter whitespace verbatim
+    expect(
+      buildAuthInput({
+        type: 'api_key',
+        secret: 'sk-custom-123',
+        header: ' Authorization ',
+        prefix: 'Bearer ',
+      }),
+    ).toEqual({
+      type: 'api_key',
+      key: 'sk-custom-123',
+      header: 'Authorization',
+      prefix: 'Bearer ',
+    });
+    expect(
+      buildAuthInput({
+        type: 'api_key',
+        secret: 'sk-custom-123',
+        header: 'x-api-key',
+        prefix: '',
+      }),
+    ).toEqual({
+      type: 'api_key',
+      key: 'sk-custom-123',
+      header: 'x-api-key',
+    });
+
+    // 2. Prototype property names like 'constructor' do not trigger false credential presence
+    const backend = createFakeRuntimeBackend();
+    vi.stubGlobal('fetch', backend.fetchMock);
+    const controller = createSettingsController();
+    expect(
+      await controller.saveProvider(
+        {
+          provider_id: 'constructor',
+          name: 'Constructor Provider',
+          wire_api: 'openai-responses',
+          base_url: 'https://api.example.com/v1',
+        },
+        'create',
+      ),
+    ).toBe(true);
+    expect(getAuthCredential(controller.getState().authByProvider, 'constructor')).toBeUndefined();
+    const constructorHtml = renderModelsView(controller.getState());
+    expect(constructorHtml).toContain('配置凭据');
+    expect(constructorHtml).not.toContain('更换凭据');
+
+    // Add a second provider, open auth draft for 'constructor', then remotely remove 'constructor'
+    expect(
+      await controller.saveProvider(
+        {
+          provider_id: 'backup',
+          name: 'Backup Provider',
+          wire_api: 'anthropic-messages',
+          base_url: 'https://api.anthropic.com',
+        },
+        'create',
+      ),
+    ).toBe(true);
+    controller.selectProvider('constructor');
+    controller.openAuthEditor('constructor');
+    controller.updateAuthDraft({ secret: 'sk-for-constructor-only' });
+    expect(controller.getState().authEditorOpen).toBe(true);
+
+    // Refresh while 'constructor' still exists preserves the open draft
+    expect(await controller.load()).toBe(true);
+    expect(controller.getState().selectedProviderId).toBe('constructor');
+    expect(controller.getState().authEditorOpen).toBe(true);
+    expect(controller.getState().authDraft.secret).toBe('sk-for-constructor-only');
+
+    // Remotely delete 'constructor' and refresh -> selection falls back to 'backup', draft is scrubbed
+    backend.providers.delete('constructor');
+    expect(await controller.load()).toBe(true);
+    expect(controller.getState().selectedProviderId).toBe('backup');
+    expect(controller.getState().authEditorOpen).toBe(false);
+    expect(controller.getState().authDraft.secret).toBe('');
+  });
+
+  it('guards favorites against stale overwrite when post-write reload fails and exposes orphaned credentials after provider deletion', async () => {
+    const providerA: Provider = {
+      provider_id: 'alpha',
+      name: 'Alpha',
+      wire_api: 'openai-responses',
+      base_url: 'https://alpha.example.com/v1',
+      models: [
+        { id: 'm1', display_name: 'Model 1', supports_tools: true, reasoning: false },
+        { id: 'm2', display_name: 'Model 2', supports_tools: true, reasoning: false },
+      ],
+    };
+    const providerB: Provider = {
+      provider_id: 'beta',
+      name: 'Beta',
+      wire_api: 'anthropic-messages',
+      base_url: 'https://beta.example.com',
+      models: [],
+    };
+
+    const providers = [providerA, providerB];
+    const authList: AuthCredentialView[] = [
+      { provider: 'alpha', type: 'bearer', configured: true, masked_value: 'sk-a...1111' },
+      { provider: 'beta', type: 'api_key', configured: true, header: 'x-api-key', masked_value: 'sk-b...2222' },
+    ];
+    let savedFavorites: string[] = [];
+    let failNextGetModels = false;
+    const setFavoritesCalls: string[][] = [];
+
+    const mockApi: SettingsApi = {
+      listProviders: async () => ({ providers: providers.map((p) => ({ ...p })) }),
+      getModels: async () => {
+        if (failNextGetModels) {
+          failNextGetModels = false;
+          throw new ApiError(500, 'internal_error', 'temporary read error');
+        }
+        return {
+          favorites: savedFavorites.map((ref) => ({
+            ref,
+            provider_id: 'alpha',
+            spec: {
+              provider: 'alpha',
+              model: ref.slice('alpha/'.length),
+              display_name: ref,
+              wire_api: 'openai-responses' as const,
+            },
+          })),
+          providers: [],
+        };
+      },
+      listAuth: async () => ({ credentials: authList.map((c) => ({ ...c })) }),
+      putProvider: async (_id, body) => ({ provider_id: 'alpha', ...body, models: body.models ?? [] }),
+      deleteProvider: async (id) => {
+        const idx = providers.findIndex((p) => p.provider_id === id);
+        if (idx >= 0) providers.splice(idx, 1);
+        return { deleted: true, provider_id: id };
+      },
+      putAuth: async (id) => ({ provider: id, type: 'bearer', configured: true, masked_value: 'sk-x...9999' }),
+      deleteAuth: async (id) => {
+        const idx = authList.findIndex((c) => c.provider === id);
+        if (idx >= 0) authList.splice(idx, 1);
+        return { deleted: true, provider: id };
+      },
+      discoverModels: async (id) => ({
+        provider_id: id,
+        merged: false,
+        endpoint_url: 'https://alpha.example.com/v1/models',
+        used_fallback: false,
+        models: [],
+      }),
+      putModel: async (id, name) => ({
+        provider_id: id,
+        model: { id: name },
+        spec: { provider: id, model: name, wire_api: 'openai-responses' as const },
+      }),
+      deleteModel: async (id, name) => ({ deleted: true, provider_id: id, model_id: name }),
+      setFavorites: async (favorites) => {
+        setFavoritesCalls.push([...favorites]);
+        savedFavorites = [...favorites];
+        return { favorites: [...favorites] };
+      },
+    };
+
+    const controller = createSettingsController({ apiClient: mockApi });
+    expect(await controller.load()).toBe(true);
+
+    // 1. Write favorite A succeeds, but post-write reload fails -> stale guard activates
+    failNextGetModels = true;
+    expect(await controller.toggleFavorite('alpha/m1')).toBe(false);
+    expect(savedFavorites).toEqual(['alpha/m1']);
+    expect(controller.getState().favoritesSyncStale).toBe(true);
+    expect(controller.getState().notice).toBeNull();
+    expect(controller.getState().error).toContain('刷新');
+
+    // Subsequent favorite attempt is blocked instead of overwriting ['alpha/m1'] with ['alpha/m2']
+    expect(await controller.toggleFavorite('alpha/m2')).toBe(false);
+    expect(setFavoritesCalls).toEqual([['alpha/m1']]);
+
+    // After manual refresh succeeds, stale guard clears and toggling m2 preserves m1
+    expect(await controller.load()).toBe(true);
+    expect(controller.getState().favoritesSyncStale).toBe(false);
+    expect(await controller.toggleFavorite('alpha/m2')).toBe(true);
+    expect(savedFavorites).toEqual(['alpha/m1', 'alpha/m2']);
+
+    // 2. Delete provider 'alpha' while its auth remains -> orphaned credential renders & can be cleared
+    expect(await controller.deleteProvider('alpha')).toBe(true);
+    expect(controller.getState().selectedProviderId).toBe('beta');
+    expect(controller.getState().notice).toContain('孤立凭据');
+    const orphans = getOrphanedAuthCredentials(
+      controller.getState().providers,
+      controller.getState().authByProvider,
+    );
+    expect(orphans.map((c) => c.provider)).toEqual(['alpha']);
+
+    const orphanHtml = renderModelsView(controller.getState());
+    expect(orphanHtml).toContain('未关联的孤立凭据（1）');
+    expect(orphanHtml).toContain('sk-a...1111');
+
+    // Deleting orphaned credential keeps 'beta' selected and removes orphan section
+    expect(await controller.deleteAuth('alpha')).toBe(true);
+    expect(controller.getState().selectedProviderId).toBe('beta');
+    expect(
+      getOrphanedAuthCredentials(controller.getState().providers, controller.getState().authByProvider),
+    ).toEqual([]);
   });
 });
 

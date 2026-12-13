@@ -195,9 +195,9 @@ export function SettingsModal({
             </Dialog.Close>
           </div>
 
-          <div className="flex min-h-[420px] flex-1 overflow-hidden">
+          <div className="flex min-h-0 flex-1 overflow-hidden">
             <nav
-              className="w-[168px] shrink-0 space-y-1 p-3 eri-hairline-r"
+              className="w-[168px] shrink-0 space-y-1 overflow-y-auto p-3 eri-hairline-r"
               style={{ backgroundColor: 'var(--bg-panel)' }}
             >
               <button
