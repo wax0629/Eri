@@ -155,16 +155,16 @@ describe('Core Shell UI invariants', () => {
     expect(html).not.toContain('放弃并跳过');
   });
 
-  it('renders centered empty-model guidance, ready draft state with optional project hint, fork lineage, and 720px stable-gutter geometry', () => {
+  it('renders centered welcome canvas regardless of model setup, shows optional project hint, fork lineage, and 720px stable-gutter geometry', () => {
     const emptyModelsHtml = renderWithWorkbench(
       { models: [], activeSession: EMPTY_DRAFT_SESSION, activeSessionId: '', sessions: [] },
       <DialogueView />
     );
-    expect(emptyModelsHtml).toContain('data-empty-state="no-models"');
+    expect(emptyModelsHtml).toContain('data-empty-state="welcome"');
     expect(emptyModelsHtml).toContain('justify-center');
-    expect(emptyModelsHtml).toContain('尚未配置可用模型');
-    expect(emptyModelsHtml).toContain('配置模型');
-    expect(emptyModelsHtml).not.toContain('前往配置模型与协议');
+    expect(emptyModelsHtml).toContain('今天想做点什么？');
+    expect(emptyModelsHtml).not.toContain('尚未配置可用模型');
+    expect(emptyModelsHtml).not.toContain('>配置模型<');
     expect(emptyModelsHtml).not.toContain('新建会话');
     expect(emptyModelsHtml).toContain('max-w-[720px]');
     expect(emptyModelsHtml).toContain('scrollbar-gutter:stable');
@@ -187,8 +187,8 @@ describe('Core Shell UI invariants', () => {
       },
       <DialogueView />
     );
-    expect(readyDraftHtml).toContain('data-empty-state="ready-draft"');
-    expect(readyDraftHtml).toContain('开始新的对话');
+    expect(readyDraftHtml).toContain('data-empty-state="welcome"');
+    expect(readyDraftHtml).toContain('今天想做点什么？');
     expect(readyDraftHtml).toContain('归属项目 · Eri Core');
     expect(readyDraftHtml).not.toContain('新建会话');
 

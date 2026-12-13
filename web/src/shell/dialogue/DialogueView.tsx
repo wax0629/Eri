@@ -1,5 +1,5 @@
 import { useEffect, useRef, type ReactNode } from 'react';
-import { AlertCircle, GitFork, SlidersHorizontal } from 'lucide-react';
+import { AlertCircle, GitFork } from 'lucide-react';
 import { useWorkbench, type Message } from '../../types/eri';
 import { MarkdownContent } from './MarkdownContent';
 import { ThinkingBlock, TurnActionsList } from './ActionBlocks';
@@ -213,14 +213,12 @@ function MessageTurnView({ message }: { message: Message }) {
 export function DialogueView() {
   const {
     theme,
-    models,
     projects,
     sessions,
     activeSession,
     draftProjectId,
     activeMessages,
     selectSession,
-    openSettings,
     initialLoading,
     sessionLoading,
     resyncing,
@@ -418,65 +416,29 @@ export function DialogueView() {
                     正在同步会话历史...
                   </p>
                 </div>
-              ) : models.length === 0 ? (
-                <div
-                  data-empty-state="no-models"
-                  className="flex flex-col items-center text-center space-y-4"
-                >
-                  <img
-                    src={emptyMarkSrc}
-                    alt="Eri"
-                    width={96}
-                    height={96}
-                    className="h-24 w-24 object-contain bg-transparent select-none"
-                    draggable={false}
-                  />
-                  <div className="space-y-1.5">
-                    <p
-                      className="text-[15px] font-medium tracking-[-0.01em]"
-                      style={{ color: 'var(--text-primary)' }}
-                    >
-                      尚未配置可用模型
-                    </p>
-                    <p
-                      className="text-[13px] leading-relaxed max-w-[460px] text-balance"
-                      style={{ color: 'var(--text-muted)' }}
-                    >
-                      添加模型服务与 API 凭据后即可开始对话
-                    </p>
-                  </div>
-                  <button
-                    type="button"
-                    onClick={() => openSettings('models')}
-                    className="eri-btn-primary inline-flex items-center gap-1.5 rounded-lg px-4 py-2 text-[13px] font-medium"
-                  >
-                    <SlidersHorizontal size={13.5} />
-                    <span>配置模型</span>
-                  </button>
-                </div>
               ) : (
                 <div
-                  data-empty-state="ready-draft"
-                  className="flex flex-col items-center text-center space-y-3.5"
+                  data-empty-state="welcome"
+                  className="flex flex-col items-center text-center space-y-5"
                 >
                   <img
                     src={emptyMarkSrc}
                     alt="Eri"
-                    width={96}
-                    height={96}
-                    className="h-24 w-24 object-contain bg-transparent select-none"
+                    width={136}
+                    height={136}
+                    className="h-[136px] w-[136px] object-contain bg-transparent select-none"
                     draggable={false}
                   />
-                  <div className="space-y-1">
+                  <div className="space-y-2">
                     <p
-                      className="text-[15px] font-medium tracking-[-0.01em]"
+                      className="text-[22px] font-medium tracking-[-0.02em] leading-snug"
                       style={{ color: 'var(--text-primary)' }}
                     >
-                      开始新的对话
+                      今天想做点什么？
                     </p>
                     {targetProject && (
                       <p
-                        className="text-[12.5px] max-w-[460px] truncate"
+                        className="text-[13px] max-w-[460px] truncate"
                         style={{ color: 'var(--text-muted)' }}
                         title={targetProject.name}
                       >
