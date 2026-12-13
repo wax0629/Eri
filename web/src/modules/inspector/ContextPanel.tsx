@@ -241,9 +241,13 @@ function ContextDetails({ manifests }: { manifests: ContextManifestData[] }) {
             <div className="flex items-center gap-2 shrink-0">
               <span
                 className="text-[11px] font-mono"
-                style={{ color: 'var(--status-success-text)' }}
+                style={{
+                  color: manifest.layer1StaticPrefix.isByteStable
+                    ? 'var(--status-success-text)'
+                    : 'var(--status-warning-text)',
+                }}
               >
-                SHA-256 一致
+                {manifest.layer1StaticPrefix.isByteStable ? 'SHA-256 一致' : 'SHA-256 已变化'}
               </span>
               <span
                 className="text-[12px] font-mono tabular-nums"

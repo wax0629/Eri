@@ -368,7 +368,7 @@ function TraceDetails({ runs, activeRunId }: { runs: RunTraceData[]; activeRunId
           {BUCKET_DEFS.map((b) => {
             const val = activeRun.tokens ? activeRun.tokens[b.key] : null;
             const pct =
-              val !== null && totalTokens && totalTokens > 0
+              val !== null && totalTokens !== null && totalTokens > 0
                 ? (val / totalTokens) * 100
                 : null;
 
@@ -387,14 +387,14 @@ function TraceDetails({ runs, activeRunId }: { runs: RunTraceData[]; activeRunId
                   <span style={{ color: 'var(--text-secondary)' }}>{b.label}</span>
                 </div>
 
-                {val !== null && pct !== null ? (
+                {val !== null ? (
                   <div className="flex items-center gap-3 font-mono tabular-nums shrink-0">
                     <span style={{ color: 'var(--text-primary)' }}>{formatNumber(val)}</span>
                     <span
                       className="w-[42px] text-right text-[11.5px]"
                       style={{ color: 'var(--text-muted)' }}
                     >
-                      {pct.toFixed(1)}%
+                      {pct === null ? '—' : pct.toFixed(1) + '%'}
                     </span>
                   </div>
                 ) : (

@@ -95,3 +95,54 @@ describe('Pack availability', () => {
     expect(render(state, <InboxPanel />)).toContain('暂无收件箱数据');
   });
 });
+
+describe('Inspector snapshot values', () => {
+  it.each([true, false])('renders Layer 1 byte stability independently of the summary (%s)', (stable) => {
+    const state = workbench(inspectorPack.backendModules);
+    state.activeSession.contextManifests = [{
+      sessionId: 'current',
+      callId: 'call',
+      totalPromptTokens: 0,
+      contextWindowLimit: 100,
+      localPrefixStability: { matchedBytes: 0, isStable: !stable },
+      providerReportedCache: { status: 'unreported' },
+      layer1StaticPrefix: { tokenCount: 0, isByteStable: stable, segments: [] },
+      layer2CompactionSummary: { tokenCount: 0, markdownSummary: '' },
+      layer3ActiveHistory: { tokenCount: 0, items: [] },
+      layer4DynamicTail: { tokenCount: 0, entries: [] },
+    }];
+    const html = render(state, <ContextPanel />);
+    const label = html.split('Layer 1 · 静态前缀</span>')[1].split('</button>')[0];
+    expect(label).toContain(stable ? 'SHA-256 一致' : 'SHA-256 已变化');
+    expect(label).toContain(stable ? '--status-success-text' : '--status-warning-text');
+  });
+
+  function bucketText(tokens) {
+    const state = workbench(inspectorPack.backendModules);
+    state.activeSession.traceRuns = [{
+      sessionId: 'current',
+      runId: 'run',
+      totalDurationMs: 0,
+      totalCostUsd: null,
+      cacheHitRatePct: null,
+      spans: [],
+      tokens,
+    }];
+    const html = render(state, <TracePanel />);
+    return html.split('5-Bucket Token 构成')[1].replace(/<[^>]+>/g, ' ').replace(/ +/g, ' ');
+  }
+
+  const zero = { uncachedInput: 0, cacheRead: 0, cacheWrite: 0, output: 0, reasoning: 0 };
+
+  it('keeps all five reported zero counts without inventing percentages', () => {
+    const text = bucketText(zero);
+    expect(text).toContain('0 Tokens');
+    expect(text.match(/ 0 —/g)).toHaveLength(5);
+    expect(text).not.toContain('未上报');
+  });
+
+  it('distinguishes missing usage from a measured zero share', () => {
+    expect(bucketText(null)).toContain('Cache 读取 未上报');
+    expect(bucketText({ ...zero, output: 2 })).toContain('Cache 读取 0 0.0%');
+  });
+});
