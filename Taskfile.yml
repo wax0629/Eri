@@ -3,7 +3,7 @@ version: "3"
 silent: true
 
 vars:
-  BIN_PATH: bin/eri
+  BIN_PATH: bin/eri{{exeExt}}
   DEV_HOME: '{{.DEV_HOME | default "./.runtime/dev"}}'
   API_ADDR: '{{.API_ADDR | default "127.0.0.1:8080"}}'
 
@@ -38,7 +38,7 @@ tasks:
         printf '==> [dev:api] 启动纯后端 http://%s (home=%s)\n' '{{.API_ADDR}}' '{{.DEV_HOME}}'
         if ! go run ./cmd/eri serve --home '{{.DEV_HOME}}' --addr '{{.API_ADDR}}'; then
           printf '\n✖ [dev:api] 后端启动失败或异常退出\n' >&2
-          printf '  HINT: 若端口被另一工作树占用，可改端口运行：API_ADDR=127.0.0.1:8081 task dev:api\n\n' >&2
+          printf '  HINT: 若端口被另一工作树占用，可改端口运行：task dev:api API_ADDR=127.0.0.1:8081\n\n' >&2
           exit 1
         fi
 
@@ -47,41 +47,15 @@ tasks:
     deps: [web:deps]
     cmds:
       - |
+        go run ./scripts/devrunner probe --addr '{{.API_ADDR}}'
         printf '==> [dev:web] 启动 Vite 开发服务 (API 代理 -> http://%s)\n' '{{.API_ADDR}}'
         ERI_API_ORIGIN="http://{{.API_ADDR}}" npm --prefix web run dev
 
   dev:
-    desc: 启动全栈联调（Go API + Vite HMR，Ctrl+C 自动清理后端进程）
+    desc: 启动全栈联调（Go API + Vite HMR，Ctrl+C 自动清理前后端进程）
     deps: [web:deps]
     cmds:
-      - |
-        printf '==> [dev] 构建临时后端 ./.runtime/dev-eri...\n'
-        mkdir -p ./.runtime
-        if ! go build -o ./.runtime/dev-eri ./cmd/eri; then
-          printf '\n✖ [dev] 后端编译失败，请先修复上述 Go 编译错误\n\n' >&2
-          exit 1
-        fi
-        printf '==> [dev] 启动全栈联调：API=http://%s | Web=http://localhost:5179 (home=%s)\n' '{{.API_ADDR}}' '{{.DEV_HOME}}'
-        sh -c '
-          API_ADDR="$1"
-          DEV_HOME="$2"
-          ./.runtime/dev-eri serve --home "$DEV_HOME" --addr "$API_ADDR" &
-          API_PID=$!
-          cleanup() {
-            kill "$API_PID" 2>/dev/null || true
-            wait "$API_PID" 2>/dev/null || true
-          }
-          trap cleanup INT TERM EXIT
-
-          sleep 0.3
-          if ! kill -0 "$API_PID" 2>/dev/null; then
-            printf "\n✖ [dev] 后端未能监听 %s（可能端口已被占用）\n" "$API_ADDR" >&2
-            printf "  HINT: 换端口同时联调多工作树：API_ADDR=127.0.0.1:8081 task dev\n\n" >&2
-            exit 1
-          fi
-
-          ERI_API_ORIGIN="http://$API_ADDR" npm --prefix web run dev
-        ' -- '{{.API_ADDR}}' '{{.DEV_HOME}}'
+      - go run ./scripts/devrunner dev --addr '{{.API_ADDR}}' --home '{{.DEV_HOME}}'
 
   fmt:
     desc: 自动格式化全部 Go 源码（gofmt -w）
@@ -97,7 +71,9 @@ tasks:
         UNFORMATTED=$(gofmt -l cmd pkg internal scripts)
         if [ -n "$UNFORMATTED" ]; then
           printf '\n✖ [lint:go] 以下 Go 文件未格式化：\n' >&2
-          printf '%s\n' "$UNFORMATTED" | sed 's/^/  - /' >&2
+          printf '%s\n' "$UNFORMATTED" | while IFS= read -r file; do
+            [ -n "$file" ] && printf '  - %s\n' "$file" >&2
+          done
           printf '  HINT: 运行 '\''task fmt'\'' 一键格式化\n\n' >&2
           exit 1
         fi
@@ -200,7 +176,6 @@ tasks:
     cmds:
       - |
         printf '==> [build:api] 构建纯后端零 CGO 二进制 (%s)...\n' '{{.BIN_PATH}}'
-        mkdir -p bin
         if ! CGO_ENABLED=0 go build -o '{{.BIN_PATH}}' ./cmd/eri; then
           printf '\n✖ [build:api] 纯后端零 CGO 构建失败\n' >&2
           printf '  HINT: 检查是否误引了 CGO 依赖（运行 task lint:go 排查）\n\n' >&2
@@ -218,7 +193,6 @@ tasks:
           exit 1
         fi
         printf '==> [build] 2/2 打包零 CGO 单二进制 (-tags embedweb -> %s)...\n' '{{.BIN_PATH}}'
-        mkdir -p bin
         if ! CGO_ENABLED=0 go build -tags embedweb -o '{{.BIN_PATH}}' ./cmd/eri; then
           printf '\n✖ [build] embedweb 单二进制构建失败\n\n' >&2
           exit 1
@@ -227,13 +201,13 @@ tasks:
   clean:
     desc: 清理构建与覆盖率临时产物（保留 .runtime/dev 与 .worktrees）
     cmds:
-      - rm -rf bin coverage.out coverage.html internal/webui/dist ./.runtime/dev-eri
+      - go run ./scripts/devrunner rm bin coverage.out coverage.html internal/webui/dist ./.runtime/dev-eri ./.runtime/dev-eri.exe
       - printf '✓ [clean] 已清理 bin/、coverage.out、internal/webui/dist/ 与临时 dev-eri\n'
 
   dev:reset:
     desc: 重置本地开发沙盒目录 ./.runtime/dev（绝不触碰 ~/.eri）
     cmds:
-      - rm -rf '{{.DEV_HOME}}'
+      - go run ./scripts/devrunner rm '{{.DEV_HOME}}'
       - printf '✓ [dev:reset] 已重置本地开发目录 %s\n' '{{.DEV_HOME}}'
 
   pack:
