@@ -29,7 +29,7 @@ export function SessionWorkspaceCapsule() {
       }`}
       title={path || label}
     >
-      <Icon size={12.5} className="shrink-0" />
+      <Icon size={12} className="shrink-0" />
       <span className="max-w-[190px] truncate">{label}</span>
       {isBound && workspaceTrusted && (
         <span

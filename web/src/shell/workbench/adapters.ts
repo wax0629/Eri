@@ -722,7 +722,7 @@ export function buildDialogueMessages(
 export function formatApiError(error: unknown, fallback: string): string {
   if (error instanceof ApiError) {
     if (error.code === 'auth_not_configured') {
-      return '当前模型 Provider 尚未配置凭据，请在「工作台设置 → 模型与协议」中配置 API Key';
+      return '当前模型服务尚未配置凭据，请在「工作台设置 → 模型服务」中配置 API Key';
     }
     if (error.code === 'runtime_closed') {
       return '后端 Runtime 正在关闭或未连接';

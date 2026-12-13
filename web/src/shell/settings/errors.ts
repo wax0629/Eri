@@ -1,72 +1,125 @@
 import { ApiError, StaleSnapshotError } from '../../api/client';
 
+export interface SettingsErrorInfo {
+  summary: string;
+  detail?: string;
+}
+
 const FIELD_LABELS: Record<string, string> = {
-  provider_id: 'Provider ID',
-  provider: 'Provider ID',
-  model_id: '模型 ID',
-  id: '模型 ID',
-  wire_api: 'Wire 协议',
-  base_url: 'Base URL',
-  favorites: '收藏列表',
+  provider_id: '服务标识',
+  provider: '服务标识',
+  model_id: '模型标识',
+  id: '模型标识',
+  wire_api: '协议',
+  base_url: 'URL',
   key: 'API Key',
-  token: 'Bearer Token',
-  header: '自定义 Header',
-  prefix: 'Header 前缀',
-  merge: '合并参数',
+  token: 'API Key',
 };
 
 function describeField(details?: Record<string, unknown>): string {
   const field = typeof details?.field === 'string' ? details.field : '';
   if (!field) return '';
-  return FIELD_LABELS[field] ? `${FIELD_LABELS[field]}（${field}）` : field;
+  return FIELD_LABELS[field] ?? field;
+}
+
+function buildApiDetail(err: ApiError): string {
+  const serverMsg = err.message && err.message !== `HTTP ${err.status}` ? err.message : '';
+  const field = typeof err.details?.field === 'string' ? ` [field=${err.details.field}]` : '';
+  return `HTTP ${err.status} · ${err.code}${field}${serverMsg ? `: ${serverMsg}` : ''}`;
 }
 
 /**
- * Formats ApiError and transport failures into clear, restrained Chinese messages.
+ * Formats ApiError and transport failures into a gentle user-facing summary
+ * plus an optional technical detail string for progressive disclosure.
  * Never echoes submitted secrets.
  */
-export function formatSettingsError(err: unknown, actionLabel?: string): string {
+export function formatSettingsErrorInfo(err: unknown, actionLabel?: string): SettingsErrorInfo {
   const prefix = actionLabel ? `${actionLabel}失败：` : '';
 
   if (err instanceof ApiError) {
     const field = describeField(err.details);
-    const serverDetail = err.message && err.message !== `HTTP ${err.status}` ? err.message : '';
+    const detail = buildApiDetail(err);
 
     switch (err.code) {
       case 'invalid_input':
-        return `${prefix}参数校验未通过（400）${field ? `，请检查 ${field}` : ''}${serverDetail ? `：${serverDetail}` : '。'}`;
+        return {
+          summary: `${prefix}填写的参数格式不正确${field ? `，请检查${field}` : ''}。`,
+          detail,
+        };
       case 'not_found':
-        return `${prefix}未找到对应资源或上游模型端点（404）${serverDetail ? `：${serverDetail}` : '。'}`;
+        return {
+          summary: `${prefix}未找到对应的服务或接口地址，请检查 URL 与所选协议是否匹配。`,
+          detail,
+        };
       case 'conflict':
-        return `${prefix}配置已被并发修改（409 conflict），请刷新后重试。`;
+        return {
+          summary: `${prefix}配置已被其他操作更新，请刷新后再试。`,
+          detail,
+        };
       case 'auth_not_configured':
-        return `${prefix}凭据未配置或引用的环境变量为空（422 auth_not_configured），请先设置 API Key 或对应环境变量。`;
+        return {
+          summary: `${prefix}尚未配置有效的 Key，或引用的环境变量当前未生效。`,
+          detail,
+        };
       case 'rate_limited':
-        return `${prefix}上游接口触发限流（429 rate_limited），请稍后再试。`;
+        return {
+          summary: `${prefix}上游服务暂时限流，请稍后再试。`,
+          detail,
+        };
       case 'upstream_error':
-        return `${prefix}上游接口返回异常（502 upstream_error，可能为上游鉴权拒绝、网络不可达或响应格式异常）${serverDetail ? `：${serverDetail}` : '。'}`;
+        return {
+          summary: `${prefix}无法连接上游服务，请检查 URL、协议或 Key 是否正确。`,
+          detail,
+        };
       case 'request_too_large':
-        return `${prefix}请求体积超过服务端 1 MiB 限制（413）。`;
+        return {
+          summary: `${prefix}提交的数据超出服务端限制。`,
+          detail,
+        };
       case 'runtime_closed':
-        return `${prefix}本地 Go Runtime 当前不可用或已关闭（503）。`;
+        return {
+          summary: `${prefix}本地服务当前不可用或已停止。`,
+          detail,
+        };
       case 'internal_error':
-        return `${prefix}服务端内部错误（500），请检查本地后端日志。`;
+        return {
+          summary: `${prefix}本地服务处理时出现异常，请稍后重试。`,
+          detail,
+        };
       default:
-        return `${prefix}请求失败（HTTP ${err.status} · ${err.code}）${serverDetail ? `：${serverDetail}` : '。'}`;
+        return {
+          summary: `${prefix}请求未能完成，请检查配置后重试。`,
+          detail,
+        };
     }
   }
 
   if (err instanceof StaleSnapshotError) {
-    return `${prefix}检测到本地服务已重启，请点击刷新重新同步最新配置。`;
+    return {
+      summary: `${prefix}检测到本地服务已重启，请重新检查或刷新配置。`,
+      detail: err.message || 'StaleSnapshotError',
+    };
   }
 
   if (err instanceof TypeError) {
-    return `${prefix}无法连接本地 Go Runtime API，请确认 eri serve 正在运行。`;
+    return {
+      summary: `${prefix}无法连接到本地服务，请确认工作台后端正在运行。`,
+      detail: err.message || 'Network TypeError',
+    };
   }
 
   if (err instanceof Error && err.message) {
-    return `${prefix}${err.message}`;
+    return {
+      summary: `${prefix}操作未能完成，请稍后重试。`,
+      detail: err.message,
+    };
   }
 
-  return `${prefix}发生未知错误，请稍后重试。`;
+  return {
+    summary: `${prefix}发生未知错误，请稍后重试。`,
+  };
+}
+
+export function formatSettingsError(err: unknown, actionLabel?: string): string {
+  return formatSettingsErrorInfo(err, actionLabel).summary;
 }

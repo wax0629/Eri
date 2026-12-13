@@ -13,11 +13,12 @@
     'Noto Sans CJK SC', 'Microsoft YaHei', sans-serif;
   --font-mono: 'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
 
-  /* 圆角、顶栏尺寸与临界阻尼动效曲线（Apple 风格克制桌面微交互：零回弹、高跟手） */
-  --radius-xs: 4px;
-  --radius-sm: 6px;
-  --radius-md: 10px;
-  --radius-lg: 14px;
+  /* 圆角、顶栏尺寸与临界阻尼动效曲线（Apple 风格克制桌面微交互：零回弹、零按压抖动）
+   * 注意：自定义圆角令牌统一使用 --eri-radius-* 前缀，严禁覆盖 Tailwind v4 内置 --radius-sm/md/lg/xl。 */
+  --eri-radius-xs: 4px;
+  --eri-radius-sm: 6px;
+  --eri-radius-md: 10px;
+  --eri-radius-lg: 14px;
   --topbar-height: 44px;
   --ease-out-quart: cubic-bezier(0.22, 1, 0.36, 1);
   --ease-swift: cubic-bezier(0.2, 0, 0, 1);
@@ -38,6 +39,7 @@
   --bg-overlay: rgba(15, 23, 42, 0.28);
   --bg-new-chat: #FFFFFF;
   --bg-new-chat-hover: #F9FAFC;
+  --bg-new-chat-active: #F1F3F7;
   --bg-capsule-hover: #E3E5EC;
 
   /* 1px 冷灰极细分隔线 */
@@ -57,6 +59,7 @@
   /* 主操作深石墨按钮 + 克制冷钢蓝辅助强调色 */
   --btn-primary-bg: #161920;
   --btn-primary-hover: #272C36;
+  --btn-primary-active: #0C0E13;
   --btn-primary-text: #FFFFFF;
 
   --accent-primary: #3D526F;
@@ -135,6 +138,7 @@
   --bg-overlay: rgba(5, 7, 10, 0.66);
   --bg-new-chat: #181B22;
   --bg-new-chat-hover: #20242E;
+  --bg-new-chat-active: #272C38;
   --bg-capsule-hover: #222630;
 
   /* 1px 冷银灰细线 */
@@ -154,6 +158,7 @@
   /* 主操作冷瓷白按钮 + 雾银蓝辅助强调 */
   --btn-primary-bg: #ECEFF4;
   --btn-primary-hover: #DCE1EA;
+  --btn-primary-active: #CDD4E0;
   --btn-primary-text: #111318;
 
   --accent-primary: #8BA2C2;

@@ -245,7 +245,7 @@ export function SidebarViewControls() {
               style={{ color: 'var(--text-secondary)' }}
               title="Views 显示与排序"
             >
-              <EyeOff size={13.5} />
+              <EyeOff size={14} />
               <span>Views</span>
             </button>
           ) : (
@@ -256,7 +256,7 @@ export function SidebarViewControls() {
               title="Views 显示与排序"
               aria-label="Views 显示与排序"
             >
-              <SlidersHorizontal size={13.5} />
+              <SlidersHorizontal size={14} />
             </button>
           )}
         </Popover.Trigger>
@@ -332,7 +332,7 @@ export function SidebarViewControls() {
                         title={`将 ${viewTitle} 左移`}
                         aria-label={`将 ${viewTitle} 左移`}
                       >
-                        <ArrowLeft size={12.5} />
+                        <ArrowLeft size={12} />
                       </button>
 
                       <button
@@ -344,7 +344,7 @@ export function SidebarViewControls() {
                         title={`将 ${viewTitle} 右移`}
                         aria-label={`将 ${viewTitle} 右移`}
                       >
-                        <ArrowRight size={12.5} />
+                        <ArrowRight size={12} />
                       </button>
 
                       <button
@@ -384,7 +384,7 @@ export function SidebarViewControls() {
           title="收起右侧面板"
           aria-label="收起右侧面板"
         >
-          <PanelRightClose size={13.5} />
+          <PanelRightClose size={14} />
         </button>
       )}
     </div>

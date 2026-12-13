@@ -9,7 +9,22 @@
     border-color: var(--border-subtle);
   }
 
-  html,
+  html {
+    height: 100%;
+    width: 100%;
+    margin: 0;
+    padding: 0;
+    overflow: hidden;
+    background-color: var(--bg-app);
+    color: var(--text-primary);
+    font-family: var(--font-sans);
+    font-optical-sizing: auto;
+    -webkit-font-smoothing: antialiased;
+    -moz-osx-font-smoothing: grayscale;
+    text-rendering: optimizeLegibility;
+    caret-color: var(--text-primary);
+  }
+
   body,
   #root {
     height: 100%;
@@ -19,14 +34,8 @@
     overflow: hidden;
     background-color: var(--bg-app);
     color: var(--text-primary);
-    font-family: var(--font-sans);
     font-size: 14px;
     line-height: 1.65;
-    font-optical-sizing: auto;
-    -webkit-font-smoothing: antialiased;
-    -moz-osx-font-smoothing: grayscale;
-    text-rendering: optimizeLegibility;
-    caret-color: var(--text-primary);
   }
 
   ::selection {
@@ -58,6 +67,7 @@
 
   button {
     cursor: pointer;
+    line-height: 1.25;
   }
 
   button:disabled {
@@ -183,7 +193,7 @@
 .eri-popover-surface {
   background-color: var(--bg-elevated);
   border: 1px solid var(--border-default);
-  border-radius: var(--radius-md);
+  border-radius: var(--eri-radius-md);
   box-shadow: var(--shadow-popover);
   color: var(--text-primary);
   z-index: 50;
@@ -334,38 +344,37 @@
   animation: eri-toast-in var(--duration-surface) var(--ease-out-quart) both;
 }
 
-/* 即时按压微反馈（pointer-down 零延迟触感，临界阻尼无回弹） */
+/* 桌面级按压反馈：纯色阶/边界反馈，严禁 scale() 缩放导致文字发虚与按钮晃动 */
 .eri-pressable {
   transition:
-    background-color 140ms var(--ease-swift),
-    color 140ms var(--ease-swift),
-    border-color 140ms var(--ease-swift),
-    box-shadow 160ms var(--ease-out-quart),
-    transform var(--duration-press) var(--ease-swift);
+    background-color 120ms var(--ease-swift),
+    color 120ms var(--ease-swift),
+    border-color 120ms var(--ease-swift),
+    box-shadow 140ms var(--ease-out-quart),
+    opacity 120ms var(--ease-swift);
 }
 
 .eri-pressable:active:not(:disabled) {
-  transform: scale(0.978);
+  background-color: var(--bg-active);
 }
 
 .eri-pressable-icon {
   transition:
-    background-color 140ms var(--ease-swift),
-    color 140ms var(--ease-swift),
-    transform var(--duration-press) var(--ease-swift);
+    background-color 120ms var(--ease-swift),
+    color 120ms var(--ease-swift),
+    opacity 120ms var(--ease-swift);
 }
 
 .eri-pressable-icon:active:not(:disabled) {
-  transform: scale(0.94);
+  background-color: var(--bg-active);
 }
 
 .eri-btn-primary {
   background-color: var(--btn-primary-bg);
   color: var(--btn-primary-text);
   transition:
-    background-color 140ms var(--ease-swift),
-    opacity 140ms var(--ease-swift),
-    transform var(--duration-press) var(--ease-swift);
+    background-color 120ms var(--ease-swift),
+    opacity 120ms var(--ease-swift);
 }
 
 .eri-btn-primary:hover:not(:disabled) {
@@ -373,7 +382,7 @@
 }
 
 .eri-btn-primary:active:not(:disabled) {
-  transform: scale(0.975);
+  background-color: var(--btn-primary-active);
 }
 
 /* 开关滑块：临界阻尼平滑移动 + 按压时轻微横向张力（Apple 经典 Toggle 触感） */
@@ -452,6 +461,11 @@ button[data-state='open'] .eri-chevron-flip {
   border-color: var(--border-default);
 }
 
+.eri-btn-new-chat:active:not(:disabled) {
+  background-color: var(--bg-new-chat-active);
+  border-color: var(--border-strong);
+}
+
 /* 柔和胶囊按钮（顶栏 Worktree 胶囊 / 模拟冲突切换） */
 .eri-capsule-neutral {
   background-color: var(--bg-subtle);
@@ -491,6 +505,11 @@ button[data-state='open'] .eri-chevron-flip {
   color: var(--text-primary);
 }
 
+.eri-tab-item:active:not(:disabled) {
+  background-color: transparent;
+  color: var(--text-primary);
+}
+
 .eri-tab-item[aria-selected='true'] {
   color: var(--text-primary);
   font-weight: 500;
@@ -511,6 +530,11 @@ button[data-state='open'] .eri-chevron-flip {
   background-color: var(--bg-elevated);
   color: var(--text-primary);
   box-shadow: var(--shadow-segment);
+}
+
+.eri-segment-btn[aria-selected='true']:active:not(:disabled),
+.eri-segment-btn[data-active='true']:active:not(:disabled) {
+  background-color: var(--bg-elevated);
 }
 
 @keyframes eri-spin {
@@ -592,12 +616,6 @@ button[data-state='open'] .eri-chevron-flip {
   .eri-dialog-content[data-state='closed'] {
     animation-name: eri-fade-out;
     animation-duration: 90ms;
-  }
-
-  .eri-pressable:active:not(:disabled),
-  .eri-pressable-icon:active:not(:disabled),
-  .eri-btn-primary:active:not(:disabled) {
-    transform: none;
   }
 
   .eri-switch-thumb,

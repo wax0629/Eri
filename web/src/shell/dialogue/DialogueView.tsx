@@ -89,7 +89,7 @@ function MessageTurnView({ message }: { message: Message }) {
               onClick={handleFork}
               className="eri-text-action inline-flex items-center gap-1 text-[12px]"
             >
-              <GitFork size={11} />
+              <GitFork size={12} />
               <span>从此处 Fork</span>
             </button>
           </div>
@@ -162,7 +162,7 @@ function MessageTurnView({ message }: { message: Message }) {
                 onClick={handleFork}
                 className="eri-text-action inline-flex items-center gap-1"
               >
-                <GitFork size={11.5} />
+                <GitFork size={12} />
                 <span>从此处 Fork</span>
               </button>
             )}
@@ -421,14 +421,14 @@ export function DialogueView() {
                   data-empty-state="welcome"
                   className="flex flex-col items-center text-center space-y-5"
                 >
-                  <img
-                    src={emptyMarkSrc}
-                    alt="Eri"
-                    width={136}
-                    height={136}
-                    className="h-[136px] w-[136px] object-contain bg-transparent select-none"
-                    draggable={false}
-                  />
+                    <img
+                      src={emptyMarkSrc}
+                      alt="Eri"
+                      width={136}
+                      height={136}
+                      className="h-[136px] w-[136px] object-contain bg-transparent select-none"
+                      draggable={false}
+                    />
                   <div className="space-y-2">
                     <p
                       className="text-[22px] font-medium tracking-[-0.02em] leading-snug"
