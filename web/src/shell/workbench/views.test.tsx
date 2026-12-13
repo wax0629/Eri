@@ -208,7 +208,7 @@ describe('Core Shell UI invariants', () => {
     expect(forkHtml).toContain('消息 #4');
   });
 
-  it('slims TopBar controls: no Pause Queue button, no Packs button, session overflow menu only on live session, settings icon only when left nav is collapsed', () => {
+  it('slims TopBar controls: no Pause Queue button, no Packs button, no duplicated session overflow menu, settings icon only when left nav is collapsed', () => {
     const expandedDraftHtml = renderWithWorkbench(
       { activeSession: EMPTY_DRAFT_SESSION, activeSessionId: '', sessions: [] },
       <TopBar
@@ -234,7 +234,7 @@ describe('Core Shell UI invariants', () => {
     );
     expect(expandedLiveHtml).not.toContain('暂停队列');
     expect(expandedLiveHtml).not.toContain('扩展 Packs');
-    expect(expandedLiveHtml).toContain('aria-label="当前会话操作"');
+    expect(expandedLiveHtml).not.toContain('aria-label="当前会话操作"');
     expect(expandedLiveHtml).not.toContain('aria-label="打开工作台设置"');
 
     const collapsedLiveHtml = renderWithWorkbench(
@@ -246,7 +246,7 @@ describe('Core Shell UI invariants', () => {
         visibleSidebarCount={0}
       />
     );
-    expect(collapsedLiveHtml).toContain('aria-label="当前会话操作"');
+    expect(collapsedLiveHtml).not.toContain('aria-label="当前会话操作"');
     expect(collapsedLiveHtml).toContain('aria-label="打开工作台设置"');
   });
 

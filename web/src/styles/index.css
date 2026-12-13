@@ -385,11 +385,6 @@
   background-color: var(--btn-primary-active);
 }
 
-/* 透明线稿品牌肖像：深色模式自动反色为冷银白线稿，彻底避免白底方块 */
-[data-theme='dark'] .eri-brand-mark {
-  filter: invert(1) brightness(0.92);
-}
-
 /* 开关滑块：临界阻尼平滑移动 + 按压时轻微横向张力（Apple 经典 Toggle 触感） */
 .eri-switch-root {
   transition:

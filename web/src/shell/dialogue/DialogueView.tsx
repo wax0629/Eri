@@ -212,6 +212,7 @@ function MessageTurnView({ message }: { message: Message }) {
 
 export function DialogueView() {
   const {
+    theme,
     projects,
     sessions,
     activeSession,
@@ -286,7 +287,8 @@ export function DialogueView() {
     return () => observer.disconnect();
   }, [hasStreamingDraft]);
 
-  const emptyMarkSrc = '/brand/svg/eri-mark.svg';
+  const emptyMarkSrc =
+    theme === 'dark' ? '/brand/svg/eri-icon-macos.svg' : '/brand/svg/eri-mark.svg';
 
   const isEmptyState = activeMessages.length === 0 && !isRunActive;
   const targetProjectId = activeSession.id
@@ -424,7 +426,7 @@ export function DialogueView() {
                       alt="Eri"
                       width={136}
                       height={136}
-                      className="eri-brand-mark h-[136px] w-[136px] object-contain bg-transparent select-none"
+                      className="h-[136px] w-[136px] object-contain bg-transparent select-none"
                       draggable={false}
                     />
                   <div className="space-y-2">

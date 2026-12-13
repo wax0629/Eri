@@ -11,9 +11,7 @@ import {
   Archive,
   ChevronRight,
   MoreHorizontal,
-  Pause,
   Pencil,
-  Play,
   Plus,
   SlidersHorizontal,
   Trash2,
@@ -38,6 +36,7 @@ export function LeftNav({
   isOverlay = false,
 }: LeftNavProps = {}) {
   const {
+    theme,
     projects,
     sessions,
     activeSessionId,
@@ -52,7 +51,6 @@ export function LeftNav({
     deleteSession,
     runStateBySession,
     inboxPausedBySession,
-    toggleSessionPause,
     openSettings,
   } = useWorkbench();
 
@@ -173,7 +171,6 @@ export function LeftNav({
 
   const renderSessionRow = (session: Session) => {
     const isActive = session.id === activeSessionId;
-    const isPaused = Boolean(inboxPausedBySession[session.id]);
     const isRenaming = !isOverlay && renamingSessionId === session.id;
     const dot = renderStatusDot(session);
 
@@ -250,7 +247,7 @@ export function LeftNav({
                 <DropdownMenu.Content
                   align="end"
                   sideOffset={4}
-                  className="eri-popover-surface w-[164px] p-1 focus:outline-none"
+                  className="eri-popover-surface w-[132px] p-1 focus:outline-none"
                 >
                   <DropdownMenu.Item
                     onSelect={() => {
@@ -263,25 +260,13 @@ export function LeftNav({
                     <span>重命名</span>
                   </DropdownMenu.Item>
 
-                  <DropdownMenu.Item
-                    onSelect={() => void toggleSessionPause(session.id)}
-                    className="flex cursor-pointer items-center gap-2 rounded-md px-2.5 py-1.5 text-[12.5px] outline-none hover:bg-[var(--bg-hover)] focus:bg-[var(--bg-hover)]"
-                  >
-                    {isPaused ? (
-                      <Play size={14} style={{ color: 'var(--text-muted)' }} />
-                    ) : (
-                      <Pause size={14} style={{ color: 'var(--text-muted)' }} />
-                    )}
-                    <span>{isPaused ? '恢复队列接收' : '暂停队列接收'}</span>
-                  </DropdownMenu.Item>
-
                   {archiveSession && (
                     <DropdownMenu.Item
                       onSelect={() => void archiveSession(session.id)}
                       className="flex cursor-pointer items-center gap-2 rounded-md px-2.5 py-1.5 text-[12.5px] outline-none hover:bg-[var(--bg-hover)] focus:bg-[var(--bg-hover)]"
                     >
                       <Archive size={14} style={{ color: 'var(--text-muted)' }} />
-                      <span>归档会话</span>
+                      <span>归档</span>
                     </DropdownMenu.Item>
                   )}
 
@@ -292,7 +277,7 @@ export function LeftNav({
                       style={{ color: 'var(--status-danger-text)' }}
                     >
                       <Trash2 size={14} />
-                      <span>删除会话</span>
+                      <span>删除</span>
                     </DropdownMenu.Item>
                   )}
                 </DropdownMenu.Content>
@@ -304,7 +289,8 @@ export function LeftNav({
     );
   };
 
-  const brandMarkSrc = '/brand/svg/eri-mark.svg';
+  const brandMarkSrc =
+    theme === 'dark' ? '/brand/svg/eri-icon-macos.svg' : '/brand/svg/eri-mark.svg';
 
   const unassignedCollapsed = Boolean(collapsedProjects[UNASSIGNED_GROUP_KEY]);
 
@@ -314,14 +300,14 @@ export function LeftNav({
       style={{ backgroundColor: 'var(--bg-app)' }}
       aria-label="项目与会话导航"
     >
-      {/* 左上角纯肖像标识（72px × 72px，纯透明底，深色模式自动反色线稿） */}
+      {/* 左上角纯肖像标识（72px × 72px，舒展顶部呼吸空间让下方操作区视觉平衡） */}
       <div className="flex items-center px-[16px] pt-[24px] pb-[22px]">
         <img
           src={brandMarkSrc}
           alt="Eri"
           width={72}
           height={72}
-          className="eri-brand-mark w-[72px] h-[72px] object-contain bg-transparent shrink-0"
+          className="w-[72px] h-[72px] object-contain bg-transparent shrink-0"
           draggable={false}
         />
       </div>
@@ -480,14 +466,14 @@ export function LeftNav({
                                 <DropdownMenu.Content
                                   align="end"
                                   sideOffset={4}
-                                  className="eri-popover-surface w-[156px] p-1 focus:outline-none"
+                                  className="eri-popover-surface w-[132px] p-1 focus:outline-none"
                                 >
                                   <DropdownMenu.Item
                                     onSelect={() => handleStartDraftSession(project.id)}
                                     className="flex cursor-pointer items-center gap-2 rounded-md px-2.5 py-1.5 text-[12.5px] outline-none hover:bg-[var(--bg-hover)] focus:bg-[var(--bg-hover)]"
                                   >
                                     <Plus size={14} style={{ color: 'var(--text-muted)' }} />
-                                    <span>新建项目会话</span>
+                                    <span>新建会话</span>
                                   </DropdownMenu.Item>
 
                                   {renameProject && (
@@ -499,7 +485,7 @@ export function LeftNav({
                                       className="flex cursor-pointer items-center gap-2 rounded-md px-2.5 py-1.5 text-[12.5px] outline-none hover:bg-[var(--bg-hover)] focus:bg-[var(--bg-hover)]"
                                     >
                                       <Pencil size={14} style={{ color: 'var(--text-muted)' }} />
-                                      <span>重命名项目</span>
+                                      <span>重命名</span>
                                     </DropdownMenu.Item>
                                   )}
 
@@ -510,7 +496,7 @@ export function LeftNav({
                                       style={{ color: 'var(--status-danger-text)' }}
                                     >
                                       <Trash2 size={14} />
-                                      <span>删除项目</span>
+                                      <span>删除</span>
                                     </DropdownMenu.Item>
                                   )}
                                 </DropdownMenu.Content>

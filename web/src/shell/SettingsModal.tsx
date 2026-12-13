@@ -47,6 +47,7 @@ export function SettingsModal({
   probeClient,
 }: SettingsModalProps = {}) {
   const {
+    theme,
     settingsOpen,
     settingsInitialTab,
     closeSettings,
@@ -58,7 +59,8 @@ export function SettingsModal({
   } = useWorkbench();
 
   const contentRef = useRef<HTMLDivElement | null>(null);
-  const brandMarkSrc = '/brand/svg/eri-mark.svg';
+  const brandMarkSrc =
+    theme === 'dark' ? '/brand/svg/eri-icon-macos.svg' : '/brand/svg/eri-mark.svg';
 
   const packSettingsTabs = packs
     .filter((p) => enabledPacks[p.id] && isPackReady(p, runtimeCapabilities?.modules) && p.settingsTab)
@@ -102,7 +104,7 @@ export function SettingsModal({
                 alt="Eri"
                 width={24}
                 height={24}
-                className="eri-brand-mark h-[24px] w-[24px] shrink-0 bg-transparent object-contain"
+                className="h-[24px] w-[24px] shrink-0 bg-transparent object-contain"
               />
               <Dialog.Title
                 className="text-[14px] font-medium tracking-[-0.012em]"
