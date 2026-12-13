@@ -42,11 +42,30 @@ export function ComposerBar({ isDocked = false }: { isDocked?: boolean }) {
     enabledPacks,
   } = useWorkbench();
 
-  const [draft, setDraft] = useState('');
+  const [draftsBySession, setDraftsBySession] = useState<Record<string, string>>({});
   const [submitting, setSubmitting] = useState(false);
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
 
+  const draftKey = activeSession.id || '__draft__';
+  const activeDraftKeyRef = useRef(draftKey);
+  activeDraftKeyRef.current = draftKey;
+
+  const draft = draftsBySession[draftKey] ?? '';
   const hasDraft = draft.trim().length > 0;
+
+  const updateDraftFor = useCallback((key: string, updater: (prev: string) => string) => {
+    setDraftsBySession((prevMap) => {
+      const nextValue = updater(prevMap[key] ?? '');
+      if (!nextValue) {
+        if (!(key in prevMap)) return prevMap;
+        const copy = { ...prevMap };
+        delete copy[key];
+        return copy;
+      }
+      if (prevMap[key] === nextValue) return prevMap;
+      return { ...prevMap, [key]: nextValue };
+    });
+  }, []);
 
   /* 输入框轻量自动增高（约 100px 整框舒适高度起步，上限 180px；宽度变化时同步重算） */
   const syncTextareaHeight = useCallback(() => {
@@ -90,13 +109,18 @@ export function ComposerBar({ isDocked = false }: { isDocked?: boolean }) {
   const handleDispatch = async () => {
     const text = draft;
     if (!text.trim() || submitting) return;
+    const originSessionId = activeSession.id;
+    const originKey = draftKey;
     const mode = isRunActive ? 'steer' : 'send';
     setSubmitting(true);
-    setDraft('');
+    updateDraftFor(originKey, () => '');
     try {
       const ok = await sendUserMessage(text, mode);
       if (ok === false) {
-        setDraft((prev) => (prev ? `${text}\n${prev}` : text));
+        // Bind restoration to the originating session so switching sessions mid-flight
+        // never pollutes another session's draft.
+        const targetKey = originSessionId ? originKey : activeDraftKeyRef.current;
+        updateDraftFor(targetKey, (prev) => (prev ? `${text}\n${prev}` : text));
       }
     } finally {
       setSubmitting(false);
@@ -104,10 +128,11 @@ export function ComposerBar({ isDocked = false }: { isDocked?: boolean }) {
   };
 
   const handleCancelSteer = async (steer: QueuedSteer) => {
+    const targetKey = steer.sessionId || draftKey;
     const restored = await cancelQueuedSteer(steer.id);
     if (typeof restored === 'string' && restored.trim()) {
-      setDraft((prev) => (prev.trim() ? `${restored}\n${prev}` : restored));
-      if (typeof requestAnimationFrame === 'function') {
+      updateDraftFor(targetKey, (prev) => (prev.trim() ? `${restored}\n${prev}` : restored));
+      if (activeDraftKeyRef.current === targetKey && typeof requestAnimationFrame === 'function') {
         requestAnimationFrame(() => textareaRef.current?.focus());
       }
     }
@@ -262,7 +287,7 @@ export function ComposerBar({ isDocked = false }: { isDocked?: boolean }) {
           <textarea
             ref={textareaRef}
             value={draft}
-            onChange={(e) => setDraft(e.target.value)}
+            onChange={(e) => updateDraftFor(draftKey, () => e.target.value)}
             onKeyDown={handleKeyDown}
             rows={2}
             placeholder={

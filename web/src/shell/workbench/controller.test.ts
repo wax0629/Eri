@@ -33,11 +33,11 @@ class FakeEventSource extends EventTarget {
   }
 }
 
-const INSTANCE_1 = 'eb_inst_1';
-const INSTANCE_2 = 'eb_inst_2';
+let instanceCounter = 0;
+let defaultInstance = 'eb_inst_1';
 
 function jsonRes(body: unknown, opts: { status?: number; instance?: string; seq?: number } = {}) {
-  const { status = 200, instance = INSTANCE_1, seq = 1 } = opts;
+  const { status = 200, instance = defaultInstance, seq = 1 } = opts;
   if (status === 204) {
     return new Response(null, {
       status: 204,
@@ -141,6 +141,7 @@ describe('WorkbenchController live integration', () => {
   let stop: (() => void) | undefined;
 
   beforeEach(() => {
+    defaultInstance = `eb_inst_${++instanceCounter}`;
     FakeEventSource.instances = [];
     vi.stubGlobal('EventSource', FakeEventSource);
   });
@@ -200,7 +201,7 @@ describe('WorkbenchController live integration', () => {
     expect(controller.getSnapshot().activeSessionId).toBe('');
     expect(controller.getSnapshot().activeSession.id).toBe('');
     expect(controller.getSnapshot().models).toHaveLength(2);
-    expect(es.url).toBe(`/api/events?after_seq=${seq}&instance_id=${INSTANCE_1}`);
+    expect(es.url).toBe(`/api/events?after_seq=${seq}&instance_id=${defaultInstance}`);
 
     // Sending first message auto-creates a session and sends with client idempotency_key
     const ok = await controller.sendUserMessage('你好，检查一下架构');
@@ -486,9 +487,10 @@ describe('WorkbenchController live integration', () => {
     expect(controller.getSnapshot().queuedSteers).toHaveLength(0);
     expect(notifications.at(-1)).toContain('已被下一步采纳');
 
-    // 3. Expedite ↵: aborts old run, unbinds steer, keeps chip until new run claims it
+    // 3. Expedite ↵: aborts old run, unbinds steer, releases lock so cancel stays available until claimed
     await controller.sendUserMessage('立刻切入新方案', 'steer');
     await controller.expediteQueuedSteer('evt_steer_4');
+    expect(controller.getSnapshot().queuedSteers[0]?.status).toBe('pending');
     // Backend unbinds steer (pending, run_id: '') then finishes old run (aborted)
     es.emit('inbox.updated', 23, {
       session_id: 'ses_1',
@@ -864,7 +866,9 @@ describe('WorkbenchController live integration', () => {
       finished_at: null,
     };
 
-    let currentInstance = INSTANCE_1;
+    const inst1 = defaultInstance;
+    const inst2 = `${defaultInstance}_restarted`;
+    let currentInstance = inst1;
     let currentSeq = 10;
 
     const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
@@ -958,23 +962,23 @@ describe('WorkbenchController live integration', () => {
     expect(controller.getSnapshot().activeMessages[0].isStreaming).toBe(true);
 
     // Server restarts with new instance -> emits resync_required
-    currentInstance = INSTANCE_2;
+    currentInstance = inst2;
     currentSeq = 3;
     es1.emit('resync_required', 0, {
-      instance_id: INSTANCE_2,
+      instance_id: inst2,
       resync: {
         reason: 'server_restarted',
         requested_after_seq: 12,
         latest_seq: 3,
         oldest_buffered_seq: 1,
-        expected_instance_id: INSTANCE_1,
-        current_instance_id: INSTANCE_2,
+        expected_instance_id: inst1,
+        current_instance_id: inst2,
       },
     });
 
     expect(es1.close).toHaveBeenCalledTimes(1);
     const es2 = await waitForSSE(1);
-    expect(es2.url).toBe(`/api/events?after_seq=3&instance_id=${INSTANCE_2}`);
+    expect(es2.url).toBe(`/api/events?after_seq=3&instance_id=${inst2}`);
 
     // Partial draft dropped (#89 4B), claimed steer pruned via getInboxEvent, pending steer preserved!
     expect(controller.getSnapshot().activeMessages).toHaveLength(0);
@@ -999,5 +1003,276 @@ describe('WorkbenchController live integration', () => {
     });
     expect(controller.getSnapshot().activeMessages).toHaveLength(1);
     expect(controller.getSnapshot().activeMessages[0].content).toBe('完整权威落盘回答');
+  });
+
+  it('binds fallback active_model on blank session before sending and reuses idempotency_key on ambiguous transport retry', async () => {
+    let sess = makeSession({ id: 'ses_blank', active_model: '', version: 1 });
+    const patchedModels: string[] = [];
+    const sentKeys: string[] = [];
+    let failFirstSend = true;
+
+    const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      const method = init?.method ?? 'GET';
+      const body = init?.body ? (JSON.parse(String(init.body)) as Record<string, unknown>) : null;
+      if (url === '/api/capabilities') return jsonRes(CAPS, { seq: 1 });
+      if (url === '/api/models') return jsonRes(MODELS, { seq: 1 });
+      if (url.startsWith('/api/projects')) return jsonRes(pageBody([]), { seq: 1 });
+      if (url.startsWith('/api/sessions/ses_blank/messages') && method === 'GET') {
+        return jsonRes(pageBody([]), { seq: 1 });
+      }
+      if (url.startsWith('/api/sessions/ses_blank/runs')) return jsonRes(pageBody([]), { seq: 1 });
+      if (method === 'GET' && url.startsWith('/api/sessions')) {
+        return jsonRes(pageBody([sess]), { seq: 1 });
+      }
+      if (method === 'PATCH' && url === '/api/sessions/ses_blank') {
+        patchedModels.push(String(body?.active_model ?? ''));
+        sess = { ...sess, active_model: String(body?.active_model ?? ''), version: sess.version + 1 };
+        return jsonRes(sess, { seq: 2 });
+      }
+      if (method === 'POST' && url === '/api/sessions/ses_blank/messages') {
+        sentKeys.push(String(body?.idempotency_key ?? ''));
+        if (failFirstSend) {
+          failFirstSend = false;
+          throw new TypeError('Failed to fetch');
+        }
+        return jsonRes({ event_id: 'evt_ok', session_id: 'ses_blank', event_status: 'pending' }, { status: 202, seq: 3 });
+      }
+      throw new Error(`Unexpected: ${method} ${url}`);
+    });
+    vi.stubGlobal('fetch', fetchMock);
+
+    const controller = new WorkbenchController();
+    stop = controller.start();
+    await waitForSSE(0);
+
+    // 1. Blank session binds fallback model before send; ambiguous network failure keeps idempotency key
+    const firstOk = await controller.sendUserMessage('重试这条消息', 'send');
+    expect(firstOk).toBe(false);
+    expect(patchedModels).toEqual(['anthropic/claude-sonnet-4-5']);
+
+    // 2. Retrying same text reuses exact same idempotency_key
+    const retryOk = await controller.sendUserMessage('重试这条消息', 'send');
+    expect(retryOk).toBe(true);
+    expect(sentKeys).toHaveLength(2);
+    expect(sentKeys[1]).toBe(sentKeys[0]);
+
+    // 3. Subsequent new message uses a fresh idempotency_key
+    const nextOk = await controller.sendUserMessage('另一条新消息', 'send');
+    expect(nextOk).toBe(true);
+    expect(sentKeys).toHaveLength(3);
+    expect(sentKeys[2]).not.toBe(sentKeys[0]);
+  });
+
+  it('guards against stale hydration writes, preserves mid-resync selection & project deletion, and retries failed hydration', async () => {
+    const inst1 = defaultInstance;
+    const inst2 = `${defaultInstance}_restarted`;
+    const sessA = makeSession({ id: 'ses_a', title: '会话 A' });
+    const sessB = makeSession({ id: 'ses_b', title: '会话 B', project_id: 'prj_drop' });
+    const flushMicrotasks = () => new Promise<void>((resolve) => setTimeout(resolve, 0));
+    const prjDrop: DTO.Project = {
+      id: 'prj_drop',
+      name: '待删项目',
+      repo_ref: '',
+      metadata: {},
+      created_at: '2026-04-01T10:00:00Z',
+      updated_at: '2026-04-01T10:00:00Z',
+    };
+
+    let releaseStaleHydrate!: () => void;
+    const staleHydrateGate = new Promise<void>((resolve) => {
+      releaseStaleHydrate = resolve;
+    });
+
+    let releaseResyncSnapshot!: () => void;
+    const resyncGate = new Promise<void>((resolve) => {
+      releaseResyncSnapshot = resolve;
+    });
+
+    let snapshotCount = 0;
+    let sesBMsgCalls = 0;
+    let failNextSesB = false;
+
+    const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      const method = init?.method ?? 'GET';
+      const curInst = snapshotCount <= 1 ? inst1 : inst2;
+      if (url === '/api/capabilities') {
+        snapshotCount += 1;
+        return jsonRes(CAPS, { seq: snapshotCount === 1 ? 1 : 20, instance: snapshotCount === 1 ? inst1 : inst2 });
+      }
+      if (url === '/api/models') return jsonRes(MODELS, { seq: 1, instance: curInst });
+      if (method === 'GET' && url.startsWith('/api/projects')) {
+        return jsonRes(pageBody([prjDrop]), { seq: 1, instance: curInst });
+      }
+      if (method === 'DELETE' && url === '/api/projects/prj_drop') {
+        return new Response(null, { status: 204 });
+      }
+      if (url.startsWith('/api/sessions/ses_a/messages')) {
+        if (snapshotCount >= 2) {
+          await resyncGate;
+        }
+        return jsonRes(pageBody([]), { seq: 1, instance: curInst });
+      }
+      if (url.startsWith('/api/sessions/ses_a/runs')) {
+        return jsonRes(pageBody([]), { seq: 1, instance: curInst });
+      }
+      if (url.startsWith('/api/sessions/ses_b/messages')) {
+        sesBMsgCalls += 1;
+        if (sesBMsgCalls === 1) {
+          // Stale hydrate from epoch 1 waits until after resync completes
+          await staleHydrateGate;
+          return jsonRes(
+            pageBody([
+              {
+                id: 'msg_old_only',
+                session_id: 'ses_b',
+                seq: 1,
+                step_no: 0,
+                role: 'user',
+                content: [{ type: 'text', text: '旧缓存消息' }],
+                created_at: '2026-04-01T10:01:00Z',
+              },
+            ]),
+            { seq: 2, instance: inst1 }
+          );
+        }
+        if (failNextSesB) {
+          failNextSesB = false;
+          return jsonRes({ error: { code: 'internal_error', message: 'transient' } }, { status: 500, instance: inst2 });
+        }
+        return jsonRes(
+          pageBody([
+            {
+              id: 'msg_old_only',
+              session_id: 'ses_b',
+              seq: 1,
+              step_no: 0,
+              role: 'user',
+              content: [{ type: 'text', text: '旧缓存消息' }],
+              created_at: '2026-04-01T10:01:00Z',
+            },
+            {
+              id: 'msg_fresh_after_resync',
+              session_id: 'ses_b',
+              seq: 2,
+              step_no: 1,
+              role: 'assistant',
+              content: [{ type: 'text', text: '重同步后的最新回复' }],
+              created_at: '2026-04-01T10:02:00Z',
+            },
+          ]),
+          { seq: 20, instance: inst2 }
+        );
+      }
+      if (url.startsWith('/api/sessions/ses_b/runs')) {
+        return jsonRes(pageBody([]), { seq: 1, instance: curInst });
+      }
+      if (method === 'GET' && url.startsWith('/api/sessions')) {
+        return jsonRes(pageBody([sessA, sessB]), { seq: 1, instance: curInst });
+      }
+      throw new Error(`Unexpected: ${method} ${url}`);
+    });
+    vi.stubGlobal('fetch', fetchMock);
+
+    const controller = new WorkbenchController();
+    stop = controller.start();
+    const es1 = await waitForSSE(0);
+    expect(controller.getSnapshot().activeSessionId).toBe('ses_a');
+
+    // Start hydrating ses_b in epoch 1 (will stay in flight across resync), then switch back to ses_a
+    controller.selectSession('ses_b');
+    controller.selectSession('ses_a');
+
+    // Trigger resync_required while snapshot loads ses_a; meanwhile user switches to ses_b and deletes prj_drop
+    es1.emit('resync_required', 0, {
+      instance_id: inst2,
+      resync: {
+        reason: 'server_restarted',
+        requested_after_seq: 1,
+        latest_seq: 20,
+        oldest_buffered_seq: 1,
+        expected_instance_id: inst1,
+        current_instance_id: inst2,
+      },
+    });
+    await flushMicrotasks();
+
+    // User switches to ses_b and deletes prj_drop while resync snapshot is still in flight
+    controller.selectSession('ses_b');
+    await controller.deleteProject('prj_drop');
+    expect(controller.getSnapshot().projects).toHaveLength(0);
+
+    // Make the post-resync (epoch 2) hydration of ses_b fail transiently on first try
+    failNextSesB = true;
+
+    // Release resync snapshot -> must keep ses_b selected and must NOT resurrect prj_drop!
+    releaseResyncSnapshot();
+    await waitForSSE(1);
+    await flushMicrotasks();
+
+    expect(controller.getSnapshot().activeSessionId).toBe('ses_b');
+    expect(controller.getSnapshot().projects).toHaveLength(0);
+
+    // Now release the stale epoch-1 hydrate of ses_b -> must be discarded!
+    releaseStaleHydrate();
+    await flushMicrotasks();
+    expect(controller.getSnapshot().activeMessages).toHaveLength(0);
+
+    // Because epoch-2 hydrate of ses_b failed transiently, clicking ses_b again retries and loads fresh history
+    controller.selectSession('ses_b');
+    await flushMicrotasks();
+    expect(controller.getSnapshot().activeMessages.map((m) => m.id)).toEqual([
+      'msg_old_only',
+      'msg_fresh_after_resync',
+    ]);
+  });
+
+  it('fetches more than 50 pages without silent truncation', async () => {
+    const sess = makeSession();
+    const TOTAL_PAGES = 52;
+
+    const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url === '/api/capabilities') return jsonRes(CAPS, { seq: 1 });
+      if (url === '/api/models') return jsonRes(MODELS, { seq: 1 });
+      if (url.startsWith('/api/projects')) return jsonRes(pageBody([]), { seq: 1 });
+      if (url.startsWith('/api/sessions/ses_1/runs')) return jsonRes(pageBody([]), { seq: 1 });
+      if (url.startsWith('/api/sessions/ses_1/messages')) {
+        const parsed = new URL(url, 'http://localhost');
+        const marker = parsed.searchParams.get('marker');
+        const pageNum = marker ? Number(marker.replace('p', '')) : 1;
+        const hasMore = pageNum < TOTAL_PAGES;
+        return jsonRes(
+          {
+            items: [
+              {
+                id: `msg_${pageNum}`,
+                session_id: 'ses_1',
+                seq: pageNum,
+                step_no: 0,
+                role: 'user',
+                content: [{ type: 'text', text: `第 ${pageNum} 条` }],
+                created_at: '2026-04-01T10:00:00Z',
+              },
+            ],
+            has_more: hasMore,
+            next_marker: hasMore ? `p${pageNum + 1}` : undefined,
+          },
+          { seq: 1 }
+        );
+      }
+      if (url.startsWith('/api/sessions')) return jsonRes(pageBody([sess]), { seq: 1 });
+      throw new Error(`Unexpected: ${url}`);
+    });
+    vi.stubGlobal('fetch', fetchMock);
+
+    const controller = new WorkbenchController();
+    stop = controller.start();
+    await waitForSSE(0);
+
+    const msgs = controller.getSnapshot().activeMessages;
+    expect(msgs).toHaveLength(TOTAL_PAGES);
+    expect(msgs.at(-1)?.id).toBe(`msg_${TOTAL_PAGES}`);
   });
 });

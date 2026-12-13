@@ -1,7 +1,7 @@
 import { isValidElement, useState, type ReactNode } from 'react';
 import ReactMarkdown, { type Components } from 'react-markdown';
 import remarkGfm from 'remark-gfm';
-import { Check, Copy } from 'lucide-react';
+import { Check, Copy, ExternalLink, Image as ImageIcon } from 'lucide-react';
 
 /* ============================================================================
  * 零闪烁轻量语法着色（完全遵循「冷瓷白 × 雾银灰 / 曜石黑 × 冷石墨」矿物语义色令牌）
@@ -223,6 +223,87 @@ function extractTextFromChildren(node: ReactNode): string {
   return '';
 }
 
+function isSafeHttpUrl(url: string): boolean {
+  const trimmed = url.trim();
+  if (!trimmed) return false;
+  if (trimmed.startsWith('/')) return !trimmed.startsWith('//');
+  try {
+    const parsed = new URL(trimmed);
+    return parsed.protocol === 'http:' || parsed.protocol === 'https:';
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * 防止助手回复或历史回放中夹带的外链图片自动发起出站请求。
+ * 默认展示克制占位条，由用户主动点击后再加载图片或在新标签打开。
+ */
+function SafeMarkdownImage({ src, alt }: { src?: string; alt?: string }) {
+  const [loaded, setLoaded] = useState(false);
+  const trimmedSrc = src?.trim() ?? '';
+  const label = alt?.trim() || trimmedSrc || '外部图片';
+
+  if (!trimmedSrc || !isSafeHttpUrl(trimmedSrc)) {
+    return (
+      <span
+        className="inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-[12.5px]"
+        style={{ backgroundColor: 'var(--bg-subtle)', color: 'var(--text-muted)' }}
+      >
+        <ImageIcon size={12} />
+        <span>{label}</span>
+      </span>
+    );
+  }
+
+  if (loaded) {
+    return (
+      <img
+        src={trimmedSrc}
+        alt={alt ?? ''}
+        loading="lazy"
+        referrerPolicy="no-referrer"
+        className="my-2 max-w-full rounded-lg"
+        style={{ border: '1px solid var(--border-subtle)' }}
+      />
+    );
+  }
+
+  return (
+    <span
+      data-blocked-remote-image="true"
+      className="my-2 inline-flex max-w-full flex-wrap items-center gap-2 rounded-lg px-2.5 py-1.5 text-[12.5px]"
+      style={{
+        backgroundColor: 'var(--bg-subtle)',
+        border: '1px solid var(--border-default)',
+        color: 'var(--text-secondary)',
+      }}
+    >
+      <ImageIcon size={13} className="shrink-0" style={{ color: 'var(--text-muted)' }} />
+      <span className="truncate max-w-[320px]" title={trimmedSrc}>
+        {label}
+      </span>
+      <button
+        type="button"
+        onClick={() => setLoaded(true)}
+        className="eri-text-action-accent text-[12px] font-medium"
+      >
+        加载图片
+      </button>
+      <a
+        href={trimmedSrc}
+        target="_blank"
+        rel="noopener noreferrer"
+        className="inline-flex items-center gap-0.5 text-[12px] underline underline-offset-2"
+        style={{ color: 'var(--text-muted)' }}
+      >
+        <span>打开</span>
+        <ExternalLink size={11} />
+      </a>
+    </span>
+  );
+}
+
 const markdownComponents: Components = {
   p: ({ children }) => (
     <p
@@ -298,13 +379,14 @@ const markdownComponents: Components = {
     <a
       href={href}
       target="_blank"
-      rel="noreferrer"
+      rel="noopener noreferrer"
       className="underline underline-offset-4 transition-colors"
       style={{ color: 'var(--accent-text)' }}
     >
       {children}
     </a>
   ),
+  img: ({ src, alt }) => <SafeMarkdownImage src={src} alt={alt} />,
   table: ({ children }) => (
     <div
       className="my-3 overflow-x-auto rounded-lg"

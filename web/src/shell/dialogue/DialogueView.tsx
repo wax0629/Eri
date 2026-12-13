@@ -1,4 +1,4 @@
-import { useEffect, useRef, type ReactNode } from 'react';
+import { useEffect, useRef, useState, type ReactNode } from 'react';
 import { AlertCircle, GitFork, Plus, SlidersHorizontal } from 'lucide-react';
 import { useWorkbench, type Message } from '../../types/eri';
 import { MarkdownContent } from './MarkdownContent';
@@ -229,12 +229,37 @@ export function DialogueView() {
 
   const isDocked = activeStageMode !== 'dialogue';
   const scrollContainerRef = useRef<HTMLDivElement | null>(null);
+  const scrollContentRef = useRef<HTMLDivElement | null>(null);
+  const isNearBottomRef = useRef(true);
+  const creatingSessionRef = useRef(false);
+  const [creatingSession, setCreatingSession] = useState(false);
 
   const hasStreamingDraft = activeMessages.some((m) => m.isStreaming);
-  const lastContentLen = activeMessages.at(-1)?.content.length ?? 0;
+  const lastMsg = activeMessages.at(-1);
+  const streamSignature = lastMsg
+    ? `${lastMsg.content.length}:${lastMsg.thinking?.content.length ?? 0}:${lastMsg.actions?.length ?? 0}:${(lastMsg.actions ?? []).reduce((sum, a) => sum + (a.outputPreview?.length ?? 0) + a.argsSummary.length, 0)}`
+    : '';
+
+  const handleCreateSession = async () => {
+    if (!createSession || creatingSessionRef.current) return;
+    creatingSessionRef.current = true;
+    setCreatingSession(true);
+    try {
+      await createSession();
+    } finally {
+      creatingSessionRef.current = false;
+      setCreatingSession(false);
+    }
+  };
+
+  const handleScroll = () => {
+    const el = scrollContainerRef.current;
+    if (!el) return;
+    isNearBottomRef.current = el.scrollHeight - el.scrollTop - el.clientHeight < 120;
+  };
 
   /*
-   * 仅在「同一会话追加新消息 / 流式增量」或「运行启动」时滚动到底部；
+   * 仅在「同一会话追加新消息 / 流式增量（含思考与工具展开）」或「运行启动」时滚动到底部；
    * 首次挂载与切换视图停靠时不强制滚动，切换会话时回到顶部。
    */
   const prevSessionIdRef = useRef(activeSession.id);
@@ -255,15 +280,27 @@ export function DialogueView() {
     if (!el) return;
     if (sessionChanged) {
       el.scrollTop = 0;
+      isNearBottomRef.current = el.scrollHeight - el.clientHeight < 120;
     } else if (messageAppended || runStarted) {
+      isNearBottomRef.current = true;
       el.scrollTo({ top: el.scrollHeight, behavior: 'smooth' });
-    } else if (hasStreamingDraft) {
-      const distanceFromBottom = el.scrollHeight - el.scrollTop - el.clientHeight;
-      if (distanceFromBottom < 120) {
-        el.scrollTop = el.scrollHeight;
-      }
+    } else if (hasStreamingDraft && isNearBottomRef.current) {
+      el.scrollTop = el.scrollHeight;
     }
-  }, [activeMessages.length, lastContentLen, hasStreamingDraft, isRunActive, activeSession.id]);
+  }, [activeMessages.length, streamSignature, hasStreamingDraft, isRunActive, activeSession.id]);
+
+  useEffect(() => {
+    const contentEl = scrollContentRef.current;
+    const containerEl = scrollContainerRef.current;
+    if (!contentEl || !containerEl || typeof ResizeObserver === 'undefined') return;
+    const observer = new ResizeObserver(() => {
+      if (hasStreamingDraft && isNearBottomRef.current) {
+        containerEl.scrollTop = containerEl.scrollHeight;
+      }
+    });
+    observer.observe(contentEl);
+    return () => observer.disconnect();
+  }, [hasStreamingDraft]);
 
   const emptyMarkSrc =
     theme === 'dark' ? '/brand/svg/eri-icon-macos.svg' : '/brand/svg/eri-mark.svg';
@@ -360,12 +397,14 @@ export function DialogueView() {
         />
         <div
           ref={scrollContainerRef}
+          onScroll={handleScroll}
           className={`flex-1 min-h-0 overflow-y-auto ${
             isDocked ? 'px-4 py-6' : 'px-6 py-8'
           }`}
           style={{ scrollbarGutter: 'stable' }}
         >
           <div
+            ref={scrollContentRef}
             data-flip-stage="true"
             className={
               isDocked
@@ -433,8 +472,9 @@ export function DialogueView() {
                   {createSession && (
                     <button
                       type="button"
-                      onClick={() => void createSession()}
-                      className="eri-pressable inline-flex items-center gap-1.5 rounded-lg px-3.5 py-1.5 text-[13px] font-medium hover:bg-[var(--bg-hover)]"
+                      disabled={creatingSession}
+                      onClick={() => void handleCreateSession()}
+                      className="eri-pressable inline-flex items-center gap-1.5 rounded-lg px-3.5 py-1.5 text-[13px] font-medium hover:bg-[var(--bg-hover)] disabled:opacity-50"
                       style={{
                         backgroundColor: 'var(--bg-elevated)',
                         border: '1px solid var(--border-default)',
@@ -442,7 +482,7 @@ export function DialogueView() {
                       }}
                     >
                       <Plus size={13.5} style={{ color: 'var(--text-secondary)' }} />
-                      <span>新建会话</span>
+                      <span>{creatingSession ? '正在创建...' : '新建会话'}</span>
                     </button>
                   )}
                 </div>

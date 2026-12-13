@@ -444,24 +444,10 @@ export function buildDialogueMessages(
 
   const sessionActions = rawActions.filter((a) => a.session_id === sessionId);
 
-  const toolResultsByUseId = new Map<string, { block: DTO.ContentBlock; seq: number }>();
-  for (const msg of sessionMessages) {
-    if (msg.role !== 'tool_result') continue;
-    for (const block of msg.content ?? []) {
-      if (block.type === 'tool_result' && block.tool_use_id) {
-        toolResultsByUseId.set(block.tool_use_id, { block, seq: msg.seq });
-      }
-    }
-  }
-
-  const actionsByToolUseId = new Map<string, LiveAction>();
   const actionsByMessageId = new Map<string, LiveAction[]>();
   const actionsByStepKey = new Map<string, LiveAction[]>();
 
   for (const act of sessionActions) {
-    if (act.tool_use_id) {
-      actionsByToolUseId.set(act.tool_use_id, act);
-    }
     if (act.message_id) {
       const list = actionsByMessageId.get(act.message_id) ?? [];
       list.push(act);
@@ -475,12 +461,30 @@ export function buildDialogueMessages(
     }
   }
 
+  const toolResultsByStepKey = new Map<string, Map<string, { block: DTO.ContentBlock; seq: number }>>();
+  for (const msg of sessionMessages) {
+    if (msg.role !== 'tool_result' || !msg.run_id || msg.step_no <= 0) continue;
+    const key = stepKey({ session_id: sessionId, run_id: msg.run_id, step_no: msg.step_no });
+    let byUseId = toolResultsByStepKey.get(key);
+    if (!byUseId) {
+      byUseId = new Map();
+      toolResultsByStepKey.set(key, byUseId);
+    }
+    for (const block of msg.content ?? []) {
+      if (block.type === 'tool_result' && block.tool_use_id && !byUseId.has(block.tool_use_id)) {
+        byUseId.set(block.tool_use_id, { block, seq: msg.seq });
+      }
+    }
+  }
+
   const sortActions = (list: LiveAction[]) =>
     list.sort((a, b) => (a.action_index ?? 0) - (b.action_index ?? 0));
 
   const output: Message[] = [];
+  const committedSteps = new Set<string>();
 
-  for (const msg of sessionMessages) {
+  for (let idx = 0; idx < sessionMessages.length; idx++) {
+    const msg = sessionMessages[idx];
     if (msg.role === 'tool_result') continue;
 
     if (msg.role === 'user') {
@@ -499,6 +503,69 @@ export function buildDialogueMessages(
       continue;
     }
 
+    const msgStepKey =
+      msg.run_id && msg.step_no > 0
+        ? stepKey({ session_id: sessionId, run_id: msg.run_id, step_no: msg.step_no })
+        : '';
+    if (msgStepKey) {
+      committedSteps.add(msgStepKey);
+    }
+
+    // Scope tool_result pairing strictly to this assistant message's step (by (run_id, step_no)
+    // when available, or strictly the contiguous tool_result messages immediately following this
+    // assistant turn for forked/inherited history without run_id).
+    const scopedToolResults = new Map<string, { block: DTO.ContentBlock; seq: number }>();
+    if (msgStepKey) {
+      const byStep = toolResultsByStepKey.get(msgStepKey);
+      if (byStep) {
+        for (const [useId, entry] of byStep.entries()) {
+          scopedToolResults.set(useId, entry);
+        }
+      }
+    }
+    for (let j = idx + 1; j < sessionMessages.length; j++) {
+      const nextMsg = sessionMessages[j];
+      if (nextMsg.role !== 'tool_result') break;
+      if (
+        msgStepKey &&
+        nextMsg.run_id &&
+        (nextMsg.run_id !== msg.run_id || nextMsg.step_no !== msg.step_no)
+      ) {
+        continue;
+      }
+      for (const block of nextMsg.content ?? []) {
+        if (
+          block.type === 'tool_result' &&
+          block.tool_use_id &&
+          !scopedToolResults.has(block.tool_use_id)
+        ) {
+          scopedToolResults.set(block.tool_use_id, { block, seq: nextMsg.seq });
+        }
+      }
+    }
+
+    // Scope Action pairing strictly to this message (message_id first, then same (run_id, step_no)).
+    const scopedActionsMap = new Map<string, LiveAction>();
+    for (const act of actionsByMessageId.get(msg.id) ?? []) {
+      scopedActionsMap.set(act.id, act);
+    }
+    if (msgStepKey) {
+      for (const act of actionsByStepKey.get(msgStepKey) ?? []) {
+        if (!scopedActionsMap.has(act.id)) {
+          scopedActionsMap.set(act.id, act);
+        }
+      }
+    }
+    const msgScopedActions = sortActions([...scopedActionsMap.values()]);
+    const scopedActionByToolUseId = new Map<string, LiveAction>();
+    for (const act of msgScopedActions) {
+      if (!act.tool_use_id) continue;
+      const existing = scopedActionByToolUseId.get(act.tool_use_id);
+      if (!existing || (act.message_id === msg.id && existing.message_id !== msg.id)) {
+        scopedActionByToolUseId.set(act.tool_use_id, act);
+      }
+    }
+
     const { thinking, hasRedactedThinking, text } = extractThinkingAndText(msg.content ?? []);
     const toolUseBlocks = (msg.content ?? []).filter((b) => b.type === 'tool_use');
     const usedActionIds = new Set<string>();
@@ -507,8 +574,10 @@ export function buildDialogueMessages(
 
     for (let i = 0; i < toolUseBlocks.length; i++) {
       const tu = toolUseBlocks[i];
-      const matchedAction = tu.tool_use_id ? actionsByToolUseId.get(tu.tool_use_id) : undefined;
-      const matchedResult = tu.tool_use_id ? toolResultsByUseId.get(tu.tool_use_id) : undefined;
+      const matchedAction = tu.tool_use_id
+        ? scopedActionByToolUseId.get(tu.tool_use_id)
+        : undefined;
+      const matchedResult = tu.tool_use_id ? scopedToolResults.get(tu.tool_use_id) : undefined;
       if (matchedAction) usedActionIds.add(matchedAction.id);
       if (matchedResult && matchedResult.seq > pairedMaxSeq) {
         pairedMaxSeq = matchedResult.seq;
@@ -518,19 +587,10 @@ export function buildDialogueMessages(
       );
     }
 
-    const msgScopedActions = [
-      ...(actionsByMessageId.get(msg.id) ?? []),
-      ...(msg.run_id && msg.step_no > 0
-        ? actionsByStepKey.get(
-            stepKey({ session_id: sessionId, run_id: msg.run_id, step_no: msg.step_no })
-          ) ?? []
-        : []),
-    ];
-    sortActions(msgScopedActions);
     for (const act of msgScopedActions) {
       if (usedActionIds.has(act.id)) continue;
       usedActionIds.add(act.id);
-      const matchedResult = act.tool_use_id ? toolResultsByUseId.get(act.tool_use_id) : undefined;
+      const matchedResult = act.tool_use_id ? scopedToolResults.get(act.tool_use_id) : undefined;
       if (matchedResult && matchedResult.seq > pairedMaxSeq) {
         pairedMaxSeq = matchedResult.seq;
       }
@@ -599,7 +659,7 @@ export function buildDialogueMessages(
   }
 
   const sessionDrafts = drafts
-    .filter((d) => d.session_id === sessionId)
+    .filter((d) => d.session_id === sessionId && !committedSteps.has(stepKey(d)))
     .sort((a, b) => a.step_no - b.step_no);
 
   for (const draft of sessionDrafts) {
@@ -608,12 +668,20 @@ export function buildDialogueMessages(
     const { thinking, hasRedactedThinking, text } = extractThinkingAndText(draft.content);
     const toolUseBlocks = draft.content.filter((b) => b.type === 'tool_use');
     const stepActions = sortActions([...(actionsByStepKey.get(key) ?? [])]);
+    const stepActionByToolUseId = new Map<string, LiveAction>();
+    for (const act of stepActions) {
+      if (act.tool_use_id && !stepActionByToolUseId.has(act.tool_use_id)) {
+        stepActionByToolUseId.set(act.tool_use_id, act);
+      }
+    }
     const usedActionIds = new Set<string>();
     const actionItems: ActionItem[] = [];
 
     for (let i = 0; i < toolUseBlocks.length; i++) {
       const tu = toolUseBlocks[i];
-      const matchedAction = tu.tool_use_id ? actionsByToolUseId.get(tu.tool_use_id) : undefined;
+      const matchedAction = tu.tool_use_id
+        ? stepActionByToolUseId.get(tu.tool_use_id)
+        : undefined;
       if (matchedAction) usedActionIds.add(matchedAction.id);
       actionItems.push(buildActionItem(tu, matchedAction, undefined, `draft:${key}:tool:${i}`));
     }

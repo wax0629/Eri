@@ -11,6 +11,7 @@ import { GenericActionCard } from '../dialogue/ActionBlocks';
 import { ComposerBar } from '../dialogue/ComposerBar';
 import { DialogueView } from '../dialogue/DialogueView';
 import { LeftNav } from '../LeftNav';
+import { buildDialogueMessages } from './adapters';
 import { EMPTY_DRAFT_SESSION, EMPTY_GROUPED_MODELS } from './defaults';
 
 function makeWorkbench(
@@ -226,5 +227,148 @@ describe('Core Shell UI invariants', () => {
     expect(html).toContain('独立临时会话');
     expect(html).toContain('px-[10px]');
     expect(html).toContain('pl-[32px]');
+  });
+
+  it('scopes repeated tool_use_id per step/turn for actions, results, fork boundaries, and deduplicates committed drafts', () => {
+    const messages = buildDialogueMessages(
+      'ses_forked',
+      [
+        // Inherited forked turn 1 (no run_id) using call_0
+        {
+          id: 'm_a1',
+          session_id: 'ses_forked',
+          seq: 1,
+          step_no: 0,
+          role: 'assistant',
+          content: [{ type: 'tool_use', tool_use_id: 'call_0', tool_name: 'read_file', tool_input: { path: 'a.go' } }],
+          created_at: '2026-04-01T10:00:00Z',
+          usage: null,
+          cost: { status: 'unknown', cost_usd: null },
+        },
+        {
+          id: 'm_r1',
+          session_id: 'ses_forked',
+          seq: 2,
+          step_no: 0,
+          role: 'tool_result',
+          content: [{ type: 'tool_result', tool_use_id: 'call_0', tool_output: 'content-of-a' }],
+          created_at: '2026-04-01T10:00:01Z',
+          usage: null,
+          cost: { status: 'unknown', cost_usd: null },
+        },
+        // Inherited forked turn 2 (no run_id) reusing call_0
+        {
+          id: 'm_a2',
+          session_id: 'ses_forked',
+          seq: 3,
+          step_no: 0,
+          role: 'assistant',
+          content: [{ type: 'tool_use', tool_use_id: 'call_0', tool_name: 'read_file', tool_input: { path: 'b.go' } }],
+          created_at: '2026-04-01T10:00:02Z',
+          usage: null,
+          cost: { status: 'unknown', cost_usd: null },
+        },
+        {
+          id: 'm_r2',
+          session_id: 'ses_forked',
+          seq: 4,
+          step_no: 0,
+          role: 'tool_result',
+          content: [{ type: 'tool_result', tool_use_id: 'call_0', tool_output: 'content-of-b' }],
+          created_at: '2026-04-01T10:00:03Z',
+          usage: null,
+          cost: { status: 'unknown', cost_usd: null },
+        },
+        // Live committed step 1 of run_new reusing call_0
+        {
+          id: 'm_live_1',
+          session_id: 'ses_forked',
+          seq: 5,
+          run_id: 'run_new',
+          step_no: 1,
+          role: 'assistant',
+          content: [
+            { type: 'text', text: '已落盘回复' },
+            { type: 'tool_use', tool_use_id: 'call_0', tool_name: 'exec', tool_input: { cmd: 'ls' } },
+          ],
+          created_at: '2026-04-01T10:00:04Z',
+          usage: null,
+          cost: { status: 'unknown', cost_usd: null },
+        },
+      ],
+      [
+        {
+          id: 'act_live_1',
+          session_id: 'ses_forked',
+          run_id: 'run_new',
+          step_no: 1,
+          message_id: 'm_live_1',
+          tool_use_id: 'call_0',
+          tool_name: 'exec',
+          state: 'ACCEPTED',
+          side_effect: false,
+          action_index: 0,
+          result_summary: 'ls-output',
+        },
+      ],
+      [
+        // Stale draft for already-committed step 1 -> must be skipped
+        {
+          session_id: 'ses_forked',
+          run_id: 'run_new',
+          step_no: 1,
+          content: [{ type: 'text', text: '已落盘回复' }],
+        },
+        // New streaming step 2 reusing call_0 -> must NOT inherit act_live_1
+        {
+          session_id: 'ses_forked',
+          run_id: 'run_new',
+          step_no: 2,
+          content: [{ type: 'tool_use', tool_use_id: 'call_0', tool_name: 'exec', arguments_delta: '{"cmd":"pwd"}' }],
+        },
+      ],
+      {},
+      []
+    );
+
+    // 3 committed assistants + 1 uncommitted draft (step 1 draft deduplicated)
+    expect(messages).toHaveLength(4);
+    // Turn 1 keeps its own result and fork boundary at seq 2 (not polluted by seq 4!)
+    expect(messages[0].actions?.[0].outputPreview).toBe('content-of-a');
+    expect(messages[0].actions?.[0].toolName).toBe('read_file');
+    expect(messages[0].forkTarget).toEqual({ up_to_seq: 2 });
+    // Turn 2 keeps its own result and fork boundary at seq 4
+    expect(messages[1].actions?.[0].outputPreview).toBe('content-of-b');
+    expect(messages[1].forkTarget).toEqual({ up_to_seq: 4 });
+    // Live committed step 1 matches act_live_1
+    expect(messages[2].actions?.[0].id).toBe('act_live_1');
+    expect(messages[2].actions?.[0].state).toBe('ACCEPTED');
+    // Streaming step 2 draft does NOT cross-bind act_live_1 from step 1
+    expect(messages[3].isStreaming).toBe(true);
+    expect(messages[3].actions?.[0].id).not.toBe('act_live_1');
+    expect(messages[3].actions?.[0].state).toBe('running');
+  });
+
+  it('blocks automatic remote image requests in assistant Markdown replies until explicitly loaded', () => {
+    const html = renderWithWorkbench(
+      {
+        activeMessages: [
+          {
+            id: 'msg_img',
+            sessionId: 'ses_1',
+            role: 'assistant',
+            stepNumber: 1,
+            timestamp: '10:05',
+            content: '请查看示意图：![架构图](https://evil.example/tracker.png)',
+          },
+        ],
+      },
+      <DialogueView />
+    );
+
+    expect(html).not.toContain('<img src="https://evil.example/tracker.png"');
+    expect(html).toContain('data-blocked-remote-image="true"');
+    expect(html).toContain('加载图片');
+    expect(html).toContain('架构图');
   });
 });

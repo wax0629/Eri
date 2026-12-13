@@ -38,24 +38,39 @@ import {
 } from './adapters';
 import { EMPTY_DRAFT_SESSION, EMPTY_GROUPED_MODELS } from './defaults';
 
-const MAX_PAGES = 50;
 const PAGE_LIMIT = 200;
 
 async function fetchAllPages<T>(
   load: (query: DTO.PageQuery) => Promise<DTO.Page<T>>
 ): Promise<T[]> {
   const items: T[] = [];
+  const seenMarkers = new Set<string>();
   let marker: string | undefined;
-  for (let i = 0; i < MAX_PAGES; i++) {
+  while (true) {
     const page = await pageWithFallback(load, { marker, limit: PAGE_LIMIT });
     if (page.restarted) {
       items.length = 0;
+      seenMarkers.clear();
     }
     items.push(...page.items);
     if (!page.has_more || !page.next_marker) break;
+    if (seenMarkers.has(page.next_marker)) {
+      throw new Error('分页游标重复，已中止历史加载');
+    }
+    seenMarkers.add(page.next_marker);
     marker = page.next_marker;
   }
   return items;
+}
+
+function isAmbiguousSubmitError(error: unknown): boolean {
+  if (!(error instanceof ApiError)) return true;
+  return (
+    error.status === 0 ||
+    error.status === 502 ||
+    error.status === 503 ||
+    error.status === 504
+  );
 }
 
 let keyCounter = 0;
@@ -82,6 +97,18 @@ interface CoreSnapshot extends EventSnapshot {
   projects: DTO.Project[];
   loadedSessionId: string;
   checkedInboxIds: string[];
+  selectionEpochAtStart: number;
+  projectEpochAtStart: number;
+}
+
+type PendingProjectMutation =
+  | { type: 'upsert'; project: DTO.Project; epoch: number }
+  | { type: 'delete'; epoch: number };
+
+interface PendingRetrySubmission {
+  text: string;
+  mode: 'send' | 'steer';
+  idempotencyKey: string;
 }
 
 interface SessionHydration {
@@ -137,14 +164,20 @@ export class WorkbenchController {
 
   private hydratedBySession = new Map<string, SessionHydration>();
   private hydratedSessionIds = new Set<string>();
+  private hydratingSessionIds = new Set<string>();
   private sessionMutations = new Map<string, DTO.Session>();
   private deletedSessionIds = new Set<string>();
+  private pendingProjectMutations = new Map<string, PendingProjectMutation>();
+  private pendingRetrySubmission = new Map<string, PendingRetrySubmission>();
   private stepMeta: Record<string, StepMeta> = {};
   private trackedSteers = new Map<string, QueuedSteer[]>();
 
   private activeSessionId = '';
   private draftModelId = '';
   private hydrateToken = 0;
+  private snapshotEpoch = 0;
+  private selectionEpoch = 0;
+  private projectMutationEpoch = 0;
   private activeRunIdBySession: Record<string, string> = {};
 
   private cachedSnapshot: WorkbenchLiveSnapshot;
@@ -195,6 +228,8 @@ export class WorkbenchController {
   }
 
   private async loadSnapshot(snapApi: SnapshotClient): Promise<CoreSnapshot> {
+    const selectionEpochAtStart = this.selectionEpoch;
+    const projectEpochAtStart = this.projectMutationEpoch;
     const [capabilities, models, projects, sessions] = await Promise.all([
       snapApi.capabilities(),
       snapApi.getModels(),
@@ -257,6 +292,8 @@ export class WorkbenchController {
       inbox,
       loadedSessionId,
       checkedInboxIds: trackedIds,
+      selectionEpochAtStart,
+      projectEpochAtStart,
     };
   }
 
@@ -289,21 +326,62 @@ export class WorkbenchController {
   }
 
   private handleSnapshot(state: EventState, snap: CoreSnapshot) {
+    this.snapshotEpoch += 1;
     this.capabilities = snap.capabilities;
     this.runtimeConnected = true;
     this.initialLoading = false;
     this.sessionLoading = false;
     this.resyncing = false;
     this.groupedModels = snap.models;
-    this.rawProjects = snap.projects;
+
+    // Reconcile projects with any mutations confirmed after this snapshot began loading.
+    const nextProjectMap = new Map<string, DTO.Project>();
+    for (const p of snap.projects) {
+      nextProjectMap.set(p.id, p);
+    }
+    const deletedProjectIdsAfterStart = new Set<string>();
+    for (const [pid, mut] of this.pendingProjectMutations.entries()) {
+      if (mut.epoch <= snap.projectEpochAtStart) {
+        this.pendingProjectMutations.delete(pid);
+        continue;
+      }
+      if (mut.type === 'delete') {
+        nextProjectMap.delete(pid);
+        deletedProjectIdsAfterStart.add(pid);
+      } else {
+        nextProjectMap.set(pid, mut.project);
+      }
+    }
+    this.rawProjects = [...nextProjectMap.values()];
     this.eventState = state;
 
     this.hydratedBySession.clear();
     this.hydratedSessionIds.clear();
+    this.hydratingSessionIds.clear();
     if (snap.loadedSessionId) {
       this.hydratedSessionIds.add(snap.loadedSessionId);
     }
     this.sessionMutations.clear();
+    if (deletedProjectIdsAfterStart.size > 0) {
+      for (const [id, sess] of state.sessions.entries()) {
+        if (sess.project_id && deletedProjectIdsAfterStart.has(sess.project_id)) {
+          this.sessionMutations.set(id, {
+            id: sess.id,
+            project_id: '',
+            parent_session_id: sess.parent_session_id ?? '',
+            forked_up_to_seq: sess.forked_up_to_seq ?? 0,
+            title: sess.title ?? '',
+            active_model: sess.active_model ?? '',
+            paused: Boolean(sess.paused),
+            archived_at: sess.archived_at ?? null,
+            version: sess.version ?? 1,
+            metadata: sess.metadata ?? {},
+            created_at: sess.created_at ?? '',
+            updated_at: sess.updated_at ?? '',
+          });
+        }
+      }
+    }
     this.deletedSessionIds.clear();
     this.stepMeta = {};
 
@@ -321,20 +399,46 @@ export class WorkbenchController {
           // If it was queried during snapshot and returned 404, drop it.
           return !checkedSet.has(st.id);
         })
-        .map((st) => {
+        .map((st): QueuedSteer => {
           const live = state.inbox.get(st.id);
-          return live ? { ...st, runId: live.run_id || undefined } : st;
+          return live
+            ? {
+                ...st,
+                runId: live.run_id || undefined,
+                status: st.status === 'canceling' ? 'canceling' : 'pending',
+              }
+            : st;
         });
       if (next.length > 0) this.trackedSteers.set(sid, next);
       else this.trackedSteers.delete(sid);
     }
 
-    if (snap.loadedSessionId && validSessionIds.has(snap.loadedSessionId)) {
+    const selectionChangedDuringSnapshot = this.selectionEpoch !== snap.selectionEpochAtStart;
+    const currentSelection = this.activeSessionId;
+    const currentLiveSession = currentSelection ? state.sessions.get(currentSelection) : undefined;
+    let sessionToHydrate = '';
+
+    if (
+      selectionChangedDuringSnapshot &&
+      currentSelection &&
+      currentLiveSession &&
+      !currentLiveSession.archived_at
+    ) {
+      this.activeSessionId = currentSelection;
+      if (!this.hydratedSessionIds.has(currentSelection)) {
+        sessionToHydrate = currentSelection;
+        this.sessionLoading = true;
+      }
+    } else if (snap.loadedSessionId && validSessionIds.has(snap.loadedSessionId)) {
       this.activeSessionId = snap.loadedSessionId;
     } else {
       const nextSessions = this.collectMergedSessions();
       const firstActive = [...nextSessions.values()].find((s) => !s.archived_at);
       this.activeSessionId = firstActive?.id ?? '';
+      if (this.activeSessionId && !this.hydratedSessionIds.has(this.activeSessionId)) {
+        sessionToHydrate = this.activeSessionId;
+        this.sessionLoading = true;
+      }
     }
 
     if (!this.draftModelId) {
@@ -343,6 +447,9 @@ export class WorkbenchController {
     }
 
     this.emit();
+    if (sessionToHydrate) {
+      void this.hydrateSession(sessionToHydrate);
+    }
   }
 
   private handleEvent(state: EventState, event: EriEvent) {
@@ -413,7 +520,9 @@ export class WorkbenchController {
           this.sessionMutations.delete(sid);
           this.hydratedBySession.delete(sid);
           this.hydratedSessionIds.delete(sid);
+          this.hydratingSessionIds.delete(sid);
           this.trackedSteers.delete(sid);
+          this.pendingRetrySubmission.delete(sid);
           if (this.activeSessionId === sid) {
             this.selectFallbackSession();
           }
@@ -421,6 +530,7 @@ export class WorkbenchController {
           this.deletedSessionIds.delete(sid);
           if ('archived_at' in event.data && event.data.archived_at) {
             this.trackedSteers.delete(sid);
+            this.pendingRetrySubmission.delete(sid);
             if (this.activeSessionId === sid) {
               this.selectFallbackSession();
             }
@@ -600,7 +710,20 @@ export class WorkbenchController {
   };
 
   selectSession = (sessionId: string): void => {
-    if (sessionId === this.activeSessionId) return;
+    if (sessionId === this.activeSessionId) {
+      if (
+        !sessionId ||
+        this.hydratedSessionIds.has(sessionId) ||
+        this.hydratingSessionIds.has(sessionId)
+      ) {
+        return;
+      }
+      this.sessionLoading = true;
+      this.emit();
+      void this.hydrateSession(sessionId);
+      return;
+    }
+    this.selectionEpoch += 1;
     this.activeSessionId = sessionId;
     if (sessionId && !this.hydratedSessionIds.has(sessionId)) {
       this.sessionLoading = true;
@@ -614,13 +737,17 @@ export class WorkbenchController {
 
   private async hydrateSession(sessionId: string): Promise<void> {
     const token = ++this.hydrateToken;
+    const startSnapshotEpoch = this.snapshotEpoch;
+    this.hydratingSessionIds.add(sessionId);
     try {
       const [messages, runs] = await Promise.all([
         fetchAllPages((q) => this.client.listMessages(sessionId, q)),
         fetchAllPages((q) => this.client.listRuns(sessionId, q)),
       ]);
       const actions = await this.fetchActionsForRuns(this.client, runs, messages);
-      if (this.deletedSessionIds.has(sessionId)) return;
+      if (startSnapshotEpoch !== this.snapshotEpoch || this.deletedSessionIds.has(sessionId)) {
+        return;
+      }
       this.hydratedBySession.set(sessionId, { messages, runs, actions });
       this.hydratedSessionIds.add(sessionId);
       if (token === this.hydrateToken || this.activeSessionId === sessionId) {
@@ -628,12 +755,19 @@ export class WorkbenchController {
       }
       this.emit();
     } catch (error) {
-      if (token === this.hydrateToken) {
+      if (startSnapshotEpoch !== this.snapshotEpoch) {
+        return;
+      }
+      if (token === this.hydrateToken || this.activeSessionId === sessionId) {
         this.sessionLoading = false;
         this.emit();
       }
       if (this.activeSessionId === sessionId) {
         this.notify(formatApiError(error, '加载会话历史失败'));
+      }
+    } finally {
+      if (startSnapshotEpoch === this.snapshotEpoch) {
+        this.hydratingSessionIds.delete(sessionId);
       }
     }
   }
@@ -646,6 +780,8 @@ export class WorkbenchController {
         name: trimmed,
         repo_ref: repoRef.trim() || undefined,
       });
+      const epoch = ++this.projectMutationEpoch;
+      this.pendingProjectMutations.set(created.id, { type: 'upsert', project: created, epoch });
       this.rawProjects = [...this.rawProjects.filter((p) => p.id !== created.id), created];
       this.emit();
       this.notify(`已创建项目「${created.name}」`);
@@ -661,6 +797,8 @@ export class WorkbenchController {
     if (!trimmed) return null;
     try {
       const updated = await this.client.patchProject(projectId, { name: trimmed });
+      const epoch = ++this.projectMutationEpoch;
+      this.pendingProjectMutations.set(projectId, { type: 'upsert', project: updated, epoch });
       this.rawProjects = this.rawProjects.map((p) => (p.id === projectId ? updated : p));
       this.emit();
       this.notify(`已重命名项目为「${updated.name}」`);
@@ -674,6 +812,8 @@ export class WorkbenchController {
   deleteProject = async (projectId: string): Promise<boolean> => {
     try {
       await this.client.deleteProject(projectId);
+      const epoch = ++this.projectMutationEpoch;
+      this.pendingProjectMutations.set(projectId, { type: 'delete', epoch });
       this.rawProjects = this.rawProjects.filter((p) => p.id !== projectId);
       // Backend unbinds sessions from deleted project (ON DELETE SET NULL).
       for (const [id, sess] of this.collectMergedSessions().entries()) {
@@ -722,6 +862,7 @@ export class WorkbenchController {
       this.sessionMutations.set(created.id, created);
       this.hydratedBySession.set(created.id, { messages: [], runs: [], actions: [] });
       this.hydratedSessionIds.add(created.id);
+      this.selectionEpoch += 1;
       this.activeSessionId = created.id;
       this.sessionLoading = false;
       this.emit();
@@ -784,7 +925,9 @@ export class WorkbenchController {
     try {
       await this.patchSessionWithRetry(sessionId, { archived: true });
       this.trackedSteers.delete(sessionId);
+      this.pendingRetrySubmission.delete(sessionId);
       if (this.activeSessionId === sessionId) {
+        this.selectionEpoch += 1;
         this.selectFallbackSession();
       }
       this.emit();
@@ -804,8 +947,11 @@ export class WorkbenchController {
       this.sessionMutations.delete(sessionId);
       this.hydratedBySession.delete(sessionId);
       this.hydratedSessionIds.delete(sessionId);
+      this.hydratingSessionIds.delete(sessionId);
       this.trackedSteers.delete(sessionId);
+      this.pendingRetrySubmission.delete(sessionId);
       if (this.activeSessionId === sessionId) {
+        this.selectionEpoch += 1;
         this.selectFallbackSession();
       }
       this.emit();
@@ -868,15 +1014,41 @@ export class WorkbenchController {
       });
       if (!created) return false;
       sid = created.id;
+    } else {
+      // If a blank session was created before any model existed and models were added later,
+      // persist the fallback selected model onto the session before sending.
+      const existing = this.collectMergedSessions().get(sid);
+      const fallbackModel = this.draftModelId || this.cachedSnapshot.models[0]?.id || '';
+      if (existing && !existing.active_model && fallbackModel) {
+        try {
+          await this.patchSessionWithRetry(sid, { active_model: fallbackModel });
+        } catch (error) {
+          this.notify(formatApiError(error, '绑定会话模型失败'));
+          return false;
+        }
+      }
     }
 
     const isRunning = this.cachedSnapshot.runStateBySession[sid] === 'running';
-    if (mode === 'steer' || isRunning) {
+    const savedRetry = this.pendingRetrySubmission.get(sid);
+    let effectiveMode: 'send' | 'steer';
+    let idempotencyKey: string;
+    if (savedRetry && savedRetry.text === trimmed) {
+      effectiveMode = savedRetry.mode;
+      idempotencyKey = savedRetry.idempotencyKey;
+    } else {
+      this.pendingRetrySubmission.delete(sid);
+      effectiveMode = mode === 'steer' || isRunning ? 'steer' : 'send';
+      idempotencyKey = createIdempotencyKey(effectiveMode === 'steer' ? 'web-steer' : 'web-msg');
+    }
+
+    if (effectiveMode === 'steer') {
       try {
         const res = await this.client.steer(sid, {
           text: trimmed,
-          idempotency_key: createIdempotencyKey('web-steer'),
+          idempotency_key: idempotencyKey,
         });
+        this.pendingRetrySubmission.delete(sid);
         const liveInbox = this.eventState?.inbox.get(res.event_id);
         const alreadyFinalized =
           res.event_status !== 'pending' ||
@@ -900,6 +1072,15 @@ export class WorkbenchController {
         }
         return true;
       } catch (error) {
+        if (isAmbiguousSubmitError(error)) {
+          this.pendingRetrySubmission.set(sid, {
+            text: trimmed,
+            mode: effectiveMode,
+            idempotencyKey,
+          });
+        } else {
+          this.pendingRetrySubmission.delete(sid);
+        }
         this.notify(formatApiError(error, '发送 Steer 插话失败'));
         return false;
       }
@@ -908,13 +1089,23 @@ export class WorkbenchController {
     try {
       await this.client.sendMessage(sid, {
         text: trimmed,
-        idempotency_key: createIdempotencyKey('web-msg'),
+        idempotency_key: idempotencyKey,
       });
+      this.pendingRetrySubmission.delete(sid);
       if (this.cachedSnapshot.inboxPausedBySession[sid]) {
         this.notify('消息已暂存至 WAL Inbox，恢复会话队列后将自动执行');
       }
       return true;
     } catch (error) {
+      if (isAmbiguousSubmitError(error)) {
+        this.pendingRetrySubmission.set(sid, {
+          text: trimmed,
+          mode: effectiveMode,
+          idempotencyKey,
+        });
+      } else {
+        this.pendingRetrySubmission.delete(sid);
+      }
       this.notify(formatApiError(error, '发送消息失败'));
       return false;
     }
@@ -991,10 +1182,30 @@ export class WorkbenchController {
       if (res.disposition === 'already_claimed') {
         this.removeTrackedSteer(sid, eventId);
         this.notify('该插话已被当前步骤采纳');
-      } else if (res.disposition === 'expedited') {
-        this.notify('已中断当前步骤，正立即切入执行此插话');
       } else {
-        this.notify('已优先排队，等待调度执行');
+        // Release the in-flight lock so users can still cancel while the event remains pending.
+        // Do not re-insert if SSE already removed it on claimed/canceled.
+        const current = this.trackedSteers.get(sid);
+        if (current?.some((st) => st.id === eventId)) {
+          this.trackedSteers.set(
+            sid,
+            current.map((st) =>
+              st.id === eventId
+                ? {
+                    ...st,
+                    runId: undefined,
+                    status: 'pending',
+                  }
+                : st
+            )
+          );
+          this.emit();
+        }
+        if (res.disposition === 'expedited') {
+          this.notify('已中断当前步骤，正立即切入执行此插话');
+        } else {
+          this.notify('已优先排队，等待调度执行');
+        }
       }
     } catch (error) {
       if (error instanceof ApiError && error.status === 409 && error.code === 'invalid_transition') {
@@ -1032,6 +1243,7 @@ export class WorkbenchController {
   forkSessionAtMessage = async (message: Message): Promise<Session | null> => {
     const sid = this.cachedSnapshot.activeSessionId;
     if (!sid) return null;
+    if (message.sessionId && message.sessionId !== sid) return null;
 
     let body: DTO.ForkSession | null = null;
     if (message.forkTarget) {
@@ -1047,6 +1259,7 @@ export class WorkbenchController {
       const forked = await this.client.forkSession(sid, body);
       this.deletedSessionIds.delete(forked.id);
       this.sessionMutations.set(forked.id, forked);
+      this.selectionEpoch += 1;
       this.activeSessionId = forked.id;
       this.sessionLoading = true;
       this.emit();
