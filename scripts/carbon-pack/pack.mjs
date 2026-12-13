@@ -4,6 +4,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import process from 'node:process';
 import { fileURLToPath } from 'node:url';
+import { selectPrWorktree } from './worktree.mjs';
 
 const SCRIPT_DIR = path.dirname(fileURLToPath(import.meta.url));
 const LOCAL_ROOT = path.resolve(SCRIPT_DIR, '..', '..');
@@ -47,7 +48,8 @@ function usage() {
   review   打包分支/工作树的完整变更（相对 base 的已提交 + 未提交 diff）+ 变更文件全文（带行号）
            + 默认自动附带「同包非测试兄弟源码」「store 核心定义」「docs/api 契约」
            + 仓库完整目录总览 + Eri Review 审查指令。
-           [target] 默认为当前目录，也可传 worktree 简写（如 pr99）或具体目录路径（只读，不修改工作树）。
+           省略 [target] 时，传 --pr 会自动匹配本仓库已注册的工作树，否则使用当前目录。
+           显式目录或 worktree 简写（如 pr99）优先。带 --pr 默认输出 review-pr<N>.xml。
 
   design   打包关键架构/提案设计上下文 + Eri Design 评审指令。
            不传 [paths...] 时默认对全仓做 Tree-sitter 骨架压缩（--compress，默认跳过 *_test.go）；
@@ -56,7 +58,7 @@ function usage() {
   scope    打包指定目录/文件的完整源码（含测试）+ 仓库目录树，适合定向深挖与重构。
 
 选项:
-  --base <ref>          review 基准分支（默认 main）
+  --base <ref>          review 基准分支（自动匹配时默认 PR 目标分支，其他情况默认 main）
   --pr <N>              拉取 GitHub PR #N 正文 + 既有 Review 讨论线程（自动清洗 Bot 噪音），
                         并自动展开正文引用的关联 Issue（如 Refs/Closes/契约同步单）
   --issue <N[,M]>       手动指定拉取的 GitHub Issue 编号（支持中英文逗号，如 --issue 5,55,89）
@@ -77,6 +79,7 @@ function usage() {
   -h, --help            显示此帮助
 
 示例:
+  task pack -- review --pr 118 --open
   task pack -- review pr99 --pr 99 --open
   task pack -- review --pr 99 --issue 5,55 --open
   task pack -- design --issue 5 --open
@@ -212,7 +215,7 @@ function parseArgs(argv) {
 
   const opts = {
     mode,
-    baseRef: 'main',
+    baseRef: '',
     prNum: '',
     issueList: '',
     extraPaths: '',
@@ -547,6 +550,8 @@ query($owner: String!, $name: String!, $number: Int!) {
       state
       baseRefName
       headRefName
+      headRefOid
+      isCrossRepository
       url
       body
       comments(first: 40) {
@@ -721,6 +726,10 @@ query($owner: String!, $name: String!, $number: Int!) {
   return {
     text: sections.join('\n\n'),
     discoveredRefs: prRefs,
+    headRef,
+    headOid: pr.headRefOid,
+    crossRepo: pr.isCrossRepository,
+    baseRef,
     prComments: keptComments.length,
     prThreads: keptThreads.length,
   };
@@ -943,6 +952,7 @@ function main() {
   const opts = parseArgs(process.argv.slice(2));
   const ext = opts.style === 'xml' ? 'xml' : 'md';
   const ghRepo = detectGitHubRepo();
+  let prRes;
 
   let targetDir = '';
   let promptFile = '';
@@ -965,7 +975,21 @@ function main() {
     if (opts.positional.length > 1) {
       die('review 模式最多接受 1 个目标目录/worktree 参数（额外参考文件请用 --extra）');
     }
-    targetDir = resolveWorktreeTarget(opts.positional[0] || '');
+    if (opts.prNum && !opts.positional.length) {
+      prRes = fetchPrAndReviews(ghRepo, opts.prNum, opts.style, opts.noPrComments);
+      const list = git(MAIN_REPO_ROOT, ['worktree', 'list', '--porcelain', '-z']).stdout;
+      const match = selectPrWorktree(list, prRes);
+      if (!match || !isDir(match.path)) {
+        die(`无法唯一定位 PR #${opts.prNum}（${prRes.headRef}）的本地工作树。请用 git worktree list 核对后显式指定 review <目录> --pr ${opts.prNum}。`);
+      }
+      targetDir = match.path;
+      info(`PR #${opts.prNum} 匹配工作树：${targetDir}`);
+      if (match.oid !== prRes.headOid) {
+        console.warn(`⚠ 本地 HEAD ${match.oid.slice(0, 12)} 与 PR HEAD ${prRes.headOid.slice(0, 12)} 不同，将打包本地版本及未提交修改。`);
+      }
+    } else {
+      targetDir = resolveWorktreeTarget(opts.positional[0] || '');
+    }
     if (git(targetDir, ['rev-parse', '--is-inside-work-tree'], true).status !== 0) {
       die(`目标不在 Git 仓库中：${targetDir}`);
     }
@@ -974,7 +998,7 @@ function main() {
     const branchName = git(targetDir, ['rev-parse', '--abbrev-ref', 'HEAD']).stdout.trim();
     const dirBase = path.basename(targetDir);
 
-    let baseRef = opts.baseRef;
+    let baseRef = opts.baseRef || prRes?.baseRef || 'main';
     if (git(targetDir, ['rev-parse', '--verify', baseRef], true).status !== 0) {
       if (git(targetDir, ['rev-parse', '--verify', `origin/${baseRef}`], true).status === 0) {
         baseRef = `origin/${baseRef}`;
@@ -1043,7 +1067,7 @@ function main() {
     }
 
     if (opts.compressFlag === 'on') repomixExtraArgs.push('--compress');
-    const slug = sanitizeName(dirBase) || sanitizeName(branchName) || 'branch';
+    const slug = opts.prNum ? `pr${opts.prNum}` : sanitizeName(dirBase) || sanitizeName(branchName) || 'branch';
     outFile = opts.customOut || path.join(OUT_DIR, `review-${slug}.${ext}`);
     reviewMeta = { branchName, baseRef, mergeBase, commitLog };
     info(`模式=review | 目标=${dirBase} (branch: ${branchName}, base: ${baseRef})`);
@@ -1176,7 +1200,7 @@ function main() {
 
   let discoveredRefs = [];
   if (opts.prNum) {
-    const prRes = fetchPrAndReviews(ghRepo, opts.prNum, opts.style, opts.noPrComments);
+    prRes ??= fetchPrAndReviews(ghRepo, opts.prNum, opts.style, opts.noPrComments);
     extraSections.push(prRes.text);
     discoveredRefs = prRes.discoveredRefs;
     stats.prComments = prRes.prComments;
