@@ -261,7 +261,7 @@ export function ComposerBar({ isDocked = false }: { isDocked?: boolean }) {
             }}
             role="status"
           >
-            <span>会话队列已暂停，新消息、Cron 与外部触发将暂存于 WAL Inbox</span>
+            <span>会话队列已暂停，新消息与定时任务将暂缓执行</span>
             <button
               type="button"
               onClick={() => void toggleSessionPause(activeSession.id)}
@@ -354,7 +354,7 @@ export function ComposerBar({ isDocked = false }: { isDocked?: boolean }) {
                           className="px-2.5 py-1.5 text-[11.5px] eri-hairline-b"
                           style={{ color: 'var(--text-muted)' }}
                         >
-                          中途切换模型自动执行无损 TransformMessages 归一化
+                          中途切换模型会自动保留并适配当前对话历史
                         </div>
 
                         {hasGroupedCatalog ? (

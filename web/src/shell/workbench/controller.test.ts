@@ -1275,4 +1275,134 @@ describe('WorkbenchController live integration', () => {
     expect(msgs).toHaveLength(TOTAL_PAGES);
     expect(msgs.at(-1)?.id).toBe(`msg_${TOTAL_PAGES}`);
   });
+
+  it('keeps new sessions in draft mode without POST /api/sessions until first message, preserves draftProjectId across resync, and uses natural Chinese toasts', async () => {
+    const project = makeProject({ id: 'prj_1', name: 'Eri Core' });
+    const existing = makeSession({ id: 'ses_existing', project_id: 'prj_1', title: '旧会话' });
+    const createdBodies: Record<string, unknown>[] = [];
+    const sentUrls: string[] = [];
+    const notifications: string[] = [];
+    let currentInstance = defaultInstance;
+
+    const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      const method = init?.method ?? 'GET';
+      const opts = { instance: currentInstance, seq: 10 };
+      if (url === '/api/capabilities') return jsonRes(CAPS, opts);
+      if (url === '/api/models') return jsonRes(MODELS, opts);
+      if (method === 'GET' && url.startsWith('/api/projects')) return jsonRes(pageBody([project]), opts);
+      if (method === 'DELETE' && url === '/api/projects/prj_1') return jsonRes(undefined, { status: 204, ...opts });
+      if (url.startsWith('/api/sessions/ses_existing/messages')) return jsonRes(pageBody([]), opts);
+      if (url.startsWith('/api/sessions/ses_existing/runs')) return jsonRes(pageBody([]), opts);
+      if (method === 'GET' && url.startsWith('/api/sessions')) return jsonRes(pageBody([existing]), opts);
+      if (method === 'POST' && url === '/api/sessions') {
+        const body = parseBody(init);
+        createdBodies.push(body);
+        return jsonRes(
+          makeSession({
+            id: 'ses_created_1',
+            project_id: String(body.project_id ?? ''),
+            title: String(body.title ?? ''),
+            active_model: String(body.active_model ?? ''),
+          }),
+          { status: 201, ...opts }
+        );
+      }
+      if (method === 'POST' && url === '/api/sessions/ses_created_1/messages') {
+        sentUrls.push(url);
+        return jsonRes(
+          {
+            event_id: 'evt_first',
+            idempotency_key: 'k_first',
+            session_id: 'ses_created_1',
+            run_id: '',
+            status: 'pending',
+            deduplicated: false,
+          } satisfies DTO.SendMessageResponse,
+          { status: 202, ...opts }
+        );
+      }
+      if (method === 'PATCH' && url === '/api/sessions/ses_created_1') {
+        const body = parseBody(init);
+        return jsonRes(
+          makeSession({
+            id: 'ses_created_1',
+            project_id: 'prj_1',
+            active_model: String(body.active_model ?? 'openai/gpt-5'),
+            version: 2,
+          }),
+          opts
+        );
+      }
+      if (method === 'POST' && url === '/api/sessions/ses_created_1/pause') {
+        return jsonRes(
+          makeSession({ id: 'ses_created_1', project_id: 'prj_1', paused: true, version: 3 }),
+          opts
+        );
+      }
+      throw new Error(`Unexpected: ${method} ${url}`);
+    });
+    vi.stubGlobal('fetch', fetchMock);
+
+    const controller = new WorkbenchController({ onNotify: (m) => notifications.push(m) });
+    stop = controller.start();
+    const es1 = await waitForSSE(0);
+    expect(controller.getSnapshot().activeSessionId).toBe('ses_existing');
+
+    // Repeatedly entering blank draft mode (unassigned & project-bound) must NOT call POST /api/sessions
+    controller.startDraftSession('');
+    controller.startDraftSession('prj_1');
+    controller.startDraftSession('prj_1');
+    expect(createdBodies).toHaveLength(0);
+    expect(controller.getSnapshot().activeSessionId).toBe('');
+    expect(controller.getSnapshot().draftProjectId).toBe('prj_1');
+    expect(controller.getSnapshot().activeSession.projectId).toBe('prj_1');
+
+    // Explicit draft mode survives SSE resync without snapping back to existing session
+    currentInstance = `${defaultInstance}_restarted`;
+    es1.emit('resync_required', 0, {
+      instance_id: currentInstance,
+      resync: {
+        reason: 'server_restarted',
+        requested_after_seq: 10,
+        latest_seq: 10,
+        oldest_buffered_seq: 1,
+        expected_instance_id: defaultInstance,
+        current_instance_id: currentInstance,
+      },
+    });
+    await waitForSSE(1);
+    expect(controller.getSnapshot().activeSessionId).toBe('');
+    expect(controller.getSnapshot().draftProjectId).toBe('prj_1');
+
+    // Selecting draft model & sending first message creates session atomically with draftProjectId + first-line title
+    await controller.setSessionModel('', 'openai/gpt-5');
+    const ok = await controller.sendUserMessage('优化 Core Shell 顶栏与空态\n附第二行补充说明');
+    expect(ok).toBe(true);
+    expect(createdBodies).toEqual([
+      {
+        project_id: 'prj_1',
+        title: '优化 Core Shell 顶栏与空态',
+        active_model: 'openai/gpt-5',
+      },
+    ]);
+    expect(sentUrls).toEqual(['/api/sessions/ses_created_1/messages']);
+    expect(controller.getSnapshot().activeSessionId).toBe('ses_created_1');
+    expect(controller.getSnapshot().draftProjectId).toBe('');
+
+    // Model switch & pause queue toasts avoid internal terms (TransformMessages / WAL Inbox)
+    await controller.setSessionModel('ses_created_1', 'anthropic/claude-sonnet-4-5');
+    await controller.toggleSessionPause('ses_created_1');
+    await controller.sendUserMessage('队列暂停期间发送的消息');
+    const joinedToasts = notifications.join('\n');
+    expect(joinedToasts).toContain('已切换至 Claude Sonnet 4.5');
+    expect(joinedToasts).not.toContain('TransformMessages');
+    expect(joinedToasts).not.toContain('WAL Inbox');
+
+    // Deleting a project clears draftProjectId pointing to it
+    controller.startDraftSession('prj_1');
+    expect(controller.getSnapshot().draftProjectId).toBe('prj_1');
+    await controller.deleteProject('prj_1');
+    expect(controller.getSnapshot().draftProjectId).toBe('');
+  });
 });

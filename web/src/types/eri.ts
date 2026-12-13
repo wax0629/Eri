@@ -374,7 +374,9 @@ export interface WorkbenchStateContextValue {
   sessions: Session[];
   activeSessionId: string;
   activeSession: Session;
+  draftProjectId?: string;
   selectSession: (sessionId: string) => void;
+  startDraftSession?: (projectId?: string) => void;
   createProject?: (name: string, repoRef?: string) => Promise<Project | null>;
   renameProject?: (projectId: string, name: string) => Promise<Project | null>;
   deleteProject?: (projectId: string) => Promise<boolean>;
