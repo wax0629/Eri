@@ -231,7 +231,7 @@ tasks:
       - printf '✓ [dev:reset] 已重置本地开发目录 %s\n' '{{.DEV_HOME}}'
 
   pack:
-    desc: 跨平台打包代码/PR/Issue 上下文供 Gemini 网页端 Carbon 评审（例：task pack -- review pr99 --pr 99 --open）
+    desc: 跨平台打包代码/PR/Issue 上下文供 Gemini 网页端 Carbon 评审（例：task pack -- review --pr 118 --open）
     cmds:
       - node scripts/carbon-pack/pack.mjs {{.CLI_ARGS}}
 
