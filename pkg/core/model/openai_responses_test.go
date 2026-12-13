@@ -322,6 +322,138 @@ func TestOpenAIResponsesRequestMappingAndAuth(t *testing.T) {
 	})
 }
 
+func TestOpenAIResponsesThinkingGatingRegression(t *testing.T) {
+	t.Parallel()
+
+	inferredDeepSeek := model.InferModelConfig(
+		model.WireAPIOpenAIResponses,
+		model.MetadataHint{ID: "deepseek-chat"},
+	).ToSpec("ds", model.ProviderConfig{WireAPI: model.WireAPIOpenAIResponses})
+
+	baseReasoningSpec := func(offParam string, compat *model.CompatConfig) model.ModelSpec {
+		spec := testkit.Spec("openai", model.WireAPIOpenAIResponses, "o3")
+		spec.Reasoning = true
+		spec.DefaultThinking = model.ThinkingLevelMedium
+		spec.ThinkingLevelMap = testkit.ThinkingMap(map[model.ThinkingLevel]string{
+			model.ThinkingLevelOff:    offParam,
+			model.ThinkingLevelMedium: "medium",
+			model.ThinkingLevelHigh:   "high",
+		}, model.ThinkingLevelLow, model.ThinkingLevelXHigh, model.ThinkingLevelMax, model.ThinkingLevelUltra)
+		spec.Compat = compat
+		return spec
+	}
+
+	nonReasoningExplicitMap := testkit.Spec("ds", model.WireAPIOpenAIResponses, "deepseek-chat")
+	nonReasoningExplicitMap.Reasoning = false
+	nonReasoningExplicitMap.ThinkingLevelMap = testkit.ThinkingMap(map[model.ThinkingLevel]string{
+		model.ThinkingLevelOff:  "none",
+		model.ThinkingLevelHigh: "high",
+	})
+
+	clampedOffSpec := testkit.Spec("ds", model.WireAPIOpenAIResponses, "deepseek-reasoner")
+	clampedOffSpec.Reasoning = true
+	clampedOffSpec.ThinkingLevelMap = testkit.ThinkingMap(map[model.ThinkingLevel]string{
+		model.ThinkingLevelOff:  "off",
+		model.ThinkingLevelHigh: "high",
+	}, model.ThinkingLevelLow, model.ThinkingLevelMedium, model.ThinkingLevelXHigh, model.ThinkingLevelMax, model.ThinkingLevelUltra)
+
+	for _, tc := range []struct {
+		name        string
+		spec        model.ModelSpec
+		desired     model.ThinkingLevel
+		wantEffort  string
+		wantInclude bool
+	}{
+		{
+			name:    "inferred_non_reasoning_deepseek_default_off",
+			spec:    inferredDeepSeek,
+			desired: "",
+		},
+		{
+			name:    "inferred_non_reasoning_deepseek_high_clamped_off",
+			spec:    inferredDeepSeek,
+			desired: model.ThinkingLevelHigh,
+		},
+		{
+			name:    "non_reasoning_explicit_map_omits_reasoning",
+			spec:    nonReasoningExplicitMap,
+			desired: model.ThinkingLevelOff,
+		},
+		{
+			name:    "reasoning_off_placeholder_omitted",
+			spec:    baseReasoningSpec("off", nil),
+			desired: model.ThinkingLevelOff,
+		},
+		{
+			name:    "reasoning_off_placeholder_case_and_whitespace_omitted",
+			spec:    baseReasoningSpec("  OFF \t", nil),
+			desired: model.ThinkingLevelOff,
+		},
+		{
+			name:    "reasoning_clamped_to_off_placeholder_omitted",
+			spec:    clampedOffSpec,
+			desired: model.ThinkingLevelLow,
+		},
+		{
+			name:       "reasoning_off_explicit_none_passthrough",
+			spec:       baseReasoningSpec("none", nil),
+			desired:    model.ThinkingLevelOff,
+			wantEffort: "none",
+		},
+		{
+			name:       "reasoning_off_explicit_minimal_trimmed_passthrough",
+			spec:       baseReasoningSpec(" minimal ", nil),
+			desired:    model.ThinkingLevelOff,
+			wantEffort: "minimal",
+		},
+		{
+			name:    "compat_supports_reasoning_effort_false_omits_active",
+			spec:    baseReasoningSpec("none", &model.CompatConfig{SupportsReasoningEffort: testkit.Ptr(false)}),
+			desired: model.ThinkingLevelHigh,
+		},
+		{
+			name:    "compat_supports_reasoning_effort_false_omits_off_none",
+			spec:    baseReasoningSpec("none", &model.CompatConfig{SupportsReasoningEffort: testkit.Ptr(false)}),
+			desired: model.ThinkingLevelOff,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			srv, captured := startResponsesCaptureServer(t, http.StatusOK, completedResponsesSSE(""))
+			spec := tc.spec.Clone()
+			spec.BaseURL = srv.URL
+			p := model.NewOpenAIResponsesProvider(model.WithOpenAIResponsesHTTPClient(srv.Client()))
+			if _, err := contract.CollectStream(context.Background(), p, &model.GenerateRequest{
+				Model:         spec,
+				Messages:      []model.Message{testkit.UserText("hello")},
+				ThinkingLevel: tc.desired,
+			}); err != nil {
+				t.Fatalf("CollectStream: %v", err)
+			}
+
+			var decoded map[string]any
+			if err := json.Unmarshal((<-captured).body, &decoded); err != nil {
+				t.Fatalf("unmarshal request body: %v", err)
+			}
+			_, hasInclude := decoded["include"]
+			if hasInclude != tc.wantInclude {
+				t.Fatalf("hasInclude = %v, want %v (body=%v)", hasInclude, tc.wantInclude, decoded)
+			}
+			rawReasoning, hasReasoning := decoded["reasoning"]
+			if tc.wantEffort == "" {
+				if hasReasoning {
+					t.Fatalf("unexpected reasoning field %#v, want omitted", rawReasoning)
+				}
+				return
+			}
+			reasoningObj, ok := rawReasoning.(map[string]any)
+			if !hasReasoning || !ok || reasoningObj["effort"] != tc.wantEffort {
+				t.Fatalf("reasoning = %#v, want effort=%q", rawReasoning, tc.wantEffort)
+			}
+		})
+	}
+}
+
 func TestOpenAIResponsesValidationAndURLResolution(t *testing.T) {
 	t.Parallel()
 

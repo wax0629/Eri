@@ -157,14 +157,7 @@ func (p *OpenAIResponsesProvider) buildStreamRequest(req *GenerateRequest) (HTTP
 		storeFalse := false
 		payload.Store = &storeFalse
 	}
-	if compat == nil || compat.SupportsReasoningEffort == nil || *compat.SupportsReasoningEffort {
-		if clamped, effort, ok := ResolveThinkingParam(targetSpec, req.ThinkingLevel); ok && effort != "" {
-			payload.Reasoning = &responsesReasoningParam{Effort: effort}
-			if clamped != ThinkingLevelOff && supportsStore {
-				payload.Include = []string{"reasoning.encrypted_content"}
-			}
-		}
-	}
+	payload.Reasoning, payload.Include = resolveResponsesReasoning(targetSpec, req.ThinkingLevel, compat, supportsStore)
 	rawBody, err := json.Marshal(payload)
 	if err != nil {
 		return HTTPStreamRequest{}, newResponsesErr(prov, ProviderErrorInvalidInput, "marshal openai-responses request", err)
@@ -173,6 +166,25 @@ func (p *OpenAIResponsesProvider) buildStreamRequest(req *GenerateRequest) (HTTP
 		Provider: prov, Method: http.MethodPost, URL: endpointURL, WireAPI: WireAPIOpenAIResponses,
 		Headers: mergeResponsesHeaders(p.headers, compat), Body: rawBody, Auth: p.auth,
 	}, nil
+}
+
+func resolveResponsesReasoning(spec ModelSpec, desired ThinkingLevel, compat *CompatConfig, supportsStore bool) (*responsesReasoningParam, []string) {
+	if !spec.Reasoning || (compat != nil && compat.SupportsReasoningEffort != nil && !*compat.SupportsReasoningEffort) {
+		return nil, nil
+	}
+	clamped, rawEffort, ok := ResolveThinkingParam(spec, desired)
+	if !ok {
+		return nil, nil
+	}
+	effort := strings.TrimSpace(rawEffort)
+	if effort == "" || strings.EqualFold(effort, "off") {
+		return nil, nil
+	}
+	var include []string
+	if clamped != ThinkingLevelOff && supportsStore {
+		include = []string{"reasoning.encrypted_content"}
+	}
+	return &responsesReasoningParam{Effort: effort}, include
 }
 
 func buildOpenAIResponsesURL(provider, specBaseURL, fallbackBaseURL string) (string, error) {
