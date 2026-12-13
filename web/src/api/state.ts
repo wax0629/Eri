@@ -6,6 +6,7 @@ export interface EventSnapshot {
   messages?: Message[];
   runs?: Run[];
   actions?: Action[];
+  /** Only events fetched by known IDs. The server has no queue listing endpoint. */
   inbox?: InboxEvent[];
 }
 
@@ -21,11 +22,12 @@ export interface EventState {
   sessions: ReadonlyMap<string, Summary<Session, 'id'>>;
   runs: ReadonlyMap<string, LiveRun>;
   actions: ReadonlyMap<string, LiveAction>;
+  /** An empty map cannot establish that the server queue is empty. */
+  inboxCoverage: 'unknown' | 'known_ids';
   inbox: ReadonlyMap<string, LiveInbox>;
   messages: ReadonlyMap<string, LiveMessage>;
   drafts: ReadonlyMap<string, Draft>;
   committedSteps: ReadonlySet<string>;
-  interruptedSteps: ReadonlySet<string>;
 }
 
 function assistantStep(message: LiveMessage) {
@@ -33,9 +35,7 @@ function assistantStep(message: LiveMessage) {
     ? stepKey({ ...message, run_id: message.run_id }) : undefined;
 }
 
-export function snapshotState(
-  cursor: Cursor, snapshot: EventSnapshot, interruptedSteps: ReadonlySet<string> = new Set(),
-): EventState {
+export function snapshotState(cursor: Cursor, snapshot: EventSnapshot): EventState {
   const messages = new Map<string, Message>();
   const committedSteps = new Set<string>();
   for (const message of snapshot.messages ?? []) {
@@ -46,10 +46,10 @@ export function snapshotState(
   }
   return {
     cursor, messages, committedSteps, drafts: new Map(),
-    interruptedSteps: new Set([...interruptedSteps].filter(key => !committedSteps.has(key))),
     sessions: new Map(snapshot.sessions?.map(s => [s.id, s])),
     runs: new Map(snapshot.runs?.map(r => [r.id, r])),
     actions: new Map(snapshot.actions?.map(a => [a.id, a])),
+    inboxCoverage: snapshot.inbox?.length ? 'known_ids' : 'unknown',
     inbox: new Map(snapshot.inbox?.map(e => [e.event_id, e])),
   };
 }
@@ -66,12 +66,7 @@ function withoutSession<T extends { session_id: string }>(map: ReadonlyMap<strin
 const actionRank = { pending: 0, running: 1, UNKNOWN: 2, ACCEPTED: 3, BLOCKED: 3 };
 
 export function reduceEvent(state: EventState, event: EriEvent): EventState {
-  if (event.type === 'resync_required') {
-    return {
-      ...state, drafts: new Map(),
-      interruptedSteps: new Set([...state.interruptedSteps, ...state.drafts.keys()]),
-    };
-  }
+  if (event.type === 'resync_required') return { ...state, drafts: new Map() };
   const { instance_id, seq, session_id } = event;
   if (instance_id !== state.cursor.instance_id || seq <= state.cursor.seq) return state;
   const next = { ...state, cursor: { instance_id, seq } };
@@ -84,13 +79,14 @@ export function reduceEvent(state: EventState, event: EriEvent): EventState {
         const sessions = new Map(state.sessions);
         sessions.delete(id);
         const messages = withoutSession(state.messages, id);
+        const inbox = withoutSession(state.inbox, id);
         return {
           ...next, sessions, messages,
           committedSteps: new Set([...messages.values()].map(assistantStep).filter(k => k !== undefined)),
           runs: withoutSession(state.runs, id),
           actions: withoutSession(state.actions, id),
           drafts: withoutSession(state.drafts, id),
-          inbox: withoutSession(state.inbox, id),
+          inbox, inboxCoverage: inbox.size ? 'known_ids' : 'unknown',
         };
       }
       if (old && (action === 'forked' || ('version' in data && data.version <= (old.version ?? 0)))) break;
@@ -101,6 +97,7 @@ export function reduceEvent(state: EventState, event: EriEvent): EventState {
       const { event_id } = event.data;
       const old = state.inbox.get(event_id);
       if (old && old.status !== 'pending') break;
+      next.inboxCoverage = 'known_ids';
       next.inbox = new Map(state.inbox).set(event_id, {
         ...old, ...event.data, run_id: event.data.run_id ?? event.run_id ?? '',
       });
@@ -119,21 +116,25 @@ export function reduceEvent(state: EventState, event: EriEvent): EventState {
       }
       break;
     }
-    case 'run.step.started':
-    case 'run.stream': {
+    case 'run.step.started': {
       const { run_id, step_no } = event;
       const key = stepKey(event);
       const run = state.runs.get(run_id);
-      // #89: a snapshot cannot recover the missing prefix of an interrupted step.
-      if (terminal(run) || state.committedSteps.has(key) || state.interruptedSteps.has(key)) break;
+      if (terminal(run) || state.committedSteps.has(key) || state.drafts.has(key)) break;
       if (!run || run.current_step < step_no) {
         next.runs = new Map(state.runs).set(run_id, {
           ...run, id: run_id, session_id, status: 'running', current_step: step_no,
         });
       }
-      const draft = state.drafts.get(key) ?? { session_id, run_id, step_no, content: [] };
-      next.drafts = new Map(state.drafts).set(key,
-        event.type === 'run.stream' ? appendStream(draft, event.stream) : draft);
+      next.drafts = new Map(state.drafts).set(key, { session_id, run_id, step_no, content: [] });
+      break;
+    }
+    case 'run.stream': {
+      // #89: only a step start proves we have the prefix. Native reconnect keeps
+      // the draft, whereas any new HTTP snapshot resets this evidence.
+      const key = stepKey(event);
+      const draft = state.drafts.get(key);
+      if (draft) next.drafts = new Map(state.drafts).set(key, appendStream(draft, event.stream));
       break;
     }
     case 'message.appended': {
@@ -147,11 +148,6 @@ export function reduceEvent(state: EventState, event: EriEvent): EventState {
         drafts.delete(key);
         next.drafts = drafts;
         next.committedSteps = new Set(state.committedSteps).add(key);
-        if (state.interruptedSteps.has(key)) {
-          const interrupted = new Set(state.interruptedSteps);
-          interrupted.delete(key);
-          next.interruptedSteps = interrupted;
-        }
       }
       break;
     }

@@ -28,7 +28,7 @@ export class StaleSnapshotError extends Error {
 // Request order disambiguates a late first sighting of an old instance.
 // Remember retired IDs too, including responses from overlapping requests.
 let issued = 0;
-let instanceStarted = 0;
+let latestOrder = 0;
 let latest: Cursor | undefined;
 const retired = new Set<string>();
 
@@ -44,13 +44,14 @@ function sample(headers: Headers, order: number): Cursor | undefined {
   if (!Number.isSafeInteger(seq)) return;
   const cursor = { instance_id, seq };
   if (latest?.instance_id !== instance_id) {
-    if (order < instanceStarted || retired.has(instance_id)) throw new StaleSnapshotError();
+    // Keep the response identity for the caller without reviving an old watermark.
+    if (order < latestOrder || retired.has(instance_id)) return cursor;
     if (latest) retired.add(latest.instance_id);
-    instanceStarted = order;
     latest = cursor;
   } else if (seq > latest.seq) {
     latest = cursor;
   }
+  latestOrder = Math.max(latestOrder, order);
   return cursor;
 }
 
@@ -63,6 +64,7 @@ export async function request<T>(
   signal?: AbortSignal,
   observe?: (cursor: Cursor) => void,
 ): Promise<T> {
+  if (observe && method !== 'GET') throw new TypeError('Snapshot loads are read-only');
   const order = ++issued;
   const headers = new Headers({ Accept: 'application/json' });
   if (method !== 'GET') headers.set('Content-Type', 'application/json');
@@ -80,7 +82,11 @@ export async function request<T>(
   }
   const result = response.status === 204 ? undefined : await response.json();
   signal?.throwIfAborted();
-  if (cursor && latest?.instance_id !== cursor.instance_id) throw new StaleSnapshotError();
+  // A completed mutation remains acknowledged even if another request observed a
+  // restart while headers or JSON were in flight. Only reads can be stale snapshots.
+  if (method === 'GET' && cursor && latest?.instance_id !== cursor.instance_id) {
+    throw new StaleSnapshotError();
+  }
   if (observe && isApi) {
     if (!cursor) throw new Error('Missing or invalid snapshot cursor');
     observe(cursor);

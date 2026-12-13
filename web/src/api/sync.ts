@@ -1,4 +1,4 @@
-import { captureSnapshot, latestSnapshot, type ApiClient } from './client';
+import { captureSnapshot, latestSnapshot, type SnapshotClient } from './client';
 import type { EriEvent } from './events';
 import { reduceEvent, snapshotState, type EventSnapshot, type EventState } from './state';
 
@@ -13,7 +13,7 @@ const eventTypes = [
 
 export interface EventOptions<T extends EventSnapshot> {
   /** Read all resources through this scoped client. Return data without updating UI. */
-  load: (api: ApiClient) => Promise<T>;
+  load: (api: SnapshotClient) => Promise<T>;
   /** Called once per complete snapshot, including after resync. */
   onSnapshot: (state: EventState, snapshot: T) => void;
   onChange: (state: EventState, event: EriEvent) => void;
@@ -33,7 +33,6 @@ export function startEvents<T extends EventSnapshot>(options: EventOptions<T>): 
   let controller: AbortController | undefined;
   let retry: ReturnType<typeof setTimeout> | undefined;
   let backoff = 1000;
-  let interruptedSteps: ReadonlySet<string> | undefined;
 
   function disconnect() {
     const old = source;
@@ -65,7 +64,7 @@ export function startEvents<T extends EventSnapshot>(options: EventOptions<T>): 
     try {
       const { value, cursor } = await captureSnapshot(options.load, signal);
       if (signal.aborted) return;
-      let state = snapshotState(cursor, value, interruptedSteps);
+      let state = snapshotState(cursor, value);
       const es = new EventSource(
         `/api/events?after_seq=${cursor.seq}&instance_id=${encodeURIComponent(cursor.instance_id)}`,
       );
@@ -102,7 +101,6 @@ export function startEvents<T extends EventSnapshot>(options: EventOptions<T>): 
           if (next === state) return;
           state = next;
           if (event.type === 'resync_required') {
-            interruptedSteps = state.interruptedSteps;
             disconnect();
             options.onChange(state, event);
             void reload();

@@ -148,3 +148,47 @@ it('rejects late old-instance responses and mixed snapshots even when the new se
   await expect(api.listAuth()).rejects.toBeInstanceOf(StaleSnapshotError);
   expect(latestSnapshot()).toEqual({ instance_id: 'new', seq: 1 });
 });
+
+it.each(['headers', 'body'])('preserves a successful write across restart during response %s delivery', async phase => {
+  const old = 'posted-' + phase;
+  const current = 'restarted-' + phase;
+  const receipt = { event_id: 'e', idempotency_key: 'server-generated', status: 'pending' };
+  let release!: () => void;
+  const delayed = new Promise<void>(resolve => { release = resolve; });
+  const accepted = response(old, 39, receipt, 202);
+  if (phase === 'body') vi.spyOn(accepted, 'json').mockImplementation(() => delayed.then(() => receipt));
+  const fetch = vi.fn().mockResolvedValueOnce(response(old, 38))
+    .mockReturnValueOnce(phase === 'headers' ? delayed.then(() => accepted) : Promise.resolve(accepted))
+    .mockResolvedValueOnce(response(current, 1));
+  vi.stubGlobal('fetch', fetch);
+  await api.getModels();
+  const posted = api.sendMessage('s', { text: 'once' });
+  await api.listSessions();
+  release();
+  await expect(posted).resolves.toEqual(receipt);
+  expect(latestSnapshot()).toEqual({ instance_id: current, seq: 1 });
+  expect(fetch).toHaveBeenCalledTimes(3);
+});
+
+it('ignores an unseen older instance after a newer request reconfirms the current instance', async () => {
+  let release!: (r: Response) => void;
+  vi.stubGlobal('fetch', vi.fn().mockResolvedValueOnce(response('current', 3))
+    .mockReturnValueOnce(new Promise<Response>(r => { release = r; }))
+    .mockResolvedValueOnce(response('current', 4)));
+  await api.listProjects();
+  const late = api.listSessions();
+  await api.getModels();
+  release(response('unseen', 99));
+  await expect(late).rejects.toBeInstanceOf(StaleSnapshotError);
+  expect(latestSnapshot()).toEqual({ instance_id: 'current', seq: 4 });
+});
+
+it('prevents snapshot retries from repeating a mutation', async () => {
+  const fetch = vi.fn();
+  vi.stubGlobal('fetch', fetch);
+  await expect(captureSnapshot(async client => {
+    // @ts-expect-error Snapshot clients also reject writes at the type boundary.
+    return client.sendMessage('s', { text: 'unsafe retry' });
+  })).rejects.toThrow('Snapshot loads are read-only');
+  expect(fetch).not.toHaveBeenCalled();
+});

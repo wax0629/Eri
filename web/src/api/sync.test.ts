@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
-import { latestSnapshot, type ApiClient } from './client';
+import { latestSnapshot, type SnapshotClient } from './client';
 import { startEvents, stepKey, type EventState, type EriEvent } from './sync';
 
 class FakeSource extends EventTarget {
@@ -50,7 +50,7 @@ const onError = vi.fn();
 const onSnapshot = vi.fn((value: EventState) => { state = value; });
 const onChange = vi.fn((value: EventState) => { state = value; });
 const options = {
-  load: async (api: ApiClient) => ({ messages: (await api.listMessages('s')).items }),
+  load: async (api: SnapshotClient) => ({ messages: (await api.listMessages('s')).items }),
   onSnapshot, onChange, onError,
 };
 
@@ -81,18 +81,19 @@ it('starts at the earliest pre-handler sample and lets native reconnect replay w
   const es = await connected();
   expect(es.url).toBe('/api/events?after_seq=2&instance_id=a%2Fb');
   expect(latestSnapshot()?.seq).toBe(9);
-  es.text(3, 'ha');
+  es.emit('run.step.started', 3, { data: step });
+  es.text(4, 'ha');
   const previous = state;
   es.readyState = 0;
   es.onerror?.();
   expect(es.close).not.toHaveBeenCalled();
-  es.text(3, 'ha');
-  es.text(2, 'late');
   es.text(4, 'ha');
+  es.text(2, 'late');
+  es.text(5, 'ha');
   expect(state.drafts.get(key)?.content[0].text).toBe('haha');
   expect(previous.drafts.get(key)?.content[0].text).toBe('ha');
   expect(FakeSource.all).toHaveLength(1);
-  expect(onChange).toHaveBeenCalledTimes(2);
+  expect(onChange).toHaveBeenCalledTimes(3);
   expect(fetch).toHaveBeenCalledTimes(2);
   expect(onError).not.toHaveBeenCalled();
 });
@@ -155,22 +156,26 @@ it('does not regress versioned sessions, terminal actions, claims or runs during
   es.emit('inbox.updated', 5, { data: inbox });
   const run = { run_id: 'r', session_id: 's', status: 'running', current_step: 0, epoch: 1 };
   es.emit('run.started', 6, { data: run });
-  es.text(7, 'partial');
-  es.emit('run.stream', 8, { run_id: 'other', session_id: 'other', stream: { type: 'error', error: 'oops' } });
-  es.emit('action.updated', 9, { data: { action_id: 'a', state: 'UNKNOWN' } });
-  es.emit('action.updated', 10, { data: { action_id: 'a', state: 'running' } });
-  es.emit('run.finished', 11, { data: { ...run, status: 'aborted' } });
-  es.emit('run.started', 12, { data: run });
-  es.text(13, 'late');
+  es.emit('run.step.started', 7, { data: step });
+  const other = { ...step, run_id: 'other', session_id: 'other' };
+  es.emit('run.step.started', 8, { ...other, data: other });
+  es.text(9, 'partial');
+  es.emit('run.stream', 10, { run_id: 'other', session_id: 'other', stream: { type: 'error', error: 'oops' } });
+  es.emit('action.updated', 11, { data: { action_id: 'a', state: 'UNKNOWN' } });
+  es.emit('action.updated', 12, { data: { action_id: 'a', state: 'running' } });
+  es.emit('run.finished', 13, { data: { ...run, status: 'aborted' } });
+  es.emit('run.started', 14, { data: run });
+  es.text(15, 'late');
   expect(state.sessions.get('s')?.paused).toBe(true);
   expect(state.inbox.get('e')?.status).toBe('claimed');
   expect(state.actions.get('a')?.state).toBe('UNKNOWN');
   expect(state.runs.get('r')?.status).toBe('aborted');
   expect([...state.drafts.values()]).toMatchObject([{ run_id: 'other', error: 'oops' }]);
-  es.emit('action.updated', 14, { data: { action_id: 'a', state: 'ACCEPTED' } });
+  es.emit('action.updated', 16, { data: { action_id: 'a', state: 'ACCEPTED' } });
   expect(state.actions.get('a')?.state).toBe('ACCEPTED');
-  es.emit('session.updated', 15, { data: { action: 'deleted', session_id: 's' } });
+  es.emit('session.updated', 17, { data: { action: 'deleted', session_id: 's' } });
   expect(state.actions.size + state.sessions.size + state.inbox.size).toBe(0);
+  expect(state.inboxCoverage).toBe('unknown');
   expect(state.drafts.size).toBe(1);
 });
 
@@ -187,11 +192,13 @@ it.each(['cursor_evicted', 'slow_consumer', 'server_restarted'])(
     vi.stubGlobal('fetch', fetch);
     stop = startEvents(options);
     const es = await connected();
-    es.text(43, 'partial');
+    es.emit('run.step.started', 43, { data: step });
+    es.text(44, 'partial');
+    expect(state.drafts.size).toBe(1);
     es.emit('resync_required', 0, { instance_id: current, resync: { reason, latest_seq: 65 } });
     expect(es.close).toHaveBeenCalledTimes(1);
     expect(state.drafts.size).toBe(0);
-    es.text(44, 'stale');
+    es.text(45, 'stale');
     const next = await connected(1);
     expect(next.url).toBe('/api/events?after_seq=70&instance_id=' + current);
     expect(state.messages.get('m')?.metadata).toEqual({});
@@ -210,7 +217,8 @@ it('waits for a durable message instead of showing only a suffix after resync (#
     .mockResolvedValueOnce(page('gap', 6, [run])));
   stop = startEvents({ ...options, load: async api => ({ runs: (await api.listRuns('s')).items }) });
   const es = await connected();
-  es.text(1, 'start');
+  es.emit('run.step.started', 1, { data: step });
+  es.text(2, 'start');
   es.emit('resync_required', 0, { resync: { reason: 'slow_consumer' } });
   const next = await connected(1);
   next.text(7, 'tail');
@@ -218,7 +226,8 @@ it('waits for a durable message instead of showing only a suffix after resync (#
   expect(state.runs.get('r')?.status).toBe('running');
   next.emit('message.appended', 8, { data: message });
   expect(state.messages.get('m')?.content).toEqual(message.content);
-  next.emit('run.stream', 9, { step_no: 2, stream: { type: 'text_delta', delta: 'next' } });
+  next.emit('run.step.started', 9, { step_no: 2, data: { ...step, step_no: 2 } });
+  next.emit('run.stream', 10, { step_no: 2, stream: { type: 'text_delta', delta: 'next' } });
   expect(state.drafts.get(stepKey({ ...step, step_no: 2 }))?.content[0].text).toBe('next');
 });
 
@@ -247,4 +256,37 @@ it('replaces the page owner and cancels late snapshots, stale cleanups and pendi
   await vi.advanceTimersByTimeAsync(30000);
   expect(fetch).toHaveBeenCalledTimes(4);
   expect(recovered.close).toHaveBeenCalledTimes(1);
+});
+
+it.each(['initial', 'resync', 'closed'])('never opens an unseen step from a suffix on %s load', async mode => {
+  vi.useFakeTimers();
+  const instance = 'mid-step-' + mode;
+  vi.stubGlobal('fetch', vi.fn().mockResolvedValueOnce(page(instance, 8))
+    .mockResolvedValueOnce(page(instance, 20)));
+  stop = startEvents(options);
+  let es = await connected();
+  if (mode === 'resync') {
+    es.emit('resync_required', 0, { resync: { reason: 'cursor_evicted' } });
+    es = await connected(1);
+  } else if (mode === 'closed') {
+    es.readyState = FakeSource.CLOSED;
+    es.onerror?.();
+    await vi.advanceTimersByTimeAsync(1000);
+    es = await connected(1);
+  }
+  es.emit('run.stream', 21, { step_no: 2, stream: { type: 'text_delta', delta: 'tail' } });
+  expect(state.cursor.seq).toBe(21);
+  expect(state.drafts.size).toBe(0);
+  es.emit('message.appended', 22, { step_no: 2, data: { ...message, step_no: 2 } });
+  expect(state.messages.get('m')?.content).toEqual(message.content);
+});
+
+it('distinguishes an unknown inbox from the subset of events known by ID', async () => {
+  vi.stubGlobal('fetch', vi.fn().mockResolvedValueOnce(page('inbox-subset', 1)));
+  stop = startEvents(options);
+  const es = await connected();
+  expect(state.inboxCoverage).toBe('unknown');
+  es.emit('inbox.updated', 2, { data: { session_id: 's', event_id: 'e', status: 'pending' } });
+  expect(state.inboxCoverage).toBe('known_ids');
+  expect(state.inbox.get('e')?.status).toBe('pending');
 });

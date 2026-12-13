@@ -105,9 +105,11 @@ function client(signal?: AbortSignal, observe?: (cursor: DTO.Cursor) => void) {
 
 export const api = client();
 export type ApiClient = typeof api;
+export type SnapshotClient = Pick<ApiClient,
+  Extract<keyof ApiClient, 'capabilities' | `get${string}` | `list${string}`>>;
 
 /** Only this load's responses participate. The earliest pre-handler sample covers all resources. */
-export async function captureSnapshot<T>(load: (api: ApiClient) => Promise<T>, signal?: AbortSignal) {
+export async function captureSnapshot<T>(load: (api: SnapshotClient) => Promise<T>, signal?: AbortSignal) {
   let start: DTO.Cursor | undefined;
   const value = await load(client(signal, cursor => {
     if (start && start.instance_id !== cursor.instance_id) throw new StaleSnapshotError();
