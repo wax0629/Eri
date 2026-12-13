@@ -2,20 +2,23 @@
 
 package main
 
-import "golang.org/x/sys/windows"
+import (
+	"unsafe"
 
-const stillActiveExitCode = 259 // Windows STILL_ACTIVE
+	"golang.org/x/sys/windows"
+)
+
+var (
+	modKernel32Test           = windows.NewLazySystemDLL("kernel32.dll")
+	procGetConsoleProcessList = modKernel32Test.NewProc("GetConsoleProcessList")
+)
 
 func isProcessAlive(pid int) bool {
-	h, err := windows.OpenProcess(windows.PROCESS_QUERY_LIMITED_INFORMATION, false, uint32(pid))
-	if err != nil {
-		return false
-	}
-	defer func() { _ = windows.CloseHandle(h) }()
+	return isWindowsProcessRunning(pid)
+}
 
-	var code uint32
-	if err := windows.GetExitCodeProcess(h, &code); err != nil {
-		return false
-	}
-	return code == stillActiveExitCode
+func canDeliverGracefulInterrupt() bool {
+	var pids [1]uint32
+	n, _, _ := procGetConsoleProcessList.Call(uintptr(unsafe.Pointer(&pids[0])), uintptr(len(pids)))
+	return n > 0
 }

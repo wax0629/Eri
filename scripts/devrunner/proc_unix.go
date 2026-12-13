@@ -6,7 +6,10 @@ import (
 	"errors"
 	"os/exec"
 	"syscall"
+	"time"
 )
+
+const unixGroupPollInterval = 20 * time.Millisecond
 
 type platformHandle struct{}
 
@@ -17,30 +20,44 @@ func preparePlatformProcess(cmd *exec.Cmd) (platformHandle, error) {
 	return platformHandle{}, nil
 }
 
-func (h *platformHandle) afterStart(_ *exec.Cmd) {}
+func (h *platformHandle) afterStart(_ *exec.Cmd) error { return nil }
 
-func (h *platformHandle) interrupt(pid int) error {
+func (h *platformHandle) stop(cmd *exec.Cmd, pid int, done <-chan struct{}, grace time.Duration) {
 	if pid <= 0 {
-		return errors.New("invalid process id")
+		<-done
+		return
 	}
-	// Send SIGTERM to the entire process group (-pgid). Both cmd/eri and Node/Vite
-	// handle SIGTERM gracefully to release locks, ports, and child workers.
-	err := syscall.Kill(-pid, syscall.SIGTERM)
-	if errors.Is(err, syscall.ESRCH) {
-		return nil
-	}
-	return err
-}
 
-func (h *platformHandle) forceKill(cmd *exec.Cmd, pid int) {
-	if pid > 0 {
-		if err := syscall.Kill(-pid, syscall.SIGKILL); err == nil || errors.Is(err, syscall.ESRCH) {
-			return
+	// Send SIGTERM to the entire process group (-pgid), even if the root process
+	// has already exited, so lingering descendants (e.g. Vite after npm exits) are
+	// gracefully notified and cleaned up. POSIX keeps the PGID reserved as long as
+	// any member process remains alive.
+	if grace > 0 && isProcessGroupAlive(pid) {
+		_ = syscall.Kill(-pid, syscall.SIGTERM)
+		deadline := time.Now().Add(grace)
+		ticker := time.NewTicker(unixGroupPollInterval)
+		for isProcessGroupAlive(pid) && time.Now().Before(deadline) {
+			<-ticker.C
+		}
+		ticker.Stop()
+	}
+
+	if isProcessGroupAlive(pid) {
+		if err := syscall.Kill(-pid, syscall.SIGKILL); err != nil && !errors.Is(err, syscall.ESRCH) {
+			if cmd != nil && cmd.Process != nil {
+				_ = cmd.Process.Kill()
+			}
 		}
 	}
-	if cmd != nil && cmd.Process != nil {
-		_ = cmd.Process.Kill()
+	<-done
+}
+
+func isProcessGroupAlive(pid int) bool {
+	if pid <= 0 {
+		return false
 	}
+	err := syscall.Kill(-pid, 0)
+	return err == nil || errors.Is(err, syscall.EPERM)
 }
 
 func (h *platformHandle) cleanup() {}

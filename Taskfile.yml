@@ -206,12 +206,9 @@ tasks:
       - printf '✓ [clean] 已清理 bin/、coverage.out、internal/webui/dist/ 与临时 dev-eri\n'
 
   dev:reset:
-    desc: 手动重置本地开发环境目录（默认主仓 .runtime/dev，绝不触碰 ~/.eri）
+    desc: 手动重置本地开发环境目录（默认主仓 .runtime/dev，持有 runtime.lock 保护且绝不触碰 ~/.eri）
     cmds:
-      - |
-        HOME_DIR=$(go run ./scripts/devrunner home --override '{{.DEV_HOME}}')
-        go run ./scripts/devrunner rm "$HOME_DIR"
-        printf '✓ [dev:reset] 已重置本地开发目录 %s\n' "$HOME_DIR"
+      - go run ./scripts/devrunner reset --home '{{.DEV_HOME}}'
 
   pack:
     desc: 跨平台打包代码/PR/Issue 上下文供 Gemini 网页端 Carbon 评审（例：task pack -- review --pr 118 --open）

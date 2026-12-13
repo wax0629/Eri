@@ -52,13 +52,18 @@ func startManagedProcess(spec processSpec) (managedProcess, error) {
 		return nil, err
 	}
 
+	if err := plat.afterStart(cmd); err != nil {
+		_ = cmd.Wait()
+		plat.cleanup()
+		return nil, err
+	}
+
 	p := &managedProc{
 		cmd:  cmd,
 		pid:  cmd.Process.Pid,
 		done: make(chan struct{}),
 		plat: plat,
 	}
-	p.plat.afterStart(cmd)
 
 	go func() {
 		p.waitErr = cmd.Wait()
@@ -79,27 +84,7 @@ func (p *managedProc) Err() error {
 
 func (p *managedProc) Stop(grace time.Duration) error {
 	p.stopOnce.Do(func() {
-		select {
-		case <-p.done:
-			p.plat.cleanup()
-			return
-		default:
-		}
-
-		if grace > 0 && p.plat.interrupt(p.pid) == nil {
-			timer := time.NewTimer(grace)
-			select {
-			case <-p.done:
-				timer.Stop()
-				p.plat.cleanup()
-				return
-			case <-timer.C:
-			}
-		}
-
-		p.plat.forceKill(p.cmd, p.pid)
-		<-p.done
-		p.plat.cleanup()
+		p.plat.stop(p.cmd, p.pid, p.done, grace)
 	})
 	return p.waitErr
 }

@@ -6,7 +6,6 @@ import (
 	"os/exec"
 	"os/signal"
 	"path/filepath"
-	"runtime"
 	"strconv"
 	"strings"
 	"syscall"
@@ -63,6 +62,28 @@ func TestHelperProcess(_ *testing.T) {
 		time.Sleep(30 * time.Second)
 		os.Exit(0)
 
+	case "root-exit-early":
+		exe, err := os.Executable()
+		if err != nil {
+			os.Exit(4)
+		}
+		child := exec.Command(exe, "-test.run=TestHelperProcess")
+		child.Env = append(os.Environ(), "GO_WANT_DEVRUNNER_HELPER=grandchild")
+		if err := child.Start(); err != nil {
+			os.Exit(5)
+		}
+		// Wait briefly until the grandchild has written its PID file, then exit root cleanly
+		// while leaving the grandchild alive in the same process group / Job Object.
+		pidFile := os.Getenv("HELPER_GRANDCHILD_PID_FILE")
+		deadline := time.Now().Add(5 * time.Second)
+		for time.Now().Before(deadline) {
+			if data, err := os.ReadFile(pidFile); err == nil && len(strings.TrimSpace(string(data))) > 0 {
+				break
+			}
+			time.Sleep(15 * time.Millisecond)
+		}
+		os.Exit(0)
+
 	case "grandchild":
 		ch := make(chan os.Signal, 2)
 		signal.Notify(ch, os.Interrupt, syscall.SIGTERM)
@@ -111,14 +132,50 @@ func TestManagedProcess_TreeTerminationCleansGrandchild(t *testing.T) {
 
 	_ = proc.Stop(100 * time.Millisecond)
 
-	deadline := time.Now().Add(3 * time.Second)
-	for time.Now().Before(deadline) {
-		if !isProcessAlive(grandchildPID) {
-			return
-		}
-		time.Sleep(25 * time.Millisecond)
+	waitForProcessExit(t, grandchildPID, 3*time.Second)
+}
+
+func TestManagedProcess_RootExitsEarlyStillCleansGrandchild(t *testing.T) {
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatalf("os.Executable: %v", err)
 	}
-	t.Fatalf("grandchild process %d is still alive after managed process Stop", grandchildPID)
+
+	tmpDir := t.TempDir()
+	grandchildPIDFile := filepath.Join(tmpDir, "grandchild.pid")
+
+	proc, err := startManagedProcess(processSpec{
+		name: exe,
+		args: []string{"-test.run=TestHelperProcess"},
+		env: append(os.Environ(),
+			"GO_WANT_DEVRUNNER_HELPER=root-exit-early",
+			"HELPER_GRANDCHILD_PID_FILE="+grandchildPIDFile,
+		),
+	})
+	if err != nil {
+		t.Fatalf("startManagedProcess: %v", err)
+	}
+	defer func() { _ = proc.Stop(100 * time.Millisecond) }()
+
+	// Wait for the root process to exit on its own while the grandchild stays alive.
+	select {
+	case <-proc.Done():
+	case <-time.After(5 * time.Second):
+		t.Fatalf("timed out waiting for root-exit-early process to exit")
+	}
+
+	grandchildPIDStr := waitForFileContent(t, grandchildPIDFile, 5*time.Second)
+	grandchildPID, err := strconv.Atoi(strings.TrimSpace(grandchildPIDStr))
+	if err != nil || grandchildPID <= 0 {
+		t.Fatalf("invalid grandchild PID %q: %v", grandchildPIDStr, err)
+	}
+	if !isProcessAlive(grandchildPID) {
+		t.Fatalf("expected grandchild PID %d to remain alive after root exited", grandchildPID)
+	}
+
+	_ = proc.Stop(100 * time.Millisecond)
+
+	waitForProcessExit(t, grandchildPID, 3*time.Second)
 }
 
 func TestManagedProcess_GracefulStop(t *testing.T) {
@@ -151,28 +208,35 @@ func TestManagedProcess_GracefulStop(t *testing.T) {
 	}
 
 	stopErr := proc.Stop(2 * time.Second)
+	waitForProcessExit(t, pid, 2*time.Second)
 
-	deadline := time.Now().Add(2 * time.Second)
-	for time.Now().Before(deadline) && isProcessAlive(pid) {
-		time.Sleep(20 * time.Millisecond)
-	}
-	if isProcessAlive(pid) {
-		t.Fatalf("child process %d is still alive after Stop", pid)
-	}
-
-	// On Unix, SIGTERM to -pgid always delivers gracefully.
-	// On Windows, CTRL_BREAK_EVENT delivers gracefully whenever a console is attached;
-	// in headless runners without an attached console, Stop falls back to Job termination.
-	if runtime.GOOS != "windows" {
+	if canDeliverGracefulInterrupt() {
 		if stopErr != nil {
-			t.Fatalf("expected clean exit on Unix graceful Stop, got %v", stopErr)
+			t.Fatalf("expected clean graceful exit when console/signal delivery is available, got %v", stopErr)
 		}
 		if _, err := os.Stat(gracefulFile); err != nil {
-			t.Fatalf("expected graceful shutdown marker file on Unix: %v", err)
+			t.Fatalf("expected graceful shutdown marker file %s to exist: %v", gracefulFile, err)
 		}
-	} else if _, err := os.Stat(gracefulFile); err == nil && stopErr != nil {
-		t.Fatalf("graceful marker written but Stop returned error: %v", stopErr)
+		return
 	}
+
+	// Headless Windows runner without an attached console: CTRL_BREAK_EVENT cannot be
+	// delivered, so Stop must fall back to Job termination (non-nil exit error, no graceful marker).
+	if stopErr == nil {
+		t.Fatalf("expected non-nil termination error from Job fallback when no console is attached")
+	}
+}
+
+func waitForProcessExit(t *testing.T, pid int, timeout time.Duration) {
+	t.Helper()
+	deadline := time.Now().Add(timeout)
+	for time.Now().Before(deadline) {
+		if !isProcessAlive(pid) {
+			return
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+	t.Fatalf("process %d is still alive after %s", pid, timeout)
 }
 
 func waitForFileContent(t *testing.T, path string, timeout time.Duration) string {

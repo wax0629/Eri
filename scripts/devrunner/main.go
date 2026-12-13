@@ -28,13 +28,14 @@ const (
 	defaultDevHome          = "./.runtime/dev"
 	defaultWebDir           = "web"
 	defaultReadyTimeout     = 20 * time.Second
-	defaultShutdownTimeout  = 5 * time.Second
+	defaultShutdownTimeout  = 12 * time.Second // covers eri serve's 5s HTTP drain + 5s runtime shutdown + headroom
 	defaultFrontendGrace    = 1 * time.Second
 	defaultPollInterval     = 100 * time.Millisecond
 	defaultProbeTimeout     = 500 * time.Millisecond
 	maxHealthzBodyBytes     = 64 << 10
 	perHealthzProbeTimeout  = 1 * time.Second
 	defaultWebDevDisplayURL = "http://localhost:5179"
+	runtimeLockFileName     = "runtime.lock"
 )
 
 type devConfig struct {
@@ -64,6 +65,7 @@ type healthzPayload struct {
 var (
 	errBackendExitedEarly = errors.New("backend exited before becoming ready")
 	errReadyTimeout       = errors.New("timed out waiting for backend /healthz")
+	errHomeLocked         = errors.New("dev home is locked by an active Eri process")
 )
 
 func main() {
@@ -86,6 +88,8 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 		return runHomeCommand(args[1:], stdout, stderr)
 	case "probe":
 		return runProbeCommand(ctx, args[1:], stderr, newDirectHTTPClient())
+	case "reset":
+		return runResetCommand(args[1:], stdout, stderr)
 	case "rm":
 		return runRMCommand(args[1:], stderr)
 	case "-h", "--help", "help":
@@ -104,6 +108,7 @@ func printUsage(w io.Writer) {
 	_, _ = fmt.Fprintln(w, "  dev    Build and run Eri API + Vite dev server with cross-platform process tree cleanup")
 	_, _ = fmt.Fprintln(w, "  home   Resolve the unified repo-level dev home directory (shared across git worktrees)")
 	_, _ = fmt.Fprintln(w, "  probe  Non-blocking check of Eri API /healthz with friendly guidance")
+	_, _ = fmt.Fprintln(w, "  reset  Safely wipe a dev home directory after acquiring its runtime.lock")
 	_, _ = fmt.Fprintln(w, "  rm     Cross-platform recursive removal (os.RemoveAll)")
 }
 
@@ -391,20 +396,25 @@ func checkHealthz(ctx context.Context, client *http.Client, healthURL, expectedH
 	}
 	defer func() { _ = resp.Body.Close() }()
 
-	body, _ := io.ReadAll(io.LimitReader(resp.Body, maxHealthzBodyBytes))
+	body, readErr := io.ReadAll(io.LimitReader(resp.Body, maxHealthzBodyBytes))
 	if resp.StatusCode != http.StatusOK {
 		return false
 	}
 
-	if expectedHome != "" && len(body) > 0 {
-		var payload healthzPayload
-		if err := json.Unmarshal(body, &payload); err == nil && strings.TrimSpace(payload.HomeDir) != "" {
-			if !samePath(payload.HomeDir, expectedHome) {
-				return false
-			}
-		}
+	if expectedHome == "" {
+		return true
 	}
-	return true
+	if readErr != nil || len(body) == 0 {
+		return false
+	}
+	var payload healthzPayload
+	if err := json.Unmarshal(body, &payload); err != nil {
+		return false
+	}
+	if payload.Status != "ok" || strings.TrimSpace(payload.HomeDir) == "" {
+		return false
+	}
+	return samePath(payload.HomeDir, expectedHome)
 }
 
 func runHomeCommand(args []string, stdout, stderr io.Writer) int {
@@ -537,6 +547,87 @@ func runProbeCommand(ctx context.Context, args []string, stderr io.Writer, clien
 	}
 	_, _ = fmt.Fprintf(stderr, "! [dev:web] 未检测到后端监听 %s（Vite 仍将继续启动）\n", healthURL)
 	_, _ = fmt.Fprintf(stderr, "  HINT: 请另开终端运行 `%s`，或改用一键全栈启动：`%s`\n", apiCmd, devCmd)
+	return 0
+}
+
+func runResetCommand(args []string, stdout, stderr io.Writer) int {
+	fs := flag.NewFlagSet("reset", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+
+	home := fs.String("home", "", "dev home directory to reset (defaults to shared repo .runtime/dev)")
+	if err := fs.Parse(args); err != nil {
+		return 2
+	}
+
+	target := strings.TrimSpace(*home)
+	if target == "" {
+		target = resolveDefaultDevHomeFromWD()
+	}
+	if isUnsafeRMPath(target) {
+		_, _ = fmt.Fprintf(stderr, "✖ [dev:reset] 拒绝重置不安全路径 %q\n", target)
+		return 2
+	}
+
+	info, err := os.Stat(target)
+	if errors.Is(err, os.ErrNotExist) {
+		_, _ = fmt.Fprintf(stdout, "✓ [dev:reset] 本地开发目录 %s 不存在，无需重置\n", target)
+		return 0
+	}
+	if err != nil {
+		_, _ = fmt.Fprintf(stderr, "✖ [dev:reset] 检查目录 %s 失败：%v\n", target, err)
+		return 1
+	}
+	if !info.IsDir() {
+		if err := os.Remove(target); err != nil {
+			_, _ = fmt.Fprintf(stderr, "✖ [dev:reset] 清理 %s 失败：%v\n", target, err)
+			return 1
+		}
+		_, _ = fmt.Fprintf(stdout, "✓ [dev:reset] 已重置本地开发目录 %s\n", target)
+		return 0
+	}
+
+	lockPath := filepath.Join(target, runtimeLockFileName)
+	lockFile, err := os.OpenFile(lockPath, os.O_CREATE|os.O_RDWR, 0o600)
+	if err != nil {
+		_, _ = fmt.Fprintf(stderr, "✖ [dev:reset] 打开锁文件 %s 失败：%v\n", lockPath, err)
+		return 1
+	}
+	if err := tryLockFile(lockFile); err != nil {
+		_ = lockFile.Close()
+		if errors.Is(err, errHomeLocked) {
+			_, _ = fmt.Fprintf(stderr, "\n✖ [dev:reset] 目录 %s 正被运行中的 Eri 实例占用（runtime.lock 已加锁），拒绝重置\n", target)
+			_, _ = fmt.Fprint(stderr, "  HINT: 请先停止正在运行的 task dev / task dev:api 后再重试\n\n")
+			return 1
+		}
+		_, _ = fmt.Fprintf(stderr, "✖ [dev:reset] 加锁 %s 失败：%v\n", lockPath, err)
+		return 1
+	}
+	defer func() {
+		_ = unlockFile(lockFile)
+		_ = lockFile.Close()
+	}()
+
+	entries, err := os.ReadDir(target)
+	if err != nil {
+		_, _ = fmt.Fprintf(stderr, "✖ [dev:reset] 读取目录 %s 失败：%v\n", target, err)
+		return 1
+	}
+
+	// Preserve runtime.lock on disk while holding its exclusive lock so concurrent
+	// backends contend on the exact same inode (avoiding POSIX unlink races and
+	// Windows open-handle deletion failures) while all state files are wiped clean.
+	for _, entry := range entries {
+		if entry.Name() == runtimeLockFileName {
+			continue
+		}
+		p := filepath.Join(target, entry.Name())
+		if err := os.RemoveAll(p); err != nil {
+			_, _ = fmt.Fprintf(stderr, "✖ [dev:reset] 清理 %s 失败：%v\n", p, err)
+			return 1
+		}
+	}
+
+	_, _ = fmt.Fprintf(stdout, "✓ [dev:reset] 已重置本地开发目录 %s\n", target)
 	return 0
 }
 

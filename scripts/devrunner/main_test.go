@@ -561,3 +561,127 @@ func TestRunHomeCommand(t *testing.T) {
 		t.Fatalf("expected resolved path ending with /.runtime/dev, got %q", stdout.String())
 	}
 }
+
+func TestCheckHealthz_StrictWhenExpectedHomeSet(t *testing.T) {
+	homeDir := t.TempDir()
+	otherHome := t.TempDir()
+
+	tests := []struct {
+		name         string
+		body         string
+		expectedHome string
+		want         bool
+	}{
+		{name: "empty body rejected for dev", body: "", expectedHome: homeDir, want: false},
+		{name: "html rejected for dev", body: "<html>ok</html>", expectedHome: homeDir, want: false},
+		{name: "empty json rejected for dev", body: "{}", expectedHome: homeDir, want: false},
+		{name: "wrong status rejected for dev", body: `{"status":"starting","home_dir":` + mustJSON(t, homeDir) + `}`, expectedHome: homeDir, want: false},
+		{name: "different home_dir rejected for dev", body: `{"status":"ok","home_dir":` + mustJSON(t, otherHome) + `}`, expectedHome: homeDir, want: false},
+		{name: "valid eri healthz accepted for dev", body: `{"status":"ok","home_dir":` + mustJSON(t, homeDir) + `}`, expectedHome: homeDir, want: true},
+		{name: "probe mode with empty expectedHome accepts 200", body: "", expectedHome: "", want: true},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				w.WriteHeader(http.StatusOK)
+				_, _ = io.WriteString(w, tc.body)
+			}))
+			defer srv.Close()
+
+			got := checkHealthz(context.Background(), srv.Client(), srv.URL+"/healthz", tc.expectedHome, 500*time.Millisecond)
+			if got != tc.want {
+				t.Fatalf("checkHealthz(body=%q, expectedHome=%q) = %v, want %v", tc.body, tc.expectedHome, got, tc.want)
+			}
+		})
+	}
+}
+
+func TestRunResetCommand(t *testing.T) {
+	t.Run("refuses reset while runtime.lock is held", func(t *testing.T) {
+		dir := t.TempDir()
+		authPath := filepath.Join(dir, "auth.json")
+		if err := os.WriteFile(authPath, []byte(`{"secret":true}`), 0o600); err != nil {
+			t.Fatal(err)
+		}
+
+		lockPath := filepath.Join(dir, runtimeLockFileName)
+		lockFile, err := os.OpenFile(lockPath, os.O_CREATE|os.O_RDWR, 0o600)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := tryLockFile(lockFile); err != nil {
+			_ = lockFile.Close()
+			t.Fatalf("acquire test lock: %v", err)
+		}
+		defer func() {
+			_ = unlockFile(lockFile)
+			_ = lockFile.Close()
+		}()
+
+		var stdout, stderr bytes.Buffer
+		code := runResetCommand([]string{"--home", dir}, &stdout, &stderr)
+		if code != 1 {
+			t.Fatalf("expected exit 1 when runtime.lock is held, got %d; stdout=%s stderr=%s", code, stdout.String(), stderr.String())
+		}
+		if !strings.Contains(stderr.String(), "runtime.lock") {
+			t.Fatalf("expected runtime.lock hint in stderr, got: %s", stderr.String())
+		}
+		if _, err := os.Stat(authPath); err != nil {
+			t.Fatalf("expected auth.json to remain intact when reset is blocked: %v", err)
+		}
+	})
+
+	t.Run("wipes state files when unlocked while preserving runtime.lock inode", func(t *testing.T) {
+		dir := t.TempDir()
+		subDir := filepath.Join(dir, "sessions")
+		if err := os.MkdirAll(subDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(dir, "state.db"), []byte("db"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(subDir, "item.txt"), []byte("x"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		lockPath := filepath.Join(dir, runtimeLockFileName)
+		if err := os.WriteFile(lockPath, []byte("{}\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+
+		var stdout, stderr bytes.Buffer
+		code := runResetCommand([]string{"--home", dir}, &stdout, &stderr)
+		if code != 0 {
+			t.Fatalf("expected exit 0, got %d; stderr=%s", code, stderr.String())
+		}
+		for _, gone := range []string{filepath.Join(dir, "state.db"), subDir} {
+			if _, err := os.Stat(gone); !errors.Is(err, os.ErrNotExist) {
+				t.Fatalf("expected %s to be wiped, stat err=%v", gone, err)
+			}
+		}
+		if _, err := os.Stat(lockPath); err != nil {
+			t.Fatalf("expected runtime.lock to remain on disk: %v", err)
+		}
+	})
+
+	t.Run("non-existent dir exits cleanly without creating it", func(t *testing.T) {
+		missing := filepath.Join(t.TempDir(), "does-not-exist")
+		var stdout, stderr bytes.Buffer
+		code := runResetCommand([]string{"--home", missing}, &stdout, &stderr)
+		if code != 0 {
+			t.Fatalf("expected exit 0 for missing dir, got %d; stderr=%s", code, stderr.String())
+		}
+		if _, err := os.Stat(missing); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("expected missing dir not to be created, stat err=%v", err)
+		}
+	})
+}
+
+func mustJSON(t *testing.T, v any) string {
+	t.Helper()
+	b, err := json.Marshal(v)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return string(b)
+}
