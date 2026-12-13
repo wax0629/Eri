@@ -426,9 +426,9 @@ export function DialogueView() {
                   <img
                     src={emptyMarkSrc}
                     alt="Eri"
-                    width={48}
-                    height={48}
-                    className="h-12 w-12 object-contain bg-transparent opacity-90 select-none"
+                    width={96}
+                    height={96}
+                    className="h-24 w-24 object-contain bg-transparent select-none"
                     draggable={false}
                   />
                   <div className="space-y-1.5">
@@ -457,14 +457,14 @@ export function DialogueView() {
               ) : (
                 <div
                   data-empty-state="ready-draft"
-                  className="flex flex-col items-center text-center space-y-3"
+                  className="flex flex-col items-center text-center space-y-3.5"
                 >
                   <img
                     src={emptyMarkSrc}
                     alt="Eri"
-                    width={48}
-                    height={48}
-                    className="h-12 w-12 object-contain bg-transparent opacity-90 select-none"
+                    width={96}
+                    height={96}
+                    className="h-24 w-24 object-contain bg-transparent select-none"
                     draggable={false}
                   />
                   <div className="space-y-1">

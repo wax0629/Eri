@@ -316,20 +316,20 @@ export function LeftNav({
       style={{ backgroundColor: 'var(--bg-app)' }}
       aria-label="项目与会话导航"
     >
-      {/* 左上角纯肖像标识（真实 48px × 48px，纯透明底，充足顶部呼吸空间） */}
-      <div className="flex items-center px-[16px] pt-[16px] pb-[12px]">
+      {/* 左上角纯肖像标识（72px × 72px，纯透明底，舒展顶部呼吸空间让下方操作区视觉平衡） */}
+      <div className="flex items-center px-[16px] pt-[24px] pb-[22px]">
         <img
           src={brandMarkSrc}
           alt="Eri"
-          width={48}
-          height={48}
-          className="w-[48px] h-[48px] object-contain bg-transparent shrink-0"
+          width={72}
+          height={72}
+          className="w-[72px] h-[72px] object-contain bg-transparent shrink-0"
           draggable={false}
         />
       </div>
 
       {/* 顶部单一主操作：新建会话（进入空白草稿态，首条消息发送时才落库） */}
-      <div className="px-[12px] pb-[10px]">
+      <div className="px-[12px] pb-[14px]">
         <button
           type="button"
           onClick={() => handleStartDraftSession('')}
