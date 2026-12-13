@@ -337,7 +337,7 @@ export function ComposerBar({ isDocked = false }: { isDocked?: boolean }) {
                           className="text-[12.5px]"
                           style={{ color: 'var(--text-muted)' }}
                         >
-                          尚未配置可用模型或 Provider 凭据
+                          尚未配置可用模型服务
                         </div>
                         <DropdownMenu.Item
                           onSelect={() => openSettings('models')}
@@ -345,7 +345,7 @@ export function ComposerBar({ isDocked = false }: { isDocked?: boolean }) {
                           style={{ color: 'var(--accent-text)' }}
                         >
                           <SlidersHorizontal size={13} />
-                          <span>前往「模型与协议」配置</span>
+                          <span>前往「模型服务」配置</span>
                         </DropdownMenu.Item>
                       </div>
                     ) : (
