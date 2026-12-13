@@ -35,7 +35,7 @@ func TestInboxControlUpgradePreservesPendingAndExpediteRetry(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = st.Close() })
-	out, err := st.ExpediteInboxEvent(ctx, ev.ID, "")
+	out, err := st.ExpediteInboxEvent(ctx, ExpediteInboxParams{EventID: ev.ID})
 	if err != nil || out.Event.Status != InboxEventStatusPending || out.Event.IdempotencyKey != ev.IdempotencyKey {
 		t.Fatalf("upgraded event = %+v, %v", out, err)
 	}
@@ -51,7 +51,7 @@ func TestInboxControlUpgradePreservesPendingAndExpediteRetry(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	retry, err := reopened.ExpediteInboxEvent(ctx, ev.ID, run.ID)
+	retry, err := reopened.ExpediteInboxEvent(ctx, ExpediteInboxParams{EventID: ev.ID, ActiveRunID: run.ID})
 	if err != nil || retry.InterruptRunID != "" || retry.Event.ID != ev.ID || retry.Event.Status != InboxEventStatusPending {
 		t.Fatalf("retry after restart = %+v, %v", retry, err)
 	}

@@ -2,6 +2,7 @@ package server
 
 import (
 	"context"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"reflect"
@@ -45,7 +46,8 @@ func TestInboxControlHTTPContract(t *testing.T) {
 		}
 	}
 	assertAPIError(t, post(path+"/expedite", "{}"), http.StatusConflict, ErrCodeInvalidTransition)
-	if _, err := rt.ResumeSession(t.Context(), sess.ID); err != nil {
+	sess, err = rt.ResumeSession(t.Context(), sess.ID)
+	if err != nil {
 		t.Fatal(err)
 	}
 	s, err := rt.Steer(t.Context(), core.SteerRequest{SessionID: sess.ID, IdempotencyKey: "idle", Text: "hello"})
@@ -53,6 +55,18 @@ func TestInboxControlHTTPContract(t *testing.T) {
 		t.Fatal(err)
 	}
 	path = "/api/inbox/" + s.EventID
+	setArchived := func(archived bool) {
+		t.Helper()
+		body := fmt.Sprintf(`{"version":%d,"archived":%t}`, sess.Version, archived)
+		rec := doSessionRequest(h, http.MethodPatch, "/api/sessions/"+sess.ID, body)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("archive = %d %s", rec.Code, rec.Body.String())
+		}
+		sess.Version = decodeBodyJSON[sessionResponse](t, rec).Version
+	}
+	setArchived(true)
+	assertAPIError(t, post(path+"/expedite", "{}"), http.StatusConflict, ErrCodeConflict)
+	setArchived(false)
 	rec := post(path+"/expedite", "{}")
 	body := decodeBodyJSON[map[string]any](t, rec)
 	snapshot := decodeBodyJSON[map[string]any](t, doSessionRequest(h, http.MethodGet, path, ""))

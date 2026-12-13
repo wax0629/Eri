@@ -37,6 +37,68 @@ func activeControlSlot(t *testing.T) (*Runtime, *activeSessionSlot, store.Run, c
 	return rt, slot, run, ctx
 }
 
+func TestInboxControlExpediteCannotUndoAcceptedAbortInvariant7(t *testing.T) {
+	t.Parallel()
+	rt, slot, run, runCtx := activeControlSlot(t)
+	ctx := t.Context()
+	target := slot.steerQueue[0].EventID
+	if ok, err := rt.AbortRun(ctx, run.ID); err != nil || !ok || runCtx.Err() == nil {
+		t.Fatalf("AbortRun = %v, %v, run context = %v", ok, err, runCtx.Err())
+	}
+	// The slot has accepted cancellation but the terminal transaction has not run.
+	seq := rt.events.SnapshotSeq()
+	if res, err := rt.ExpediteInboxEvent(ctx, target); !errors.Is(err, store.ErrInvalidTransition) {
+		t.Fatalf("expedite after abort = %+v, %v", res, err)
+	}
+	if rt.events.SnapshotSeq() != seq {
+		t.Fatal("rejected expedite emitted an event")
+	}
+	if _, err := rt.abortRun(runCtx, run, nil, nil, ""); err != nil {
+		t.Fatal(err)
+	}
+	ev, err := rt.Store().GetEventByID(ctx, target)
+	if err != nil || ev.RunID != run.ID || ev.Status != store.InboxEventStatusDiscarded {
+		t.Fatalf("abort cleanup missed steer: %+v, %v", ev, err)
+	}
+	if next, err := rt.Store().ClaimNextRunnableSession(ctx, "full"); err != nil || next != nil {
+		t.Fatalf("unexpected replacement Run: %+v, %v", next, err)
+	}
+}
+
+func TestInboxControlExpediteArchivedSessionPreservesRunAndQueue(t *testing.T) {
+	t.Parallel()
+	rt, slot, run, runCtx := activeControlSlot(t)
+	ctx := t.Context()
+	target := slot.steerQueue[0].EventID
+	sess, err := rt.Store().GetSession(ctx, run.SessionID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now()
+	sess.ArchivedAt = &now
+	sess, err = rt.Store().UpdateSession(ctx, sess)
+	if err != nil {
+		t.Fatal(err)
+	}
+	seq := rt.events.SnapshotSeq()
+	if res, err := rt.ExpediteInboxEvent(ctx, target); !errors.Is(err, store.ErrConflict) {
+		t.Fatalf("expedite while archived = %+v, %v", res, err)
+	}
+	if runCtx.Err() != nil || len(slot.steerQueue) != 2 || rt.events.SnapshotSeq() != seq {
+		t.Fatal("archived expedite changed the run, queue or event stream")
+	}
+	if n, err := rt.Store().PendingSteerCount(ctx, run.SessionID, run.ID); err != nil || n != 2 {
+		t.Fatalf("bound steers = %d, %v", n, err)
+	}
+	sess.ArchivedAt = nil
+	if _, err := rt.Store().UpdateSession(ctx, sess); err != nil {
+		t.Fatal(err)
+	}
+	if res, err := rt.ExpediteInboxEvent(ctx, target); err != nil || res.AbortedRunID != run.ID {
+		t.Fatalf("expedite after unarchive = %+v, %v", res, err)
+	}
+}
+
 func TestInboxControlRollbackKeepsActiveQueueInvariant7(t *testing.T) {
 	t.Parallel()
 	rt, slot, run, ctx := activeControlSlot(t)

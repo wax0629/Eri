@@ -318,7 +318,9 @@ Content-Type: application/json; charset=utf-8
 | `already_claimed` | `""` | 步骤边界或 Worker 已认领，返回 `claimed` 事件，保留当前 Run。 |
 | `queued` | `""` | 无可打断的 Run，或之前已请求切入但目标仍在排队。保持 `pending`、清空目标绑定并唤醒 Worker，重试不会打断后续 Run。 |
 
-事件不存在返回 `404 not_found`，已 `discarded` 返回 `409 invalid_transition`，其余事件所属会话暂停时返回 `409 conflict`。
+* 事件不存在返回 `404 not_found`。
+* 事件已废弃，或仍待处理且绑定的 Run 已开始中止或失败清理时，返回 `409 invalid_transition`。此时保留原绑定，由原 Run 的终结事务废弃插话。
+* 其余事件所属队列暂停时返回 `409 conflict`。会话已归档时，待处理事件也返回 `409 conflict`，保留队列和当前 Run，解除归档后可重试。
 
 ```http
 POST /api/inbox/evt_019b1234567890abcdef5679/expedite HTTP/1.1
@@ -442,8 +444,8 @@ Content-Type: application/json; charset=utf-8
 | `403` | `forbidden` | 非安全写入请求未通过跨站来源校验 |
 | `404` | `not_found` | `session_id`、`event_id` 或 `run_id` 不存在（含 `POST /api/runs/{run_id}/abort` 与 `GET /api/runs/{run_id}/actions`） |
 | `405` | `method_not_allowed` | 路径存在但 HTTP Method 不受支持（附带 `Allow` 响应头） |
-| `409` | `conflict` | `idempotency_key` 跨会话或跨事件类型（`user_message` vs `steer`）冲突；`pause`/`resume` 并发乐观锁冲突，队列暂停时请求 `expedite` |
-| `409` | `invalid_transition` | `cancel` 的目标已认领，或 `expedite` 的目标已废弃 |
+| `409` | `conflict` | 幂等键跨会话或跨类型冲突，`pause`/`resume` 并发乐观锁冲突，队列暂停时请求 `expedite` 或对已归档会话的待处理事件请求 `expedite` |
+| `409` | `invalid_transition` | `cancel` 的目标已认领，或 `expedite` 的目标已废弃或仍绑定在中止、失败清理中的 Run 上且尚未认领 |
 | `413` | `request_too_large` | 请求体超过 `1 MiB` |
 | `415` | `unsupported_media_type` | 非安全写入请求携带非 `application/json` 的 `Content-Type` |
 | `503` | `runtime_closed` | Runtime 或 SQLite Store 已关闭 |

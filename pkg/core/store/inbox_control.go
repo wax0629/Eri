@@ -61,33 +61,46 @@ type InboxExpediteResult struct {
 	DetachedIDs    []string
 }
 
+// ExpediteInboxParams captures the slot state under the Runtime lock. Only
+// ActiveRunID can be interrupted. AbortingRunID retains its pending steers
+// for terminal cleanup. Both IDs are empty for an idle or completing slot.
+type ExpediteInboxParams struct {
+	EventID       string
+	ActiveRunID   string
+	AbortingRunID string
+}
+
 // ExpediteInboxEvent preserves FIFO order and detaches pending steers before
-// Runtime cancels activeRunID. An empty activeRunID requests a wakeup only.
-func (s *Store) ExpediteInboxEvent(ctx context.Context, eventID, activeRunID string) (InboxExpediteResult, error) {
+// Runtime cancels the active Run.
+func (s *Store) ExpediteInboxEvent(ctx context.Context, p ExpediteInboxParams) (InboxExpediteResult, error) {
 	return withTxVal(ctx, s, func(c context.Context, tx *sql.Tx) (InboxExpediteResult, error) {
-		ev, err := queryOne(c, tx, `SELECT `+inboxCols+` FROM event_inbox WHERE id = ?`, scanInboxEvent, eventID)
+		ev, err := queryOne(c, tx, `SELECT `+inboxCols+` FROM event_inbox WHERE id = ?`, scanInboxEvent, p.EventID)
 		if err != nil {
 			return InboxExpediteResult{}, err
 		}
-		if ev.Status == InboxEventStatusDiscarded {
+		if ev.Status == InboxEventStatusDiscarded ||
+			(ev.Status == InboxEventStatusPending && p.AbortingRunID != "" && ev.RunID == p.AbortingRunID) {
 			return InboxExpediteResult{}, ErrInvalidTransition
 		}
-		var paused, expedited bool
-		if err := tx.QueryRowContext(c, `SELECT s.paused, e.expedited FROM sessions s
-			JOIN event_inbox e ON e.session_id = s.id WHERE e.id = ?`, eventID).Scan(&paused, &expedited); err != nil {
+		var paused, archived, expedited bool
+		if err := tx.QueryRowContext(c, `SELECT s.paused, s.archived_at IS NOT NULL, e.expedited FROM sessions s
+			JOIN event_inbox e ON e.session_id = s.id WHERE e.id = ?`, ev.ID).Scan(&paused, &archived, &expedited); err != nil {
 			return InboxExpediteResult{}, err
 		}
 		if paused {
 			return InboxExpediteResult{}, fmt.Errorf("%w: session %s is paused", ErrConflict, ev.SessionID)
 		}
+		if archived && ev.Status == InboxEventStatusPending {
+			return InboxExpediteResult{}, fmt.Errorf("%w: session %s is archived", ErrConflict, ev.SessionID)
+		}
 		out := InboxExpediteResult{Event: ev}
 		if ev.Status == InboxEventStatusClaimed || expedited {
 			return out, nil
 		}
-		if err := execAffected(c, tx, `UPDATE event_inbox SET expedited = 1 WHERE id = ? AND status = 'pending'`, eventID); err != nil {
+		if err := execAffected(c, tx, `UPDATE event_inbox SET expedited = 1 WHERE id = ? AND status = 'pending'`, ev.ID); err != nil {
 			return InboxExpediteResult{}, err
 		}
-		out.InterruptRunID = activeRunID
+		out.InterruptRunID = p.ActiveRunID
 		out.DetachedIDs, err = listRows(c, tx, `UPDATE event_inbox SET run_id = NULL
 			WHERE session_id = ? AND claimed_at IS NULL AND status = 'pending' AND run_id IS NOT NULL
 			AND (id = ? OR (type = 'steer' AND run_id = ?)) RETURNING id`,
@@ -95,7 +108,7 @@ func (s *Store) ExpediteInboxEvent(ctx context.Context, eventID, activeRunID str
 				var id string
 				err := row.Scan(&id)
 				return id, err
-			}, ev.SessionID, eventID, activeRunID)
+			}, ev.SessionID, ev.ID, p.ActiveRunID)
 		if err != nil {
 			return InboxExpediteResult{}, err
 		}

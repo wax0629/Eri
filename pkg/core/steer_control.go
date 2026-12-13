@@ -53,11 +53,16 @@ type ExpediteResult struct {
 func (r *Runtime) ExpediteInboxEvent(ctx context.Context, eventID string) (ExpediteResult, error) {
 	var res ExpediteResult
 	err := r.controlInboxEvent(ctx, eventID, func(ctx context.Context, slot *activeSessionSlot) error {
-		var activeRunID string
-		if slot != nil && slot.phase == slotPhaseActive {
-			activeRunID = slot.runID
+		p := store.ExpediteInboxParams{EventID: eventID}
+		if slot != nil {
+			switch slot.phase {
+			case slotPhaseActive:
+				p.ActiveRunID = slot.runID
+			case slotPhaseAborting:
+				p.AbortingRunID = slot.runID
+			}
 		}
-		out, err := r.store.ExpediteInboxEvent(ctx, eventID, activeRunID)
+		out, err := r.store.ExpediteInboxEvent(ctx, p)
 		if err != nil {
 			return err
 		}
