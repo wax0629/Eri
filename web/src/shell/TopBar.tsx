@@ -1,8 +1,11 @@
-import { Fragment } from 'react';
+import { Fragment, useEffect, useState, type KeyboardEvent } from 'react';
 import {
   Moon,
   PanelLeft,
   PanelRightOpen,
+  Pause,
+  Pencil,
+  Play,
   Settings,
   Sun,
 } from 'lucide-react';
@@ -26,6 +29,9 @@ export function TopBar({
     theme,
     toggleTheme,
     activeSession,
+    renameSession,
+    inboxPausedBySession,
+    toggleSessionPause,
     packs,
     enabledPacks,
     activeStageMode,
@@ -34,6 +40,13 @@ export function TopBar({
     setRightSidebarCollapsed,
     openSettings,
   } = useWorkbench();
+
+  const [editingTitle, setEditingTitle] = useState(false);
+  const [titleDraft, setTitleDraft] = useState('');
+
+  useEffect(() => {
+    setEditingTitle(false);
+  }, [activeSession.id]);
 
   const enabledPackList = packs.filter((p) => enabledPacks[p.id]);
   const sessionHeaderNodes = enabledPackList
@@ -52,6 +65,24 @@ export function TopBar({
   const collapsedMarkSrc =
     theme === 'dark' ? '/brand/svg/eri-icon-macos.svg' : '/brand/svg/eri-mark.svg';
 
+  const hasLiveSession = Boolean(activeSession.id);
+  const isQueuePaused = Boolean(hasLiveSession && inboxPausedBySession?.[activeSession.id]);
+
+  const startRename = () => {
+    if (!hasLiveSession || !renameSession) return;
+    setTitleDraft(activeSession.rawTitle ?? activeSession.title);
+    setEditingTitle(true);
+  };
+
+  const commitRename = async () => {
+    setEditingTitle(false);
+    if (!hasLiveSession || !renameSession) return;
+    const trimmed = titleDraft.trim();
+    const current = activeSession.rawTitle ?? activeSession.title;
+    if (trimmed === current) return;
+    await renameSession(activeSession.id, trimmed);
+  };
+
   return (
     <header
       className="flex items-center justify-between gap-4 px-4 select-none shrink-0 eri-hairline-b"
@@ -60,7 +91,7 @@ export function TopBar({
         backgroundColor: 'var(--bg-canvas)',
       }}
     >
-      {/* 左侧：侧栏折叠、收起时的品牌小标、当前会话标题与 session-header 扩展槽位 */}
+      {/* 左侧：侧栏折叠、收起时的品牌小标、当前会话标题（支持内联重命名）与 session-header 扩展槽位 */}
       <div data-flip-left="true" className="flex items-center gap-2.5 min-w-0 flex-1">
         <button
           type="button"
@@ -84,13 +115,49 @@ export function TopBar({
           />
         )}
 
-        <h1
-          className="text-[14px] font-medium tracking-[-0.014em] truncate"
-          style={{ color: 'var(--text-primary)' }}
-          title={activeSession.title}
-        >
-          {activeSession.title}
-        </h1>
+        {editingTitle ? (
+          <input
+            type="text"
+            autoFocus
+            value={titleDraft}
+            onChange={(e) => setTitleDraft(e.target.value)}
+            onBlur={() => void commitRename()}
+            onKeyDown={(e: KeyboardEvent<HTMLInputElement>) => {
+              if (e.key === 'Enter' && !e.nativeEvent.isComposing) {
+                e.preventDefault();
+                void commitRename();
+              } else if (e.key === 'Escape') {
+                e.preventDefault();
+                setEditingTitle(false);
+              }
+            }}
+            aria-label="重命名当前会话"
+            className="eri-search-input h-7 max-w-[320px] flex-1 rounded-md px-2 text-[14px] font-medium tracking-[-0.014em] focus:outline-none"
+          />
+        ) : (
+          <div className="group flex items-center gap-1 min-w-0">
+            <h1
+              onDoubleClick={startRename}
+              className="text-[14px] font-medium tracking-[-0.014em] truncate"
+              style={{ color: 'var(--text-primary)' }}
+              title={activeSession.title}
+            >
+              {activeSession.title}
+            </h1>
+            {hasLiveSession && renameSession && (
+              <button
+                type="button"
+                onClick={startRename}
+                className="eri-pressable-icon inline-flex h-5 w-5 items-center justify-center rounded opacity-0 transition-opacity hover:bg-[var(--bg-hover)] group-hover:opacity-100 focus:opacity-100 shrink-0"
+                style={{ color: 'var(--text-muted)' }}
+                title="重命名当前会话"
+                aria-label="重命名当前会话"
+              >
+                <Pencil size={11.5} />
+              </button>
+            )}
+          </div>
+        )}
 
         {sessionHeaderNodes.length > 0 && (
           <div className="flex items-center gap-2 shrink-0">
@@ -101,8 +168,28 @@ export function TopBar({
         )}
       </div>
 
-      {/* 右侧：主舞台切换（仅开启画布扩展包时出现）、扩展包开关与主题切换 */}
+      {/* 右侧：队列暂停开关、主舞台切换（仅开启画布扩展包时出现）、扩展包开关与主题切换 */}
       <div className="flex items-center gap-2 shrink-0">
+        {hasLiveSession && toggleSessionPause && (
+          <button
+            type="button"
+            onClick={() => void toggleSessionPause(activeSession.id)}
+            className="eri-pressable inline-flex h-7 items-center gap-1.5 rounded-md px-2 text-[12.5px] hover:bg-[var(--bg-hover)]"
+            style={{
+              color: isQueuePaused ? 'var(--status-warning-text)' : 'var(--text-secondary)',
+            }}
+            title={
+              isQueuePaused
+                ? '会话队列已暂停，点击恢复接单'
+                : '暂停会话后台队列接单（不影响已在途运行）'
+            }
+            aria-label={isQueuePaused ? '恢复会话队列' : '暂停会话队列'}
+          >
+            {isQueuePaused ? <Play size={12.5} /> : <Pause size={12.5} />}
+            <span>{isQueuePaused ? '队列已暂停' : '暂停队列'}</span>
+          </button>
+        )}
+
         {activeWorkspaces.length > 0 && (
           <div
             className="inline-flex items-center rounded-lg p-0.5"

@@ -1,0 +1,1073 @@
+import {
+  api,
+  ApiError,
+  pageWithFallback,
+  type ApiClient,
+  type SnapshotClient,
+} from '../../api/client';
+import {
+  startEvents,
+  stepKey,
+  type EriEvent,
+  type EventSnapshot,
+  type EventState,
+} from '../../api/sync';
+import type * as DTO from '../../api/types';
+import type {
+  Message,
+  ModelOption,
+  Project,
+  QueuedSteer,
+  Session,
+} from '../../types/eri';
+import {
+  adaptGroupedModels,
+  adaptProject,
+  adaptSessionsAndRuntime,
+  buildDialogueMessages,
+  formatApiError,
+  mergeLiveAction,
+  mergeLiveRun,
+  mergeLiveSession,
+  resolveModelLabel,
+  type LiveAction,
+  type LiveMessage,
+  type LiveRun,
+  type LiveSession,
+  type StepMeta,
+} from './adapters';
+import { EMPTY_DRAFT_SESSION, EMPTY_GROUPED_MODELS } from './defaults';
+
+const MAX_PAGES = 50;
+const PAGE_LIMIT = 200;
+
+async function fetchAllPages<T>(
+  load: (query: DTO.PageQuery) => Promise<DTO.Page<T>>
+): Promise<T[]> {
+  const items: T[] = [];
+  let marker: string | undefined;
+  for (let i = 0; i < MAX_PAGES; i++) {
+    const page = await pageWithFallback(load, { marker, limit: PAGE_LIMIT });
+    if (page.restarted) {
+      items.length = 0;
+    }
+    items.push(...page.items);
+    if (!page.has_more || !page.next_marker) break;
+    marker = page.next_marker;
+  }
+  return items;
+}
+
+let keyCounter = 0;
+function createIdempotencyKey(prefix: string): string {
+  const randomUuid =
+    typeof globalThis.crypto !== 'undefined' &&
+    typeof globalThis.crypto.randomUUID === 'function'
+      ? globalThis.crypto.randomUUID()
+      : `${Date.now().toString(36)}-${(++keyCounter).toString(36)}-${Math.random()
+          .toString(36)
+          .slice(2, 10)}`;
+  return `${prefix}-${randomUuid}`;
+}
+
+function deriveInitialTitle(text: string): string {
+  const firstLine = text.split(/\r?\n/, 1)[0]?.trim() ?? '';
+  if (!firstLine) return '';
+  return firstLine.length > 36 ? `${firstLine.slice(0, 36)}…` : firstLine;
+}
+
+interface CoreSnapshot extends EventSnapshot {
+  capabilities: DTO.RuntimeCapabilities;
+  models: DTO.GroupedModels;
+  projects: DTO.Project[];
+  loadedSessionId: string;
+  checkedInboxIds: string[];
+}
+
+interface SessionHydration {
+  messages: DTO.Message[];
+  runs: DTO.Run[];
+  actions: DTO.Action[];
+}
+
+export interface WorkbenchLiveSnapshot {
+  runtimeCapabilities: DTO.RuntimeCapabilities | null;
+  runtimeConnected: boolean;
+  initialLoading: boolean;
+  sessionLoading: boolean;
+  resyncing: boolean;
+  groupedModels: DTO.GroupedModels;
+  models: ModelOption[];
+  projects: Project[];
+  sessions: Session[];
+  activeSessionId: string;
+  activeSession: Session;
+  messagesBySession: Record<string, Message[]>;
+  activeMessages: Message[];
+  runStateBySession: Record<string, 'idle' | 'running' | 'paused'>;
+  inboxPausedBySession: Record<string, boolean>;
+  isRunActive: boolean;
+  isRunPaused: boolean;
+  queuedSteers: QueuedSteer[];
+}
+
+export interface WorkbenchControllerOptions {
+  client?: ApiClient;
+  subscribeEvents?: typeof startEvents;
+  onNotify?: (message: string) => void;
+}
+
+export class WorkbenchController {
+  private readonly client: ApiClient;
+  private readonly subscribeEvents: typeof startEvents;
+  private readonly onNotify?: (message: string) => void;
+
+  private readonly listeners = new Set<() => void>();
+  private stopStream: (() => void) | null = null;
+
+  private capabilities: DTO.RuntimeCapabilities | null = null;
+  private runtimeConnected = false;
+  private initialLoading = true;
+  private sessionLoading = false;
+  private resyncing = false;
+
+  private groupedModels: DTO.GroupedModels = EMPTY_GROUPED_MODELS;
+  private rawProjects: DTO.Project[] = [];
+  private eventState: EventState | null = null;
+
+  private hydratedBySession = new Map<string, SessionHydration>();
+  private hydratedSessionIds = new Set<string>();
+  private sessionMutations = new Map<string, DTO.Session>();
+  private deletedSessionIds = new Set<string>();
+  private stepMeta: Record<string, StepMeta> = {};
+  private trackedSteers = new Map<string, QueuedSteer[]>();
+
+  private activeSessionId = '';
+  private draftModelId = '';
+  private hydrateToken = 0;
+  private activeRunIdBySession: Record<string, string> = {};
+
+  private cachedSnapshot: WorkbenchLiveSnapshot;
+
+  constructor(options: WorkbenchControllerOptions = {}) {
+    this.client = options.client ?? api;
+    this.subscribeEvents = options.subscribeEvents ?? startEvents;
+    this.onNotify = options.onNotify;
+    this.cachedSnapshot = this.computeSnapshot();
+  }
+
+  subscribe = (listener: () => void): (() => void) => {
+    this.listeners.add(listener);
+    return () => {
+      this.listeners.delete(listener);
+    };
+  };
+
+  getSnapshot = (): WorkbenchLiveSnapshot => this.cachedSnapshot;
+
+  private notify(message: string) {
+    this.onNotify?.(message);
+  }
+
+  private emit() {
+    this.cachedSnapshot = this.computeSnapshot();
+    for (const listener of this.listeners) {
+      listener();
+    }
+  }
+
+  start(): () => void {
+    this.stopStream?.();
+    this.stopStream = this.subscribeEvents<CoreSnapshot>({
+      load: (snapApi) => this.loadSnapshot(snapApi),
+      onSnapshot: (state, snap) => this.handleSnapshot(state, snap),
+      onChange: (state, event) => this.handleEvent(state, event),
+      onError: () => {
+        this.runtimeConnected = false;
+        this.initialLoading = false;
+        this.emit();
+      },
+    });
+    return () => {
+      this.stopStream?.();
+      this.stopStream = null;
+    };
+  }
+
+  private async loadSnapshot(snapApi: SnapshotClient): Promise<CoreSnapshot> {
+    const [capabilities, models, projects, sessions] = await Promise.all([
+      snapApi.capabilities(),
+      snapApi.getModels(),
+      fetchAllPages((q) => snapApi.listProjects(q)),
+      fetchAllPages((q) => snapApi.listSessions({ ...q, include_archived: false })),
+    ]);
+
+    const preferredId = this.activeSessionId;
+    const loadedSessionId =
+      preferredId && sessions.some((s) => s.id === preferredId && !s.archived_at)
+        ? preferredId
+        : (sessions[0]?.id ?? '');
+
+    let messages: DTO.Message[] = [];
+    let runs: DTO.Run[] = [];
+    let actions: DTO.Action[] = [];
+
+    if (loadedSessionId) {
+      const [loadedMessages, loadedRuns] = await Promise.all([
+        fetchAllPages((q) => snapApi.listMessages(loadedSessionId, q)),
+        fetchAllPages((q) => snapApi.listRuns(loadedSessionId, q)),
+      ]);
+      messages = loadedMessages;
+      runs = loadedRuns;
+      actions = await this.fetchActionsForRuns(snapApi, runs, messages);
+    }
+
+    const trackedIds: string[] = [];
+    for (const list of this.trackedSteers.values()) {
+      for (const steer of list) {
+        trackedIds.push(steer.id);
+      }
+    }
+
+    const inbox: DTO.InboxEvent[] = [];
+    if (trackedIds.length > 0) {
+      const results = await Promise.all(
+        trackedIds.map(async (eventId) => {
+          try {
+            return await snapApi.getInboxEvent(eventId);
+          } catch (err) {
+            if (err instanceof ApiError && err.status === 404) return null;
+            throw err;
+          }
+        })
+      );
+      for (const ev of results) {
+        if (ev) inbox.push(ev);
+      }
+    }
+
+    return {
+      capabilities,
+      models,
+      projects,
+      sessions,
+      messages,
+      runs,
+      actions,
+      inbox,
+      loadedSessionId,
+      checkedInboxIds: trackedIds,
+    };
+  }
+
+  private async fetchActionsForRuns(
+    clientLike: Pick<SnapshotClient, 'listActions'>,
+    runs: DTO.Run[],
+    messages: DTO.Message[]
+  ): Promise<DTO.Action[]> {
+    const runIds = new Set<string>();
+    for (const r of runs) {
+      if (r.id) runIds.add(r.id);
+    }
+    for (const m of messages) {
+      if (m.run_id) runIds.add(m.run_id);
+    }
+    if (runIds.size === 0) return [];
+
+    const chunks = await Promise.all(
+      [...runIds].map(async (runId) => {
+        try {
+          const res = await clientLike.listActions(runId);
+          return res.actions ?? [];
+        } catch (err) {
+          if (err instanceof ApiError && err.status === 404) return [];
+          throw err;
+        }
+      })
+    );
+    return chunks.flat();
+  }
+
+  private handleSnapshot(state: EventState, snap: CoreSnapshot) {
+    this.capabilities = snap.capabilities;
+    this.runtimeConnected = true;
+    this.initialLoading = false;
+    this.sessionLoading = false;
+    this.resyncing = false;
+    this.groupedModels = snap.models;
+    this.rawProjects = snap.projects;
+    this.eventState = state;
+
+    this.hydratedBySession.clear();
+    this.hydratedSessionIds.clear();
+    if (snap.loadedSessionId) {
+      this.hydratedSessionIds.add(snap.loadedSessionId);
+    }
+    this.sessionMutations.clear();
+    this.deletedSessionIds.clear();
+    this.stepMeta = {};
+
+    const validSessionIds = new Set(state.sessions.keys());
+    const checkedSet = new Set(snap.checkedInboxIds);
+    for (const [sid, steers] of this.trackedSteers.entries()) {
+      if (!validSessionIds.has(sid)) {
+        this.trackedSteers.delete(sid);
+        continue;
+      }
+      const next = steers
+        .filter((st) => {
+          const live = state.inbox.get(st.id);
+          if (live) return live.status === 'pending';
+          // If it was queried during snapshot and returned 404, drop it.
+          return !checkedSet.has(st.id);
+        })
+        .map((st) => {
+          const live = state.inbox.get(st.id);
+          return live ? { ...st, runId: live.run_id || undefined } : st;
+        });
+      if (next.length > 0) this.trackedSteers.set(sid, next);
+      else this.trackedSteers.delete(sid);
+    }
+
+    if (snap.loadedSessionId && validSessionIds.has(snap.loadedSessionId)) {
+      this.activeSessionId = snap.loadedSessionId;
+    } else {
+      const nextSessions = this.collectMergedSessions();
+      const firstActive = [...nextSessions.values()].find((s) => !s.archived_at);
+      this.activeSessionId = firstActive?.id ?? '';
+    }
+
+    if (!this.draftModelId) {
+      const adaptedModels = adaptGroupedModels(this.groupedModels);
+      this.draftModelId = adaptedModels[0]?.id ?? '';
+    }
+
+    this.emit();
+  }
+
+  private handleEvent(state: EventState, event: EriEvent) {
+    this.eventState = state;
+    this.runtimeConnected = true;
+
+    switch (event.type) {
+      case 'resync_required': {
+        this.resyncing = true;
+        this.stepMeta = {};
+        break;
+      }
+      case 'run.step.started': {
+        const key = stepKey(event);
+        this.stepMeta[key] = {
+          runId: event.run_id,
+          model: event.data.model,
+          provider: event.data.provider,
+          wireApi: event.data.wire_api,
+          startedAtMs: Date.now(),
+        };
+        break;
+      }
+      case 'run.finished': {
+        for (const [key, meta] of Object.entries(this.stepMeta)) {
+          if (meta.runId === event.run_id) {
+            delete this.stepMeta[key];
+          }
+        }
+        if (event.data.status === 'aborted' || event.data.status === 'failed') {
+          const current = this.trackedSteers.get(event.session_id);
+          if (current) {
+            const next = current.filter(
+              (st) => st.runId !== event.run_id || st.status === 'expediting'
+            );
+            if (next.length > 0) this.trackedSteers.set(event.session_id, next);
+            else this.trackedSteers.delete(event.session_id);
+          }
+        }
+        break;
+      }
+      case 'inbox.updated': {
+        const { event_id, session_id, status, run_id } = event.data;
+        const current = this.trackedSteers.get(session_id);
+        if (current) {
+          if (status !== 'pending') {
+            const next = current.filter((st) => st.id !== event_id);
+            if (next.length > 0) this.trackedSteers.set(session_id, next);
+            else this.trackedSteers.delete(session_id);
+          } else {
+            const next = current.map((st) =>
+              st.id === event_id
+                ? {
+                    ...st,
+                    runId: (run_id ?? event.run_id) || undefined,
+                  }
+                : st
+            );
+            this.trackedSteers.set(session_id, next);
+          }
+        }
+        break;
+      }
+      case 'session.updated': {
+        const sid = event.data.session_id;
+        if (event.data.action === 'deleted') {
+          this.deletedSessionIds.add(sid);
+          this.sessionMutations.delete(sid);
+          this.hydratedBySession.delete(sid);
+          this.hydratedSessionIds.delete(sid);
+          this.trackedSteers.delete(sid);
+          if (this.activeSessionId === sid) {
+            this.selectFallbackSession();
+          }
+        } else {
+          this.deletedSessionIds.delete(sid);
+          if ('archived_at' in event.data && event.data.archived_at) {
+            this.trackedSteers.delete(sid);
+            if (this.activeSessionId === sid) {
+              this.selectFallbackSession();
+            }
+          }
+        }
+        break;
+      }
+    }
+
+    this.emit();
+  }
+
+  private selectFallbackSession() {
+    const merged = this.collectMergedSessions();
+    const candidates = [...merged.values()]
+      .filter((s) => !this.deletedSessionIds.has(s.id) && !s.archived_at)
+      .sort((a, b) => (b.updated_at ?? '').localeCompare(a.updated_at ?? ''));
+    const nextId = candidates[0]?.id ?? '';
+    this.activeSessionId = nextId;
+    if (nextId && !this.hydratedSessionIds.has(nextId)) {
+      void this.hydrateSession(nextId);
+    }
+  }
+
+  private collectMergedSessions(): Map<string, LiveSession> {
+    const map = new Map<string, LiveSession>();
+    if (this.eventState) {
+      for (const [id, sess] of this.eventState.sessions.entries()) {
+        map.set(id, sess);
+      }
+    }
+    for (const [id, mut] of this.sessionMutations.entries()) {
+      const merged = mergeLiveSession(map.get(id), mut);
+      if (merged) map.set(id, merged);
+    }
+    return map;
+  }
+
+  private collectMergedRuns(): Map<string, LiveRun> {
+    const map = new Map<string, LiveRun>();
+    for (const hyd of this.hydratedBySession.values()) {
+      for (const r of hyd.runs) {
+        const merged = mergeLiveRun(map.get(r.id), r);
+        if (merged) map.set(r.id, merged);
+      }
+    }
+    if (this.eventState) {
+      for (const [id, r] of this.eventState.runs.entries()) {
+        const merged = mergeLiveRun(map.get(id), r);
+        if (merged) map.set(id, merged);
+      }
+    }
+    return map;
+  }
+
+  private collectMergedActions(): Map<string, LiveAction> {
+    const map = new Map<string, LiveAction>();
+    for (const hyd of this.hydratedBySession.values()) {
+      for (const a of hyd.actions) {
+        const merged = mergeLiveAction(map.get(a.id), a);
+        if (merged) map.set(a.id, merged);
+      }
+    }
+    if (this.eventState) {
+      for (const [id, a] of this.eventState.actions.entries()) {
+        const merged = mergeLiveAction(map.get(id), a);
+        if (merged) map.set(id, merged);
+      }
+    }
+    return map;
+  }
+
+  private collectMergedMessagesForSession(sessionId: string): LiveMessage[] {
+    const byId = new Map<string, LiveMessage>();
+    const hyd = this.hydratedBySession.get(sessionId);
+    if (hyd) {
+      for (const m of hyd.messages) {
+        byId.set(m.id, m);
+      }
+    }
+    if (this.eventState) {
+      for (const m of this.eventState.messages.values()) {
+        if (m.session_id === sessionId) {
+          byId.set(m.id, m);
+        }
+      }
+    }
+    return [...byId.values()];
+  }
+
+  private computeSnapshot(): WorkbenchLiveSnapshot {
+    const models = adaptGroupedModels(this.groupedModels);
+    const projects = this.rawProjects.map(adaptProject);
+
+    const mergedSessions = this.collectMergedSessions();
+    const mergedRuns = this.collectMergedRuns();
+    const mergedActions = this.collectMergedActions();
+
+    const { sessions, runStateBySession, inboxPausedBySession, activeRunIdBySession } =
+      adaptSessionsAndRuntime(
+        mergedSessions,
+        mergedRuns,
+        mergedActions,
+        this.deletedSessionIds
+      );
+    this.activeRunIdBySession = activeRunIdBySession;
+
+    const foundActive = this.activeSessionId
+      ? sessions.find((s) => s.id === this.activeSessionId)
+      : undefined;
+
+    const activeSession: Session = foundActive
+      ? foundActive
+      : {
+          ...EMPTY_DRAFT_SESSION,
+          modelId: this.draftModelId || models[0]?.id || '',
+        };
+    const resolvedActiveId = foundActive ? foundActive.id : '';
+
+    const allActions = [...mergedActions.values()];
+    const allDrafts = this.eventState ? [...this.eventState.drafts.values()] : [];
+
+    const messagesBySession: Record<string, Message[]> = {};
+    if (resolvedActiveId) {
+      messagesBySession[resolvedActiveId] = buildDialogueMessages(
+        resolvedActiveId,
+        this.collectMergedMessagesForSession(resolvedActiveId),
+        allActions,
+        allDrafts,
+        this.stepMeta,
+        models
+      );
+    }
+
+    const activeMessages = resolvedActiveId ? (messagesBySession[resolvedActiveId] ?? []) : [];
+    const isRunActive = Boolean(
+      resolvedActiveId && runStateBySession[resolvedActiveId] === 'running'
+    );
+    const queuedSteers = resolvedActiveId
+      ? [...(this.trackedSteers.get(resolvedActiveId) ?? [])]
+      : [];
+
+    return {
+      runtimeCapabilities: this.capabilities,
+      runtimeConnected: this.runtimeConnected,
+      initialLoading: this.initialLoading,
+      sessionLoading: this.sessionLoading,
+      resyncing: this.resyncing,
+      groupedModels: this.groupedModels,
+      models,
+      projects,
+      sessions,
+      activeSessionId: resolvedActiveId,
+      activeSession,
+      messagesBySession,
+      activeMessages,
+      runStateBySession,
+      inboxPausedBySession,
+      isRunActive,
+      isRunPaused: false,
+      queuedSteers,
+    };
+  }
+
+  refreshModels = async (): Promise<void> => {
+    try {
+      const grouped = await this.client.getModels();
+      this.groupedModels = grouped;
+      const adapted = adaptGroupedModels(grouped);
+      if (!this.draftModelId || !adapted.some((m) => m.id === this.draftModelId)) {
+        this.draftModelId = adapted[0]?.id ?? '';
+      }
+      this.emit();
+    } catch {
+      // Keep previous model catalog on transient refresh error.
+    }
+  };
+
+  selectSession = (sessionId: string): void => {
+    if (sessionId === this.activeSessionId) return;
+    this.activeSessionId = sessionId;
+    if (sessionId && !this.hydratedSessionIds.has(sessionId)) {
+      this.sessionLoading = true;
+      this.emit();
+      void this.hydrateSession(sessionId);
+      return;
+    }
+    this.sessionLoading = false;
+    this.emit();
+  };
+
+  private async hydrateSession(sessionId: string): Promise<void> {
+    const token = ++this.hydrateToken;
+    try {
+      const [messages, runs] = await Promise.all([
+        fetchAllPages((q) => this.client.listMessages(sessionId, q)),
+        fetchAllPages((q) => this.client.listRuns(sessionId, q)),
+      ]);
+      const actions = await this.fetchActionsForRuns(this.client, runs, messages);
+      if (this.deletedSessionIds.has(sessionId)) return;
+      this.hydratedBySession.set(sessionId, { messages, runs, actions });
+      this.hydratedSessionIds.add(sessionId);
+      if (token === this.hydrateToken || this.activeSessionId === sessionId) {
+        this.sessionLoading = false;
+      }
+      this.emit();
+    } catch (error) {
+      if (token === this.hydrateToken) {
+        this.sessionLoading = false;
+        this.emit();
+      }
+      if (this.activeSessionId === sessionId) {
+        this.notify(formatApiError(error, '加载会话历史失败'));
+      }
+    }
+  }
+
+  createProject = async (name: string, repoRef = ''): Promise<Project | null> => {
+    const trimmed = name.trim();
+    if (!trimmed) return null;
+    try {
+      const created = await this.client.createProject({
+        name: trimmed,
+        repo_ref: repoRef.trim() || undefined,
+      });
+      this.rawProjects = [...this.rawProjects.filter((p) => p.id !== created.id), created];
+      this.emit();
+      this.notify(`已创建项目「${created.name}」`);
+      return adaptProject(created);
+    } catch (error) {
+      this.notify(formatApiError(error, '创建项目失败'));
+      return null;
+    }
+  };
+
+  renameProject = async (projectId: string, name: string): Promise<Project | null> => {
+    const trimmed = name.trim();
+    if (!trimmed) return null;
+    try {
+      const updated = await this.client.patchProject(projectId, { name: trimmed });
+      this.rawProjects = this.rawProjects.map((p) => (p.id === projectId ? updated : p));
+      this.emit();
+      this.notify(`已重命名项目为「${updated.name}」`);
+      return adaptProject(updated);
+    } catch (error) {
+      this.notify(formatApiError(error, '重命名项目失败'));
+      return null;
+    }
+  };
+
+  deleteProject = async (projectId: string): Promise<boolean> => {
+    try {
+      await this.client.deleteProject(projectId);
+      this.rawProjects = this.rawProjects.filter((p) => p.id !== projectId);
+      // Backend unbinds sessions from deleted project (ON DELETE SET NULL).
+      for (const [id, sess] of this.collectMergedSessions().entries()) {
+        if (sess.project_id === projectId) {
+          this.sessionMutations.set(id, {
+            id: sess.id,
+            project_id: '',
+            parent_session_id: sess.parent_session_id ?? '',
+            forked_up_to_seq: sess.forked_up_to_seq ?? 0,
+            title: sess.title ?? '',
+            active_model: sess.active_model ?? '',
+            paused: Boolean(sess.paused),
+            archived_at: sess.archived_at ?? null,
+            version: sess.version ?? 1,
+            metadata: sess.metadata ?? {},
+            created_at: sess.created_at ?? '',
+            updated_at: sess.updated_at ?? '',
+          });
+        }
+      }
+      this.emit();
+      this.notify('已删除项目（关联会话已保留至独立会话）');
+      return true;
+    } catch (error) {
+      this.notify(formatApiError(error, '删除项目失败'));
+      return false;
+    }
+  };
+
+  createSession = async (options?: {
+    projectId?: string;
+    title?: string;
+    modelId?: string;
+  }): Promise<Session | null> => {
+    const modelId =
+      options?.modelId ??
+      (this.cachedSnapshot.activeSession.modelId || this.draftModelId || undefined);
+    try {
+      const body: DTO.CreateSession = {};
+      if (options?.projectId) body.project_id = options.projectId;
+      if (options?.title?.trim()) body.title = options.title.trim();
+      if (modelId) body.active_model = modelId;
+
+      const created = await this.client.createSession(body);
+      this.deletedSessionIds.delete(created.id);
+      this.sessionMutations.set(created.id, created);
+      this.hydratedBySession.set(created.id, { messages: [], runs: [], actions: [] });
+      this.hydratedSessionIds.add(created.id);
+      this.activeSessionId = created.id;
+      this.sessionLoading = false;
+      this.emit();
+      return this.cachedSnapshot.sessions.find((s) => s.id === created.id) ?? null;
+    } catch (error) {
+      this.notify(formatApiError(error, '创建会话失败'));
+      return null;
+    }
+  };
+
+  private async patchSessionWithRetry(
+    sessionId: string,
+    patch: Omit<DTO.SessionPatch, 'version'>
+  ): Promise<DTO.Session> {
+    const current = this.collectMergedSessions().get(sessionId);
+    let version = current?.version;
+    if (!version || version < 1) {
+      const fetched = await this.client.getSession(sessionId);
+      this.sessionMutations.set(sessionId, fetched);
+      version = fetched.version;
+    }
+
+    try {
+      const updated = await this.client.patchSession(sessionId, { ...patch, version });
+      this.sessionMutations.set(sessionId, updated);
+      this.emit();
+      return updated;
+    } catch (error) {
+      if (error instanceof ApiError && error.status === 409 && error.code === 'conflict') {
+        const latest = await this.client.getSession(sessionId);
+        this.sessionMutations.set(sessionId, latest);
+        this.emit();
+        const retried = await this.client.patchSession(sessionId, {
+          ...patch,
+          version: latest.version,
+        });
+        this.sessionMutations.set(sessionId, retried);
+        this.emit();
+        return retried;
+      }
+      throw error;
+    }
+  }
+
+  renameSession = async (sessionId: string, title: string): Promise<Session | null> => {
+    const trimmed = title.trim();
+    if (!sessionId) return null;
+    try {
+      const updated = await this.patchSessionWithRetry(sessionId, { title: trimmed });
+      this.notify(`已重命名会话为「${updated.title || '未命名会话'}」`);
+      return this.cachedSnapshot.sessions.find((s) => s.id === sessionId) ?? null;
+    } catch (error) {
+      this.notify(formatApiError(error, '重命名会话失败'));
+      return null;
+    }
+  };
+
+  archiveSession = async (sessionId: string): Promise<boolean> => {
+    if (!sessionId) return false;
+    try {
+      await this.patchSessionWithRetry(sessionId, { archived: true });
+      this.trackedSteers.delete(sessionId);
+      if (this.activeSessionId === sessionId) {
+        this.selectFallbackSession();
+      }
+      this.emit();
+      this.notify('已归档会话');
+      return true;
+    } catch (error) {
+      this.notify(formatApiError(error, '归档会话失败'));
+      return false;
+    }
+  };
+
+  deleteSession = async (sessionId: string): Promise<boolean> => {
+    if (!sessionId) return false;
+    try {
+      await this.client.deleteSession(sessionId);
+      this.deletedSessionIds.add(sessionId);
+      this.sessionMutations.delete(sessionId);
+      this.hydratedBySession.delete(sessionId);
+      this.hydratedSessionIds.delete(sessionId);
+      this.trackedSteers.delete(sessionId);
+      if (this.activeSessionId === sessionId) {
+        this.selectFallbackSession();
+      }
+      this.emit();
+      this.notify('已永久删除会话');
+      return true;
+    } catch (error) {
+      this.notify(formatApiError(error, '删除会话失败'));
+      return false;
+    }
+  };
+
+  setSessionModel = async (sessionId: string, modelId: string): Promise<void> => {
+    const label = resolveModelLabel(modelId, this.cachedSnapshot.models) || modelId;
+    if (!sessionId) {
+      this.draftModelId = modelId;
+      this.emit();
+      this.notify(`已选择默认模型 ${label}`);
+      return;
+    }
+    try {
+      await this.patchSessionWithRetry(sessionId, { active_model: modelId });
+      this.notify(`已切换至 ${label}，将在下一步自动通过 TransformMessages 无损规整历史`);
+    } catch (error) {
+      this.notify(formatApiError(error, '切换模型失败'));
+    }
+  };
+
+  toggleSessionPause = async (sessionId: string): Promise<void> => {
+    if (!sessionId) return;
+    const current = this.collectMergedSessions().get(sessionId);
+    const currentlyPaused = Boolean(current?.paused);
+    try {
+      const updated = currentlyPaused
+        ? await this.client.resumeSession(sessionId)
+        : await this.client.pauseSession(sessionId);
+      this.sessionMutations.set(sessionId, updated);
+      this.emit();
+      this.notify(
+        updated.paused
+          ? '会话队列已暂停（在途运行不受影响，后续事件将暂存于 WAL Inbox）'
+          : '会话队列已恢复，待处理事件将自动执行'
+      );
+    } catch (error) {
+      this.notify(formatApiError(error, currentlyPaused ? '恢复会话失败' : '暂停会话失败'));
+    }
+  };
+
+  sendUserMessage = async (
+    content: string,
+    mode: 'send' | 'steer' = 'send'
+  ): Promise<boolean> => {
+    const trimmed = content.trim();
+    if (!trimmed) return false;
+
+    let sid = this.cachedSnapshot.activeSessionId;
+    if (!sid) {
+      const created = await this.createSession({
+        title: deriveInitialTitle(trimmed),
+        modelId: this.draftModelId || this.cachedSnapshot.models[0]?.id || undefined,
+      });
+      if (!created) return false;
+      sid = created.id;
+    }
+
+    const isRunning = this.cachedSnapshot.runStateBySession[sid] === 'running';
+    if (mode === 'steer' || isRunning) {
+      try {
+        const res = await this.client.steer(sid, {
+          text: trimmed,
+          idempotency_key: createIdempotencyKey('web-steer'),
+        });
+        const liveInbox = this.eventState?.inbox.get(res.event_id);
+        const alreadyFinalized =
+          res.event_status !== 'pending' ||
+          (liveInbox !== undefined && liveInbox.status !== 'pending');
+        if (!alreadyFinalized) {
+          const prev = this.trackedSteers.get(sid) ?? [];
+          if (!prev.some((st) => st.id === res.event_id)) {
+            this.trackedSteers.set(sid, [
+              ...prev,
+              {
+                id: res.event_id,
+                sessionId: sid,
+                content: trimmed,
+                createdAt: '待并入',
+                runId: res.run_id || undefined,
+                status: 'pending',
+              },
+            ]);
+            this.emit();
+          }
+        }
+        return true;
+      } catch (error) {
+        this.notify(formatApiError(error, '发送 Steer 插话失败'));
+        return false;
+      }
+    }
+
+    try {
+      await this.client.sendMessage(sid, {
+        text: trimmed,
+        idempotency_key: createIdempotencyKey('web-msg'),
+      });
+      if (this.cachedSnapshot.inboxPausedBySession[sid]) {
+        this.notify('消息已暂存至 WAL Inbox，恢复会话队列后将自动执行');
+      }
+      return true;
+    } catch (error) {
+      this.notify(formatApiError(error, '发送消息失败'));
+      return false;
+    }
+  };
+
+  private findTrackedSteer(eventId: string): { sid: string; steer: QueuedSteer } | null {
+    for (const [sid, list] of this.trackedSteers.entries()) {
+      const found = list.find((s) => s.id === eventId);
+      if (found) return { sid, steer: found };
+    }
+    return null;
+  }
+
+  private updateTrackedSteerStatus(
+    sid: string,
+    eventId: string,
+    status: QueuedSteer['status']
+  ) {
+    const list = this.trackedSteers.get(sid);
+    if (!list) return;
+    this.trackedSteers.set(
+      sid,
+      list.map((st) => (st.id === eventId ? { ...st, status } : st))
+    );
+    this.emit();
+  }
+
+  private removeTrackedSteer(sid: string, eventId: string) {
+    const list = this.trackedSteers.get(sid);
+    if (!list) return;
+    const next = list.filter((st) => st.id !== eventId);
+    if (next.length > 0) this.trackedSteers.set(sid, next);
+    else this.trackedSteers.delete(sid);
+    this.emit();
+  }
+
+  cancelQueuedSteer = async (eventId: string): Promise<string | null> => {
+    const match = this.findTrackedSteer(eventId);
+    if (!match) return null;
+    const { sid, steer } = match;
+    if (steer.status === 'canceling') return null;
+
+    this.updateTrackedSteerStatus(sid, eventId, 'canceling');
+    try {
+      const res = await this.client.cancelInboxEvent(eventId);
+      this.removeTrackedSteer(sid, eventId);
+      if (res.canceled) {
+        this.notify('已撤回插话并回填至输入框');
+        return steer.content;
+      }
+      this.notify('该插话已失效');
+      return null;
+    } catch (error) {
+      if (error instanceof ApiError && error.status === 409 && error.code === 'invalid_transition') {
+        this.removeTrackedSteer(sid, eventId);
+        this.notify('该插话已被下一步采纳，无法撤回');
+        return null;
+      }
+      this.updateTrackedSteerStatus(sid, eventId, 'pending');
+      this.notify(formatApiError(error, '撤回 Steer 失败'));
+      return null;
+    }
+  };
+
+  expediteQueuedSteer = async (eventId: string): Promise<void> => {
+    const match = this.findTrackedSteer(eventId);
+    if (!match) return;
+    const { sid, steer } = match;
+    if (steer.status === 'expediting' || steer.status === 'canceling') return;
+
+    this.updateTrackedSteerStatus(sid, eventId, 'expediting');
+    try {
+      const res = await this.client.expediteInboxEvent(eventId);
+      if (res.disposition === 'already_claimed') {
+        this.removeTrackedSteer(sid, eventId);
+        this.notify('该插话已被当前步骤采纳');
+      } else if (res.disposition === 'expedited') {
+        this.notify('已中断当前步骤，正立即切入执行此插话');
+      } else {
+        this.notify('已优先排队，等待调度执行');
+      }
+    } catch (error) {
+      if (error instanceof ApiError && error.status === 409 && error.code === 'invalid_transition') {
+        this.removeTrackedSteer(sid, eventId);
+        this.notify('该插话已失效或原运行正在结束');
+        return;
+      }
+      this.updateTrackedSteerStatus(sid, eventId, 'pending');
+      if (error instanceof ApiError && error.status === 409 && error.code === 'conflict') {
+        this.notify('会话已暂停或归档，请先恢复后再立即切入');
+        return;
+      }
+      this.notify(formatApiError(error, '立即切入 Steer 失败'));
+    }
+  };
+
+  abortActiveRun = async (): Promise<void> => {
+    const sid = this.cachedSnapshot.activeSessionId;
+    if (!sid) return;
+    const runId = this.activeRunIdBySession[sid];
+    try {
+      const res = runId
+        ? await this.client.abortRun(runId)
+        : await this.client.abortSession(sid);
+      if (res.aborted) {
+        this.notify('已发送停止请求，正在收敛当前运行');
+      } else {
+        this.notify('当前没有正在执行的步骤');
+      }
+    } catch (error) {
+      this.notify(formatApiError(error, '停止当前运行失败'));
+    }
+  };
+
+  forkSessionAtMessage = async (message: Message): Promise<Session | null> => {
+    const sid = this.cachedSnapshot.activeSessionId;
+    if (!sid) return null;
+
+    let body: DTO.ForkSession | null = null;
+    if (message.forkTarget) {
+      body = message.forkTarget;
+    } else if (message.role === 'assistant' && message.runId && message.stepNumber > 0) {
+      body = { run_id: message.runId, step_no: message.stepNumber };
+    } else if (typeof message.seq === 'number' && message.seq >= 0) {
+      body = { up_to_seq: message.seq };
+    }
+    if (!body) return null;
+
+    try {
+      const forked = await this.client.forkSession(sid, body);
+      this.deletedSessionIds.delete(forked.id);
+      this.sessionMutations.set(forked.id, forked);
+      this.activeSessionId = forked.id;
+      this.sessionLoading = true;
+      this.emit();
+      await this.hydrateSession(forked.id);
+      this.notify('已从此处 Fork 出新会话');
+      return this.cachedSnapshot.sessions.find((s) => s.id === forked.id) ?? null;
+    } catch (error) {
+      if (error instanceof ApiError && error.status === 409 && error.code === 'conflict') {
+        this.notify('当前步骤尚未完成工具调用，暂不可从此位置 Fork');
+        return null;
+      }
+      this.notify(formatApiError(error, 'Fork 会话失败'));
+      return null;
+    }
+  };
+
+  forkSessionFromStep = async (stepNumber: number): Promise<Session | null> => {
+    const match = [...this.cachedSnapshot.activeMessages]
+      .reverse()
+      .find((m) => m.stepNumber === stepNumber);
+    if (!match) return null;
+    return this.forkSessionAtMessage(match);
+  };
+}

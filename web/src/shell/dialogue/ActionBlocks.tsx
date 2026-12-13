@@ -18,7 +18,7 @@ import {
  * ============================================================================ */
 
 interface ThinkingBlockProps {
-  durationSec: number;
+  durationSec?: number;
   content: string;
   isStreaming?: boolean;
 }
@@ -29,6 +29,14 @@ export function ThinkingBlock({
   isStreaming = false,
 }: ThinkingBlockProps) {
   const [expanded, setExpanded] = useState<boolean>(isStreaming);
+
+  const label = isStreaming
+    ? durationSec !== undefined
+      ? `思考中 · ${durationSec.toFixed(1)} 秒`
+      : '正在思考...'
+    : durationSec !== undefined
+      ? `已思考 ${durationSec.toFixed(1)} 秒`
+      : '思考过程';
 
   return (
     <div>
@@ -51,16 +59,12 @@ export function ThinkingBlock({
             style={{ backgroundColor: 'var(--accent-primary)' }}
           />
         )}
-        <span className="tabular-nums">
-          {isStreaming
-            ? `思考中 · ${durationSec.toFixed(1)} 秒`
-            : `已思考 ${durationSec.toFixed(1)} 秒`}
-        </span>
+        <span className="tabular-nums">{label}</span>
       </button>
 
       {expanded && (
         <div
-          className="eri-disclosure-enter mt-1.5 ml-1.5 pl-3.5 py-0.5 text-[13.5px] leading-[1.7]"
+          className="eri-disclosure-enter mt-1.5 ml-1.5 pl-3.5 py-0.5 whitespace-pre-wrap text-[13.5px] leading-[1.7]"
           style={{
             borderLeft: '1px solid var(--border-default)',
             color: 'var(--text-secondary)',
@@ -245,25 +249,27 @@ function formatQuietActionLabel(action: ActionItem): string {
 
 export function GenericActionCard({
   action,
-  session,
 }: {
   action: ActionItem;
   session: Session;
 }) {
-  const { theme, resolveUnknownAction } = useWorkbench();
+  const { theme } = useWorkbench();
   const [expanded, setExpanded] = useState<boolean>(false);
   const [showUnknownArgs, setShowUnknownArgs] = useState<boolean>(false);
+  const argsJson = action.argsJson ?? {};
 
   /*
-   * UNKNOWN：唯一需要独立区块的状态。
-   * 统一 1px 警示细线 + 极淡矿物铜色底（craft-floor：禁止 >1px 彩色左边条），
-   * 图标独占左栏，其余内容全部对齐同一条文字左边线。
+   * UNKNOWN：唯一需要独立区块的状态（#7 U4 + #116 只读待核对）。
+   * 统一 1px 警示细线 + 极淡矿物铜色底（禁止 >1px 彩色左边条），
+   * 命令行保持单行横向滚动、不折断路径；Slice 2 核对写路由落地前只读呈现，不伪造本地状态改写。
    */
   if (action.state === 'UNKNOWN') {
     const command =
-      typeof action.argsJson.command === 'string'
-        ? action.argsJson.command
-        : action.argsSummary;
+      typeof argsJson.command === 'string'
+        ? argsJson.command
+        : typeof argsJson.cmd === 'string'
+          ? argsJson.cmd
+          : action.targetPath || action.argsSummary || action.title;
 
     return (
       <div
@@ -297,7 +303,7 @@ export function GenericActionCard({
               style={{ color: 'var(--text-secondary)' }}
             >
               {action.recoveryHint ??
-                '进程在 side_effect 操作执行期间中断，SQLite WAL 尚未收到完成回执；系统不会自动重跑，请核对磁盘状态后确认。'}
+                '进程在 side_effect 操作执行期间中断，SQLite WAL 尚未收到完成回执；系统不会自动重跑，请先核对实际状态。'}
             </p>
           </div>
 
@@ -315,32 +321,12 @@ export function GenericActionCard({
           </div>
 
           <div className="flex flex-wrap items-center justify-between gap-x-3 gap-y-2 pt-0.5">
-            <div className="flex flex-wrap items-center gap-2">
-              <button
-                type="button"
-                onClick={() =>
-                  resolveUnknownAction(session.id, action.id, 'verified_accepted')
-                }
-                className="eri-btn-primary inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-[12.5px] font-medium"
-              >
-                <Check size={12.5} />
-                <span>已核对正常，标记完成</span>
-              </button>
-
-              <button
-                type="button"
-                onClick={() =>
-                  resolveUnknownAction(session.id, action.id, 'discard_blocked')
-                }
-                className="eri-pressable inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-[12.5px] font-medium hover:bg-[var(--bg-hover)]"
-                style={{
-                  border: '1px solid var(--border-default)',
-                  color: 'var(--text-secondary)',
-                }}
-              >
-                <span>放弃并跳过</span>
-              </button>
-            </div>
+            <span
+              className="text-[12px]"
+              style={{ color: 'var(--status-warning-text)' }}
+            >
+              只读待核对 · 请先确认本机文件与命令执行结果（核对接口将在 Slice 2 上线，不伪造本地状态）
+            </span>
 
             <button
               type="button"
@@ -367,7 +353,7 @@ export function GenericActionCard({
                 color: 'var(--text-secondary)',
               }}
             >
-              {JSON.stringify(action.argsJson, null, 2)}
+              {JSON.stringify(argsJson, null, 2)}
             </pre>
           )}
         </div>
@@ -499,7 +485,7 @@ export function GenericActionCard({
                 color: 'var(--text-secondary)',
               }}
             >
-              {JSON.stringify(action.argsJson, null, 2)}
+              {JSON.stringify(argsJson, null, 2)}
             </pre>
           )}
         </div>
