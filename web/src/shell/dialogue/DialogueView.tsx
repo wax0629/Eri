@@ -402,8 +402,8 @@ export function DialogueView() {
             className={
               isEmptyState
                 ? isDocked
-                  ? 'w-full flex-1 flex flex-col items-center justify-center pb-8 text-center'
-                  : 'mx-auto w-full max-w-[720px] flex-1 flex flex-col items-center justify-center pb-10 text-center'
+                  ? 'w-full flex-1 flex flex-col items-center justify-center pb-16 text-center'
+                  : 'mx-auto w-full max-w-[720px] flex-1 flex flex-col items-center justify-center pb-24 text-center'
                 : isDocked
                   ? 'w-full space-y-6'
                   : 'mx-auto w-full max-w-[720px] space-y-8'
