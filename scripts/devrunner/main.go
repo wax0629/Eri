@@ -82,6 +82,8 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 	switch args[0] {
 	case "dev":
 		return runDevCommand(ctx, args[1:], stdout, stderr, defaultDevDeps())
+	case "home":
+		return runHomeCommand(args[1:], stdout, stderr)
 	case "probe":
 		return runProbeCommand(ctx, args[1:], stderr, newDirectHTTPClient())
 	case "rm":
@@ -100,6 +102,7 @@ func printUsage(w io.Writer) {
 	_, _ = fmt.Fprintln(w, "Usage: devrunner <subcommand> [flags]")
 	_, _ = fmt.Fprintln(w, "Subcommands:")
 	_, _ = fmt.Fprintln(w, "  dev    Build and run Eri API + Vite dev server with cross-platform process tree cleanup")
+	_, _ = fmt.Fprintln(w, "  home   Resolve the unified repo-level dev home directory (shared across git worktrees)")
 	_, _ = fmt.Fprintln(w, "  probe  Non-blocking check of Eri API /healthz with friendly guidance")
 	_, _ = fmt.Fprintln(w, "  rm     Cross-platform recursive removal (os.RemoveAll)")
 }
@@ -153,7 +156,7 @@ func runDevCommand(ctx context.Context, args []string, stdout, stderr io.Writer,
 	fs.SetOutput(stderr)
 
 	addr := fs.String("addr", defaultAPIAddr, "backend listen address")
-	home := fs.String("home", defaultDevHome, "backend runtime home directory")
+	home := fs.String("home", "", "backend runtime home directory (defaults to shared repo .runtime/dev)")
 	binPath := fs.String("bin", defaultBinPath(), "temporary backend binary path")
 	webDir := fs.String("web-dir", defaultWebDir, "frontend directory passed to npm --prefix")
 	readyTimeout := fs.Duration("ready-timeout", defaultReadyTimeout, "max time to wait for backend /healthz")
@@ -163,9 +166,14 @@ func runDevCommand(ctx context.Context, args []string, stdout, stderr io.Writer,
 		return 2
 	}
 
+	resolvedHome := strings.TrimSpace(*home)
+	if resolvedHome == "" {
+		resolvedHome = resolveDefaultDevHomeFromWD()
+	}
+
 	cfg := devConfig{
 		addr:            strings.TrimSpace(*addr),
-		home:            strings.TrimSpace(*home),
+		home:            resolvedHome,
 		binPath:         strings.TrimSpace(*binPath),
 		webDir:          strings.TrimSpace(*webDir),
 		readyTimeout:    *readyTimeout,
@@ -252,7 +260,7 @@ func executeDev(ctx context.Context, cfg devConfig, stdout, stderr io.Writer, de
 			return 0
 		case errors.Is(err, errBackendExitedEarly):
 			_, _ = fmt.Fprintf(stderr, "\n✖ [dev] 后端未能监听 %s（进程已提前退出，可能端口已被占用或 runtime.lock 被另一实例持有）\n", cfg.addr)
-			_, _ = fmt.Fprint(stderr, "  HINT: 换端口同时联调多工作树：task dev API_ADDR=127.0.0.1:8081\n\n")
+			_, _ = fmt.Fprint(stderr, "  HINT: 若需多工作树同时运行，请同时换端口与独立目录：task dev API_ADDR=127.0.0.1:8081 DEV_HOME=./.runtime/dev-2\n\n")
 			return 1
 		case errors.Is(err, errReadyTimeout):
 			_, _ = fmt.Fprintf(stderr, "\n✖ [dev] 等待后端就绪超时（%s 未在 %s 内返回 200 OK）\n", healthURL, cfg.readyTimeout)
@@ -397,6 +405,103 @@ func checkHealthz(ctx context.Context, client *http.Client, healthURL, expectedH
 		}
 	}
 	return true
+}
+
+func runHomeCommand(args []string, stdout, stderr io.Writer) int {
+	fs := flag.NewFlagSet("home", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+
+	override := fs.String("override", "", "explicit DEV_HOME override; empty resolves shared repo .runtime/dev")
+	if err := fs.Parse(args); err != nil {
+		return 2
+	}
+	if v := strings.TrimSpace(*override); v != "" {
+		_, _ = fmt.Fprintln(stdout, v)
+		return 0
+	}
+	_, _ = fmt.Fprintln(stdout, resolveDefaultDevHomeFromWD())
+	return 0
+}
+
+func resolveDefaultDevHomeFromWD() string {
+	cwd, err := os.Getwd()
+	if err != nil {
+		return defaultDevHome
+	}
+	return resolveDefaultDevHome(cwd)
+}
+
+// resolveDefaultDevHome locates the main repository root (resolving linked git
+// worktrees via .git/commondir) and returns <repo-root>/.runtime/dev so all
+// worktrees share one persistent local dev environment without touching ~/.eri.
+func resolveDefaultDevHome(startDir string) string {
+	dir := strings.TrimSpace(startDir)
+	if dir == "" {
+		return defaultDevHome
+	}
+	if abs, err := filepath.Abs(dir); err == nil {
+		dir = abs
+	}
+
+	cur := dir
+	for {
+		dotGit := filepath.Join(cur, ".git")
+		info, err := os.Stat(dotGit)
+		if err == nil {
+			if info.IsDir() {
+				return filepath.Join(cur, ".runtime", "dev")
+			}
+			if root, ok := resolveWorktreeMainRoot(cur, dotGit); ok {
+				return filepath.Join(root, ".runtime", "dev")
+			}
+			return filepath.Join(cur, ".runtime", "dev")
+		}
+		parent := filepath.Dir(cur)
+		if parent == cur {
+			break
+		}
+		cur = parent
+	}
+	return filepath.Join(dir, ".runtime", "dev")
+}
+
+func resolveWorktreeMainRoot(worktreeDir, dotGitFile string) (string, bool) {
+	data, err := os.ReadFile(dotGitFile)
+	if err != nil {
+		return "", false
+	}
+	var gitDir string
+	for _, line := range strings.Split(string(data), "\n") {
+		line = strings.TrimSpace(line)
+		if rest, ok := strings.CutPrefix(line, "gitdir:"); ok {
+			gitDir = strings.TrimSpace(rest)
+			break
+		}
+	}
+	if gitDir == "" {
+		return "", false
+	}
+	if !filepath.IsAbs(gitDir) {
+		gitDir = filepath.Join(worktreeDir, gitDir)
+	}
+	gitDir = filepath.Clean(gitDir)
+
+	commonData, err := os.ReadFile(filepath.Join(gitDir, "commondir"))
+	if err != nil {
+		return "", false
+	}
+	commonDir := strings.TrimSpace(string(commonData))
+	if commonDir == "" {
+		return "", false
+	}
+	if !filepath.IsAbs(commonDir) {
+		commonDir = filepath.Join(gitDir, commonDir)
+	}
+	commonDir = filepath.Clean(commonDir)
+	if filepath.Base(commonDir) != ".git" {
+		return "", false
+	}
+	return filepath.Dir(commonDir), true
 }
 
 func runProbeCommand(ctx context.Context, args []string, stderr io.Writer, client *http.Client) int {

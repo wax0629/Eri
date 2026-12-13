@@ -279,8 +279,8 @@ func TestExecuteDev_BackendEarlyExitSkipsFrontend(t *testing.T) {
 	if startedCount != 1 {
 		t.Fatalf("expected frontend not to start when backend exits early, startedCount=%d", startedCount)
 	}
-	if !strings.Contains(stderr.String(), "task dev API_ADDR=127.0.0.1:8081") {
-		t.Fatalf("expected PowerShell/bash compatible port hint in stderr, got: %s", stderr.String())
+	if !strings.Contains(stderr.String(), "task dev API_ADDR=127.0.0.1:8081 DEV_HOME=./.runtime/dev-2") {
+		t.Fatalf("expected PowerShell/bash compatible port+home hint in stderr, got: %s", stderr.String())
 	}
 }
 
@@ -460,4 +460,104 @@ func TestRunRMCommand(t *testing.T) {
 			}
 		}
 	})
+}
+
+func TestResolveDefaultDevHome(t *testing.T) {
+	t.Run("main repo resolves to repo-root .runtime/dev", func(t *testing.T) {
+		root := t.TempDir()
+		if err := os.MkdirAll(filepath.Join(root, ".git"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		sub := filepath.Join(root, "pkg", "core")
+		if err := os.MkdirAll(sub, 0o755); err != nil {
+			t.Fatal(err)
+		}
+
+		want := filepath.Join(root, ".runtime", "dev")
+		if got := resolveDefaultDevHome(root); !samePath(got, want) {
+			t.Fatalf("resolveDefaultDevHome(root) = %q, want %q", got, want)
+		}
+		if got := resolveDefaultDevHome(sub); !samePath(got, want) {
+			t.Fatalf("resolveDefaultDevHome(sub) = %q, want %q", got, want)
+		}
+	})
+
+	t.Run("linked git worktree shares main repo .runtime/dev", func(t *testing.T) {
+		mainRoot := t.TempDir()
+		wtGitDir := filepath.Join(mainRoot, ".git", "worktrees", "pr133")
+		if err := os.MkdirAll(wtGitDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(wtGitDir, "commondir"), []byte("../..\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+
+		wtDir := filepath.Join(mainRoot, ".worktrees", "pr133")
+		nestedDir := filepath.Join(wtDir, "scripts", "devrunner")
+		if err := os.MkdirAll(nestedDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		gitFileContent := "gitdir: " + filepath.ToSlash(wtGitDir) + "\n"
+		if err := os.WriteFile(filepath.Join(wtDir, ".git"), []byte(gitFileContent), 0o600); err != nil {
+			t.Fatal(err)
+		}
+
+		want := filepath.Join(mainRoot, ".runtime", "dev")
+		if got := resolveDefaultDevHome(wtDir); !samePath(got, want) {
+			t.Fatalf("resolveDefaultDevHome(wtDir) = %q, want %q", got, want)
+		}
+		if got := resolveDefaultDevHome(nestedDir); !samePath(got, want) {
+			t.Fatalf("resolveDefaultDevHome(nestedDir) = %q, want %q", got, want)
+		}
+	})
+
+	t.Run("external worktree outside main repo also shares main repo .runtime/dev", func(t *testing.T) {
+		mainRoot := t.TempDir()
+		wtGitDir := filepath.Join(mainRoot, ".git", "worktrees", "external-wt")
+		if err := os.MkdirAll(wtGitDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(wtGitDir, "commondir"), []byte("../..\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+
+		externalWT := t.TempDir()
+		if err := os.WriteFile(filepath.Join(externalWT, ".git"), []byte("gitdir: "+wtGitDir+"\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+
+		want := filepath.Join(mainRoot, ".runtime", "dev")
+		if got := resolveDefaultDevHome(externalWT); !samePath(got, want) {
+			t.Fatalf("resolveDefaultDevHome(externalWT) = %q, want %q", got, want)
+		}
+	})
+
+	t.Run("non-git directory falls back to local .runtime/dev", func(t *testing.T) {
+		plain := t.TempDir()
+		want := filepath.Join(plain, ".runtime", "dev")
+		if got := resolveDefaultDevHome(plain); !samePath(got, want) {
+			t.Fatalf("resolveDefaultDevHome(plain) = %q, want %q", got, want)
+		}
+	})
+}
+
+func TestRunHomeCommand(t *testing.T) {
+	var stdout, stderr bytes.Buffer
+	code := runHomeCommand([]string{"--override", "./.runtime/custom"}, &stdout, &stderr)
+	if code != 0 {
+		t.Fatalf("expected exit 0, got %d; stderr=%s", code, stderr.String())
+	}
+	if strings.TrimSpace(stdout.String()) != "./.runtime/custom" {
+		t.Fatalf("expected explicit override, got %q", stdout.String())
+	}
+
+	stdout.Reset()
+	stderr.Reset()
+	code = runHomeCommand(nil, &stdout, &stderr)
+	if code != 0 {
+		t.Fatalf("expected exit 0, got %d; stderr=%s", code, stderr.String())
+	}
+	if !strings.HasSuffix(filepath.ToSlash(strings.TrimSpace(stdout.String())), "/.runtime/dev") {
+		t.Fatalf("expected resolved path ending with /.runtime/dev, got %q", stdout.String())
+	}
 }

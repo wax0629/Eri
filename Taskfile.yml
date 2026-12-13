@@ -4,7 +4,7 @@ silent: true
 
 vars:
   BIN_PATH: bin/eri{{exeExt}}
-  DEV_HOME: '{{.DEV_HOME | default "./.runtime/dev"}}'
+  DEV_HOME: '{{.DEV_HOME | default ""}}'
   API_ADDR: '{{.API_ADDR | default "127.0.0.1:8080"}}'
 
 tasks:
@@ -32,13 +32,14 @@ tasks:
         fi
 
   dev:api:
-    desc: 启动纯 Go 后端（隔离目录 ./.runtime/dev，可用 API_ADDR 改端口）
+    desc: 启动纯 Go 后端（默认共享主仓 .runtime/dev，可用 API_ADDR/DEV_HOME 覆写）
     cmds:
       - |
-        printf '==> [dev:api] 启动纯后端 http://%s (home=%s)\n' '{{.API_ADDR}}' '{{.DEV_HOME}}'
-        if ! go run ./cmd/eri serve --home '{{.DEV_HOME}}' --addr '{{.API_ADDR}}'; then
+        HOME_DIR=$(go run ./scripts/devrunner home --override '{{.DEV_HOME}}')
+        printf '==> [dev:api] 启动纯后端 http://%s (home=%s)\n' '{{.API_ADDR}}' "$HOME_DIR"
+        if ! go run ./cmd/eri serve --home "$HOME_DIR" --addr '{{.API_ADDR}}'; then
           printf '\n✖ [dev:api] 后端启动失败或异常退出\n' >&2
-          printf '  HINT: 若端口被另一工作树占用，可改端口运行：task dev:api API_ADDR=127.0.0.1:8081\n\n' >&2
+          printf '  HINT: 若端口或共享目录被另一工作树占用，可换端口与独立目录并跑：task dev:api API_ADDR=127.0.0.1:8081 DEV_HOME=./.runtime/dev-2\n\n' >&2
           exit 1
         fi
 
@@ -52,7 +53,7 @@ tasks:
         ERI_API_ORIGIN="http://{{.API_ADDR}}" npm --prefix web run dev
 
   dev:
-    desc: 启动全栈联调（Go API + Vite HMR，Ctrl+C 自动清理前后端进程）
+    desc: 启动全栈联调（Go API + Vite HMR，默认共享主仓 .runtime/dev，Ctrl+C 自动清理）
     deps: [web:deps]
     cmds:
       - go run ./scripts/devrunner dev --addr '{{.API_ADDR}}' --home '{{.DEV_HOME}}'
@@ -205,10 +206,12 @@ tasks:
       - printf '✓ [clean] 已清理 bin/、coverage.out、internal/webui/dist/ 与临时 dev-eri\n'
 
   dev:reset:
-    desc: 重置本地开发沙盒目录 ./.runtime/dev（绝不触碰 ~/.eri）
+    desc: 手动重置本地开发环境目录（默认主仓 .runtime/dev，绝不触碰 ~/.eri）
     cmds:
-      - go run ./scripts/devrunner rm '{{.DEV_HOME}}'
-      - printf '✓ [dev:reset] 已重置本地开发目录 %s\n' '{{.DEV_HOME}}'
+      - |
+        HOME_DIR=$(go run ./scripts/devrunner home --override '{{.DEV_HOME}}')
+        go run ./scripts/devrunner rm "$HOME_DIR"
+        printf '✓ [dev:reset] 已重置本地开发目录 %s\n' "$HOME_DIR"
 
   pack:
     desc: 跨平台打包代码/PR/Issue 上下文供 Gemini 网页端 Carbon 评审（例：task pack -- review --pr 118 --open）
