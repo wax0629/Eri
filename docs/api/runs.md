@@ -1,6 +1,6 @@
-# Eri 运行控制、Inbox 归属反查与 Runs / Actions 查询 API 契约
+# Eri 运行控制、Inbox 事件与 Runs / Actions 查询 API 契约
 
-本文定义运行控制面写入口（提交用户消息、队列暂停/恢复、终结边界插话 `Steer`、会话/Run 精确中止 `Abort`）、`event_inbox` 只读事件归属反查，以及 `Run` / `Action` 历史查询接口。所有端点均挂载在 `/api/*` 下，严格遵循 [Eri HTTP / SSE API 通用契约](./README.md) 中的跨站写防护（`403 forbidden`）、`Content-Type: application/json` 校验（`415 unsupported_media_type`）、`1 MiB` 请求体上限（`413 request_too_large`）、严格 JSON 对象解码（拒绝顶层 `null`、未知字段与尾随 token）、统一错误信封、游标分页与前置 `X-Eri-Event-Instance` / `X-Eri-Snapshot-Seq` 水位线头规范（架构基线见 Issue `#5 §2.2 / §2.3 M2 & M5 / §3.2 #7`）。
+本文定义运行控制面写入口（提交用户消息、队列暂停/恢复、终结边界插话 `Steer`、会话/Run 精确中止 `Abort`）、`event_inbox` 事件撤回、立即切入与归属反查，以及 `Run` / `Action` 历史查询接口。所有端点均挂载在 `/api/*` 下，严格遵循 [Eri HTTP / SSE API 通用契约](./README.md) 中的跨站写防护（`403 forbidden`）、`Content-Type: application/json` 校验（`415 unsupported_media_type`）、`1 MiB` 请求体上限（`413 request_too_large`）、严格 JSON 对象解码（拒绝顶层 `null`、未知字段与尾随 token）、统一错误信封、游标分页与前置 `X-Eri-Event-Instance` / `X-Eri-Snapshot-Seq` 水位线头规范（架构基线见 Issue `#5 §2.2 / §2.3 M2 & M5 / §3.2 #7`）。
 
 ---
 
@@ -10,6 +10,8 @@
 | :--- | :--- | :---: | :--- |
 | `POST /api/sessions/{session_id}/messages` | 幂等投递用户消息入 `event_inbox` | `202 Accepted` | `inbox.updated`（入队/后续认领）；`run.started`（认领拉起 Run） |
 | `GET /api/inbox/{event_id}` | 只读反查单条 `event_inbox` 事件归属与状态 | `200 OK` | — |
+| `POST /api/inbox/{event_id}/cancel` | 撤回待处理事件 | `200 OK` | `inbox.updated`（废弃） |
+| `POST /api/inbox/{event_id}/expedite` | 保留待处理插话并立即打断当前 Run，或唤醒队列 | `200 OK` | `inbox.updated`（解绑、认领），异步 `run.finished` / `run.started` |
 | `POST /api/sessions/{session_id}/pause` | 队列暂停接单（不影响已在途 Run） | `200 OK` | `session.updated` (`action: "paused"`) |
 | `POST /api/sessions/{session_id}/resume` | 队列恢复接单并唤醒 Worker 池 | `200 OK` | `session.updated` (`action: "resumed"`) |
 | `POST /api/sessions/{session_id}/steer` | 终结边界插话（合并活跃 Run / 排入下轮） | `202 Accepted` | `inbox.updated`（入队/消费/废弃）；可能续跑或触发下轮 Run |
@@ -61,13 +63,13 @@
 
 | 字段 | 类型 | 说明 |
 | :--- | :--- | :--- |
-| `disposition` | `string` | 路由结果：<br>• `"merged_active_run"`：已并入当前活跃 Run（或重试命中已被此前 Run 认领的事件）；<br>• `"queued_next_run"`：当前无活跃可合并 Run，已入 `event_inbox` 排队等待或合并触发下轮 Run；<br>• `"discarded"`：同键重试命中了因所属 Run 失败/中止而被原子废弃的 `steer` 事件，不会自动拉起新 Run。 |
+| `disposition` | `string` | 路由结果：<br>• `"merged_active_run"`：已并入当前活跃 Run（或重试命中已被此前 Run 认领的事件）；<br>• `"queued_next_run"`：当前无活跃可合并 Run，已入 `event_inbox` 排队等待或合并触发下轮 Run；<br>• `"discarded"`：同键重试命中了已撤回或因所属 Run 失败/中止而废弃的 `steer` 事件，不会自动拉起新 Run。 |
 | `event_id` | `string` | `event_inbox` 主键（`evt_<24hex>`）。 |
 | `idempotency_key` | `string` | 本次插话使用的幂等键。 |
 | `session_id` | `string` | 所属会话 ID。 |
-| `run_id` | `string` | 关联 Run ID（`merged_active_run` / `discarded` 时非空，`queued_next_run` 未认领时为 `""`）。 |
+| `run_id` | `string` | 关联 Run ID（`merged_active_run` 时非空，未绑定时为 `""`，包括排队期间撤回的事件）。 |
 | `duplicate` | `boolean` | 首次写入返回 `false`；同键重复重试返回 `true`。 |
-| `event_status` | `string` | `event_inbox` 持久化状态：`"pending"` \| `"claimed"` \| `"discarded"`。配合 `disposition` 与 `duplicate`，超时重试方能准确区分「刚合并进活跃队列（`pending`）」「已被推理步骤消费（`claimed`）」与「因原 Run 中止/失败被废弃（`discarded`）」。 |
+| `event_status` | `string` | `event_inbox` 持久化状态：`"pending"` \| `"claimed"` \| `"discarded"`。配合 `disposition` 与 `duplicate`，超时重试方能准确区分「刚合并进活跃队列（`pending`）」「已被推理步骤消费（`claimed`）」与「已撤回或因原 Run 中止/失败被废弃（`discarded`）」。 |
 
 ### 2.3 `InboxEvent`（`GET /api/inbox/{event_id}`）
 
@@ -95,7 +97,7 @@
 | `run_id` | `string` | 认领或关联废弃的 Run ID；未绑定时为 `""`。 |
 | `created_at` | `string` | 入队时间（RFC 3339 UTC）。 |
 | `claimed_at` | `string \| null` | 被 Run 认领的时间（RFC 3339 UTC）；未认领时为 `null`。 |
-| `discarded_at` | `string \| null` | 因所属 Run 中止/失败而废弃的时间（RFC 3339 UTC）；未废弃时为 `null`。 |
+| `discarded_at` | `string \| null` | 主动撤回或因所属 Run 中止/失败而废弃的时间（RFC 3339 UTC）；未废弃时为 `null`。 |
 
 ### 2.4 `Run` 响应对象
 
@@ -229,9 +231,10 @@
 
 #### 幂等、跨重启/结束后重试与冲突语义
 * **媒体入队**：`202` 表示事件已接收，不保证模型能处理图片。建议为内联数据提供正确的 `mime`，缺少时部分适配器会跳过该图片。
-* **同键同会话同类型重试**：即使关联 Run 在客户端重连读流前已经执行完毕（`completed`/`aborted`/`failed`），再次以同一 `idempotency_key` 调用本接口仍返回 **`202 Accepted`**，携带 `deduplicated: true`、`status: "claimed"` 与准确的 `run_id`，**绝不重复触发新 Run**。
+* **同键同会话同类型重试**返回 **`202 Accepted`**，携带 `deduplicated: true` 和当前状态。已认领的消息保留 `status: "claimed"` 和准确的 `run_id`，即使关联 Run 已结束也不会重复触发新 Run。
 * **跨会话或跨类型复用键**：同一 `idempotency_key` 若已被其他 `session_id` 占用，或已被同会话下的不同事件类型（如 `steer`）占用，服务端返回 **`409 conflict`**。
 * **目标会话不存在**：返回 `404 not_found`。
+* **撤回后重试**沿用原幂等键会返回 `deduplicated: true` 和 `status: "discarded"`。重新发送编辑后的草稿应使用新键。
 
 #### 示例
 
@@ -271,6 +274,82 @@ X-Eri-Snapshot-Seq: 10
 * **成功响应 (`200 OK`)**：返回 `InboxEvent` 对象（见第 2.3 节）。
 * **失败响应**：`event_id` 不存在返回 `404 not_found`。
 
+#### 3.2.1 `POST /api/inbox/{event_id}/cancel` — 撤回
+
+请求体必须为 JSON 空对象 `{}`。允许撤回活跃 Run 等待并入的插话，也允许撤回排队中或暂停期间的 `user_message` 和 `steer`。撤回后保持原事件 ID 和幂等键。响应的 `event` 与第 2.3 节结构相同，不含消息正文。
+
+* 首次从 `pending` 改为 `discarded` 时返回 `canceled: true`，从内存队列移除该条并广播一次 `inbox.updated`。
+* 已 `discarded` 时返回 `canceled: false`，保留原废弃时间。已 `claimed` 时返回 `409 invalid_transition`。事件不存在时返回 `404 not_found`。
+
+```http
+POST /api/inbox/evt_019b1234567890abcdef5678/cancel HTTP/1.1
+Content-Type: application/json
+
+{}
+```
+
+```http
+HTTP/1.1 200 OK
+Content-Type: application/json; charset=utf-8
+
+{
+  "canceled": true,
+  "event": {
+    "event_id": "evt_019b1234567890abcdef5678",
+    "idempotency_key": "steer-key-1",
+    "session_id": "ses_019b1234567890abcdef1234",
+    "type": "steer",
+    "status": "discarded",
+    "run_id": "run_019b1234567890abcdef1234",
+    "created_at": "2026-12-12T10:00:01Z",
+    "claimed_at": null,
+    "discarded_at": "2026-12-12T10:00:02Z"
+  }
+}
+```
+
+#### 3.2.2 `POST /api/inbox/{event_id}/expedite` — 立即打断并切入
+
+请求体必须为 JSON 空对象 `{}`。沿用原事件，客户端无需另发 `abort` 或重新提交消息。响应的 `event` 是事务提交时的第 2.3 节快照。后续归属可通过 `inbox.updated` 或 GET 反查。
+
+| `disposition` | `aborted_run_id` | 行为 |
+| --- | --- | --- |
+| `expedited` | 本次请求打断的 Run ID | 原子解绑旧 Run 的所有待处理插话，逐条广播 `pending` 更新并取消旧 Run。旧 Run 异步落盘 `aborted` 后，Worker 按原 FIFO 和批次上限认领，可能分多轮处理。 |
+| `already_claimed` | `""` | 步骤边界或 Worker 已认领，返回 `claimed` 事件，保留当前 Run。 |
+| `queued` | `""` | 无可打断的 Run，或之前已请求切入但目标仍在排队。保持 `pending`、清空目标绑定并唤醒 Worker，重试不会打断后续 Run。 |
+
+* 事件不存在返回 `404 not_found`。
+* 事件已废弃，或仍待处理且绑定的 Run 已开始中止或失败清理时，返回 `409 invalid_transition`。此时保留原绑定，由原 Run 的终结事务废弃插话。
+* 其余事件所属队列暂停时返回 `409 conflict`。会话已归档时，待处理事件也返回 `409 conflict`，保留队列和当前 Run，解除归档后可重试。
+
+```http
+POST /api/inbox/evt_019b1234567890abcdef5679/expedite HTTP/1.1
+Content-Type: application/json
+
+{}
+```
+
+```http
+HTTP/1.1 200 OK
+Content-Type: application/json; charset=utf-8
+
+{
+  "disposition": "expedited",
+  "aborted_run_id": "run_019b1234567890abcdef1234",
+  "event": {
+    "event_id": "evt_019b1234567890abcdef5679",
+    "idempotency_key": "steer-key-2",
+    "session_id": "ses_019b1234567890abcdef1234",
+    "type": "steer",
+    "status": "pending",
+    "run_id": "",
+    "created_at": "2026-12-12T10:00:03Z",
+    "claimed_at": null,
+    "discarded_at": null
+  }
+}
+```
+
 ---
 
 ### 3.3 `POST /api/sessions/{session_id}/pause` & `POST /api/sessions/{session_id}/resume` — 队列暂停与恢复接单
@@ -293,7 +372,7 @@ X-Eri-Snapshot-Seq: 10
 * **成功响应 (`202 Accepted`)**：返回 `SteerResponse`（见第 2.2 节），完整暴露三种 `disposition` 与 `event_status`：
   * **`merged_active_run`**：当前有活跃 Run 未进入终结提交，插话已并入该 Run 队列将在本步/下步入口消费（首次 `duplicate: false, event_status: "pending"`；已被消费后重试 `duplicate: true, event_status: "claimed"`）；
   * **`queued_next_run`**：当前无活跃可合并 Run，已落盘 `event_inbox` 等待或拉起下一次 Run（`event_status: "pending"`）；
-  * **`discarded`**：同键重试命中了因原 Run `aborted` / `failed` 而被原子废弃的插话记录（`duplicate: true, event_status: "discarded"`，`run_id` 指向原 Run，不会再次触发新 Run）。
+  * **`discarded`**：同键重试命中了已撤回或因原 Run `aborted` / `failed` 而废弃的插话记录（`duplicate: true, event_status: "discarded"`，`run_id` 未绑定时为空串，不会再次触发新 Run）。
 
 ---
 
@@ -365,7 +444,8 @@ X-Eri-Snapshot-Seq: 10
 | `403` | `forbidden` | 非安全写入请求未通过跨站来源校验 |
 | `404` | `not_found` | `session_id`、`event_id` 或 `run_id` 不存在（含 `POST /api/runs/{run_id}/abort` 与 `GET /api/runs/{run_id}/actions`） |
 | `405` | `method_not_allowed` | 路径存在但 HTTP Method 不受支持（附带 `Allow` 响应头） |
-| `409` | `conflict` | `idempotency_key` 跨会话或跨事件类型（`user_message` vs `steer`）冲突；`pause`/`resume` 并发乐观锁冲突 |
+| `409` | `conflict` | 幂等键跨会话或跨类型冲突，`pause`/`resume` 并发乐观锁冲突，队列暂停时请求 `expedite` 或对已归档会话的待处理事件请求 `expedite` |
+| `409` | `invalid_transition` | `cancel` 的目标已认领，或 `expedite` 的目标已废弃或仍绑定在中止、失败清理中的 Run 上且尚未认领 |
 | `413` | `request_too_large` | 请求体超过 `1 MiB` |
 | `415` | `unsupported_media_type` | 非安全写入请求携带非 `application/json` 的 `Content-Type` |
 | `503` | `runtime_closed` | Runtime 或 SQLite Store 已关闭 |

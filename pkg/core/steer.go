@@ -21,8 +21,8 @@ const (
 	// SteerQueuedNextRun indicates no non-closing active Run could merge the steer, so it
 	// remains persisted in event_inbox to start or coalesce into the next Run.
 	SteerQueuedNextRun SteerDisposition = "queued_next_run"
-	// SteerDiscarded indicates an idempotent retry matched an existing steer event that was
-	// already discarded when its target Run aborted or failed; it will not launch a new Run.
+	// SteerDiscarded indicates a retry matched a withdrawn steer or one discarded
+	// when its target Run aborted or failed. It will not launch a new Run.
 	SteerDiscarded SteerDisposition = "discarded"
 )
 
@@ -294,6 +294,10 @@ func (r *Runtime) abortMatchingSlot(ctx context.Context, match func(*activeSessi
 func (s *activeSessionSlot) abort() bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	return s.abortLocked()
+}
+
+func (s *activeSessionSlot) abortLocked() bool {
 	if s.phase == slotPhaseCompleting || s.phase == slotPhaseCommitted {
 		return false
 	}
