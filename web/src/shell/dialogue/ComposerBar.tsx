@@ -341,20 +341,28 @@ export function ComposerBar({ isDocked = false }: { isDocked?: boolean }) {
                         </div>
                         <DropdownMenu.Item
                           onSelect={() => openSettings('models')}
-                          className="flex cursor-pointer items-center gap-2 rounded-md px-2.5 py-1.5 text-[12.5px] font-medium outline-none hover:bg-[var(--bg-hover)] focus:bg-[var(--bg-hover)]"
+                          className="eri-pressable flex cursor-pointer items-center gap-2 rounded-md px-2.5 py-1.5 text-[12.5px] font-medium outline-none hover:bg-[var(--bg-hover)] focus:bg-[var(--bg-hover)]"
                           style={{ color: 'var(--accent-text)' }}
                         >
-                          <SlidersHorizontal size={13} />
-                          <span>前往「模型服务」配置</span>
+                          <SlidersHorizontal size={14} className="shrink-0" />
+                          <span className="leading-none">前往「模型服务」配置</span>
                         </DropdownMenu.Item>
                       </div>
                     ) : (
                       <>
-                        <div
-                          className="px-2.5 py-1.5 text-[11.5px] eri-hairline-b"
-                          style={{ color: 'var(--text-muted)' }}
-                        >
-                          中途切换模型会自动保留并适配当前对话历史
+                        <div className="pb-1 eri-hairline-b">
+                          <DropdownMenu.Item
+                            onSelect={() => openSettings('models')}
+                            className="eri-pressable flex cursor-pointer items-center gap-2 rounded-md px-2.5 py-1.5 text-[12.5px] font-medium outline-none hover:bg-[var(--bg-hover)] focus:bg-[var(--bg-hover)]"
+                            style={{ color: 'var(--text-secondary)' }}
+                          >
+                            <SlidersHorizontal
+                              size={14}
+                              className="shrink-0"
+                              style={{ color: 'var(--text-muted)' }}
+                            />
+                            <span className="leading-none">模型配置</span>
+                          </DropdownMenu.Item>
                         </div>
 
                         {hasGroupedCatalog ? (
