@@ -1,0 +1,282 @@
+package tools_test
+
+import (
+	"errors"
+	"strings"
+	"testing"
+
+	"github.com/wax0629/eri/internal/testkit"
+	"github.com/wax0629/eri/pkg/tools"
+)
+
+func TestResourceKindIsValid(t *testing.T) {
+	t.Parallel()
+
+	cases := []struct {
+		kind tools.ResourceKind
+		want bool
+	}{
+		{tools.ResourceKindWorkspaceFile, true},
+		{tools.ResourceKindBlob, true},
+		{tools.ResourceKindWebURL, true},
+		{tools.ResourceKindMemory, true},
+		{tools.ResourceKindSkill, true},
+		{"", false},
+		{"unknown", false},
+	}
+	for _, tc := range cases {
+		if got := tc.kind.IsValid(); got != tc.want {
+			t.Errorf("ResourceKind(%q).IsValid() = %v, want %v", tc.kind, got, tc.want)
+		}
+	}
+}
+
+func TestParseResourceTarget_Valid(t *testing.T) {
+	t.Parallel()
+
+	cases := []struct {
+		name           string
+		raw            string
+		wantKind       tools.ResourceKind
+		wantLocator    string
+		wantResolvedTo string
+	}{
+		{
+			name:           "workspace_top_level",
+			raw:            "README.md",
+			wantKind:       tools.ResourceKindWorkspaceFile,
+			wantLocator:    "README.md",
+			wantResolvedTo: "workspace:README.md",
+		},
+		{
+			name:           "workspace_nested_dot_slash",
+			raw:            "./pkg/tools/read.go",
+			wantKind:       tools.ResourceKindWorkspaceFile,
+			wantLocator:    "pkg/tools/read.go",
+			wantResolvedTo: "workspace:pkg/tools/read.go",
+		},
+		{
+			name:           "workspace_internal_parent_clean",
+			raw:            "pkg/core/../tools/resource.go",
+			wantKind:       tools.ResourceKindWorkspaceFile,
+			wantLocator:    "pkg/tools/resource.go",
+			wantResolvedTo: "workspace:pkg/tools/resource.go",
+		},
+		{
+			name:           "workspace_windows_separators",
+			raw:            `src\sub\app.go`,
+			wantKind:       tools.ResourceKindWorkspaceFile,
+			wantLocator:    "src/sub/app.go",
+			wantResolvedTo: "workspace:src/sub/app.go",
+		},
+		{
+			name:           "workspace_trimmed_and_spaces_in_name",
+			raw:            "  docs/design notes.md  ",
+			wantKind:       tools.ResourceKindWorkspaceFile,
+			wantLocator:    "docs/design notes.md",
+			wantResolvedTo: "workspace:docs/design notes.md",
+		},
+		{
+			name:           "workspace_file_uri_relative",
+			raw:            "file://src/main.go",
+			wantKind:       tools.ResourceKindWorkspaceFile,
+			wantLocator:    "src/main.go",
+			wantResolvedTo: "workspace:src/main.go",
+		},
+		{
+			name:           "workspace_file_uri_uppercase_scheme",
+			raw:            "FILE://./nested/config.json",
+			wantKind:       tools.ResourceKindWorkspaceFile,
+			wantLocator:    "nested/config.json",
+			wantResolvedTo: "workspace:nested/config.json",
+		},
+		{
+			name:           "blob_action_id",
+			raw:            "blob://act_01JXYZ99",
+			wantKind:       tools.ResourceKindBlob,
+			wantLocator:    "act_01JXYZ99",
+			wantResolvedTo: "blob:act_01JXYZ99",
+		},
+		{
+			name:           "blob_uppercase_scheme",
+			raw:            "BLOB://act-123_456",
+			wantKind:       tools.ResourceKindBlob,
+			wantLocator:    "act-123_456",
+			wantResolvedTo: "blob:act-123_456",
+		},
+		{
+			name:           "web_http",
+			raw:            "http://example.com/docs",
+			wantKind:       tools.ResourceKindWebURL,
+			wantLocator:    "http://example.com/docs",
+			wantResolvedTo: "web:http://example.com/docs",
+		},
+		{
+			name:           "web_https_query_fragment_mixed_case_scheme",
+			raw:            "HTTPS://Example.COM:8443/v1/guide?lang=en#intro",
+			wantKind:       tools.ResourceKindWebURL,
+			wantLocator:    "https://Example.COM:8443/v1/guide?lang=en#intro",
+			wantResolvedTo: "web:https://Example.COM:8443/v1/guide?lang=en#intro",
+		},
+		{
+			name:           "memory_global",
+			raw:            "memory://global/MEMORY.md",
+			wantKind:       tools.ResourceKindMemory,
+			wantLocator:    "global/MEMORY.md",
+			wantResolvedTo: "memory:global/MEMORY.md",
+		},
+		{
+			name:           "memory_project_clean",
+			raw:            "MEMORY://projects/p1/./decisions.md",
+			wantKind:       tools.ResourceKindMemory,
+			wantLocator:    "projects/p1/decisions.md",
+			wantResolvedTo: "memory:projects/p1/decisions.md",
+		},
+		{
+			name:           "skill_builtin",
+			raw:            "skill://dream/SKILL.md",
+			wantKind:       tools.ResourceKindSkill,
+			wantLocator:    "dream/SKILL.md",
+			wantResolvedTo: "skill:dream/SKILL.md",
+		},
+		{
+			name:           "skill_nested_resource",
+			raw:            "SKILL://custom/references/checklist.md",
+			wantKind:       tools.ResourceKindSkill,
+			wantLocator:    "custom/references/checklist.md",
+			wantResolvedTo: "skill:custom/references/checklist.md",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			got, err := tools.ParseResourceTarget(tc.raw)
+			if err != nil {
+				t.Fatalf("ParseResourceTarget(%q) unexpected error = %v", tc.raw, err)
+			}
+			if got.Kind != tc.wantKind {
+				t.Errorf("Kind = %q, want %q", got.Kind, tc.wantKind)
+			}
+			if got.Locator != tc.wantLocator {
+				t.Errorf("Locator = %q, want %q", got.Locator, tc.wantLocator)
+			}
+			if got.ResolvedTarget != tc.wantResolvedTo {
+				t.Errorf("ResolvedTarget = %q, want %q", got.ResolvedTarget, tc.wantResolvedTo)
+			}
+			if got.Raw != tc.raw {
+				t.Errorf("Raw = %q, want %q", got.Raw, tc.raw)
+			}
+			testkit.AssertJSONRoundtrip(t, got)
+		})
+	}
+}
+
+func TestParseResourceTarget_Invalid(t *testing.T) {
+	t.Parallel()
+
+	cases := []struct {
+		name string
+		raw  string
+	}{
+		{"empty", ""},
+		{"spaces_only", "   "},
+		{"newline_in_path", "src/main.go\n"},
+		{"carriage_return", "src/main.go\r"},
+		{"tab_control_char", "src/\tmain.go"},
+		{"nul_byte", "src/\x00main.go"},
+		{"esc_control_char", "src/\x1bmain.go"},
+		{"del_control_char", "src/main.go\x7f"},
+		{"unicode_c1_control", "src/\u0085main.go"},
+		{"invalid_utf8", string([]byte{'a', 0xff, 'b'})},
+		{"dot_only", "."},
+		{"dot_slash", "./"},
+		{"parent_dir", ".."},
+		{"parent_escape", "../secret.txt"},
+		{"nested_parent_escape", "a/b/../../../secret.txt"},
+		{"unix_absolute", "/etc/passwd"},
+		{"windows_root_backslash", `\etc\passwd`},
+		{"unc_path", `\\server\share\file.txt`},
+		{"windows_drive_backslash", `C:\Windows\win.ini`},
+		{"windows_drive_slash", "C:/Windows/win.ini"},
+		{"windows_drive_relative", "c:foo.txt"},
+		{"file_uri_empty", "file://"},
+		{"file_uri_absolute", "file:///etc/passwd"},
+		{"file_uri_escape", "file://../secret.txt"},
+		{"file_uri_dot", "file://."},
+		{"file_uri_drive", "file://C:/Windows/win.ini"},
+		{"blob_empty", "blob://"},
+		{"blob_dot", "blob://."},
+		{"blob_dotdot", "blob://.."},
+		{"blob_hidden_temp", "blob://.blob-123.tmp"},
+		{"blob_slash_traversal", "blob://../secret"},
+		{"blob_nested_dir", "blob://sub/act_1"},
+		{"blob_backslash", `blob://act\1`},
+		{"blob_query", "blob://act_1?foo=1"},
+		{"blob_fragment", "blob://act_1#sec"},
+		{"blob_space", "blob://act 1"},
+		{"blob_colon", "blob://C:act"},
+		{"web_http_missing_host", "http://"},
+		{"web_https_missing_host", "https://"},
+		{"web_empty_hostname_with_port", "http://:8080/path"},
+		{"web_slash_only_host", "https:///only-path"},
+		{"web_contains_space", "https://example.com/a b"},
+		{"memory_empty", "memory://"},
+		{"memory_dot", "memory://."},
+		{"memory_escape", "memory://../outside.md"},
+		{"memory_absolute", "memory:///etc/passwd"},
+		{"skill_empty", "skill://"},
+		{"skill_dot", "skill://."},
+		{"skill_escape", "skill://a/../../outside.md"},
+		{"skill_absolute", "skill:///etc/passwd"},
+		{"unsupported_ftp_scheme", "ftp://example.com/file.txt"},
+		{"unsupported_ssh_scheme", "ssh://host/file.txt"},
+		{"empty_scheme", "://missing"},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			got, err := tools.ParseResourceTarget(tc.raw)
+			if !errors.Is(err, tools.ErrInvalidResourceTarget) {
+				t.Fatalf("ParseResourceTarget(%q) = (%+v, %v), want ErrInvalidResourceTarget", tc.raw, got, err)
+			}
+		})
+	}
+}
+
+func TestStructuredErrorWrappers(t *testing.T) {
+	t.Parallel()
+
+	vc := &tools.VersionConflictError{
+		Path:            "src/main.go",
+		ExpectedVersion: "v1",
+		CurrentVersion:  "v2",
+	}
+	if !errors.Is(vc, tools.ErrVersionConflict) {
+		t.Fatalf("VersionConflictError should match ErrVersionConflict")
+	}
+	if !strings.Contains(vc.Error(), "v1") || !strings.Contains(vc.Error(), "v2") {
+		t.Fatalf("VersionConflictError.Error() = %q, want both versions", vc.Error())
+	}
+	if msg := (&tools.VersionConflictError{Path: "a.go"}).Error(); !strings.Contains(msg, "a.go") {
+		t.Fatalf("VersionConflictError(path only) = %q", msg)
+	}
+	if msg := (&tools.VersionConflictError{}).Error(); msg != tools.ErrVersionConflict.Error() {
+		t.Fatalf("VersionConflictError(empty) = %q", msg)
+	}
+
+	amb := &tools.AmbiguousMatchError{Path: "src/main.go", MatchCount: 3}
+	if !errors.Is(amb, tools.ErrEditAmbiguousMatch) {
+		t.Fatalf("AmbiguousMatchError should match ErrEditAmbiguousMatch")
+	}
+	if !strings.Contains(amb.Error(), "3 matches") {
+		t.Fatalf("AmbiguousMatchError.Error() = %q, want match count", amb.Error())
+	}
+	if msg := (&tools.AmbiguousMatchError{Path: "a.go"}).Error(); !strings.Contains(msg, "a.go") {
+		t.Fatalf("AmbiguousMatchError(path only) = %q", msg)
+	}
+	if msg := (&tools.AmbiguousMatchError{}).Error(); msg != tools.ErrEditAmbiguousMatch.Error() {
+		t.Fatalf("AmbiguousMatchError(empty) = %q", msg)
+	}
+}
