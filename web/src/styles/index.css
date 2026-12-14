@@ -585,6 +585,40 @@ button[data-state='open'] .eri-chevron-flip {
   opacity: 0.72;
 }
 
+.eri-text-action-danger {
+  color: var(--status-danger-text);
+  transition: opacity 130ms var(--ease-swift);
+}
+
+.eri-text-action-danger:hover:not(:disabled) {
+  opacity: 0.72;
+}
+
+/* 设置页选项卡片（协议单选等：避免内联 style.backgroundColor 覆盖 hover/active） */
+.eri-choice-card {
+  background-color: var(--bg-input);
+  border: 1px solid var(--border-subtle);
+  color: var(--text-secondary);
+  font-weight: 400;
+}
+
+.eri-choice-card:hover:not(:disabled):not([aria-checked='true']) {
+  background-color: var(--bg-hover);
+  border-color: var(--border-default);
+  color: var(--text-primary);
+}
+
+.eri-choice-card:active:not(:disabled) {
+  background-color: var(--bg-active);
+}
+
+.eri-choice-card[aria-checked='true'] {
+  background-color: var(--bg-active);
+  border-color: var(--border-strong);
+  color: var(--text-primary);
+  font-weight: 500;
+}
+
 /* 滚动区上下边界极淡实色渐隐（零毛玻璃，纯 var(--bg-canvas) 过渡） */
 .eri-scroll-edge-top {
   background: linear-gradient(to bottom, var(--bg-canvas) 0%, transparent 100%);

@@ -454,4 +454,60 @@ describe('Core Shell UI invariants', () => {
     expect(html).toContain('加载图片');
     expect(html).toContain('架构图');
   });
+
+  it('places assistant Fork action and turn metadata below output text rather than in header (#7 §2.2/§2.3)', () => {
+    const html = renderWithWorkbench(
+      {
+        activeMessages: [
+          {
+            id: 'msg_a1',
+            sessionId: 'ses_1',
+            role: 'assistant',
+            stepNumber: 1,
+            timestamp: '10:44',
+            modelLabel: 'DeepSeek-V4.1-Flash',
+            content: '这是模型完整输出的最终结论段落。',
+            metrics: { costUsd: 0.0002, costStatus: 'exact' },
+          },
+        ],
+      },
+      <DialogueView />
+    );
+
+    const bodyIdx = html.indexOf('这是模型完整输出的最终结论段落。');
+    const footerIdx = html.indexOf('data-assistant-footer="true"');
+    const forkIdx = html.indexOf('从此处 Fork');
+    const timeIdx = html.indexOf('10:44');
+
+    expect(bodyIdx).toBeGreaterThan(-1);
+    expect(footerIdx).toBeGreaterThan(bodyIdx);
+    expect(forkIdx).toBeGreaterThan(footerIdx);
+    expect(timeIdx).toBeGreaterThan(footerIdx);
+  });
+
+  it('reserves hover padding on LeftNav session rows and avoids low-contrast --text-faint on readable labels', () => {
+    const html = renderWithWorkbench(
+      {
+        projects: [],
+        sessions: [
+          {
+            ...EMPTY_DRAFT_SESSION,
+            id: 'ses_long',
+            title: '一个非常非常长的会话标题用于验证悬停时不会与更多操作菜单重叠',
+          },
+        ],
+        activeSessionId: 'ses_long',
+        activeSession: {
+          ...EMPTY_DRAFT_SESSION,
+          id: 'ses_long',
+          title: '一个非常非常长的会话标题用于验证悬停时不会与更多操作菜单重叠',
+        },
+      },
+      <LeftNav />
+    );
+
+    expect(html).toContain('group-hover:pr-[32px]');
+    expect(html).toContain('group-focus-within:pr-[32px]');
+    expect(html).not.toContain('color:var(--text-faint)');
+  });
 });

@@ -139,7 +139,7 @@ export function SettingsModal({
                 onClick={() => setActiveTab('models')}
                 className="eri-pressable flex h-8 w-full items-center gap-2 rounded-lg px-2.5 text-left text-[13px] hover:bg-[var(--bg-hover)]"
                 style={{
-                  backgroundColor: activeTab === 'models' ? 'var(--bg-active)' : 'transparent',
+                  backgroundColor: activeTab === 'models' ? 'var(--bg-active)' : undefined,
                   color: activeTab === 'models' ? 'var(--text-primary)' : 'var(--text-secondary)',
                   fontWeight: activeTab === 'models' ? 500 : 400,
                 }}
@@ -152,7 +152,7 @@ export function SettingsModal({
                 onClick={() => setActiveTab('storage')}
                 className="eri-pressable flex h-8 w-full items-center gap-2 rounded-lg px-2.5 text-left text-[13px] hover:bg-[var(--bg-hover)]"
                 style={{
-                  backgroundColor: activeTab === 'storage' ? 'var(--bg-active)' : 'transparent',
+                  backgroundColor: activeTab === 'storage' ? 'var(--bg-active)' : undefined,
                   color: activeTab === 'storage' ? 'var(--text-primary)' : 'var(--text-secondary)',
                   fontWeight: activeTab === 'storage' ? 500 : 400,
                 }}
@@ -168,7 +168,7 @@ export function SettingsModal({
                   onClick={() => setActiveTab(tab.id)}
                   className="eri-pressable flex h-8 w-full items-center gap-2 rounded-lg px-2.5 text-left text-[13px] hover:bg-[var(--bg-hover)]"
                   style={{
-                    backgroundColor: activeTab === tab.id ? 'var(--bg-active)' : 'transparent',
+                    backgroundColor: activeTab === tab.id ? 'var(--bg-active)' : undefined,
                     color: activeTab === tab.id ? 'var(--text-primary)' : 'var(--text-secondary)',
                     fontWeight: activeTab === tab.id ? 500 : 400,
                   }}

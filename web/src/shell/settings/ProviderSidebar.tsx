@@ -66,7 +66,7 @@ export function ProviderSidebar({
                   aria-current={isSelected ? 'true' : undefined}
                   className="eri-pressable flex w-full items-center justify-between gap-2 rounded-md px-2 py-1.5 text-left hover:bg-[var(--bg-hover)]"
                   style={{
-                    backgroundColor: isSelected ? 'var(--bg-active)' : 'transparent',
+                    backgroundColor: isSelected ? 'var(--bg-active)' : undefined,
                     color: isSelected ? 'var(--text-primary)' : 'var(--text-secondary)',
                     fontWeight: isSelected ? 500 : 400,
                   }}
@@ -102,7 +102,7 @@ export function ProviderSidebar({
           aria-current={isCreating ? 'true' : undefined}
           className="eri-pressable mt-1 flex h-8 w-full items-center gap-1.5 rounded-md px-2 text-left text-[12.5px] hover:bg-[var(--bg-hover)]"
           style={{
-            backgroundColor: isCreating ? 'var(--bg-active)' : 'transparent',
+            backgroundColor: isCreating ? 'var(--bg-active)' : undefined,
             color: isCreating ? 'var(--text-primary)' : 'var(--text-secondary)',
             fontWeight: isCreating ? 500 : 400,
           }}
@@ -119,7 +119,7 @@ export function ProviderSidebar({
         >
           订阅
         </div>
-        <p className="px-2 py-1 text-[12px]" style={{ color: 'var(--text-faint)' }}>
+        <p className="px-2 py-1 text-[12px]" style={{ color: 'var(--text-muted)' }}>
           暂未开放，后续支持
         </p>
       </div>

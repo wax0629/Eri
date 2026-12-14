@@ -24,6 +24,7 @@ Eri 是零 CGO 的单二进制 Go Agent 微内核（SDK 与 Runtime），提供�
 | 编写或评审设计提案，配置 Issue 元数据，确定文档归属 | [proposal-workflow](.agents/skills/proposal-workflow/SKILL.md) |
 | 拆分执行任务，管理工作树，提交 PR，核对关联或合后收尾 | [pr-worktree-workflow](.agents/skills/pr-worktree-workflow/SKILL.md) |
 | 新增、重构或评审单测、组件测试、契约、离线 E2E 或测试夹具 | [testing-workflow](.agents/skills/testing-workflow/SKILL.md) |
+| 设计、重构或验收 `web/` 前端页面、令牌、微交互与真机视觉回归 | [web-frontend-workflow](.agents/skills/web-frontend-workflow/SKILL.md) |
 
 ## 工程边界
 

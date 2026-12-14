@@ -113,7 +113,7 @@ function MessageTurnView({ message }: { message: Message }) {
   /* 助手回复：去除左侧小头像与 pl-8 缩进，正文与底部输入框左右边缘 0px 严丝合缝对齐 */
   return (
     <article className="group" data-streaming={message.isStreaming ? 'true' : undefined}>
-      <div className="mb-2 flex items-baseline justify-between gap-3">
+      <div className="mb-2 flex items-baseline gap-3">
         <div className="flex items-center gap-2 min-w-0">
           <span
             className="text-[13.5px] font-semibold tracking-[-0.01em]"
@@ -147,27 +147,6 @@ function MessageTurnView({ message }: { message: Message }) {
             </span>
           )}
         </div>
-
-        {!message.isStreaming && (
-          <div className="flex items-center gap-3 shrink-0 text-[12px] opacity-0 transition-opacity duration-150 group-hover:opacity-100 focus-within:opacity-100">
-            <span className="tabular-nums" style={{ color: 'var(--text-muted)' }}>
-              {message.timestamp}
-              {hasKnownCost && message.metrics?.costUsd != null
-                ? ` · $${message.metrics.costUsd.toFixed(4)}`
-                : ''}
-            </span>
-            {canFork && (
-              <button
-                type="button"
-                onClick={handleFork}
-                className="eri-text-action inline-flex items-center gap-1"
-              >
-                <GitFork size={12} />
-                <span>从此处 Fork</span>
-              </button>
-            )}
-          </div>
-        )}
       </div>
 
       <div className="space-y-2.5">
@@ -206,6 +185,30 @@ function MessageTurnView({ message }: { message: Message }) {
           </div>
         )}
       </div>
+
+      {!message.isStreaming && (
+        <div
+          data-assistant-footer="true"
+          className="mt-2 flex items-center gap-3 text-[12px] opacity-0 transition-opacity duration-150 group-hover:opacity-100 focus-within:opacity-100"
+        >
+          {canFork && (
+            <button
+              type="button"
+              onClick={handleFork}
+              className="eri-text-action inline-flex items-center gap-1"
+            >
+              <GitFork size={12} />
+              <span>从此处 Fork</span>
+            </button>
+          )}
+          <span className="tabular-nums" style={{ color: 'var(--text-muted)' }}>
+            {message.timestamp}
+            {hasKnownCost && message.metrics?.costUsd != null
+              ? ` · $${message.metrics.costUsd.toFixed(4)}`
+              : ''}
+          </span>
+        </div>
+      )}
     </article>
   );
 }

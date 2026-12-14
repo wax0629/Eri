@@ -936,4 +936,53 @@ describe('SettingsModal shell integration', () => {
     );
     expect(typeof html).toBe('string');
   });
+
+  it('preserves hover/active CSS states, >=24px close targets, and WCAG AA contrast in settings views', () => {
+    const providers: Provider[] = [
+      {
+        provider_id: 'openai',
+        name: 'OpenAI',
+        wire_api: 'openai-completions',
+        base_url: 'https://api.openai.com/v1',
+        models: [{ id: 'gpt-4o', display_name: 'GPT-4o', context_window: 128000 }],
+      },
+      {
+        provider_id: 'deepseek',
+        name: 'DeepSeek',
+        wire_api: 'openai-completions',
+        base_url: 'https://api.deepseek.com/v1',
+        models: [],
+      },
+    ];
+    const state: ModelsSettingsState = {
+      ...createInitialModelsSettingsState(),
+      loaded: true,
+      providers,
+      selectedProviderId: 'openai',
+      notice: '已保存并发现 2 个模型',
+      discoveryByProvider: {
+        openai: {
+          provider_id: 'openai',
+          merged: false,
+          endpoint_url: 'https://api.openai.com/v1/models',
+          used_fallback: false,
+          models: [
+            { raw_id: 'gpt-4o', config: { id: 'gpt-4o', display_name: 'GPT-4o', context_window: 128000 } },
+            { raw_id: 'o3-mini', config: { id: 'o3-mini', display_name: 'o3 Mini', context_window: 200000 } },
+          ],
+        },
+      },
+    };
+
+    const html = renderModelsView(state, { searchQuery: 'o3' });
+    expect(html).toContain('eri-choice-card');
+    expect(html).toContain('eri-text-action-danger');
+    // No inline backgroundColor:transparent or var(--bg-input) masking hover:bg-* / :active
+    expect(html).not.toContain('background-color:var(--bg-input)');
+    expect(html).not.toContain('hover:bg-[var(--bg-hover)]" style="background-color:transparent');
+    // Close / clear icon buttons meet >= 24px (h-6 w-6) minimum target size
+    expect(html).not.toContain('h-5 w-5');
+    // Readable captions and disabled model metadata avoid --text-faint text color (decorative status dots use background-color)
+    expect(html).not.toMatch(/style="[^"]*(?<![a-z-])color:var\(--text-faint\)/);
+  });
 });

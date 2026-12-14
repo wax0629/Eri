@@ -195,7 +195,7 @@ export function StorageSettingsView({
               </span>
               <code
                 className="min-w-0 break-all text-right font-mono text-[11.5px]"
-                style={{ color: modules.length > 0 ? 'var(--text-secondary)' : 'var(--text-faint)' }}
+                style={{ color: modules.length > 0 ? 'var(--text-secondary)' : 'var(--text-muted)' }}
               >
                 {modules.length > 0 ? modules.join(', ') : '未获取'}
               </code>
@@ -207,7 +207,7 @@ export function StorageSettingsView({
               </span>
               <code
                 className="min-w-0 break-all text-right font-mono text-[11.5px]"
-                style={{ color: packs.length > 0 ? 'var(--text-secondary)' : 'var(--text-faint)' }}
+                style={{ color: packs.length > 0 ? 'var(--text-secondary)' : 'var(--text-muted)' }}
               >
                 {packs.length > 0 ? packs.join(', ') : '无'}
               </code>

@@ -210,7 +210,7 @@ export function LeftNav({
         <button
           type="button"
           onClick={() => selectSession(session.id)}
-          className="eri-pressable flex min-w-0 flex-1 items-center justify-between gap-2 rounded-lg pl-[32px] pr-[10px] py-[6px] text-left"
+          className="eri-pressable flex min-w-0 flex-1 items-center justify-between gap-2 rounded-lg pl-[32px] pr-[10px] py-[6px] text-left group-hover:pr-[32px] group-focus-within:pr-[32px]"
           style={{
             color: isActive ? 'var(--text-primary)' : 'var(--text-secondary)',
           }}
@@ -338,7 +338,7 @@ export function LeftNav({
           <div className="flex items-center justify-between pl-[10px] pr-[4px] py-[2px]">
             <span
               className="text-[11.5px] font-medium"
-              style={{ color: 'var(--text-faint)' }}
+              style={{ color: 'var(--text-muted)' }}
             >
               项目
             </span>
@@ -516,7 +516,7 @@ export function LeftNav({
                         {projectSessions.length === 0 ? (
                           <div
                             className="pl-[32px] pr-[10px] py-[4px] text-[12px]"
-                            style={{ color: 'var(--text-faint)' }}
+                            style={{ color: 'var(--text-muted)' }}
                           >
                             暂无会话
                           </div>
@@ -589,7 +589,7 @@ export function LeftNav({
         {projects.length === 0 && unassignedSessions.length === 0 && !creatingProject && (
           <div
             className="px-[10px] py-1 text-[12.5px]"
-            style={{ color: 'var(--text-faint)' }}
+            style={{ color: 'var(--text-muted)' }}
           >
             暂无会话
           </div>

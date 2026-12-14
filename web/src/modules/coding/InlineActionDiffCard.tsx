@@ -197,8 +197,7 @@ export function InlineActionDiffCard({ action }: InlineActionDiffCardProps) {
             <button
               type="button"
               onClick={() => setDiffStyle((prev) => (prev === 'unified' ? 'split' : 'unified'))}
-              className="whitespace-nowrap font-mono text-[11.5px] transition-colors hover:text-[var(--text-secondary)]"
-              style={{ color: 'var(--text-muted)' }}
+              className="eri-text-action whitespace-nowrap font-mono text-[11.5px]"
             >
               {diffStyle === 'unified' ? 'Split' : 'Unified'}
             </button>
@@ -247,9 +246,8 @@ export function InlineActionDiffCard({ action }: InlineActionDiffCardProps) {
         <button
           type="button"
           onClick={() => setExpanded((v) => !v)}
-          className="eri-pressable flex w-full items-center justify-center gap-1 py-1.5 text-[12px] hover:bg-[var(--bg-hover)] hover:text-[var(--text-secondary)]"
+          className="eri-pressable eri-text-action flex w-full items-center justify-center gap-1 py-1.5 text-[12px] hover:bg-[var(--bg-hover)]"
           style={{
-            color: 'var(--text-muted)',
             borderTop: '1px solid var(--border-subtle)',
           }}
           aria-expanded={expanded}

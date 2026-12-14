@@ -331,13 +331,13 @@ function SessionFiles() {
                   treeModel.setSearch(e.target.value);
                 }}
                 placeholder="搜索文件..."
-                className="eri-search-input h-6.5 w-full rounded-md pl-6.5 pr-6 text-[12px] outline-none"
+                className="eri-search-input h-6.5 w-full rounded-md pl-6.5 pr-7 text-[12px] outline-none"
               />
               {treeSearchValue && (
                 <button
                   type="button"
                   onClick={() => treeModel.closeSearch()}
-                  className="eri-pressable-icon absolute right-1 top-1/2 -translate-y-1/2 inline-flex h-5 w-5 items-center justify-center rounded-md hover:bg-[var(--bg-hover)]"
+                  className="eri-pressable-icon absolute right-0.5 top-1/2 -translate-y-1/2 inline-flex h-6 w-6 items-center justify-center rounded-md hover:bg-[var(--bg-hover)]"
                   style={{ color: 'var(--text-muted)' }}
                   aria-label="清空搜索"
                 >

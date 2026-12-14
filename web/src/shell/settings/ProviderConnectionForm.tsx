@@ -121,8 +121,7 @@ export function ProviderConnectionForm({
                 type="button"
                 disabled={isBusy}
                 onClick={() => onRequestDeleteProvider(true)}
-                className="eri-text-action inline-flex items-center gap-1 text-[12px]"
-                style={{ color: 'var(--status-danger-text)' }}
+                className="eri-text-action-danger inline-flex items-center gap-1 text-[12px]"
               >
                 <Trash2 size={12} />
                 <span>删除服务</span>
@@ -150,7 +149,7 @@ export function ProviderConnectionForm({
                 setDetailExpanded(false);
                 onDismissFeedback();
               }}
-              className="eri-pressable-icon inline-flex h-5 w-5 shrink-0 items-center justify-center rounded-md hover:bg-[var(--bg-hover)]"
+              className="eri-pressable-icon inline-flex h-6 w-6 shrink-0 items-center justify-center rounded-md hover:bg-[var(--bg-hover)]"
               aria-label="关闭提示"
             >
               <X size={14} />
@@ -201,7 +200,7 @@ export function ProviderConnectionForm({
           <button
             type="button"
             onClick={onDismissFeedback}
-            className="eri-pressable-icon inline-flex h-5 w-5 shrink-0 items-center justify-center rounded-md hover:bg-[var(--bg-hover)]"
+            className="eri-pressable-icon inline-flex h-6 w-6 shrink-0 items-center justify-center rounded-md hover:bg-[var(--bg-hover)]"
             aria-label="关闭提示"
           >
             <X size={14} />
@@ -249,13 +248,7 @@ export function ProviderConnectionForm({
                   aria-checked={selected}
                   disabled={isBusy}
                   onClick={() => onChangeDraft({ wire_api: opt.value as WireAPI })}
-                  className="eri-pressable flex h-8 items-center justify-between rounded-md px-2.5 text-left text-[12px] hover:bg-[var(--bg-hover)]"
-                  style={{
-                    backgroundColor: selected ? 'var(--bg-active)' : 'var(--bg-input)',
-                    border: `1px solid ${selected ? 'var(--border-strong)' : 'var(--border-subtle)'}`,
-                    color: selected ? 'var(--text-primary)' : 'var(--text-secondary)',
-                    fontWeight: selected ? 500 : 400,
-                  }}
+                  className="eri-pressable eri-choice-card flex h-8 items-center justify-between rounded-md px-2.5 text-left text-[12px]"
                 >
                   <span className="truncate">{opt.label}</span>
                   <span

@@ -94,14 +94,14 @@ export function ModelCatalogSection({
               onChange={(e) => onSearchChange(e.target.value)}
               placeholder="搜索模型…"
               aria-label="搜索模型"
-              className="eri-search-input h-7 w-full rounded-md pl-7 pr-6 text-[12px] focus:outline-none"
+              className="eri-search-input h-7 w-full rounded-md pl-7 pr-7 text-[12px] focus:outline-none"
             />
             {searchQuery && (
               <button
                 type="button"
                 onClick={() => onSearchChange('')}
                 aria-label="清空搜索"
-                className="eri-pressable-icon absolute right-1 top-1/2 inline-flex h-5 w-5 -translate-y-1/2 items-center justify-center rounded-md hover:bg-[var(--bg-hover)]"
+                className="eri-pressable-icon absolute right-0.5 top-1/2 inline-flex h-6 w-6 -translate-y-1/2 items-center justify-center rounded-md hover:bg-[var(--bg-hover)]"
                 style={{ color: 'var(--text-muted)' }}
               >
                 <X size={12} />
@@ -143,7 +143,7 @@ export function ModelCatalogSection({
                 <div
                   className="flex items-center gap-2.5 px-1.5 py-2 transition-colors hover:bg-[var(--bg-hover)]"
                   style={{
-                    backgroundColor: isExpanded ? 'var(--bg-hover)' : 'transparent',
+                    backgroundColor: isExpanded ? 'var(--bg-hover)' : undefined,
                   }}
                 >
                   <input
@@ -217,7 +217,7 @@ export function ModelCatalogSection({
                           {hasDistinctDisplayName && (
                             <code
                               className="truncate font-mono text-[11px]"
-                              style={{ color: 'var(--text-faint)' }}
+                              style={{ color: 'var(--text-muted)' }}
                             >
                               {entry.id}
                             </code>
@@ -226,7 +226,7 @@ export function ModelCatalogSection({
                         {metaText && (
                           <div
                             className="mt-0.5 truncate text-[11px]"
-                            style={{ color: 'var(--text-faint)' }}
+                            style={{ color: 'var(--text-muted)' }}
                           >
                             {metaText}
                           </div>
