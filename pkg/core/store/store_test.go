@@ -210,23 +210,23 @@ func TestRegisterMigrationMultiNamespaceIdempotencyAndIsolation(t *testing.T) {
 		purpose TEXT NOT NULL
 	);`
 
-	st := openTestStore(t, store.WithMigration("ext/coding", []string{codingV1}))
-	if err := st.RegisterMigration("ext/telemetry", []string{telemetryV1}); err != nil {
-		t.Fatalf("RegisterMigration(ext/telemetry v1) failed: %v", err)
+	st := openTestStore(t, store.WithMigration("modules/workspace", []string{codingV1}))
+	if err := st.RegisterMigration("modules/telemetry", []string{telemetryV1}); err != nil {
+		t.Fatalf("RegisterMigration(modules/telemetry v1) failed: %v", err)
 	}
 
 	// Idempotent re-registration succeeds with no duplicate version rows.
-	if err := st.RegisterMigration("ext/coding", []string{codingV1}); err != nil {
-		t.Fatalf("idempotent RegisterMigration(ext/coding v1) failed: %v", err)
+	if err := st.RegisterMigration("modules/workspace", []string{codingV1}); err != nil {
+		t.Fatalf("idempotent RegisterMigration(modules/workspace v1) failed: %v", err)
 	}
 
-	// Upgrade ext/coding from v1 -> [v1, v2] while preserving existing rows.
+	// Upgrade modules/workspace from v1 -> [v1, v2] while preserving existing rows.
 	prj, _ := seedProjectSession(t, st)
 	if _, err := st.DB().Exec(`INSERT INTO local_dir_bindings (id, project_id, local_dir) VALUES ('b1', ?, '/tmp/repo')`, prj.ID); err != nil {
 		t.Fatal(err)
 	}
-	if err := st.RegisterMigration("ext/coding", []string{codingV1, codingV2}); err != nil {
-		t.Fatalf("upgrade RegisterMigration(ext/coding v1..v2) failed: %v", err)
+	if err := st.RegisterMigration("modules/workspace", []string{codingV1, codingV2}); err != nil {
+		t.Fatalf("upgrade RegisterMigration(modules/workspace v1..v2) failed: %v", err)
 	}
 
 	var trusted int
@@ -243,13 +243,13 @@ func TestRegisterMigrationMultiNamespaceIdempotencyAndIsolation(t *testing.T) {
 	}{
 		{
 			name:      "altered applied sql",
-			namespace: "ext/coding",
+			namespace: "modules/workspace",
 			sqls:      []string{codingV1 + " -- modified", codingV2},
 			wantErr:   store.ErrMigrationConflict,
 		},
 		{
 			name:      "shrunk migration history",
-			namespace: "ext/coding",
+			namespace: "modules/workspace",
 			sqls:      []string{codingV1},
 			wantErr:   store.ErrMigrationConflict,
 		},
@@ -267,13 +267,13 @@ func TestRegisterMigrationMultiNamespaceIdempotencyAndIsolation(t *testing.T) {
 		},
 		{
 			name:      "whitespace padded namespace",
-			namespace: " ext/x ",
+			namespace: " modules/x ",
 			sqls:      []string{"SELECT 1;"},
 			wantErr:   store.ErrInvalidInput,
 		},
 		{
 			name:      "empty sql statement",
-			namespace: "ext/knowledge",
+			namespace: "modules/knowledge",
 			sqls:      []string{"   "},
 			wantErr:   store.ErrInvalidInput,
 		},
@@ -284,16 +284,16 @@ func TestRegisterMigrationMultiNamespaceIdempotencyAndIsolation(t *testing.T) {
 		})
 	}
 
-	// Fault in ext/telemetry v2 rolls back without affecting ext/coding or telemetry v1.
-	err := st.RegisterMigration("ext/telemetry", []string{telemetryV1, "CREATE TABLE broken (;"})
+	// Fault in modules/telemetry v2 rolls back without affecting modules/workspace or telemetry v1.
+	err := st.RegisterMigration("modules/telemetry", []string{telemetryV1, "CREATE TABLE broken (;"})
 	if err == nil {
 		t.Fatal("broken telemetry v2 succeeded, want syntax error")
 	}
-	if n := rawCount(t, st.DB(), `SELECT COUNT(*) FROM schema_migrations WHERE namespace = 'ext/telemetry'`); n != 1 {
-		t.Fatalf("ext/telemetry recorded versions = %d, want 1", n)
+	if n := rawCount(t, st.DB(), `SELECT COUNT(*) FROM schema_migrations WHERE namespace = 'modules/telemetry'`); n != 1 {
+		t.Fatalf("modules/telemetry recorded versions = %d, want 1", n)
 	}
-	if n := rawCount(t, st.DB(), `SELECT COUNT(*) FROM schema_migrations WHERE namespace = 'ext/coding'`); n != 2 {
-		t.Fatalf("ext/coding recorded versions = %d, want 2", n)
+	if n := rawCount(t, st.DB(), `SELECT COUNT(*) FROM schema_migrations WHERE namespace = 'modules/workspace'`); n != 2 {
+		t.Fatalf("modules/workspace recorded versions = %d, want 2", n)
 	}
 }
 

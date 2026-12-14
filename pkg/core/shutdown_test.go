@@ -16,7 +16,6 @@ import (
 	"github.com/wax0629/eri/pkg/core"
 	"github.com/wax0629/eri/pkg/core/model"
 	"github.com/wax0629/eri/pkg/core/store"
-	"github.com/wax0629/eri/pkg/core/tool"
 )
 
 func TestShutdownAbortsInFlightToolWithoutReplayingSideEffects(t *testing.T) {
@@ -33,14 +32,14 @@ func TestShutdownAbortsInFlightToolWithoutReplayingSideEffects(t *testing.T) {
 			pipe := make(chan struct{})
 			reap := sync.OnceFunc(func() { close(pipe) })
 			var toolCtx context.Context
-			mut := &countTool{name: "slow_write", sideEffect: tool.SideEffectMutating,
-				execFn: func(ctx context.Context, _ tool.Call) (tool.Result, error) {
+			mut := &countTool{name: "slow_write", sideEffect: core.SideEffectMutating,
+				execFn: func(ctx context.Context, _ core.Call) (core.Result, error) {
 					toolCtx = ctx
 					close(started)
 					<-pipe
-					return tool.Result{}, ctx.Err()
+					return core.Result{}, ctx.Err()
 				}}
-			pending := &countTool{name: "next_write", sideEffect: tool.SideEffectMutating}
+			pending := &countTool{name: "next_write", sideEffect: core.SideEffectMutating}
 			prov := model.NewReplayProvider([]model.ReplayTurn{
 				turnEvents(model.StopReasonToolUse, nil,
 					testkit.ToolUseBlock("a", mut.name, `{}`), testkit.ToolUseBlock("b", pending.name, `{}`)),

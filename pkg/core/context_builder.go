@@ -9,7 +9,6 @@ import (
 
 	"github.com/wax0629/eri/pkg/core/model"
 	"github.com/wax0629/eri/pkg/core/store"
-	"github.com/wax0629/eri/pkg/core/tool"
 )
 
 const contextSectionSeparator = "\n\n"
@@ -18,8 +17,8 @@ const contextSectionSeparator = "\n\n"
 // Store is required; Tools, FilterOpts, SystemPrompt, and Hooks are optional.
 type ContextBuilderConfig struct {
 	Store        *store.Store
-	Tools        *tool.Registry
-	FilterOpts   []tool.FilterOption
+	Tools        *Registry
+	FilterOpts   []FilterOption
 	SystemPrompt string
 	Hooks        []ContextHook
 }
@@ -46,8 +45,8 @@ type BuildRequestInput struct {
 // ContextBuilder is immutable after construction and safe for concurrent use.
 type ContextBuilder struct {
 	store        *store.Store
-	tools        *tool.Registry
-	filterOpts   []tool.FilterOption
+	tools        *Registry
+	filterOpts   []FilterOption
 	systemPrompt string
 	hooks        []ContextHook
 }
@@ -58,7 +57,7 @@ func NewContextBuilder(cfg ContextBuilderConfig) (*ContextBuilder, error) {
 		return nil, fmt.Errorf("%w: store is nil", ErrInvalidConfig)
 	}
 
-	var filterOpts []tool.FilterOption
+	var filterOpts []FilterOption
 	for _, opt := range cfg.FilterOpts {
 		if opt != nil {
 			filterOpts = append(filterOpts, opt)
@@ -109,7 +108,7 @@ func (b *ContextBuilder) Build(ctx context.Context, in BuildRequestInput) (model
 		return model.GenerateRequest{}, err
 	}
 
-	tools, err := b.filterTools(tool.ToolProfile(in.Run.ToolProfile))
+	tools, err := b.filterTools(ToolProfile(in.Run.ToolProfile))
 	if err != nil {
 		return model.GenerateRequest{}, err
 	}
@@ -173,10 +172,10 @@ func (b *ContextBuilder) Build(ctx context.Context, in BuildRequestInput) (model
 	}, nil
 }
 
-func (b *ContextBuilder) filterTools(profile tool.ToolProfile) ([]model.ToolDefinition, error) {
+func (b *ContextBuilder) filterTools(profile ToolProfile) ([]model.ToolDefinition, error) {
 	if b.tools == nil {
 		if profile != "" && !profile.IsValid() {
-			return nil, fmt.Errorf("filter tool definitions: %w: %q", tool.ErrInvalidProfile, profile)
+			return nil, fmt.Errorf("filter tool definitions: %w: %q", ErrInvalidProfile, profile)
 		}
 		return nil, nil
 	}

@@ -17,20 +17,19 @@ import (
 	"github.com/wax0629/eri/pkg/core"
 	"github.com/wax0629/eri/pkg/core/model"
 	"github.com/wax0629/eri/pkg/core/store"
-	"github.com/wax0629/eri/pkg/core/tool"
 )
 
 type sampleTool struct {
 	name       string
-	sideEffect tool.SideEffect
+	sideEffect core.SideEffect
 }
 
 func (s sampleTool) Name() string                { return s.name }
 func (s sampleTool) Description() string         { return s.name + " tool" }
 func (s sampleTool) Schema() json.RawMessage     { return json.RawMessage(`{"type":"object"}`) }
-func (s sampleTool) SideEffect() tool.SideEffect { return s.sideEffect }
-func (s sampleTool) Execute(_ context.Context, call tool.Call) (tool.Result, error) {
-	return tool.Result{Output: call.ToolName}, nil
+func (s sampleTool) SideEffect() core.SideEffect { return s.sideEffect }
+func (s sampleTool) Execute(_ context.Context, call core.Call) (core.Result, error) {
+	return core.Result{Output: call.ToolName}, nil
 }
 
 func newTestRuntime(t *testing.T, opts ...core.Option) *core.Runtime {
@@ -74,8 +73,8 @@ func TestNewRuntimeDefaultAssemblyAndAccessors(t *testing.T) {
 	t.Parallel()
 
 	home := filepath.Join(t.TempDir(), "eri-home")
-	readTool := sampleTool{name: "read", sideEffect: tool.SideEffectReadOnly}
-	writeTool := sampleTool{name: "write", sideEffect: tool.SideEffectMutating}
+	readTool := sampleTool{name: "read", sideEffect: core.SideEffectReadOnly}
+	writeTool := sampleTool{name: "write", sideEffect: core.SideEffectMutating}
 
 	rt, err := core.New(
 		nil,
@@ -84,8 +83,8 @@ func TestNewRuntimeDefaultAssemblyAndAccessors(t *testing.T) {
 		core.WithSystemPrompt("You are Eri."),
 		core.WithMaxSteps(48),
 		core.WithTools(writeTool, readTool),
-		core.WithToolFilterOptions(nil, tool.WithDenyTools("write")),
-		core.WithPolicyHooks(nil, tool.NewProfilePolicyHook()),
+		core.WithToolFilterOptions(nil, core.WithDenyTools("write")),
+		core.WithPolicyHooks(nil, core.NewProfilePolicyHook()),
 		core.WithEventBusOptions(nil, core.WithRingCapacity(32)),
 		core.WithStreamClientConfig(model.StreamClientConfig{IdleTimeout: 15 * time.Second}),
 		core.WithRetryOptions(nil, model.WithMaxRetries(2)),
@@ -148,10 +147,10 @@ func TestNewRuntimeDefaultAssemblyAndAccessors(t *testing.T) {
 		t.Fatalf("Tools().Names() = %v, want [read write]", gotNames)
 	}
 	writeDef, _ := rt.Tools().Definition("write")
-	dec, err := rt.Policies().Evaluate(ctx, tool.PolicyRequest{
-		Call:       tool.Call{ToolName: "write"},
+	dec, err := rt.Policies().Evaluate(ctx, core.PolicyRequest{
+		Call:       core.Call{ToolName: "write"},
 		Definition: writeDef,
-		Profile:    tool.ToolProfileReadOnly,
+		Profile:    core.ToolProfileReadOnly,
 	})
 	if err != nil || !dec.IsDenied() {
 		t.Fatalf("Policies().Evaluate(write under readonly) = (%+v, %v), want deny", dec, err)
@@ -225,7 +224,7 @@ func TestNewRuntimeStoreMigrationsManagedAndExternal(t *testing.T) {
 func TestNewRuntimeValidationAndRollbackCleanup(t *testing.T) {
 	t.Parallel()
 
-	dup := sampleTool{name: "read", sideEffect: tool.SideEffectReadOnly}
+	dup := sampleTool{name: "read", sideEffect: core.SideEffectReadOnly}
 	invalidCases := []struct {
 		name    string
 		opts    []core.Option
@@ -243,8 +242,8 @@ func TestNewRuntimeValidationAndRollbackCleanup(t *testing.T) {
 		{name: "empty capability", opts: []core.Option{core.WithCapability(core.CapabilityRegistration{})}, wantErr: core.ErrInvalidConfig},
 		{name: "untrimmed capability module", opts: []core.Option{core.WithCapability(core.CapabilityRegistration{Module: " coding "})}, wantErr: core.ErrInvalidConfig},
 		{name: "untrimmed capability pack", opts: []core.Option{core.WithCapability(core.CapabilityRegistration{Pack: " pack "})}, wantErr: core.ErrInvalidConfig},
-		{name: "nil tool", opts: []core.Option{core.WithTools(nil)}, wantErr: tool.ErrInvalidTool},
-		{name: "duplicate tools across options", opts: []core.Option{core.WithTools(dup), core.WithTools(dup)}, wantErr: tool.ErrDuplicateTool},
+		{name: "nil tool", opts: []core.Option{core.WithTools(nil)}, wantErr: core.ErrInvalidTool},
+		{name: "duplicate tools across options", opts: []core.Option{core.WithTools(dup), core.WithTools(dup)}, wantErr: core.ErrDuplicateTool},
 		{name: "empty provider override key", opts: []core.Option{core.WithProvider("", model.NewReplayProvider(nil))}, wantErr: core.ErrInvalidProviderRouterConfig},
 		{name: "slash provider override key", opts: []core.Option{core.WithProvider("a/b", model.NewReplayProvider(nil))}, wantErr: core.ErrInvalidProviderRouterConfig},
 		{name: "nil provider override", opts: []core.Option{core.WithProvider("openai", nil)}, wantErr: core.ErrInvalidProviderRouterConfig},
@@ -304,8 +303,8 @@ func TestNewRuntimeValidationAndRollbackCleanup(t *testing.T) {
 			core.WithStoreMigration("ext_should_not_run", []string{`CREATE TABLE ext_should_not_run (id TEXT)`}),
 			core.WithTools(dup, dup),
 		)
-		if !errors.Is(err, tool.ErrDuplicateTool) {
-			t.Fatalf("err = %v, want %v", err, tool.ErrDuplicateTool)
+		if !errors.Is(err, core.ErrDuplicateTool) {
+			t.Fatalf("err = %v, want %v", err, core.ErrDuplicateTool)
 		}
 		var tblCount int
 		if err := extStore.DB().QueryRow(`SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='ext_should_not_run'`).Scan(&tblCount); err != nil || tblCount != 0 {

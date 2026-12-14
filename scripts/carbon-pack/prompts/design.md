@@ -9,8 +9,8 @@
 
 1. **四层抽象与五层依赖**：
    * 产品与运行层：`Core`（微内核底座）/ `Module`（前后端物理分离：后端 `Runtime Module` 纯 Headless，前端 `UI Module` 仅消费 HTTP/SSE）/ `Pack`（面向用户的自包含最小启停单元，Pack 间禁止互相依赖）/ `View`（纯界面隐显排序）。
-   * 代码依赖单向链：`pkg/core/model` → `pkg/core/{tool,store}` → `pkg/core` → 7 个平级 `pkg/ext/*` → `internal/{cli,server,webui,builtin}` → `cmd/eri`。
-   * `pkg/core` 通过 `core.Option` 依赖倒置挂载扩展，严禁反向依赖 `pkg/ext/*`；交付构建强制零 CGO（`CGO_ENABLED=0`，纯 Go `modernc.org/sqlite`）。
+   * 代码依赖单向链：`pkg/core/model` → `pkg/core/store` → `pkg/core`（含工具契约）→ 平级 `pkg/tools` 与 8 个 `pkg/modules/*` → `internal/{cli,server,webui,builtin}` → `cmd/eri`。
+   * `pkg/core` 通过 `core.WithTools` 与 `core.Option` 依赖倒置挂载工具与模块，严禁反向依赖 `pkg/tools` 或 `pkg/modules/*`；交付构建强制零 CGO（`CGO_ENABLED=0`，纯 Go `modernc.org/sqlite`）。
 2. **Issue #5 §3.2 十条核心不变量**：
    * 截断零执行；未知 `side_effect` 崩溃不重跑（标 `UNKNOWN`）；专用目录/Worktree 绝不回退；同步历史不触发执行；Layer 1 前缀纯净且落盘历史不可变；未知费用 `cost_usd = null` 且无缓存拆分命中率 `null`；终结边界 `Steer` 恰一次；并发写版本锁不静默覆盖；前后端解耦、Pack 零跨包依赖与凭据隔离；设计决策留 Issue 不入 Git。
 3. **业务合理性、演进务实性与反过度防御**：

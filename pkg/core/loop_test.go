@@ -15,7 +15,6 @@ import (
 	"github.com/wax0629/eri/pkg/core"
 	"github.com/wax0629/eri/pkg/core/model"
 	"github.com/wax0629/eri/pkg/core/store"
-	"github.com/wax0629/eri/pkg/core/tool"
 )
 
 type hookStub struct {
@@ -101,21 +100,21 @@ func (p *cancelOnDoneProvider) Stream(_ context.Context, _ *model.GenerateReques
 
 type countTool struct {
 	name       string
-	sideEffect tool.SideEffect
+	sideEffect core.SideEffect
 	calls      atomic.Int32
-	execFn     func(context.Context, tool.Call) (tool.Result, error)
+	execFn     func(context.Context, core.Call) (core.Result, error)
 }
 
 func (t *countTool) Name() string                { return t.name }
 func (t *countTool) Description() string         { return t.name }
 func (t *countTool) Schema() json.RawMessage     { return json.RawMessage(`{"type":"object"}`) }
-func (t *countTool) SideEffect() tool.SideEffect { return t.sideEffect }
-func (t *countTool) Execute(ctx context.Context, call tool.Call) (tool.Result, error) {
+func (t *countTool) SideEffect() core.SideEffect { return t.sideEffect }
+func (t *countTool) Execute(ctx context.Context, call core.Call) (core.Result, error) {
 	t.calls.Add(1)
 	if t.execFn != nil {
 		return t.execFn(ctx, call)
 	}
-	return tool.Result{Output: t.name + "-ok"}, nil
+	return core.Result{Output: t.name + "-ok"}, nil
 }
 
 func turnEvents(stop model.StopReason, usage *model.Usage, blocks ...model.ContentBlock) model.ReplayTurn {
@@ -446,7 +445,7 @@ func TestExecuteRun_LengthTruncationInvariant1(t *testing.T) {
 
 	t.Run("truncated_tool_use_zero_execution_and_recovers_next_step", func(t *testing.T) {
 		t.Parallel()
-		readTool := &countTool{name: "read", sideEffect: tool.SideEffectReadOnly}
+		readTool := &countTool{name: "read", sideEffect: core.SideEffectReadOnly}
 		prov := model.NewReplayProvider([]model.ReplayTurn{
 			turnEvents(
 				model.StopReasonLength, nil,
@@ -503,7 +502,7 @@ func TestExecuteRun_LengthTruncationInvariant1(t *testing.T) {
 
 	t.Run("truncated_tool_use_at_max_steps_fails_and_keeps_fork_valid", func(t *testing.T) {
 		t.Parallel()
-		writeTool := &countTool{name: "write", sideEffect: tool.SideEffectMutating}
+		writeTool := &countTool{name: "write", sideEffect: core.SideEffectMutating}
 		prov := model.NewReplayProvider([]model.ReplayTurn{
 			turnEvents(model.StopReasonLength, nil, testkit.ToolUseBlock("call_x", "write", `{}`)),
 		})
@@ -565,20 +564,20 @@ func TestExecuteRun_ToolUseLoopAndRecoverableOutputs(t *testing.T) {
 		const tailToken = "END-OF-LARGE-OUTPUT-999"
 		bigOutput := strings.Repeat("X", core.DefaultInlineActionResultBytes+1024) + tailToken
 
-		readSmall := &countTool{name: "read_small", sideEffect: tool.SideEffectReadOnly}
+		readSmall := &countTool{name: "read_small", sideEffect: core.SideEffectReadOnly}
 		readLarge := &countTool{
-			name: "read_large", sideEffect: tool.SideEffectReadOnly,
-			execFn: func(context.Context, tool.Call) (tool.Result, error) {
-				return tool.Result{Output: bigOutput, Metadata: map[string]string{"src": "disk"}}, nil
+			name: "read_large", sideEffect: core.SideEffectReadOnly,
+			execFn: func(context.Context, core.Call) (core.Result, error) {
+				return core.Result{Output: bigOutput, Metadata: map[string]string{"src": "disk"}}, nil
 			},
 		}
-		deniedTool := &countTool{name: "danger_op", sideEffect: tool.SideEffectMutating}
+		deniedTool := &countTool{name: "danger_op", sideEffect: core.SideEffectMutating}
 
-		policy := tool.PolicyHookFunc(func(_ context.Context, req tool.PolicyRequest) (tool.PolicyDecision, error) {
+		policy := core.PolicyHookFunc(func(_ context.Context, req core.PolicyRequest) (core.PolicyDecision, error) {
 			if req.Call.ToolName == "danger_op" {
-				return tool.DenyDecision("blocked by test policy"), nil
+				return core.DenyDecision("blocked by test policy"), nil
 			}
-			return tool.AllowDecision(), nil
+			return core.AllowDecision(), nil
 		})
 
 		prov := model.NewReplayProvider([]model.ReplayTurn{
@@ -785,16 +784,16 @@ func TestExecuteRun_TerminalBranchesCostAndEpochFence(t *testing.T) {
 		//     never re-executed); paired error tool_result is persisted; ForkSession rejects crossing the UNKNOWN
 		//     step while still succeeding at the valid prior step 1 boundary.
 		mutStarted := make(chan struct{})
-		step1Tool := &countTool{name: "step1_ok", sideEffect: tool.SideEffectReadOnly}
+		step1Tool := &countTool{name: "step1_ok", sideEffect: core.SideEffectReadOnly}
 		slowMutTool := &countTool{
-			name: "slow_mut", sideEffect: tool.SideEffectMutating,
-			execFn: func(ctx context.Context, _ tool.Call) (tool.Result, error) {
+			name: "slow_mut", sideEffect: core.SideEffectMutating,
+			execFn: func(ctx context.Context, _ core.Call) (core.Result, error) {
 				close(mutStarted)
 				<-ctx.Done()
-				return tool.Result{}, ctx.Err()
+				return core.Result{}, ctx.Err()
 			},
 		}
-		pendingAfterMut := &countTool{name: "after_mut", sideEffect: tool.SideEffectMutating}
+		pendingAfterMut := &countTool{name: "after_mut", sideEffect: core.SideEffectMutating}
 		prov3 := model.NewReplayProvider([]model.ReplayTurn{
 			turnEvents(model.StopReasonToolUse, nil, testkit.ToolUseBlock("s1", "step1_ok", `{}`)),
 			turnEvents(model.StopReasonToolUse, nil,
@@ -847,20 +846,20 @@ func TestExecuteRun_TerminalBranchesCostAndEpochFence(t *testing.T) {
 		//     paired RoleToolResult is persisted, and ForkSession succeeds across the aborted step.
 		roStarted := make(chan struct{})
 		firstDone := &countTool{
-			name: "first_mut", sideEffect: tool.SideEffectMutating,
-			execFn: func(_ context.Context, _ tool.Call) (tool.Result, error) {
-				return tool.Result{Output: "first-accepted-result"}, nil
+			name: "first_mut", sideEffect: core.SideEffectMutating,
+			execFn: func(_ context.Context, _ core.Call) (core.Result, error) {
+				return core.Result{Output: "first-accepted-result"}, nil
 			},
 		}
 		slowRO := &countTool{
-			name: "slow_ro", sideEffect: tool.SideEffectReadOnly,
-			execFn: func(ctx context.Context, _ tool.Call) (tool.Result, error) {
+			name: "slow_ro", sideEffect: core.SideEffectReadOnly,
+			execFn: func(ctx context.Context, _ core.Call) (core.Result, error) {
 				close(roStarted)
 				<-ctx.Done()
-				return tool.Result{}, ctx.Err()
+				return core.Result{}, ctx.Err()
 			},
 		}
-		thirdPending := &countTool{name: "third_ro", sideEffect: tool.SideEffectReadOnly}
+		thirdPending := &countTool{name: "third_ro", sideEffect: core.SideEffectReadOnly}
 		prov3b := model.NewReplayProvider([]model.ReplayTurn{
 			turnEvents(model.StopReasonToolUse, nil,
 				testkit.ToolUseBlock("a0", "first_mut", `{}`),
@@ -1041,7 +1040,7 @@ func TestExecuteRun_TerminalBranchesCostAndEpochFence(t *testing.T) {
 			{name: "A_then_B", first: uA, second: uB},
 			{name: "B_then_A", first: uB, second: uA},
 		} {
-			pingTool := &countTool{name: "ping", sideEffect: tool.SideEffectReadOnly}
+			pingTool := &countTool{name: "ping", sideEffect: core.SideEffectReadOnly}
 			provPriced := model.NewReplayProvider([]model.ReplayTurn{
 				turnEvents(model.StopReasonToolUse, tc.first, testkit.ToolUseBlock("p1", "ping", `{}`)),
 				turnEvents(model.StopReasonStop, tc.second, testkit.TextBlock("done")),
@@ -1073,13 +1072,13 @@ func TestExecuteRun_TerminalBranchesCostAndEpochFence(t *testing.T) {
 		rt := newTestRuntime(t, core.WithDefaultModel("p/m"))
 		var runID string
 		stealLeaseTool := &countTool{
-			name: "steal", sideEffect: tool.SideEffectReadOnly,
-			execFn: func(ctx context.Context, _ tool.Call) (tool.Result, error) {
+			name: "steal", sideEffect: core.SideEffectReadOnly,
+			execFn: func(ctx context.Context, _ core.Call) (core.Result, error) {
 				// Simulate another worker taking over lease epoch 1 -> 2 mid-execution.
 				if _, err := rt.Store().AcquireRunLease(ctx, runID, 1); err != nil {
-					return tool.Result{}, err
+					return core.Result{}, err
 				}
-				return tool.Result{Output: "after-steal"}, nil
+				return core.Result{Output: "after-steal"}, nil
 			},
 		}
 		prov := model.NewReplayProvider([]model.ReplayTurn{
@@ -1252,7 +1251,7 @@ func TestExecuteRun_TerminalBranchesCostAndEpochFence(t *testing.T) {
 			{name: "length_text_commit_canceled", stopReason: model.StopReasonLength, blocks: []model.ContentBlock{testkit.TextBlock("partial text")}, wantMsgCount: 2},
 			{name: "toolUse_before_commit_canceled", stopReason: model.StopReasonToolUse, blocks: []model.ContentBlock{testkit.ToolUseBlock("tu_abort", "never_run", `{}`)}, wantMsgCount: 3},
 		} {
-			neverRun := &countTool{name: "never_run", sideEffect: tool.SideEffectMutating}
+			neverRun := &countTool{name: "never_run", sideEffect: core.SideEffectMutating}
 			cCtx, cCancel := context.WithCancel(context.Background())
 			provDone := &cancelOnDoneProvider{
 				name:   "p",

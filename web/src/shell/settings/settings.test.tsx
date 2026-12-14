@@ -851,7 +851,7 @@ describe('General & connection settings tab', () => {
     const capabilities: RuntimeCapabilities = {
       version: '0.3.1',
       webui_embedded: true,
-      modules: ['core', 'pkg/ext/coding', 'pkg/ext/telemetry'],
+      modules: ['core', 'pkg/modules/workspace', 'pkg/modules/telemetry'],
       packs: ['coding', 'inspector'],
     };
 
@@ -878,7 +878,7 @@ describe('General & connection settings tab', () => {
     expect(collapsedHtml).toContain('/Users/dev/.eri-custom-home');
     expect(collapsedHtml).toContain('技术详情');
     expect(collapsedHtml).not.toContain('SQLite WAL');
-    expect(collapsedHtml).not.toContain('pkg/ext/coding');
+    expect(collapsedHtml).not.toContain('pkg/modules/workspace');
 
     // Expanded technical details reveals modules, packs, and embedded mode
     const expandedHtml = renderToStaticMarkup(
@@ -890,7 +890,7 @@ describe('General & connection settings tab', () => {
         defaultDetailsOpen
       />,
     );
-    expect(expandedHtml).toContain('core, pkg/ext/coding, pkg/ext/telemetry');
+    expect(expandedHtml).toContain('core, pkg/modules/workspace, pkg/modules/telemetry');
     expect(expandedHtml).toContain('内嵌单二进制');
 
     const devModeHtml = renderToStaticMarkup(

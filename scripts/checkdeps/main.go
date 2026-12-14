@@ -145,25 +145,25 @@ func isAllowedEdge(src, dst string) bool {
 		// Layer 1 leaf: only own subpackages.
 		return hasPrefixDir(dst, "pkg/core/model")
 
-	case hasPrefixDir(src, "pkg/core/tool"):
-		// Layer 2: only model and own subpackages.
-		return hasPrefixDir(dst, "pkg/core/model") || hasPrefixDir(dst, "pkg/core/tool")
-
 	case hasPrefixDir(src, "pkg/core/store"):
 		// Layer 2: only model and own subpackages.
 		return hasPrefixDir(dst, "pkg/core/model") || hasPrefixDir(dst, "pkg/core/store")
 
-	case src == "pkg/core" || hasPrefixDir(src, "pkg/core"):
-		// Layer 3: only pkg/core/... (never pkg/ext/* or internal/*).
-		return hasPrefixDir(dst, "pkg/core")
+	case src == "pkg/core":
+		// Layer 3: only pkg/core/model and pkg/core/store (never pkg/tools, pkg/modules/*, or internal/*).
+		return hasPrefixDir(dst, "pkg/core/model") || hasPrefixDir(dst, "pkg/core/store")
 
-	case hasPrefixDir(src, "pkg/ext"):
-		// Layer 4: only pkg/core/... and own extension subtree (zero cross-ext imports).
+	case hasPrefixDir(src, "pkg/tools"):
+		// Layer 4 standard tools: only pkg/core/... and own pkg/tools/... subtree (never pkg/modules/* or internal/*).
+		return hasPrefixDir(dst, "pkg/core") || hasPrefixDir(dst, "pkg/tools")
+
+	case hasPrefixDir(src, "pkg/modules"):
+		// Layer 4 native modules: only pkg/core/... and own module subtree (zero cross-module, pkg/tools, or internal/* imports).
 		if hasPrefixDir(dst, "pkg/core") {
 			return true
 		}
-		srcExt := extRoot(src)
-		return srcExt != "" && hasPrefixDir(dst, srcExt)
+		srcMod := moduleRoot(src)
+		return srcMod != "" && hasPrefixDir(dst, srcMod)
 
 	case hasPrefixDir(src, "internal/webui"):
 		return hasPrefixDir(dst, "internal/webui")
@@ -173,14 +173,16 @@ func isAllowedEdge(src, dst string) bool {
 
 	case hasPrefixDir(src, "internal/server"):
 		return hasPrefixDir(dst, "pkg/core") ||
-			hasPrefixDir(dst, "pkg/ext") ||
+			hasPrefixDir(dst, "pkg/tools") ||
+			hasPrefixDir(dst, "pkg/modules") ||
 			hasPrefixDir(dst, "internal/webui") ||
 			hasPrefixDir(dst, "internal/builtin") ||
 			hasPrefixDir(dst, "internal/server")
 
 	case hasPrefixDir(src, "internal/cli"):
 		return hasPrefixDir(dst, "pkg/core") ||
-			hasPrefixDir(dst, "pkg/ext") ||
+			hasPrefixDir(dst, "pkg/tools") ||
+			hasPrefixDir(dst, "pkg/modules") ||
 			hasPrefixDir(dst, "internal/server") ||
 			hasPrefixDir(dst, "internal/cli")
 
@@ -198,9 +200,9 @@ func isAllowedEdge(src, dst string) bool {
 	}
 }
 
-func extRoot(rel string) string {
+func moduleRoot(rel string) string {
 	parts := strings.Split(rel, "/")
-	if len(parts) < 3 || parts[0] != "pkg" || parts[1] != "ext" {
+	if len(parts) < 3 || parts[0] != "pkg" || parts[1] != "modules" {
 		return ""
 	}
 	return strings.Join(parts[:3], "/")

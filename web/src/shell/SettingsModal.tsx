@@ -26,7 +26,7 @@ export const automationPack: PackDefinition = {
   tagline: '定时任务、记忆整理与外部通道',
   description: '提供定时任务与外部消息通道配置。',
   category: 'builtin',
-  backendModules: ['pkg/ext/automation'],
+  backendModules: ['pkg/modules/automation'],
   contributedSlots: ['settings'],
   settingsTab: {
     id: 'automation-timers',

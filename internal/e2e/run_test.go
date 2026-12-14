@@ -18,7 +18,6 @@ import (
 	"github.com/wax0629/eri/pkg/core"
 	"github.com/wax0629/eri/pkg/core/model"
 	"github.com/wax0629/eri/pkg/core/store"
-	"github.com/wax0629/eri/pkg/core/tool"
 )
 
 type e2eEchoTool struct {
@@ -28,10 +27,10 @@ type e2eEchoTool struct {
 func (t *e2eEchoTool) Name() string                { return "e2e_echo" }
 func (t *e2eEchoTool) Description() string         { return "echo tool for offline e2e" }
 func (t *e2eEchoTool) Schema() json.RawMessage     { return json.RawMessage(`{"type":"object"}`) }
-func (t *e2eEchoTool) SideEffect() tool.SideEffect { return tool.SideEffectReadOnly }
-func (t *e2eEchoTool) Execute(_ context.Context, call tool.Call) (tool.Result, error) {
+func (t *e2eEchoTool) SideEffect() core.SideEffect { return core.SideEffectReadOnly }
+func (t *e2eEchoTool) Execute(_ context.Context, call core.Call) (core.Result, error) {
 	t.calls.Add(1)
-	return tool.Result{Output: "echo:" + string(call.Input)}, nil
+	return core.Result{Output: "echo:" + string(call.Input)}, nil
 }
 
 func TestE2ECLIRunWithReplayServer(t *testing.T) {

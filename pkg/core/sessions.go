@@ -7,7 +7,6 @@ import (
 
 	"github.com/wax0629/eri/pkg/core/model"
 	"github.com/wax0629/eri/pkg/core/store"
-	"github.com/wax0629/eri/pkg/core/tool"
 )
 
 // Store returns the runtime's SQLite store.
@@ -19,7 +18,7 @@ func (r *Runtime) Store() *store.Store {
 }
 
 // Tools returns the runtime's stateless tool registry.
-func (r *Runtime) Tools() *tool.Registry {
+func (r *Runtime) Tools() *Registry {
 	if r == nil {
 		return nil
 	}
@@ -27,7 +26,7 @@ func (r *Runtime) Tools() *tool.Registry {
 }
 
 // Policies returns the runtime's immutable pre-execution PolicyChain.
-func (r *Runtime) Policies() *tool.PolicyChain {
+func (r *Runtime) Policies() *PolicyChain {
 	if r == nil {
 		return nil
 	}

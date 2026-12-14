@@ -16,7 +16,6 @@ import (
 	"github.com/wax0629/eri/pkg/core"
 	"github.com/wax0629/eri/pkg/core/model"
 	"github.com/wax0629/eri/pkg/core/store"
-	"github.com/wax0629/eri/pkg/core/tool"
 )
 
 const (
@@ -28,15 +27,15 @@ const (
 
 type probeTool struct {
 	name       string
-	sideEffect tool.SideEffect
-	execFn     func(context.Context, tool.Call) (tool.Result, error)
+	sideEffect core.SideEffect
+	execFn     func(context.Context, core.Call) (core.Result, error)
 }
 
 func (p probeTool) Name() string                { return p.name }
 func (p probeTool) Description() string         { return p.name }
 func (p probeTool) Schema() json.RawMessage     { return json.RawMessage(`{"type":"object"}`) }
-func (p probeTool) SideEffect() tool.SideEffect { return p.sideEffect }
-func (p probeTool) Execute(ctx context.Context, call tool.Call) (tool.Result, error) {
+func (p probeTool) SideEffect() core.SideEffect { return p.sideEffect }
+func (p probeTool) Execute(ctx context.Context, call core.Call) (core.Result, error) {
 	return p.execFn(ctx, call)
 }
 
@@ -69,24 +68,24 @@ func TestHardeningProbeSubprocessHelper(t *testing.T) {
 		if err != nil {
 			t.Fatalf("child CreateRun: %v", err)
 		}
-		reg := tool.NewRegistry()
+		reg := core.NewRegistry()
 		if err := reg.Register(
 			probeTool{
 				name:       "write_a",
-				sideEffect: tool.SideEffectMutating,
-				execFn: func(context.Context, tool.Call) (tool.Result, error) {
-					return tool.Result{Output: payloadA, Metadata: map[string]string{"source": "child"}}, nil
+				sideEffect: core.SideEffectMutating,
+				execFn: func(context.Context, core.Call) (core.Result, error) {
+					return core.Result{Output: payloadA, Metadata: map[string]string{"source": "child"}}, nil
 				},
 			},
 			probeTool{
 				name:       "write_b",
-				sideEffect: tool.SideEffectMutating,
-				execFn: func(context.Context, tool.Call) (tool.Result, error) {
+				sideEffect: core.SideEffectMutating,
+				execFn: func(context.Context, core.Call) (core.Result, error) {
 					if err := os.WriteFile(markerPath, []byte("b_running"), 0o600); err != nil {
-						return tool.Result{}, err
+						return core.Result{}, err
 					}
 					time.Sleep(30 * time.Second)
-					return tool.Result{Output: "unreachable"}, nil
+					return core.Result{Output: "unreachable"}, nil
 				},
 			},
 		); err != nil {
@@ -235,12 +234,12 @@ func TestActionExecutorExternalizesOversizedOutputToBlobAndRebuilds(t *testing.T
 
 	const tail = "BLOB-TAIL-TOKEN-42"
 	largeOutput := strings.Repeat("Z", core.DefaultInlineActionResultBytes+2048) + tail
-	reg := tool.NewRegistry()
+	reg := core.NewRegistry()
 	if err := reg.Register(probeTool{
 		name:       "big_read",
-		sideEffect: tool.SideEffectReadOnly,
-		execFn: func(context.Context, tool.Call) (tool.Result, error) {
-			return tool.Result{Output: largeOutput}, nil
+		sideEffect: core.SideEffectReadOnly,
+		execFn: func(context.Context, core.Call) (core.Result, error) {
+			return core.Result{Output: largeOutput}, nil
 		},
 	}); err != nil {
 		t.Fatal(err)

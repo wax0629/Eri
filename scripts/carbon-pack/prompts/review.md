@@ -11,8 +11,8 @@
 
 ### 1. 零 CGO 与 5 层单向依赖
 * 交付构建强制 `CGO_ENABLED=0`，严禁引入 `"C"` 或 `mattn/go-sqlite3`（仅纯 Go `modernc.org/sqlite`）。
-* 严格单向依赖：`pkg/core/model` → `pkg/core/{tool,store}` → `pkg/core` → 7 个平级 `pkg/ext/*` → `internal/{cli,server,webui,builtin}` → `cmd/eri`。
-* `pkg/core/model` 零仓内依赖；`pkg/core` 禁引 `pkg/ext/*` 与 `internal/*`；`pkg/ext/*` 纯 Headless 且彼此零交叉依赖、禁引 `internal/*`；`internal/{cli,server,builtin}` 仅做薄装配与协议适配、不反向侵入核心领域逻辑；生产代码禁引 `internal/testkit`。
+* 严格单向依赖：`pkg/core/model` → `pkg/core/store` → `pkg/core`（含工具契约）→ 平级 `pkg/tools` 与 8 个 `pkg/modules/*` → `internal/{cli,server,webui,builtin}` → `cmd/eri`。
+* `pkg/core/model` 零仓内依赖；`pkg/core/store` 仅引 `pkg/core/model`；`pkg/core` 禁引 `pkg/tools`、`pkg/modules/*` 与 `internal/*`；`pkg/tools` 与 `pkg/modules/*` 纯 Headless 且彼此零交叉依赖、禁引 `internal/*`；`internal/{cli,server,builtin}` 仅做薄装配与协议适配、不反向侵入核心领域逻辑；生产代码禁引 `internal/testkit`。
 
 ### 2. Issue #5 §3.2 十条不可破坏业务不变量
 1. **截断零执行**：`stop_reason == "length"` 时残缺 `tool_use` 执行次数必为 0，且严禁将 Run 标为 `completed`。

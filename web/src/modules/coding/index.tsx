@@ -24,7 +24,7 @@ export const codingPack: PackDefinition = {
   tagline: 'Worktree 绑定、源码树与代码 Diff 对照',
   description: '提供本地文件树浏览与对话内代码 Diff 对照。',
   category: 'builtin',
-  backendModules: ['pkg/ext/coding'],
+  backendModules: ['pkg/modules/workspace'],
   contributedSlots: ['sidebar', 'session-header', 'message-renderer'],
   sidebarViews: [
     {

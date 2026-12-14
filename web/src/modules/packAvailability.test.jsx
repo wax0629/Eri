@@ -2,6 +2,7 @@ import { describe, expect, it, vi } from 'vitest';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { WorkbenchStateContext } from '../types/eri';
 import { AppShell } from '../shell/AppShell';
+import { automationPack } from '../shell/SettingsModal';
 import { codingPack } from './coding';
 import { inspectorPack } from './inspector';
 import { gateWorkbench, isPackReady } from './packAvailability';
@@ -10,7 +11,10 @@ import { ContextPanel } from './inspector/ContextPanel';
 import { InboxPanel } from './inspector/InboxPanel';
 
 vi.mock('../shell/LeftNav', () => ({ LeftNav: () => null }));
-vi.mock('../shell/SettingsModal', () => ({ SettingsModal: () => null }));
+vi.mock('../shell/SettingsModal', async (importOriginal) => {
+  const actual = await importOriginal();
+  return { ...actual, SettingsModal: () => null };
+});
 vi.mock('../shell/dialogue/DialogueView', async () => {
   const { ActionSlotDispatcher } = await import('../shell/dialogue/ActionBlocks');
   const action = { id: 'edit', toolName: 'edit', state: 'SUCCESS', diff: {} };
@@ -38,7 +42,15 @@ function render(state, children) {
 }
 
 describe('Pack availability', () => {
-  it.each([null, ['core'], ['core', 'pkg/ext/telemetry']].map((modules) => ({ modules })))(
+  it('declares migrated pkg/modules/* backend capability identifiers', () => {
+    expect(codingPack.backendModules).toEqual(['pkg/modules/workspace']);
+    expect(inspectorPack.backendModules).toEqual(['pkg/modules/telemetry', 'pkg/modules/context']);
+    expect(automationPack.backendModules).toEqual(['pkg/modules/automation']);
+  });
+
+  it.each(
+    [null, ['core'], ['core', 'pkg/modules/telemetry'], ['core', 'pkg/ext/coding']].map((modules) => ({ modules })),
+  )(
     'leaves no sidebar, session header or inline Diff for $modules',
     ({ modules }) => {
       const state = workbench(modules);

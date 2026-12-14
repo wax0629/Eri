@@ -1,4 +1,4 @@
-package tool_test
+package core_test
 
 import (
 	"bytes"
@@ -9,8 +9,8 @@ import (
 	"testing"
 
 	"github.com/wax0629/eri/internal/testkit"
+	"github.com/wax0629/eri/pkg/core"
 	"github.com/wax0629/eri/pkg/core/model"
-	"github.com/wax0629/eri/pkg/core/tool"
 )
 
 // TestInvariant_UnknownSideEffectNeverAutoReruns guards Issue #5 §3.2 invariant 2:
@@ -22,18 +22,18 @@ func TestInvariant_UnknownSideEffectNeverAutoReruns(t *testing.T) {
 
 	cases := []struct {
 		name          string
-		se            tool.SideEffect
+		se            core.SideEffect
 		wantValid     bool
 		wantReadOnly  bool
 		wantAutoRerun bool
-		wantEffective tool.SideEffect
+		wantEffective core.SideEffect
 	}{
-		{"read_only", tool.SideEffectReadOnly, true, true, true, tool.SideEffectReadOnly},
-		{"mutating", tool.SideEffectMutating, true, false, false, tool.SideEffectMutating},
-		{"unknown", tool.SideEffectUnknown, true, false, false, tool.SideEffectUnknown},
-		{"empty_zero_value", "", false, false, false, tool.SideEffectUnknown},
-		{"typo_readonly", "readonly", false, false, false, tool.SideEffectUnknown},
-		{"unrecognized_future", "external_network", false, false, false, tool.SideEffectUnknown},
+		{"read_only", core.SideEffectReadOnly, true, true, true, core.SideEffectReadOnly},
+		{"mutating", core.SideEffectMutating, true, false, false, core.SideEffectMutating},
+		{"unknown", core.SideEffectUnknown, true, false, false, core.SideEffectUnknown},
+		{"empty_zero_value", "", false, false, false, core.SideEffectUnknown},
+		{"typo_readonly", "readonly", false, false, false, core.SideEffectUnknown},
+		{"unrecognized_future", "external_network", false, false, false, core.SideEffectUnknown},
 	}
 
 	for _, tc := range cases {
@@ -58,7 +58,7 @@ func TestInvariant_UnknownSideEffectNeverAutoReruns(t *testing.T) {
 func TestCallResultAndDefinitionImmutability(t *testing.T) {
 	t.Parallel()
 
-	call := tool.Call{
+	call := core.Call{
 		ToolUseID: "call_1",
 		ToolName:  "read",
 		Input:     json.RawMessage(`{"path":"a.go"}`),
@@ -75,7 +75,7 @@ func TestCallResultAndDefinitionImmutability(t *testing.T) {
 		t.Fatalf("Call.Clone mutated original input: %s", call.Input)
 	}
 
-	res := tool.Result{
+	res := core.Result{
 		Output:      "patched",
 		IsError:     false,
 		EditDiffRef: "diff_123",
@@ -107,7 +107,7 @@ func TestCallResultAndDefinitionImmutability(t *testing.T) {
 		t.Fatalf("ToContentBlock shared Media buffer with Result: %v", res.Media.Data)
 	}
 
-	errRes := tool.Result{Output: "denied", IsError: true, Media: nil}
+	errRes := core.Result{Output: "denied", IsError: true, Media: nil}
 	errResClone := errRes.Clone()
 	if !errResClone.IsError || errResClone.Media != nil || errResClone.Output != "denied" {
 		t.Fatalf("Result.Clone(IsError=true, Media=nil) = %+v", errResClone)
@@ -125,7 +125,7 @@ func TestCallResultAndDefinitionImmutability(t *testing.T) {
 		t.Fatalf("ToContentBlock(IsError=true, Media=nil) mismatch:\n got: %#v\nwant: %#v", errBlock, wantErrBlock)
 	}
 
-	def, err := tool.DefinitionOf(newStubTool("read", tool.SideEffectReadOnly, "{\n  \"type\": \"object\"\n}"))
+	def, err := core.DefinitionOf(newStubTool("read", core.SideEffectReadOnly, "{\n  \"type\": \"object\"\n}"))
 	if err != nil {
 		t.Fatalf("DefinitionOf error = %v", err)
 	}
@@ -133,15 +133,15 @@ func TestCallResultAndDefinitionImmutability(t *testing.T) {
 	if err := def.Validate(); err != nil {
 		t.Fatalf("Definition.Validate error = %v", err)
 	}
-	if err := (tool.Definition{Name: "bad name", SideEffect: tool.SideEffectReadOnly}).Validate(); !errors.Is(err, tool.ErrInvalidTool) {
+	if err := (core.Definition{Name: "bad name", SideEffect: core.SideEffectReadOnly}).Validate(); !errors.Is(err, core.ErrInvalidTool) {
 		t.Fatalf("invalid Definition.Validate err = %v, want ErrInvalidTool", err)
 	}
 	var nilChanTool chanToolAndHook
-	if _, err := tool.DefinitionOf(nilChanTool); !errors.Is(err, tool.ErrInvalidTool) {
+	if _, err := core.DefinitionOf(nilChanTool); !errors.Is(err, core.ErrInvalidTool) {
 		t.Fatalf("DefinitionOf(nil chan) err = %v, want ErrInvalidTool", err)
 	}
 	nonNilChanTool := make(chanToolAndHook)
-	if got, err := tool.DefinitionOf(nonNilChanTool); err != nil || got.Name != "chan_tool" {
+	if got, err := core.DefinitionOf(nonNilChanTool); err != nil || got.Name != "chan_tool" {
 		t.Fatalf("DefinitionOf(non-nil chan) = (%+v, %v), want chan_tool", got, err)
 	}
 }
@@ -150,33 +150,33 @@ func TestResolveCallMetadata(t *testing.T) {
 	t.Parallel()
 	ctx := context.Background()
 
-	if meta, err := tool.ResolveCallMetadata(ctx, nil, tool.Call{}); !errors.Is(err, tool.ErrInvalidTool) || meta.SideEffect != tool.SideEffectUnknown {
+	if meta, err := core.ResolveCallMetadata(ctx, nil, core.Call{}); !errors.Is(err, core.ErrInvalidTool) || meta.SideEffect != core.SideEffectUnknown {
 		t.Fatalf("ResolveCallMetadata(nil) = (%+v, %v), want (unknown, ErrInvalidTool)", meta, err)
 	}
 	var nilChanTool chanToolAndHook
-	if meta, err := tool.ResolveCallMetadata(ctx, nilChanTool, tool.Call{}); !errors.Is(err, tool.ErrInvalidTool) || meta.SideEffect != tool.SideEffectUnknown {
+	if meta, err := core.ResolveCallMetadata(ctx, nilChanTool, core.Call{}); !errors.Is(err, core.ErrInvalidTool) || meta.SideEffect != core.SideEffectUnknown {
 		t.Fatalf("ResolveCallMetadata(nil chan) = (%+v, %v), want (unknown, ErrInvalidTool)", meta, err)
 	}
 
-	staticMeta, err := tool.ResolveCallMetadata(ctx, newStubTool("read", tool.SideEffectReadOnly, pathSchema), tool.Call{ToolName: "read"})
-	if err != nil || staticMeta != (tool.CallMetadata{SideEffect: tool.SideEffectReadOnly}) {
+	staticMeta, err := core.ResolveCallMetadata(ctx, newStubTool("read", core.SideEffectReadOnly, pathSchema), core.Call{ToolName: "read"})
+	if err != nil || staticMeta != (core.CallMetadata{SideEffect: core.SideEffectReadOnly}) {
 		t.Fatalf("static ResolveCallMetadata = (%+v, %v)", staticMeta, err)
 	}
 
 	// Dynamic classifier (e.g. call_mcp_tool) resolves target and conservative side_effect.
 	classifyErr := errors.New("mcp parse failed")
 	mcpTool := &classifiedStubTool{
-		stubTool: newStubTool("call_mcp_tool", tool.SideEffectUnknown, ""),
-		classifyFn: func(_ context.Context, call tool.Call) (tool.CallMetadata, error) {
+		stubTool: newStubTool("call_mcp_tool", core.SideEffectUnknown, ""),
+		classifyFn: func(_ context.Context, call core.Call) (core.CallMetadata, error) {
 			switch string(call.Input) {
 			case `{"server":"docs","tool":"search"}`:
-				return tool.CallMetadata{ResolvedTarget: "mcp:docs/search", SideEffect: tool.SideEffectReadOnly}, nil
+				return core.CallMetadata{ResolvedTarget: "mcp:docs/search", SideEffect: core.SideEffectReadOnly}, nil
 			case `{"server":"docs","tool":"invalid_se"}`:
-				return tool.CallMetadata{ResolvedTarget: "mcp:docs/invalid_se", SideEffect: tool.SideEffect("bogus")}, nil
+				return core.CallMetadata{ResolvedTarget: "mcp:docs/invalid_se", SideEffect: core.SideEffect("bogus")}, nil
 			case `{"server":"bad"}`:
-				return tool.CallMetadata{ResolvedTarget: "mcp:bad", SideEffect: tool.SideEffectReadOnly}, classifyErr
+				return core.CallMetadata{ResolvedTarget: "mcp:bad", SideEffect: core.SideEffectReadOnly}, classifyErr
 			default:
-				return tool.CallMetadata{ResolvedTarget: "mcp:other", SideEffect: tool.SideEffectUnknown}, nil
+				return core.CallMetadata{ResolvedTarget: "mcp:other", SideEffect: core.SideEffectUnknown}, nil
 			}
 		},
 	}
@@ -184,23 +184,23 @@ func TestResolveCallMetadata(t *testing.T) {
 	cases := []struct {
 		name    string
 		input   string
-		want    tool.CallMetadata
+		want    core.CallMetadata
 		wantErr error
 	}{
 		{
 			name:  "allowlisted_readonly_mcp",
 			input: `{"server":"docs","tool":"search"}`,
-			want:  tool.CallMetadata{ResolvedTarget: "mcp:docs/search", SideEffect: tool.SideEffectReadOnly},
+			want:  core.CallMetadata{ResolvedTarget: "mcp:docs/search", SideEffect: core.SideEffectReadOnly},
 		},
 		{
 			name:  "invalid_classifier_side_effect_clamped_to_unknown",
 			input: `{"server":"docs","tool":"invalid_se"}`,
-			want:  tool.CallMetadata{ResolvedTarget: "mcp:docs/invalid_se", SideEffect: tool.SideEffectUnknown},
+			want:  core.CallMetadata{ResolvedTarget: "mcp:docs/invalid_se", SideEffect: core.SideEffectUnknown},
 		},
 		{
 			name:    "classifier_error_forces_unknown",
 			input:   `{"server":"bad"}`,
-			want:    tool.CallMetadata{ResolvedTarget: "mcp:bad", SideEffect: tool.SideEffectUnknown},
+			want:    core.CallMetadata{ResolvedTarget: "mcp:bad", SideEffect: core.SideEffectUnknown},
 			wantErr: classifyErr,
 		},
 	}
@@ -208,7 +208,7 @@ func TestResolveCallMetadata(t *testing.T) {
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
-			got, err := tool.ResolveCallMetadata(ctx, mcpTool, tool.Call{ToolName: "call_mcp_tool", Input: json.RawMessage(tc.input)})
+			got, err := core.ResolveCallMetadata(ctx, mcpTool, core.Call{ToolName: "call_mcp_tool", Input: json.RawMessage(tc.input)})
 			if !errors.Is(err, tc.wantErr) {
 				t.Fatalf("err = %v, want %v", err, tc.wantErr)
 			}
@@ -226,64 +226,64 @@ func TestResolveCallMetadata_MonotonicSideEffectLattice(t *testing.T) {
 	cases := []struct {
 		name       string
 		toolName   string
-		staticSE   tool.SideEffect
-		classifySE tool.SideEffect
+		staticSE   core.SideEffect
+		classifySE core.SideEffect
 		target     string
-		wantSE     tool.SideEffect
+		wantSE     core.SideEffect
 		wantRerun  bool
 	}{
 		{
 			name:       "static_mutating_cannot_downgrade_to_readonly",
 			toolName:   "bash",
-			staticSE:   tool.SideEffectMutating,
-			classifySE: tool.SideEffectReadOnly,
+			staticSE:   core.SideEffectMutating,
+			classifySE: core.SideEffectReadOnly,
 			target:     "ls",
-			wantSE:     tool.SideEffectMutating,
+			wantSE:     core.SideEffectMutating,
 			wantRerun:  false,
 		},
 		{
 			name:       "static_readonly_inherits_on_empty_classifier_side_effect",
 			toolName:   "read",
-			staticSE:   tool.SideEffectReadOnly,
+			staticSE:   core.SideEffectReadOnly,
 			classifySE: "",
 			target:     "/workspace/a.go",
-			wantSE:     tool.SideEffectReadOnly,
+			wantSE:     core.SideEffectReadOnly,
 			wantRerun:  true,
 		},
 		{
 			name:       "static_mutating_inherits_on_empty_classifier_side_effect",
 			toolName:   "memory_write",
-			staticSE:   tool.SideEffectMutating,
+			staticSE:   core.SideEffectMutating,
 			classifySE: "",
 			target:     "global/notes.md",
-			wantSE:     tool.SideEffectMutating,
+			wantSE:     core.SideEffectMutating,
 			wantRerun:  false,
 		},
 		{
 			name:       "static_unknown_stays_unknown_on_empty_classifier_side_effect",
 			toolName:   "call_mcp_tool",
-			staticSE:   tool.SideEffectUnknown,
+			staticSE:   core.SideEffectUnknown,
 			classifySE: "",
 			target:     "mcp:s/t",
-			wantSE:     tool.SideEffectUnknown,
+			wantSE:     core.SideEffectUnknown,
 			wantRerun:  false,
 		},
 		{
 			name:       "static_readonly_can_escalate_to_mutating",
 			toolName:   "read",
-			staticSE:   tool.SideEffectReadOnly,
-			classifySE: tool.SideEffectMutating,
+			staticSE:   core.SideEffectReadOnly,
+			classifySE: core.SideEffectMutating,
 			target:     "/workspace/a.go",
-			wantSE:     tool.SideEffectMutating,
+			wantSE:     core.SideEffectMutating,
 			wantRerun:  false,
 		},
 		{
 			name:       "invalid_static_fails_closed_even_if_classifier_claims_readonly",
 			toolName:   "broken",
-			staticSE:   tool.SideEffect("bogus"),
-			classifySE: tool.SideEffectReadOnly,
+			staticSE:   core.SideEffect("bogus"),
+			classifySE: core.SideEffectReadOnly,
 			target:     "x",
-			wantSE:     tool.SideEffectUnknown,
+			wantSE:     core.SideEffectUnknown,
 			wantRerun:  false,
 		},
 	}
@@ -293,15 +293,15 @@ func TestResolveCallMetadata_MonotonicSideEffectLattice(t *testing.T) {
 			t.Parallel()
 			clTool := &classifiedStubTool{
 				stubTool: newStubTool(tc.toolName, tc.staticSE, ""),
-				classifyFn: func(_ context.Context, _ tool.Call) (tool.CallMetadata, error) {
-					return tool.CallMetadata{ResolvedTarget: tc.target, SideEffect: tc.classifySE}, nil
+				classifyFn: func(_ context.Context, _ core.Call) (core.CallMetadata, error) {
+					return core.CallMetadata{ResolvedTarget: tc.target, SideEffect: tc.classifySE}, nil
 				},
 			}
-			got, err := tool.ResolveCallMetadata(ctx, clTool, tool.Call{ToolName: tc.toolName})
+			got, err := core.ResolveCallMetadata(ctx, clTool, core.Call{ToolName: tc.toolName})
 			if err != nil {
 				t.Fatalf("ResolveCallMetadata err = %v", err)
 			}
-			want := tool.CallMetadata{ResolvedTarget: tc.target, SideEffect: tc.wantSE}
+			want := core.CallMetadata{ResolvedTarget: tc.target, SideEffect: tc.wantSE}
 			if got != want {
 				t.Fatalf("ResolveCallMetadata = %+v, want %+v", got, want)
 			}
@@ -309,8 +309,8 @@ func TestResolveCallMetadata_MonotonicSideEffectLattice(t *testing.T) {
 				t.Fatalf("CanAutoRerun() = %v, want %v", got.SideEffect.CanAutoRerun(), tc.wantRerun)
 			}
 
-			req := tool.PolicyRequest{
-				Definition:          tool.Definition{Name: tc.toolName, SideEffect: tc.staticSE},
+			req := core.PolicyRequest{
+				Definition:          core.Definition{Name: tc.toolName, SideEffect: tc.staticSE},
 				EffectiveSideEffect: tc.classifySE,
 			}
 			if reqSE := req.ResolvedSideEffect(); reqSE != tc.wantSE {

@@ -1,4 +1,4 @@
-package tool_test
+package core_test
 
 import (
 	"bytes"
@@ -12,72 +12,72 @@ import (
 	"testing"
 
 	"github.com/wax0629/eri/internal/testkit"
-	"github.com/wax0629/eri/pkg/core/tool"
+	"github.com/wax0629/eri/pkg/core"
 )
 
 func TestToolProfileFilteringAndConservativeUnknownHandling(t *testing.T) {
 	t.Parallel()
 
-	for _, p := range []tool.ToolProfile{tool.ToolProfileFull, tool.ToolProfileDream, tool.ToolProfileReadOnly} {
+	for _, p := range []core.ToolProfile{core.ToolProfileFull, core.ToolProfileDream, core.ToolProfileReadOnly} {
 		if !p.IsValid() {
 			t.Errorf("%q.IsValid() = false, want true", p)
 		}
 	}
-	for _, p := range []tool.ToolProfile{"", "admin", "READONLY"} {
+	for _, p := range []core.ToolProfile{"", "admin", "READONLY"} {
 		if p.IsValid() {
 			t.Errorf("%q.IsValid() = true, want false", p)
 		}
-		if p.Allows(tool.Definition{Name: "read", SideEffect: tool.SideEffectReadOnly}) {
+		if p.Allows(core.Definition{Name: "read", SideEffect: core.SideEffectReadOnly}) {
 			t.Errorf("invalid profile %q allowed read tool", p)
 		}
 	}
 
-	reg := tool.NewRegistry()
+	reg := core.NewRegistry()
 	registerStandardToolset(t, reg)
 
 	cases := []struct {
 		name      string
-		profile   tool.ToolProfile
-		opts      []tool.FilterOption
+		profile   core.ToolProfile
+		opts      []core.FilterOption
 		wantNames []string
 		wantErr   error
 	}{
 		{
 			name:    "invalid_profile_errors",
-			profile: tool.ToolProfile("unknown"),
-			wantErr: tool.ErrInvalidProfile,
+			profile: core.ToolProfile("unknown"),
+			wantErr: core.ErrInvalidProfile,
 		},
 		{
 			name:      "full_exposes_all_sorted",
-			profile:   tool.ToolProfileFull,
+			profile:   core.ToolProfileFull,
 			wantNames: []string{"bash", "call_mcp_tool", "grep", "load_skill", "memory_read", "memory_remote", "memory_write", "read", "read_blob", "spawn_subtask", "write"},
 		},
 		{
 			name:      "dream_allows_readonly_and_memory_tools_only",
-			profile:   tool.ToolProfileDream,
+			profile:   core.ToolProfileDream,
 			wantNames: []string{"grep", "load_skill", "memory_read", "memory_write", "read", "read_blob"},
 		},
 		{
 			name:      "readonly_blocks_mutating_and_unknown_side_effects",
-			profile:   tool.ToolProfileReadOnly,
+			profile:   core.ToolProfileReadOnly,
 			wantNames: []string{"grep", "load_skill", "memory_read", "read", "read_blob"},
 		},
 		{
 			name:    "readonly_with_allowlisted_mcp_cannot_bypass_mutating_tools",
-			profile: tool.ToolProfileReadOnly,
-			opts: []tool.FilterOption{
-				tool.WithAllowReadOnlyUnknown("call_mcp_tool", "bash"),
-				tool.WithAllowTools("read", "call_mcp_tool", "bash", "memory_write"),
+			profile: core.ToolProfileReadOnly,
+			opts: []core.FilterOption{
+				core.WithAllowReadOnlyUnknown("call_mcp_tool", "bash"),
+				core.WithAllowTools("read", "call_mcp_tool", "bash", "memory_write"),
 			},
 			wantNames: []string{"call_mcp_tool", "read"},
 		},
 		{
 			name:    "full_with_deny_and_chained_predicates",
-			profile: tool.ToolProfileFull,
-			opts: []tool.FilterOption{
-				tool.WithDenyTools("bash", "spawn_subtask"),
-				tool.WithFilterPredicate(func(d tool.Definition) bool { return d.Name != "write" }),
-				tool.WithFilterPredicate(func(d tool.Definition) bool { return d.SideEffect != tool.SideEffectUnknown }),
+			profile: core.ToolProfileFull,
+			opts: []core.FilterOption{
+				core.WithDenyTools("bash", "spawn_subtask"),
+				core.WithFilterPredicate(func(d core.Definition) bool { return d.Name != "write" }),
+				core.WithFilterPredicate(func(d core.Definition) bool { return d.SideEffect != core.SideEffectUnknown }),
 			},
 			wantNames: []string{"grep", "load_skill", "memory_read", "memory_write", "read", "read_blob"},
 		},
@@ -116,12 +116,12 @@ func TestToolProfileFilteringAndConservativeUnknownHandling(t *testing.T) {
 	allowBuf := []string{"read", "call_mcp_tool"}
 	denyBuf := []string{"grep"}
 	unknownBuf := []string{"call_mcp_tool"}
-	allowOpt := tool.WithAllowTools(allowBuf...)
-	denyOpt := tool.WithDenyTools(denyBuf...)
-	unknownOpt := tool.WithAllowReadOnlyUnknown(unknownBuf...)
+	allowOpt := core.WithAllowTools(allowBuf...)
+	denyOpt := core.WithDenyTools(denyBuf...)
+	unknownOpt := core.WithAllowReadOnlyUnknown(unknownBuf...)
 	allowBuf[0], denyBuf[0], unknownBuf[0] = "bash", "read", "bash"
 
-	defs, err := reg.Filter(tool.ToolProfileReadOnly, allowOpt, denyOpt, unknownOpt)
+	defs, err := reg.Filter(core.ToolProfileReadOnly, allowOpt, denyOpt, unknownOpt)
 	if err != nil {
 		t.Fatalf("Filter with reused options err = %v", err)
 	}
@@ -130,8 +130,8 @@ func TestToolProfileFilteringAndConservativeUnknownHandling(t *testing.T) {
 	}
 
 	// Unvalidated direct Definition with invalid SideEffect is conservatively rejected by all profiles.
-	invalidDef := tool.Definition{Name: "memory_corrupt", SideEffect: tool.SideEffect("custom_unknown")}
-	for _, p := range []tool.ToolProfile{tool.ToolProfileFull, tool.ToolProfileDream, tool.ToolProfileReadOnly} {
+	invalidDef := core.Definition{Name: "memory_corrupt", SideEffect: core.SideEffect("custom_unknown")}
+	for _, p := range []core.ToolProfile{core.ToolProfileFull, core.ToolProfileDream, core.ToolProfileReadOnly} {
 		if p.Allows(invalidDef) {
 			t.Fatalf("profile %q allowed invalid SideEffect definition", p)
 		}
@@ -141,33 +141,33 @@ func TestToolProfileFilteringAndConservativeUnknownHandling(t *testing.T) {
 func TestPolicyChainShortCircuitAndFailClosed(t *testing.T) {
 	t.Parallel()
 
-	sampleReq := tool.PolicyRequest{
-		Call:                tool.Call{ToolUseID: "u1", ToolName: "bash", Input: json.RawMessage(`{"cmd":"ls"}`)},
-		Definition:          tool.Definition{Name: "bash", Parameters: json.RawMessage(`{"type":"object"}`), SideEffect: tool.SideEffectMutating},
-		Profile:             tool.ToolProfileFull,
+	sampleReq := core.PolicyRequest{
+		Call:                core.Call{ToolUseID: "u1", ToolName: "bash", Input: json.RawMessage(`{"cmd":"ls"}`)},
+		Definition:          core.Definition{Name: "bash", Parameters: json.RawMessage(`{"type":"object"}`), SideEffect: core.SideEffectMutating},
+		Profile:             core.ToolProfileFull,
 		ResolvedTarget:      "bash",
-		EffectiveSideEffect: tool.SideEffectMutating,
+		EffectiveSideEffect: core.SideEffectMutating,
 	}
 
-	testkit.AssertJSONRoundtrip(t, tool.PolicyDecision{
-		Verdict:  tool.PolicyDeny,
+	testkit.AssertJSONRoundtrip(t, core.PolicyDecision{
+		Verdict:  core.PolicyDeny,
 		Reason:   "restricted",
 		Hook:     "safe-mode",
 		Metadata: map[string]string{"rule": "no_shell"},
 	})
 
-	if reqNoEff := (tool.PolicyRequest{Definition: tool.Definition{SideEffect: tool.SideEffect("bogus")}}); reqNoEff.ResolvedSideEffect() != tool.SideEffectUnknown {
+	if reqNoEff := (core.PolicyRequest{Definition: core.Definition{SideEffect: core.SideEffect("bogus")}}); reqNoEff.ResolvedSideEffect() != core.SideEffectUnknown {
 		t.Fatalf("ResolvedSideEffect(bogus) = %q, want unknown", reqNoEff.ResolvedSideEffect())
 	}
-	if got := sampleReq.ResolvedSideEffect(); got != tool.SideEffectMutating {
+	if got := sampleReq.ResolvedSideEffect(); got != core.SideEffectMutating {
 		t.Fatalf("ResolvedSideEffect() = %q, want mutating", got)
 	}
 
 	t.Run("empty_and_nil_hooks_allow", func(t *testing.T) {
 		t.Parallel()
-		var typedNilHook tool.PolicyHookFunc
+		var typedNilHook core.PolicyHookFunc
 		var nilChanHook chanToolAndHook
-		chain := tool.NewPolicyChain(nil, typedNilHook, nilChanHook)
+		chain := core.NewPolicyChain(nil, typedNilHook, nilChanHook)
 		if chain.Len() != 0 {
 			t.Fatalf("Len() = %d, want 0", chain.Len())
 		}
@@ -184,21 +184,21 @@ func TestPolicyChainShortCircuitAndFailClosed(t *testing.T) {
 		t.Parallel()
 		var secondCalled atomic.Bool
 		var secondSawMutated atomic.Bool
-		chain := tool.NewPolicyChain(
-			tool.PolicyHookFunc(func(_ context.Context, req tool.PolicyRequest) (tool.PolicyDecision, error) {
+		chain := core.NewPolicyChain(
+			core.PolicyHookFunc(func(_ context.Context, req core.PolicyRequest) (core.PolicyDecision, error) {
 				req.Call.Input[0] = 'X' // Must not leak into subsequent hooks or caller.
 				req.Definition.Parameters[0] = 'Y'
-				return tool.PolicyDecision{Verdict: tool.PolicyAllow, Hook: "audit", Reason: "ok", Metadata: map[string]string{"step": "1"}}, nil
+				return core.PolicyDecision{Verdict: core.PolicyAllow, Hook: "audit", Reason: "ok", Metadata: map[string]string{"step": "1"}}, nil
 			}),
-			tool.PolicyHookFunc(func(_ context.Context, req tool.PolicyRequest) (tool.PolicyDecision, error) {
+			core.PolicyHookFunc(func(_ context.Context, req core.PolicyRequest) (core.PolicyDecision, error) {
 				if !bytes.Equal(req.Call.Input, []byte(`{"cmd":"ls"}`)) || !bytes.Equal(req.Definition.Parameters, []byte(`{"type":"object"}`)) {
 					secondSawMutated.Store(true)
 				}
-				return tool.PolicyDecision{Verdict: tool.PolicyDeny, Hook: "guard"}, nil
+				return core.PolicyDecision{Verdict: core.PolicyDeny, Hook: "guard"}, nil
 			}),
-			tool.PolicyHookFunc(func(_ context.Context, _ tool.PolicyRequest) (tool.PolicyDecision, error) {
+			core.PolicyHookFunc(func(_ context.Context, _ core.PolicyRequest) (core.PolicyDecision, error) {
 				secondCalled.Store(true)
-				return tool.AllowDecision(), nil
+				return core.AllowDecision(), nil
 			}),
 		)
 		dec, err := chain.Evaluate(context.Background(), sampleReq)
@@ -222,17 +222,17 @@ func TestPolicyChainShortCircuitAndFailClosed(t *testing.T) {
 	t.Run("invalid_verdict_fails_closed_and_short_circuits", func(t *testing.T) {
 		t.Parallel()
 		var afterInvalid atomic.Bool
-		chain := tool.NewPolicyChain(
-			tool.PolicyHookFunc(func(_ context.Context, _ tool.PolicyRequest) (tool.PolicyDecision, error) {
-				return tool.PolicyDecision{}, nil // zero-value verdict must fail closed
+		chain := core.NewPolicyChain(
+			core.PolicyHookFunc(func(_ context.Context, _ core.PolicyRequest) (core.PolicyDecision, error) {
+				return core.PolicyDecision{}, nil // zero-value verdict must fail closed
 			}),
-			tool.PolicyHookFunc(func(_ context.Context, _ tool.PolicyRequest) (tool.PolicyDecision, error) {
+			core.PolicyHookFunc(func(_ context.Context, _ core.PolicyRequest) (core.PolicyDecision, error) {
 				afterInvalid.Store(true)
-				return tool.AllowDecision(), nil
+				return core.AllowDecision(), nil
 			}),
 		)
 		dec, err := chain.Evaluate(context.Background(), sampleReq)
-		if !errors.Is(err, tool.ErrInvalidPolicy) || dec.IsAllowed() {
+		if !errors.Is(err, core.ErrInvalidPolicy) || dec.IsAllowed() {
 			t.Fatalf("Evaluate zero verdict = (%+v, %v), want ErrInvalidPolicy", dec, err)
 		}
 		if afterInvalid.Load() {
@@ -243,14 +243,14 @@ func TestPolicyChainShortCircuitAndFailClosed(t *testing.T) {
 	t.Run("error_and_cancellation_short_circuit", func(t *testing.T) {
 		t.Parallel()
 		hookErr := errors.New("policy backend unavailable")
-		base := tool.NewPolicyChain(
-			tool.PolicyHookFunc(func(_ context.Context, _ tool.PolicyRequest) (tool.PolicyDecision, error) {
-				return tool.AllowDecision(), nil
+		base := core.NewPolicyChain(
+			core.PolicyHookFunc(func(_ context.Context, _ core.PolicyRequest) (core.PolicyDecision, error) {
+				return core.AllowDecision(), nil
 			}),
 		)
 		errChain := base.Append(
-			tool.PolicyHookFunc(func(_ context.Context, _ tool.PolicyRequest) (tool.PolicyDecision, error) {
-				return tool.PolicyDecision{}, hookErr
+			core.PolicyHookFunc(func(_ context.Context, _ core.PolicyRequest) (core.PolicyDecision, error) {
+				return core.PolicyDecision{}, hookErr
 			}),
 		)
 		if base.Len() != 1 || errChain.Len() != 2 {
@@ -268,10 +268,10 @@ func TestPolicyChainShortCircuitAndFailClosed(t *testing.T) {
 
 		// Cancellation occurring inside the final hook must still short-circuit an Allow decision.
 		lateCtx, lateCancel := context.WithCancel(context.Background())
-		lateCancelChain := tool.NewPolicyChain(
-			tool.PolicyHookFunc(func(_ context.Context, _ tool.PolicyRequest) (tool.PolicyDecision, error) {
+		lateCancelChain := core.NewPolicyChain(
+			core.PolicyHookFunc(func(_ context.Context, _ core.PolicyRequest) (core.PolicyDecision, error) {
 				lateCancel()
-				return tool.AllowDecision(), nil
+				return core.AllowDecision(), nil
 			}),
 		)
 		if dec, err := lateCancelChain.Evaluate(lateCtx, sampleReq); !errors.Is(err, context.Canceled) || dec.IsAllowed() {
@@ -283,12 +283,12 @@ func TestPolicyChainShortCircuitAndFailClosed(t *testing.T) {
 		t.Parallel()
 		h1Meta := map[string]string{"a": "1", "b": "1"}
 		h2Meta := map[string]string{"b": "2", "c": "3"}
-		allowChain := tool.NewPolicyChain(
-			tool.PolicyHookFunc(func(_ context.Context, _ tool.PolicyRequest) (tool.PolicyDecision, error) {
-				return tool.PolicyDecision{Verdict: tool.PolicyAllow, Hook: "h1", Reason: "r1", Metadata: h1Meta}, nil
+		allowChain := core.NewPolicyChain(
+			core.PolicyHookFunc(func(_ context.Context, _ core.PolicyRequest) (core.PolicyDecision, error) {
+				return core.PolicyDecision{Verdict: core.PolicyAllow, Hook: "h1", Reason: "r1", Metadata: h1Meta}, nil
 			}),
-			tool.PolicyHookFunc(func(_ context.Context, _ tool.PolicyRequest) (tool.PolicyDecision, error) {
-				return tool.PolicyDecision{Verdict: tool.PolicyAllow, Hook: "h2", Metadata: h2Meta}, nil
+			core.PolicyHookFunc(func(_ context.Context, _ core.PolicyRequest) (core.PolicyDecision, error) {
+				return core.PolicyDecision{Verdict: core.PolicyAllow, Hook: "h2", Metadata: h2Meta}, nil
 			}),
 		)
 		dec, err := allowChain.Evaluate(context.Background(), sampleReq)
@@ -309,9 +309,9 @@ func TestPolicyChainShortCircuitAndFailClosed(t *testing.T) {
 		}
 
 		denyMeta := map[string]string{"rule": "r1"}
-		denyChain := tool.NewPolicyChain(
-			tool.PolicyHookFunc(func(_ context.Context, _ tool.PolicyRequest) (tool.PolicyDecision, error) {
-				return tool.PolicyDecision{Verdict: tool.PolicyDeny, Hook: "deny-h", Reason: "blocked", Metadata: denyMeta}, nil
+		denyChain := core.NewPolicyChain(
+			core.PolicyHookFunc(func(_ context.Context, _ core.PolicyRequest) (core.PolicyDecision, error) {
+				return core.PolicyDecision{Verdict: core.PolicyDeny, Hook: "deny-h", Reason: "blocked", Metadata: denyMeta}, nil
 			}),
 		)
 		denyDec, err := denyChain.Evaluate(context.Background(), sampleReq)
@@ -340,9 +340,9 @@ func TestPolicyChainShortCircuitAndFailClosed(t *testing.T) {
 func TestProfilePolicyHook_PerCallEnforcement(t *testing.T) {
 	t.Parallel()
 
-	reg := tool.NewRegistry()
+	reg := core.NewRegistry()
 	registerStandardToolset(t, reg)
-	mustDef := func(name string) tool.Definition {
+	mustDef := func(name string) core.Definition {
 		t.Helper()
 		def, ok := reg.Definition(name)
 		if !ok {
@@ -351,46 +351,46 @@ func TestProfilePolicyHook_PerCallEnforcement(t *testing.T) {
 		return def
 	}
 
-	standardHook := tool.NewProfilePolicyHook(
-		tool.WithAllowReadOnlyUnknown("call_mcp_tool"),
-		tool.WithDenyTools("grep"),
+	standardHook := core.NewProfilePolicyHook(
+		core.WithAllowReadOnlyUnknown("call_mcp_tool"),
+		core.WithDenyTools("grep"),
 	)
-	dreamRemoteHook := tool.NewProfilePolicyHook(
-		tool.WithAllowReadOnlyUnknown("call_mcp_tool", "memory_remote"),
+	dreamRemoteHook := core.NewProfilePolicyHook(
+		core.WithAllowReadOnlyUnknown("call_mcp_tool", "memory_remote"),
 	)
 
 	cases := []struct {
 		name      string
-		hook      tool.PolicyHook
-		profile   tool.ToolProfile
+		hook      core.PolicyHook
+		profile   core.ToolProfile
 		toolName  string
-		effective tool.SideEffect
+		effective core.SideEffect
 		wantAllow bool
 	}{
-		{"readonly_allowlisted_mcp_resolved_readonly", standardHook, tool.ToolProfileReadOnly, "call_mcp_tool", tool.SideEffectReadOnly, true},
-		{"readonly_allowlisted_mcp_resolved_mutating", standardHook, tool.ToolProfileReadOnly, "call_mcp_tool", tool.SideEffectMutating, false},
-		{"readonly_allowlisted_mcp_resolved_unknown", standardHook, tool.ToolProfileReadOnly, "call_mcp_tool", tool.SideEffectUnknown, false},
-		{"readonly_allowlisted_mcp_resolved_empty", standardHook, tool.ToolProfileReadOnly, "call_mcp_tool", "", false},
-		{"readonly_blocks_hallucinated_bash_even_with_readonly_override", standardHook, tool.ToolProfileReadOnly, "bash", tool.SideEffectReadOnly, false},
-		{"readonly_blocks_denied_grep", standardHook, tool.ToolProfileReadOnly, "grep", tool.SideEffectReadOnly, false},
-		{"readonly_allows_read", standardHook, tool.ToolProfileReadOnly, "read", "", true},
-		{"readonly_blocks_read_escalated_to_mutating", standardHook, tool.ToolProfileReadOnly, "read", tool.SideEffectMutating, false},
-		{"dream_allows_memory_write", standardHook, tool.ToolProfileDream, "memory_write", "", true},
-		{"dream_blocks_memory_write_escalated_to_unknown", standardHook, tool.ToolProfileDream, "memory_write", tool.SideEffectUnknown, false},
-		{"dream_blocks_unknown_memory_remote_mutating_default", standardHook, tool.ToolProfileDream, "memory_remote", tool.SideEffectMutating, false},
-		{"dream_blocks_allowlisted_unknown_memory_remote_mutating", dreamRemoteHook, tool.ToolProfileDream, "memory_remote", tool.SideEffectMutating, false},
-		{"dream_allows_allowlisted_unknown_memory_remote_readonly", dreamRemoteHook, tool.ToolProfileDream, "memory_remote", tool.SideEffectReadOnly, true},
-		{"dream_allows_allowlisted_mcp_readonly", standardHook, tool.ToolProfileDream, "call_mcp_tool", tool.SideEffectReadOnly, true},
-		{"full_allows_bash", standardHook, tool.ToolProfileFull, "bash", tool.SideEffectMutating, true},
-		{"full_respects_deny_option", standardHook, tool.ToolProfileFull, "grep", tool.SideEffectReadOnly, false},
+		{"readonly_allowlisted_mcp_resolved_readonly", standardHook, core.ToolProfileReadOnly, "call_mcp_tool", core.SideEffectReadOnly, true},
+		{"readonly_allowlisted_mcp_resolved_mutating", standardHook, core.ToolProfileReadOnly, "call_mcp_tool", core.SideEffectMutating, false},
+		{"readonly_allowlisted_mcp_resolved_unknown", standardHook, core.ToolProfileReadOnly, "call_mcp_tool", core.SideEffectUnknown, false},
+		{"readonly_allowlisted_mcp_resolved_empty", standardHook, core.ToolProfileReadOnly, "call_mcp_tool", "", false},
+		{"readonly_blocks_hallucinated_bash_even_with_readonly_override", standardHook, core.ToolProfileReadOnly, "bash", core.SideEffectReadOnly, false},
+		{"readonly_blocks_denied_grep", standardHook, core.ToolProfileReadOnly, "grep", core.SideEffectReadOnly, false},
+		{"readonly_allows_read", standardHook, core.ToolProfileReadOnly, "read", "", true},
+		{"readonly_blocks_read_escalated_to_mutating", standardHook, core.ToolProfileReadOnly, "read", core.SideEffectMutating, false},
+		{"dream_allows_memory_write", standardHook, core.ToolProfileDream, "memory_write", "", true},
+		{"dream_blocks_memory_write_escalated_to_unknown", standardHook, core.ToolProfileDream, "memory_write", core.SideEffectUnknown, false},
+		{"dream_blocks_unknown_memory_remote_mutating_default", standardHook, core.ToolProfileDream, "memory_remote", core.SideEffectMutating, false},
+		{"dream_blocks_allowlisted_unknown_memory_remote_mutating", dreamRemoteHook, core.ToolProfileDream, "memory_remote", core.SideEffectMutating, false},
+		{"dream_allows_allowlisted_unknown_memory_remote_readonly", dreamRemoteHook, core.ToolProfileDream, "memory_remote", core.SideEffectReadOnly, true},
+		{"dream_allows_allowlisted_mcp_readonly", standardHook, core.ToolProfileDream, "call_mcp_tool", core.SideEffectReadOnly, true},
+		{"full_allows_bash", standardHook, core.ToolProfileFull, "bash", core.SideEffectMutating, true},
+		{"full_respects_deny_option", standardHook, core.ToolProfileFull, "grep", core.SideEffectReadOnly, false},
 	}
 
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
 			def := mustDef(tc.toolName)
-			req := tool.PolicyRequest{
-				Call:                tool.Call{ToolUseID: "u1", ToolName: tc.toolName},
+			req := core.PolicyRequest{
+				Call:                core.Call{ToolUseID: "u1", ToolName: tc.toolName},
 				Definition:          def,
 				Profile:             tc.profile,
 				EffectiveSideEffect: tc.effective,
@@ -410,33 +410,33 @@ func TestProfilePolicyHook_PerCallEnforcement(t *testing.T) {
 
 	// Contract errors fail closed rather than silently allowing or misclassifying.
 	readDef := mustDef("read")
-	if _, err := standardHook.Evaluate(context.Background(), tool.PolicyRequest{
-		Call:       tool.Call{ToolName: "read"},
+	if _, err := standardHook.Evaluate(context.Background(), core.PolicyRequest{
+		Call:       core.Call{ToolName: "read"},
 		Definition: readDef,
-		Profile:    tool.ToolProfile("invalid"),
-	}); !errors.Is(err, tool.ErrInvalidProfile) {
+		Profile:    core.ToolProfile("invalid"),
+	}); !errors.Is(err, core.ErrInvalidProfile) {
 		t.Fatalf("invalid profile err = %v, want ErrInvalidProfile", err)
 	}
-	if _, err := standardHook.Evaluate(context.Background(), tool.PolicyRequest{
-		Call:       tool.Call{ToolName: "bash"},
+	if _, err := standardHook.Evaluate(context.Background(), core.PolicyRequest{
+		Call:       core.Call{ToolName: "bash"},
 		Definition: readDef,
-		Profile:    tool.ToolProfileReadOnly,
-	}); !errors.Is(err, tool.ErrInvalidTool) {
+		Profile:    core.ToolProfileReadOnly,
+	}); !errors.Is(err, core.ErrInvalidTool) {
 		t.Fatalf("mismatched tool name err = %v, want ErrInvalidTool", err)
 	}
-	if _, err := standardHook.Evaluate(context.Background(), tool.PolicyRequest{
-		Call:       tool.Call{ToolName: ""},
-		Definition: tool.Definition{SideEffect: tool.SideEffectReadOnly},
-		Profile:    tool.ToolProfileReadOnly,
-	}); !errors.Is(err, tool.ErrInvalidTool) {
+	if _, err := standardHook.Evaluate(context.Background(), core.PolicyRequest{
+		Call:       core.Call{ToolName: ""},
+		Definition: core.Definition{SideEffect: core.SideEffectReadOnly},
+		Profile:    core.ToolProfileReadOnly,
+	}); !errors.Is(err, core.ErrInvalidTool) {
 		t.Fatalf("empty tool name err = %v, want ErrInvalidTool", err)
 	}
 	canceledCtx, cancel := context.WithCancel(context.Background())
 	cancel()
-	if _, err := standardHook.Evaluate(canceledCtx, tool.PolicyRequest{
-		Call:       tool.Call{ToolName: "read"},
+	if _, err := standardHook.Evaluate(canceledCtx, core.PolicyRequest{
+		Call:       core.Call{ToolName: "read"},
 		Definition: readDef,
-		Profile:    tool.ToolProfileReadOnly,
+		Profile:    core.ToolProfileReadOnly,
 	}); !errors.Is(err, context.Canceled) {
 		t.Fatalf("canceled ctx err = %v, want context.Canceled", err)
 	}
@@ -445,13 +445,13 @@ func TestProfilePolicyHook_PerCallEnforcement(t *testing.T) {
 func TestPolicyChainConcurrency(t *testing.T) {
 	t.Parallel()
 
-	chain := tool.NewPolicyChain(
-		tool.NewProfilePolicyHook(tool.WithAllowReadOnlyUnknown("call_mcp_tool")),
-		tool.PolicyHookFunc(func(_ context.Context, req tool.PolicyRequest) (tool.PolicyDecision, error) {
+	chain := core.NewPolicyChain(
+		core.NewProfilePolicyHook(core.WithAllowReadOnlyUnknown("call_mcp_tool")),
+		core.PolicyHookFunc(func(_ context.Context, req core.PolicyRequest) (core.PolicyDecision, error) {
 			if req.Call.ToolName == "bash" && req.ResolvedTarget == "rm -rf /" {
-				return tool.DenyDecision("dangerous command"), nil
+				return core.DenyDecision("dangerous command"), nil
 			}
-			return tool.AllowDecision(), nil
+			return core.AllowDecision(), nil
 		}),
 	)
 
@@ -465,20 +465,20 @@ func TestPolicyChainConcurrency(t *testing.T) {
 		go func(id int) {
 			defer wg.Done()
 			for i := range iters {
-				req := tool.PolicyRequest{
-					Call: tool.Call{ToolUseID: "u", ToolName: "read", Input: json.RawMessage(`{"path":"a.go"}`)},
-					Definition: tool.Definition{
+				req := core.PolicyRequest{
+					Call: core.Call{ToolUseID: "u", ToolName: "read", Input: json.RawMessage(`{"path":"a.go"}`)},
+					Definition: core.Definition{
 						Name:       "read",
 						Parameters: json.RawMessage(`{"type":"object"}`),
-						SideEffect: tool.SideEffectReadOnly,
+						SideEffect: core.SideEffectReadOnly,
 					},
-					Profile: tool.ToolProfileReadOnly,
+					Profile: core.ToolProfileReadOnly,
 				}
 				wantDeny := (id+i)%3 == 0
 				if wantDeny {
 					req.Call.ToolName = "call_mcp_tool"
 					req.Definition.Name = "call_mcp_tool"
-					req.Definition.SideEffect = tool.SideEffectUnknown
+					req.Definition.SideEffect = core.SideEffectUnknown
 				}
 				dec, err := chain.Evaluate(context.Background(), req)
 				if err != nil {

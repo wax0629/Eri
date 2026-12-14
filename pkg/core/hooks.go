@@ -67,7 +67,7 @@ type RunEndHookContext struct {
 }
 
 // LoopHook intercepts step entry and run-completion boundaries in the core main loop
-// without creating reverse dependencies from pkg/core onto pkg/ext/*.
+// without creating reverse dependencies from pkg/core onto pkg/tools or pkg/modules/*.
 type LoopHook interface {
 	BeforeStep(ctx context.Context, info StepHookContext) (LoopDecision, error)
 	BeforeRunEnd(ctx context.Context, info RunEndHookContext) (LoopDecision, error)

@@ -1,6 +1,7 @@
 // Package core implements the minimal, headless Eri Agent microkernel runtime.
-// It owns the main loop, option-based module wiring, and core lifecycle contracts
-// without depending on any pkg/ext/* or internal/* packages.
+// It owns the main loop, stateless Tool/Registry/ToolProfile/PolicyHook contracts,
+// option-based module wiring, and core lifecycle contracts without depending on
+// any pkg/tools, pkg/modules/*, or internal/* packages.
 package core
 
 import (
@@ -16,7 +17,6 @@ import (
 
 	"github.com/wax0629/eri/pkg/core/model"
 	"github.com/wax0629/eri/pkg/core/store"
-	"github.com/wax0629/eri/pkg/core/tool"
 )
 
 const privateDirPerm = 0o700
@@ -45,8 +45,8 @@ type Runtime struct {
 	ownedStore    bool
 	models        *model.ModelRegistry
 	auth          *model.AuthStore
-	tools         *tool.Registry
-	policies      *tool.PolicyChain
+	tools         *Registry
+	policies      *PolicyChain
 	events        *EventBus
 	ownedEventBus bool
 	router        *ProviderRouter
@@ -59,7 +59,7 @@ type Runtime struct {
 	workerCount        int
 	pollInterval       time.Duration
 	coalesceLimit      int
-	defaultToolProfile tool.ToolProfile
+	defaultToolProfile ToolProfile
 	extSchedLock       *SchedulerLock
 	ownedSchedLock     *SchedulerLock
 	borrowedExtLock    bool
@@ -133,11 +133,11 @@ func New(opts ...Option) (*Runtime, error) {
 	}
 
 	// Validate pure in-memory registries and declarations before touching disk or external stores.
-	toolsReg := tool.NewRegistry()
+	toolsReg := NewRegistry()
 	if err := toolsReg.Register(cfg.tools...); err != nil {
 		return nil, fmt.Errorf("register runtime tools: %w", err)
 	}
-	policies := tool.NewPolicyChain(cfg.policyHooks...)
+	policies := NewPolicyChain(cfg.policyHooks...)
 	caps, closers := buildCapabilities(cfg.capabilities)
 	if err := validateInjectedSchedulerLock(homeDir, cfg.schedulerLock); err != nil {
 		return nil, err

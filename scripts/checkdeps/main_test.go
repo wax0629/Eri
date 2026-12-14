@@ -10,26 +10,38 @@ func TestValidatePackagesAllowedEdges(t *testing.T) {
 
 	pkgs := []goListPkg{
 		{ImportPath: modulePath + "/pkg/core/model", Imports: []string{"context", "net/http"}},
-		{ImportPath: modulePath + "/pkg/core/tool", Imports: []string{modulePath + "/pkg/core/model"}},
 		{ImportPath: modulePath + "/pkg/core/store", Imports: []string{modulePath + "/pkg/core/model"}},
 		{
 			ImportPath:   modulePath + "/pkg/core",
-			Imports:      []string{modulePath + "/pkg/core/model", modulePath + "/pkg/core/tool", modulePath + "/pkg/core/store"},
+			Imports:      []string{modulePath + "/pkg/core/model", modulePath + "/pkg/core/store"},
 			XTestImports: []string{modulePath + "/pkg/core", modulePath + "/internal/testkit"},
 		},
-		{ImportPath: modulePath + "/pkg/ext/coding", Imports: []string{modulePath + "/pkg/core", modulePath + "/pkg/core/store"}},
+		{ImportPath: modulePath + "/pkg/tools", Imports: []string{modulePath + "/pkg/core", modulePath + "/pkg/core/model"}},
+		{ImportPath: modulePath + "/pkg/tools/internal", Imports: []string{modulePath + "/pkg/tools", modulePath + "/pkg/core"}},
+		{ImportPath: modulePath + "/pkg/modules/workspace", Imports: []string{modulePath + "/pkg/core", modulePath + "/pkg/core/store"}},
+		{ImportPath: modulePath + "/pkg/modules/workspace/sub", Imports: []string{modulePath + "/pkg/modules/workspace", modulePath + "/pkg/core"}},
+		{ImportPath: modulePath + "/pkg/modules/web", Imports: []string{modulePath + "/pkg/core"}},
 		{ImportPath: modulePath + "/internal/webui", Imports: []string{"io/fs"}},
 		{ImportPath: modulePath + "/internal/builtin", Imports: []string{"embed", "io/fs"}},
 		{
 			ImportPath: modulePath + "/internal/server",
 			Imports: []string{
 				modulePath + "/pkg/core",
-				modulePath + "/pkg/ext/coding",
+				modulePath + "/pkg/tools",
+				modulePath + "/pkg/modules/workspace",
 				modulePath + "/internal/webui",
 				modulePath + "/internal/builtin",
 			},
 		},
-		{ImportPath: modulePath + "/internal/cli", Imports: []string{modulePath + "/pkg/core", modulePath + "/internal/server"}},
+		{
+			ImportPath: modulePath + "/internal/cli",
+			Imports: []string{
+				modulePath + "/pkg/core",
+				modulePath + "/pkg/tools",
+				modulePath + "/pkg/modules/workspace",
+				modulePath + "/internal/server",
+			},
+		},
 		{ImportPath: modulePath + "/cmd/eri", Imports: []string{modulePath + "/internal/cli"}},
 	}
 
@@ -47,28 +59,84 @@ func TestValidatePackagesRejectsViolations(t *testing.T) {
 		wantSub string
 	}{
 		{
-			name: "core imports ext",
+			name: "core imports tools",
 			pkg: goListPkg{
 				ImportPath: modulePath + "/pkg/core",
-				Imports:    []string{modulePath + "/pkg/ext/coding"},
+				Imports:    []string{modulePath + "/pkg/tools"},
 			},
-			wantSub: "pkg/core -> pkg/ext/coding",
+			wantSub: "pkg/core -> pkg/tools",
 		},
 		{
-			name: "cross-ext import",
+			name: "core imports module",
 			pkg: goListPkg{
-				ImportPath: modulePath + "/pkg/ext/telemetry",
-				Imports:    []string{modulePath + "/pkg/ext/context"},
+				ImportPath: modulePath + "/pkg/core",
+				Imports:    []string{modulePath + "/pkg/modules/workspace"},
 			},
-			wantSub: "pkg/ext/telemetry -> pkg/ext/context",
+			wantSub: "pkg/core -> pkg/modules/workspace",
 		},
 		{
-			name: "ext imports internal",
+			name: "core imports internal",
 			pkg: goListPkg{
-				ImportPath: modulePath + "/pkg/ext/coding",
+				ImportPath: modulePath + "/pkg/core",
 				Imports:    []string{modulePath + "/internal/server"},
 			},
-			wantSub: "pkg/ext/coding -> internal/server",
+			wantSub: "pkg/core -> internal/server",
+		},
+		{
+			name: "tools imports module",
+			pkg: goListPkg{
+				ImportPath: modulePath + "/pkg/tools",
+				Imports:    []string{modulePath + "/pkg/modules/workspace"},
+			},
+			wantSub: "pkg/tools -> pkg/modules/workspace",
+		},
+		{
+			name: "tools test imports module",
+			pkg: goListPkg{
+				ImportPath:  modulePath + "/pkg/tools",
+				TestImports: []string{modulePath + "/pkg/modules/web"},
+			},
+			wantSub: "pkg/tools -> pkg/modules/web (test import)",
+		},
+		{
+			name: "tools imports internal",
+			pkg: goListPkg{
+				ImportPath: modulePath + "/pkg/tools",
+				Imports:    []string{modulePath + "/internal/server"},
+			},
+			wantSub: "pkg/tools -> internal/server",
+		},
+		{
+			name: "module imports tools",
+			pkg: goListPkg{
+				ImportPath: modulePath + "/pkg/modules/workspace",
+				Imports:    []string{modulePath + "/pkg/tools"},
+			},
+			wantSub: "pkg/modules/workspace -> pkg/tools",
+		},
+		{
+			name: "cross-module import",
+			pkg: goListPkg{
+				ImportPath: modulePath + "/pkg/modules/telemetry",
+				Imports:    []string{modulePath + "/pkg/modules/context"},
+			},
+			wantSub: "pkg/modules/telemetry -> pkg/modules/context",
+		},
+		{
+			name: "module imports internal",
+			pkg: goListPkg{
+				ImportPath: modulePath + "/pkg/modules/workspace",
+				Imports:    []string{modulePath + "/internal/server"},
+			},
+			wantSub: "pkg/modules/workspace -> internal/server",
+		},
+		{
+			name: "legacy pkg/ext package is not whitelisted",
+			pkg: goListPkg{
+				ImportPath: modulePath + "/pkg/ext/coding",
+				Imports:    []string{modulePath + "/pkg/core"},
+			},
+			wantSub: "pkg/ext/coding -> pkg/core",
 		},
 		{
 			name: "model leaf imports store",
@@ -79,12 +147,36 @@ func TestValidatePackagesRejectsViolations(t *testing.T) {
 			wantSub: "pkg/core/model -> pkg/core/store",
 		},
 		{
-			name: "tool imports sibling store",
+			name: "store imports core",
 			pkg: goListPkg{
-				ImportPath: modulePath + "/pkg/core/tool",
-				Imports:    []string{modulePath + "/pkg/core/store"},
+				ImportPath: modulePath + "/pkg/core/store",
+				Imports:    []string{modulePath + "/pkg/core"},
 			},
-			wantSub: "pkg/core/tool -> pkg/core/store",
+			wantSub: "pkg/core/store -> pkg/core",
+		},
+		{
+			name: "server imports cli",
+			pkg: goListPkg{
+				ImportPath: modulePath + "/internal/server",
+				Imports:    []string{modulePath + "/internal/cli"},
+			},
+			wantSub: "internal/server -> internal/cli",
+		},
+		{
+			name: "webui imports core",
+			pkg: goListPkg{
+				ImportPath: modulePath + "/internal/webui",
+				Imports:    []string{modulePath + "/pkg/core"},
+			},
+			wantSub: "internal/webui -> pkg/core",
+		},
+		{
+			name: "builtin imports core",
+			pkg: goListPkg{
+				ImportPath: modulePath + "/internal/builtin",
+				Imports:    []string{modulePath + "/pkg/core"},
+			},
+			wantSub: "internal/builtin -> pkg/core",
 		},
 		{
 			name: "stray public package outside pkg",

@@ -19,7 +19,6 @@ import (
 	"github.com/wax0629/eri/pkg/core"
 	"github.com/wax0629/eri/pkg/core/model"
 	"github.com/wax0629/eri/pkg/core/store"
-	"github.com/wax0629/eri/pkg/core/tool"
 )
 
 type cbHookFunc func(context.Context, core.ContextHookInput) (core.ContextContribution, error)
@@ -40,14 +39,14 @@ func (*cbTypedNilHook) BuildContext(context.Context, core.ContextHookInput) (cor
 
 type cbTool struct {
 	name, desc, schema string
-	sideEffect         tool.SideEffect
+	sideEffect         core.SideEffect
 }
 
 func (c cbTool) Name() string                                            { return c.name }
 func (c cbTool) Description() string                                     { return c.desc }
 func (c cbTool) Schema() json.RawMessage                                 { return json.RawMessage(c.schema) }
-func (c cbTool) SideEffect() tool.SideEffect                             { return c.sideEffect }
-func (c cbTool) Execute(context.Context, tool.Call) (tool.Result, error) { return tool.Result{}, nil }
+func (c cbTool) SideEffect() core.SideEffect                             { return c.sideEffect }
+func (c cbTool) Execute(context.Context, core.Call) (core.Result, error) { return core.Result{}, nil }
 
 func openCBStore(t *testing.T) (*store.Store, store.Session, store.Run) {
 	t.Helper()
@@ -62,7 +61,7 @@ func openCBStore(t *testing.T) (*store.Store, store.Session, store.Run) {
 		t.Fatalf("CreateSession: %v", err)
 	}
 	run, err := st.CreateRun(ctx, store.Run{
-		SessionID: sess.ID, ToolProfile: string(tool.ToolProfileFull),
+		SessionID: sess.ID, ToolProfile: string(core.ToolProfileFull),
 		Status: store.RunStatusRunning, Metadata: json.RawMessage(`{"trace":"t1"}`),
 	})
 	if err != nil {
@@ -71,9 +70,9 @@ func openCBStore(t *testing.T) (*store.Store, store.Session, store.Run) {
 	return st, sess, run
 }
 
-func newCBToolRegistry(t *testing.T, tools ...tool.Tool) *tool.Registry {
+func newCBToolRegistry(t *testing.T, tools ...core.Tool) *core.Registry {
 	t.Helper()
-	reg := tool.NewRegistry()
+	reg := core.NewRegistry()
 	if err := reg.Register(tools...); err != nil {
 		t.Fatalf("Registry.Register: %v", err)
 	}
@@ -112,11 +111,11 @@ func TestContextBuilderLayer1ByteStabilityInvariant(t *testing.T) {
 	st, sess, run := openCBStore(t)
 	ctx := context.Background()
 	prettySchema := "{\n  \"type\": \"object\",\n  \"properties\": {\n    \"path\": { \"type\": \"string\" }\n  }\n}"
-	toolSet := []tool.Tool{
-		cbTool{name: "write", desc: "write file", schema: prettySchema, sideEffect: tool.SideEffectMutating},
-		cbTool{name: "read", desc: "read file", schema: prettySchema, sideEffect: tool.SideEffectReadOnly},
-		cbTool{name: "bash", desc: "run command", schema: prettySchema, sideEffect: tool.SideEffectMutating},
-		cbTool{name: "grep", desc: "search text", schema: prettySchema, sideEffect: tool.SideEffectReadOnly},
+	toolSet := []core.Tool{
+		cbTool{name: "write", desc: "write file", schema: prettySchema, sideEffect: core.SideEffectMutating},
+		cbTool{name: "read", desc: "read file", schema: prettySchema, sideEffect: core.SideEffectReadOnly},
+		cbTool{name: "bash", desc: "run command", schema: prettySchema, sideEffect: core.SideEffectMutating},
+		cbTool{name: "grep", desc: "search text", schema: prettySchema, sideEffect: core.SideEffectReadOnly},
 	}
 	regA := newCBToolRegistry(t, toolSet...)
 	reversed := slices.Clone(toolSet)
@@ -338,10 +337,10 @@ func TestContextBuilderFourLayerOrderProfilesThinkingAndMetadata(t *testing.T) {
 	})
 
 	reg := newCBToolRegistry(t,
-		cbTool{name: "bash", schema: `{"type":"object"}`, sideEffect: tool.SideEffectMutating},
-		cbTool{name: "call_mcp_tool", schema: `{"type":"object"}`, sideEffect: tool.SideEffectUnknown},
-		cbTool{name: "memory_write", schema: `{"type":"object"}`, sideEffect: tool.SideEffectMutating},
-		cbTool{name: "read", schema: `{"type":"object"}`, sideEffect: tool.SideEffectReadOnly},
+		cbTool{name: "bash", schema: `{"type":"object"}`, sideEffect: core.SideEffectMutating},
+		cbTool{name: "call_mcp_tool", schema: `{"type":"object"}`, sideEffect: core.SideEffectUnknown},
+		cbTool{name: "memory_write", schema: `{"type":"object"}`, sideEffect: core.SideEffectMutating},
+		cbTool{name: "read", schema: `{"type":"object"}`, sideEffect: core.SideEffectReadOnly},
 	)
 	reasoningSpec := testkit.Spec("anthropic", model.WireAPIAnthropicMessages, "claude-sonnet-4-5")
 	reasoningSpec.Reasoning = true
@@ -399,19 +398,19 @@ func TestContextBuilderFourLayerOrderProfilesThinkingAndMetadata(t *testing.T) {
 
 	cases := []struct {
 		name         string
-		tools        *tool.Registry
-		filterOpts   []tool.FilterOption
-		profile      tool.ToolProfile
+		tools        *core.Registry
+		filterOpts   []core.FilterOption
+		profile      core.ToolProfile
 		spec         model.ModelSpec
 		desiredThink model.ThinkingLevel
 		wantTools    []string
 		wantThink    model.ThinkingLevel
 	}{
-		{"full_default_thinking_fallback", reg, nil, tool.ToolProfileFull, reasoningSpec, "", []string{"bash", "call_mcp_tool", "memory_write", "read"}, model.ThinkingLevelMedium},
-		{"dream_readonly_plus_memory", reg, nil, tool.ToolProfileDream, reasoningSpec, model.ThinkingLevelLow, []string{"memory_write", "read"}, model.ThinkingLevelLow},
-		{"readonly_blocks_mutating_and_unknown", reg, nil, tool.ToolProfileReadOnly, reasoningSpec, model.ThinkingLevelMax, []string{"read"}, model.ThinkingLevelHigh},
-		{"readonly_allowlisted_mcp_and_deny", reg, []tool.FilterOption{tool.WithAllowReadOnlyUnknown("call_mcp_tool"), tool.WithDenyTools("read")}, tool.ToolProfileReadOnly, nonReasoningSpec, model.ThinkingLevelHigh, []string{"call_mcp_tool"}, model.ThinkingLevelOff},
-		{"readonly_filtered_empty_nil_tools", reg, []tool.FilterOption{tool.WithDenyTools("read")}, tool.ToolProfileReadOnly, nonReasoningSpec, model.ThinkingLevelOff, nil, model.ThinkingLevelOff},
+		{"full_default_thinking_fallback", reg, nil, core.ToolProfileFull, reasoningSpec, "", []string{"bash", "call_mcp_tool", "memory_write", "read"}, model.ThinkingLevelMedium},
+		{"dream_readonly_plus_memory", reg, nil, core.ToolProfileDream, reasoningSpec, model.ThinkingLevelLow, []string{"memory_write", "read"}, model.ThinkingLevelLow},
+		{"readonly_blocks_mutating_and_unknown", reg, nil, core.ToolProfileReadOnly, reasoningSpec, model.ThinkingLevelMax, []string{"read"}, model.ThinkingLevelHigh},
+		{"readonly_allowlisted_mcp_and_deny", reg, []core.FilterOption{core.WithAllowReadOnlyUnknown("call_mcp_tool"), core.WithDenyTools("read")}, core.ToolProfileReadOnly, nonReasoningSpec, model.ThinkingLevelHigh, []string{"call_mcp_tool"}, model.ThinkingLevelOff},
+		{"readonly_filtered_empty_nil_tools", reg, []core.FilterOption{core.WithDenyTools("read")}, core.ToolProfileReadOnly, nonReasoningSpec, model.ThinkingLevelOff, nil, model.ThinkingLevelOff},
 		{"nil_registry_empty_profile", nil, nil, "", nonReasoningSpec, model.ThinkingLevelMedium, nil, model.ThinkingLevelOff},
 	}
 	for _, tc := range cases {
@@ -446,17 +445,17 @@ func TestContextBuilderErrorsValidationAndIsolation(t *testing.T) {
 	}
 
 	st, sess, run := openCBStore(t)
-	reg := newCBToolRegistry(t, cbTool{name: "read", schema: `{"type":"object"}`, sideEffect: tool.SideEffectReadOnly})
+	reg := newCBToolRegistry(t, cbTool{name: "read", schema: `{"type":"object"}`, sideEffect: core.SideEffectReadOnly})
 
 	// Nil/typed-nil hooks & options are ignored; mutating caller slices post-construction has no effect.
 	var typedNil *cbTypedNilHook
 	hooksSlice := []core.ContextHook{nil, typedNil, staticCBHook(core.ContextContribution{Layer1Segments: []string{"hook-ok"}})}
-	filterSlice := []tool.FilterOption{nil, tool.WithAllowTools("read")}
+	filterSlice := []core.FilterOption{nil, core.WithAllowTools("read")}
 	cb := mustNewContextBuilder(t, core.ContextBuilderConfig{Store: st, Tools: reg, FilterOpts: filterSlice, Hooks: hooksSlice})
 	hooksSlice[2] = cbHookFunc(func(context.Context, core.ContextHookInput) (core.ContextContribution, error) {
 		return core.ContextContribution{}, errors.New("mutated hook must not run")
 	})
-	filterSlice[1] = tool.WithDenyTools("read")
+	filterSlice[1] = core.WithDenyTools("read")
 
 	var nilCtx context.Context
 	if req, err := cb.Build(nilCtx, core.BuildRequestInput{Session: sess, Run: run}); err != nil {
@@ -524,8 +523,8 @@ func TestContextBuilderErrorsValidationAndIsolation(t *testing.T) {
 		{"empty_session_id", cb, context.Background(), core.BuildRequestInput{Run: run}, store.ErrInvalidInput},
 		{"negative_step_no", cb, context.Background(), core.BuildRequestInput{Session: sess, Run: run, StepNo: -1}, store.ErrInvalidInput},
 		{"mismatched_run_session", cb, context.Background(), core.BuildRequestInput{Session: sess, Run: store.Run{SessionID: "other", ToolProfile: "full"}}, store.ErrInvalidInput},
-		{"empty_profile_with_registry", cb, context.Background(), core.BuildRequestInput{Session: sess, Run: store.Run{SessionID: sess.ID}}, tool.ErrInvalidProfile},
-		{"invalid_profile_no_registry", cbNoTools, context.Background(), core.BuildRequestInput{Session: sess, Run: store.Run{SessionID: sess.ID, ToolProfile: "admin"}}, tool.ErrInvalidProfile},
+		{"empty_profile_with_registry", cb, context.Background(), core.BuildRequestInput{Session: sess, Run: store.Run{SessionID: sess.ID}}, core.ErrInvalidProfile},
+		{"invalid_profile_no_registry", cbNoTools, context.Background(), core.BuildRequestInput{Session: sess, Run: store.Run{SessionID: sess.ID, ToolProfile: "admin"}}, core.ErrInvalidProfile},
 		{"pre_canceled_context", cb, canceledCtx, core.BuildRequestInput{Session: sess, Run: run}, context.Canceled},
 		{"closed_store", cbClosed, context.Background(), core.BuildRequestInput{Session: sess, Run: run}, store.ErrClosed},
 	}
@@ -552,8 +551,8 @@ func TestContextBuilderConcurrentBuildsRace(t *testing.T) {
 	})
 
 	reg := newCBToolRegistry(t,
-		cbTool{name: "read", schema: `{"type":"object"}`, sideEffect: tool.SideEffectReadOnly},
-		cbTool{name: "write", schema: `{"type":"object"}`, sideEffect: tool.SideEffectMutating},
+		cbTool{name: "read", schema: `{"type":"object"}`, sideEffect: core.SideEffectReadOnly},
+		cbTool{name: "write", schema: `{"type":"object"}`, sideEffect: core.SideEffectMutating},
 	)
 	cb := mustNewContextBuilder(t, core.ContextBuilderConfig{
 		Store: st, Tools: reg, SystemPrompt: "Base prompt",
@@ -574,7 +573,7 @@ func TestContextBuilderConcurrentBuildsRace(t *testing.T) {
 			r := run
 			wantTools := 2
 			if idx%2 == 1 {
-				r.ToolProfile = string(tool.ToolProfileReadOnly)
+				r.ToolProfile = string(core.ToolProfileReadOnly)
 				wantTools = 1
 			}
 			req, err := cb.Build(ctx, core.BuildRequestInput{

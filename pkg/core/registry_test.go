@@ -1,4 +1,4 @@
-package tool_test
+package core_test
 
 import (
 	"bytes"
@@ -11,7 +11,7 @@ import (
 	"sync"
 	"testing"
 
-	"github.com/wax0629/eri/pkg/core/tool"
+	"github.com/wax0629/eri/pkg/core"
 )
 
 func TestRegistryValidationAndAtomicBatch(t *testing.T) {
@@ -21,33 +21,33 @@ func TestRegistryValidationAndAtomicBatch(t *testing.T) {
 	var nilChan chanToolAndHook
 	cases := []struct {
 		name    string
-		tool    tool.Tool
+		tool    core.Tool
 		wantErr error
 	}{
-		{"nil_interface", nil, tool.ErrInvalidTool},
-		{"typed_nil_pointer", typedNil, tool.ErrInvalidTool},
-		{"typed_nil_channel", nilChan, tool.ErrInvalidTool},
-		{"empty_name", newStubTool("", tool.SideEffectReadOnly, ""), tool.ErrInvalidTool},
-		{"leading_space", newStubTool(" read", tool.SideEffectReadOnly, ""), tool.ErrInvalidTool},
-		{"relative_dot", newStubTool(".", tool.SideEffectReadOnly, ""), tool.ErrInvalidTool},
-		{"relative_dotdot", newStubTool("..", tool.SideEffectReadOnly, ""), tool.ErrInvalidTool},
-		{"starts_with_dash", newStubTool("-read", tool.SideEffectReadOnly, ""), tool.ErrInvalidTool},
-		{"starts_with_digit", newStubTool("1tool", tool.SideEffectReadOnly, ""), tool.ErrInvalidTool},
-		{"disallowed_dot", newStubTool("alpha.tool", tool.SideEffectReadOnly, ""), tool.ErrInvalidTool},
-		{"disallowed_slash", newStubTool("fs/read", tool.SideEffectReadOnly, ""), tool.ErrInvalidTool},
-		{"too_long_name", newStubTool(strings.Repeat("a", 65), tool.SideEffectReadOnly, ""), tool.ErrInvalidTool},
-		{"invalid_side_effect", newStubTool("read", tool.SideEffect("bogus"), ""), tool.ErrInvalidTool},
-		{"whitespace_only_schema", newStubTool("read", tool.SideEffectReadOnly, "   "), tool.ErrInvalidSchema},
-		{"non_object_schema", newStubTool("read", tool.SideEffectReadOnly, `[1,2]`), tool.ErrInvalidSchema},
-		{"malformed_json_schema", newStubTool("read", tool.SideEffectReadOnly, `{"type":`), tool.ErrInvalidSchema},
-		{"trailing_garbage_schema", newStubTool("read", tool.SideEffectReadOnly, `{"type":"object"} extra`), tool.ErrInvalidSchema},
-		{"invalid_utf8_schema", newStubTool("read", tool.SideEffectReadOnly, string([]byte{'{', '"', 'd', '"', ':', '"', 0xff, '"', '}'})), tool.ErrInvalidSchema},
+		{"nil_interface", nil, core.ErrInvalidTool},
+		{"typed_nil_pointer", typedNil, core.ErrInvalidTool},
+		{"typed_nil_channel", nilChan, core.ErrInvalidTool},
+		{"empty_name", newStubTool("", core.SideEffectReadOnly, ""), core.ErrInvalidTool},
+		{"leading_space", newStubTool(" read", core.SideEffectReadOnly, ""), core.ErrInvalidTool},
+		{"relative_dot", newStubTool(".", core.SideEffectReadOnly, ""), core.ErrInvalidTool},
+		{"relative_dotdot", newStubTool("..", core.SideEffectReadOnly, ""), core.ErrInvalidTool},
+		{"starts_with_dash", newStubTool("-read", core.SideEffectReadOnly, ""), core.ErrInvalidTool},
+		{"starts_with_digit", newStubTool("1tool", core.SideEffectReadOnly, ""), core.ErrInvalidTool},
+		{"disallowed_dot", newStubTool("alpha.tool", core.SideEffectReadOnly, ""), core.ErrInvalidTool},
+		{"disallowed_slash", newStubTool("fs/read", core.SideEffectReadOnly, ""), core.ErrInvalidTool},
+		{"too_long_name", newStubTool(strings.Repeat("a", 65), core.SideEffectReadOnly, ""), core.ErrInvalidTool},
+		{"invalid_side_effect", newStubTool("read", core.SideEffect("bogus"), ""), core.ErrInvalidTool},
+		{"whitespace_only_schema", newStubTool("read", core.SideEffectReadOnly, "   "), core.ErrInvalidSchema},
+		{"non_object_schema", newStubTool("read", core.SideEffectReadOnly, `[1,2]`), core.ErrInvalidSchema},
+		{"malformed_json_schema", newStubTool("read", core.SideEffectReadOnly, `{"type":`), core.ErrInvalidSchema},
+		{"trailing_garbage_schema", newStubTool("read", core.SideEffectReadOnly, `{"type":"object"} extra`), core.ErrInvalidSchema},
+		{"invalid_utf8_schema", newStubTool("read", core.SideEffectReadOnly, string([]byte{'{', '"', 'd', '"', ':', '"', 0xff, '"', '}'})), core.ErrInvalidSchema},
 	}
 
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
-			reg := tool.NewRegistry()
+			reg := core.NewRegistry()
 			if err := reg.Register(tc.tool); !errors.Is(err, tc.wantErr) {
 				t.Fatalf("Register err = %v, want %v", err, tc.wantErr)
 			}
@@ -58,11 +58,11 @@ func TestRegistryValidationAndAtomicBatch(t *testing.T) {
 	}
 
 	// Empty Register() is a no-op; intra-batch or existing duplicates leave registry unchanged.
-	reg := tool.NewRegistry()
+	reg := core.NewRegistry()
 	if err := reg.Register(); err != nil {
 		t.Fatalf("Register() empty error = %v", err)
 	}
-	if err := reg.Register(newStubTool("alpha", tool.SideEffectReadOnly, ""), newStubTool("alpha", tool.SideEffectReadOnly, "")); !errors.Is(err, tool.ErrDuplicateTool) {
+	if err := reg.Register(newStubTool("alpha", core.SideEffectReadOnly, ""), newStubTool("alpha", core.SideEffectReadOnly, "")); !errors.Is(err, core.ErrDuplicateTool) {
 		t.Fatalf("intra-batch duplicate err = %v, want ErrDuplicateTool", err)
 	}
 	if reg.Len() != 0 {
@@ -70,13 +70,13 @@ func TestRegistryValidationAndAtomicBatch(t *testing.T) {
 	}
 
 	maxLenName := "_" + strings.Repeat("a", 63)
-	if err := reg.Register(newStubTool(maxLenName, tool.SideEffectReadOnly, "")); err != nil {
+	if err := reg.Register(newStubTool(maxLenName, core.SideEffectReadOnly, "")); err != nil {
 		t.Fatalf("Register(64-char name) error = %v", err)
 	}
-	if err := reg.Register(newStubTool("alpha", tool.SideEffectReadOnly, `{"description":"café"}`)); err != nil {
+	if err := reg.Register(newStubTool("alpha", core.SideEffectReadOnly, `{"description":"café"}`)); err != nil {
 		t.Fatalf("Register(alpha) error = %v", err)
 	}
-	if err := reg.Register(newStubTool("beta", tool.SideEffectReadOnly, ""), newStubTool("alpha", tool.SideEffectMutating, "")); !errors.Is(err, tool.ErrDuplicateTool) {
+	if err := reg.Register(newStubTool("beta", core.SideEffectReadOnly, ""), newStubTool("alpha", core.SideEffectMutating, "")); !errors.Is(err, core.ErrDuplicateTool) {
 		t.Fatalf("existing duplicate err = %v, want ErrDuplicateTool", err)
 	}
 	if !slices.Equal(reg.Names(), []string{maxLenName, "alpha"}) {
@@ -85,7 +85,7 @@ func TestRegistryValidationAndAtomicBatch(t *testing.T) {
 	if _, ok := reg.Get("beta"); ok {
 		t.Fatal("Get(beta) = true after rejected batch, want false")
 	}
-	if alphaDef, ok := reg.Definition("alpha"); !ok || alphaDef.SideEffect != tool.SideEffectReadOnly {
+	if alphaDef, ok := reg.Definition("alpha"); !ok || alphaDef.SideEffect != core.SideEffectReadOnly {
 		t.Fatalf("alpha Definition after rejected batch = (%+v, %v), want unchanged read_only", alphaDef, ok)
 	}
 }
@@ -96,12 +96,12 @@ func TestRegistryLexicographicOrderAndByteStability(t *testing.T) {
 	prettySchema := "{\n  \"type\": \"object\",\n  \"properties\": {\n    \"path\": { \"type\": \"string\" }\n  }\n}"
 	compactSchema := `{"type":"object","properties":{"path":{"type":"string"}}}`
 
-	buildTools := func(order []string, schema string) []tool.Tool {
-		out := make([]tool.Tool, len(order))
+	buildTools := func(order []string, schema string) []core.Tool {
+		out := make([]core.Tool, len(order))
 		for i, name := range order {
-			se := tool.SideEffectReadOnly
+			se := core.SideEffectReadOnly
 			if name == "write" || name == "bash" {
-				se = tool.SideEffectMutating
+				se = core.SideEffectMutating
 			}
 			out[i] = newStubTool(name, se, schema)
 		}
@@ -118,7 +118,7 @@ func TestRegistryLexicographicOrderAndByteStability(t *testing.T) {
 	wantOrder := []string{"alpha-tool", "bash", "grep", "read", "write"}
 
 	for i, ord := range orders {
-		reg := tool.NewRegistry()
+		reg := core.NewRegistry()
 		schema := compactSchema
 		if i%2 == 1 {
 			schema = prettySchema
@@ -150,7 +150,7 @@ func TestRegistryDeepCopyIsolationAndLookup(t *testing.T) {
 	t.Parallel()
 
 	// Zero-value Registry must work cleanly without NewRegistry().
-	var reg tool.Registry
+	var reg core.Registry
 	if reg.Len() != 0 || len(reg.Definitions()) != 0 || len(reg.ModelDefinitions()) != 0 {
 		t.Fatalf("unexpected non-empty zero Registry")
 	}
@@ -166,7 +166,7 @@ func TestRegistryDeepCopyIsolationAndLookup(t *testing.T) {
 		name:       "read",
 		desc:       "read file",
 		schema:     backingSchema,
-		sideEffect: tool.SideEffectReadOnly,
+		sideEffect: core.SideEffectReadOnly,
 	}
 	if err := reg.Register(st); err != nil {
 		t.Fatalf("Register error = %v", err)
@@ -196,7 +196,7 @@ func TestRegistryDeepCopyIsolationAndLookup(t *testing.T) {
 	if !ok {
 		t.Fatal("Get(read) = false, want true")
 	}
-	res, err := gotTool.Execute(context.Background(), tool.Call{ToolName: "read"})
+	res, err := gotTool.Execute(context.Background(), core.Call{ToolName: "read"})
 	if err != nil || res.Output != "ok:read" {
 		t.Fatalf("Execute = (%+v, %v), want (ok:read, nil)", res, err)
 	}
@@ -205,7 +205,7 @@ func TestRegistryDeepCopyIsolationAndLookup(t *testing.T) {
 func TestRegistryConcurrency(t *testing.T) {
 	t.Parallel()
 
-	reg := tool.NewRegistry()
+	reg := core.NewRegistry()
 	const writers = 8
 	const readers = 8
 
@@ -218,7 +218,7 @@ func TestRegistryConcurrency(t *testing.T) {
 			defer wg.Done()
 			for j := range 5 {
 				name := fmt.Sprintf("tool_%02d_%02d", id, j)
-				if err := reg.Register(newStubTool(name, tool.SideEffectReadOnly, pathSchema)); err != nil {
+				if err := reg.Register(newStubTool(name, core.SideEffectReadOnly, pathSchema)); err != nil {
 					errs <- err
 				}
 			}
@@ -245,7 +245,7 @@ func TestRegistryConcurrency(t *testing.T) {
 					errs <- fmt.Errorf("monotonic growth violated: mdefs=%d < defs=%d", len(mdefs), len(defs))
 					return
 				}
-				filtered, err := reg.Filter(tool.ToolProfileReadOnly)
+				filtered, err := reg.Filter(core.ToolProfileReadOnly)
 				if err != nil {
 					errs <- err
 					return
@@ -260,7 +260,7 @@ func TestRegistryConcurrency(t *testing.T) {
 						return
 					}
 					if tImpl, ok := reg.Get(names[0]); ok {
-						if _, err := tImpl.Execute(context.Background(), tool.Call{ToolName: names[0]}); err != nil {
+						if _, err := tImpl.Execute(context.Background(), core.Call{ToolName: names[0]}); err != nil {
 							errs <- err
 							return
 						}

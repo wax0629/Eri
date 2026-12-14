@@ -15,7 +15,6 @@ import (
 	"github.com/wax0629/eri/pkg/core"
 	"github.com/wax0629/eri/pkg/core/model"
 	"github.com/wax0629/eri/pkg/core/store"
-	"github.com/wax0629/eri/pkg/core/tool"
 )
 
 func queueControlSteer(t *testing.T, rt *core.Runtime, sessionID, key string) core.SteerResult {
@@ -30,11 +29,11 @@ func queueControlSteer(t *testing.T, rt *core.Runtime, sessionID, key string) co
 func TestInboxControlExpediteSlowToolPreservesPendingSteersInvariant7(t *testing.T) {
 	t.Parallel()
 	started := make(chan struct{})
-	slow := &countTool{name: "slow", sideEffect: tool.SideEffectReadOnly,
-		execFn: func(ctx context.Context, _ tool.Call) (tool.Result, error) {
+	slow := &countTool{name: "slow", sideEffect: core.SideEffectReadOnly,
+		execFn: func(ctx context.Context, _ core.Call) (core.Result, error) {
 			close(started)
 			<-ctx.Done()
-			return tool.Result{}, ctx.Err()
+			return core.Result{}, ctx.Err()
 		}}
 	prov := model.NewReplayProvider([]model.ReplayTurn{
 		turnEvents(model.StopReasonToolUse, nil, testkit.ToolUseBlock("call", "slow", "{}")),

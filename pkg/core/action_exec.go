@@ -18,7 +18,6 @@ import (
 
 	"github.com/wax0629/eri/pkg/core/model"
 	"github.com/wax0629/eri/pkg/core/store"
-	"github.com/wax0629/eri/pkg/core/tool"
 )
 
 const (
@@ -59,14 +58,14 @@ type ActionExecutorConfig struct {
 	// Store is required and persists per-action state transitions under run epoch fencing.
 	Store *store.Store
 	// Tools is optional; when nil, all tool calls are treated as unregistered and blocked.
-	Tools *tool.Registry
+	Tools *Registry
 	// Policies is an optional custom PolicyChain evaluated after the built-in profile guard.
-	Policies *tool.PolicyChain
+	Policies *PolicyChain
 	// Events is optional; when non-nil, EventActionUpdated is emitted best-effort after each
 	// persisted TransitionActionState call (ErrEventBusClosed is ignored).
 	Events *EventBus
-	// FilterOpts optionally configures the built-in tool.NewProfilePolicyHook guard.
-	FilterOpts []tool.FilterOption
+	// FilterOpts optionally configures the built-in NewProfilePolicyHook guard.
+	FilterOpts []FilterOption
 	// BlobsDir overrides the directory where oversized action outputs (> InlineResultLimit)
 	// are atomically written. Defaults to <dir(Store.Path())>/blobs when Store.Path() is set.
 	BlobsDir string
@@ -79,8 +78,8 @@ type ActionExecutorConfig struct {
 // and schedules read-only concurrency versus conservative serial execution for side-effecting steps.
 type ActionExecutor struct {
 	store       *store.Store
-	tools       *tool.Registry
-	policies    *tool.PolicyChain
+	tools       *Registry
+	policies    *PolicyChain
 	events      *EventBus
 	blobsDir    string
 	inlineLimit int
@@ -91,7 +90,7 @@ func NewActionExecutor(cfg ActionExecutorConfig) (*ActionExecutor, error) {
 	if cfg.Store == nil {
 		return nil, fmt.Errorf("%w: store is required", ErrInvalidActionConfig)
 	}
-	policies := tool.NewPolicyChain(tool.NewProfilePolicyHook(cfg.FilterOpts...))
+	policies := NewPolicyChain(NewProfilePolicyHook(cfg.FilterOpts...))
 	if cfg.Policies != nil && cfg.Policies.Len() > 0 {
 		policies = policies.Append(cfg.Policies)
 	}
@@ -144,11 +143,11 @@ func (e *ActionExecutor) PrepareStepActions(ctx context.Context, run store.Run, 
 		resolvedTarget, sideEffect := "", true // Conservative default until proven read-only.
 		if argsOK && e.tools != nil {
 			if t, ok := e.tools.Get(blk.ToolName); ok {
-				call := tool.Call{
+				call := Call{
 					ToolUseID: blk.ToolUseID, ToolName: blk.ToolName, Input: bytes.Clone(argsJSON),
 					SessionID: run.SessionID, RunID: run.ID, StepNo: stepNo,
 				}
-				meta, err := tool.ResolveCallMetadata(ctx, t, call)
+				meta, err := ResolveCallMetadata(ctx, t, call)
 				if ctxErr := ctx.Err(); ctxErr != nil {
 					return nil, ctxErr
 				}
@@ -171,8 +170,8 @@ func (e *ActionExecutor) PrepareStepActions(ctx context.Context, run store.Run, 
 type plannedAction struct {
 	slot       int
 	action     store.Action
-	tool       tool.Tool
-	call       tool.Call
+	tool       Tool
+	call       Call
 	sideEffect bool
 }
 
@@ -295,11 +294,11 @@ func (e *ActionExecutor) evaluateAction(ctx context.Context, run store.Run, slot
 		return plannedAction{}, fmt.Sprintf("tool %q is not registered", act.ToolName), nil
 	}
 
-	call := tool.Call{
+	call := Call{
 		ToolUseID: act.ToolUseID, ToolName: act.ToolName, Input: bytes.Clone(compactedArgs),
 		SessionID: cmp.Or(act.SessionID, run.SessionID), RunID: run.ID, ActionID: act.ID, StepNo: act.StepNo,
 	}
-	meta, err := tool.ResolveCallMetadata(ctx, t, call)
+	meta, err := ResolveCallMetadata(ctx, t, call)
 	if ctxErr := ctx.Err(); ctxErr != nil {
 		return plannedAction{}, "", ctxErr
 	}
@@ -307,10 +306,10 @@ func (e *ActionExecutor) evaluateAction(ctx context.Context, run store.Run, slot
 		return plannedAction{}, fmt.Sprintf("tool %q metadata classification failed: %v", act.ToolName, err), nil
 	}
 
-	policyReq := tool.PolicyRequest{
+	policyReq := PolicyRequest{
 		Call:                call,
 		Definition:          def,
-		Profile:             tool.ToolProfile(run.ToolProfile),
+		Profile:             ToolProfile(run.ToolProfile),
 		ResolvedTarget:      cmp.Or(meta.ResolvedTarget, act.ResolvedTarget),
 		EffectiveSideEffect: meta.SideEffect.Effective(),
 	}
@@ -353,7 +352,7 @@ func (e *ActionExecutor) blockAction(ctx context.Context, run store.Run, act sto
 		return model.ContentBlock{}, err
 	}
 	e.publishActionUpdated(updated)
-	return tool.Result{Output: fullReason, IsError: true}.ToContentBlock(act.ToolUseID, act.ToolName), nil
+	return Result{Output: fullReason, IsError: true}.ToContentBlock(act.ToolUseID, act.ToolName), nil
 }
 
 func (e *ActionExecutor) executeConcurrent(ctx context.Context, run store.Run, planned []plannedAction, results []model.ContentBlock) error {
@@ -409,7 +408,7 @@ func (e *ActionExecutor) executeOne(ctx context.Context, run store.Run, item pla
 		return model.ContentBlock{}, ctxErr
 	}
 	if execErr != nil {
-		res = tool.Result{Output: execErr.Error(), IsError: true}
+		res = Result{Output: execErr.Error(), IsError: true}
 	}
 
 	params := store.TransitionActionParams{
@@ -522,7 +521,7 @@ func RebuildToolResultBlock(act store.Action, blobsDir string) (model.ContentBlo
 			output = act.ResultSummary
 		}
 	}
-	res := tool.Result{
+	res := Result{
 		Output:      output,
 		IsError:     act.ResultIsError || act.State == store.ActionStateBlocked,
 		EditDiffRef: act.EditDiffRef,
