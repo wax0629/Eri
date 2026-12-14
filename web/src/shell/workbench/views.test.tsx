@@ -506,8 +506,13 @@ describe('Core Shell UI invariants', () => {
       <LeftNav />
     );
 
-    expect(html).toContain('group-hover:pr-[32px]');
-    expect(html).toContain('group-focus-within:pr-[32px]');
+    const title = '一个非常非常长的会话标题用于验证悬停时不会与更多操作菜单重叠';
+    const sessionButton = Array.from(html.matchAll(/<button\b[\s\S]*?<\/button>/g)).find((m) =>
+      m[0].includes(title)
+    )?.[0];
+    expect(sessionButton).toBeDefined();
+    expect(sessionButton).toContain('group-hover:pr-[32px]');
+    expect(sessionButton).toContain('group-focus-within:pr-[32px]');
     expect(html).not.toContain('color:var(--text-faint)');
   });
 });

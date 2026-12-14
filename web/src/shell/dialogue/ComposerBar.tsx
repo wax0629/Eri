@@ -389,12 +389,8 @@ export function ComposerBar({ isDocked = false }: { isDocked?: boolean }) {
                                       onSelect={() =>
                                         void setSessionModel(activeSession.id, entry.ref)
                                       }
-                                      className="flex cursor-pointer items-center justify-between gap-2 rounded-md px-2.5 py-1.5 text-[13px] outline-none transition-colors hover:bg-[var(--bg-hover)] focus:bg-[var(--bg-hover)]"
-                                      style={{
-                                        backgroundColor: selected
-                                          ? 'var(--bg-active)'
-                                          : undefined,
-                                      }}
+                                      data-selected={selected ? 'true' : undefined}
+                                      className="eri-selectable-row flex cursor-pointer items-center justify-between gap-2 rounded-md px-2.5 py-1.5 text-[13px] outline-none"
                                     >
                                       <div className="min-w-0">
                                         <div
@@ -446,12 +442,8 @@ export function ComposerBar({ isDocked = false }: { isDocked?: boolean }) {
                                       onSelect={() =>
                                         void setSessionModel(activeSession.id, entry.ref)
                                       }
-                                      className="flex cursor-pointer items-center justify-between gap-2 rounded-md px-2.5 py-1.5 text-[13px] outline-none transition-colors hover:bg-[var(--bg-hover)] focus:bg-[var(--bg-hover)]"
-                                      style={{
-                                        backgroundColor: selected
-                                          ? 'var(--bg-active)'
-                                          : undefined,
-                                      }}
+                                      data-selected={selected ? 'true' : undefined}
+                                      className="eri-selectable-row flex cursor-pointer items-center justify-between gap-2 rounded-md px-2.5 py-1.5 text-[13px] outline-none"
                                     >
                                       <div className="min-w-0">
                                         <div
@@ -492,12 +484,8 @@ export function ComposerBar({ isDocked = false }: { isDocked?: boolean }) {
                                   onSelect={() =>
                                     void setSessionModel(activeSession.id, m.id)
                                   }
-                                  className="flex cursor-pointer items-center justify-between gap-2 rounded-md px-2.5 py-1.5 text-[13px] outline-none transition-colors hover:bg-[var(--bg-hover)] focus:bg-[var(--bg-hover)]"
-                                  style={{
-                                    backgroundColor: selected
-                                      ? 'var(--bg-active)'
-                                      : undefined,
-                                  }}
+                                  data-selected={selected ? 'true' : undefined}
+                                  className="eri-selectable-row flex cursor-pointer items-center justify-between gap-2 rounded-md px-2.5 py-1.5 text-[13px] outline-none"
                                 >
                                   <div className="min-w-0">
                                     <div

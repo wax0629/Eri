@@ -1012,6 +1012,8 @@ describe('SettingsModal shell integration', () => {
     const html = renderModelsView(state, { searchQuery: 'o3' });
     expect(html).toContain('eri-choice-card');
     expect(html).toContain('eri-text-action-danger');
+    expect(html).toContain('eri-selectable-row');
+    expect(html).toContain('group-hover:text-[var(--text-secondary)]');
     // No inline backgroundColor:transparent or var(--bg-input) masking hover:bg-* / :active
     expect(html).not.toContain('background-color:var(--bg-input)');
     expect(html).not.toContain('hover:bg-[var(--bg-hover)]" style="background-color:transparent');

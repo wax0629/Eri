@@ -202,10 +202,8 @@ export function LeftNav({
     return (
       <div
         key={session.id}
-        className="group relative flex items-center rounded-lg hover:bg-[var(--bg-hover)]"
-        style={{
-          backgroundColor: isActive ? 'var(--bg-active)' : undefined,
-        }}
+        data-selected={isActive ? 'true' : undefined}
+        className="group eri-selectable-row relative flex items-center rounded-lg"
       >
         <button
           type="button"

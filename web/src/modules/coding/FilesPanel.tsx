@@ -440,10 +440,8 @@ function SessionFiles() {
                   key={change.filePath}
                   type="button"
                   onClick={() => setSelectedGitFilePath(change.filePath)}
-                  className="eri-pressable flex items-center justify-between gap-2 px-3 py-1.5 text-left hover:bg-[var(--bg-hover)]"
-                  style={{
-                    backgroundColor: selected ? 'var(--bg-active)' : undefined,
-                  }}
+                  data-selected={selected ? 'true' : undefined}
+                  className="eri-pressable eri-selectable-row flex items-center justify-between gap-2 px-3 py-1.5 text-left"
                 >
                   <span
                     className="font-mono text-[12px] truncate"
@@ -506,10 +504,8 @@ function SessionFiles() {
                   key={diffItem.actionId}
                   type="button"
                   onClick={() => setSelectedActionId(diffItem.actionId)}
-                  className="eri-pressable flex items-center justify-between gap-2 px-3 py-2 text-left hover:bg-[var(--bg-hover)]"
-                  style={{
-                    backgroundColor: selected ? 'var(--bg-active)' : undefined,
-                  }}
+                  data-selected={selected ? 'true' : undefined}
+                  className="eri-pressable eri-selectable-row flex items-center justify-between gap-2 px-3 py-2 text-left"
                 >
                   <div className="flex items-center gap-2 min-w-0">
                     <span

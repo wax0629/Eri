@@ -587,11 +587,42 @@ button[data-state='open'] .eri-chevron-flip {
 
 .eri-text-action-danger {
   color: var(--status-danger-text);
-  transition: opacity 130ms var(--ease-swift);
+  transition:
+    background-color var(--duration-ui) var(--ease-swift),
+    color var(--duration-ui) var(--ease-swift);
 }
 
 .eri-text-action-danger:hover:not(:disabled) {
-  opacity: 0.72;
+  background-color: var(--status-danger-bg);
+}
+
+.eri-text-action-danger:active:not(:disabled) {
+  background-color: var(--status-danger-bg-hover);
+}
+
+/* 可选中列表行/菜单项（统一处理 hover/focus/active/selected，避免内联 style.backgroundColor 覆盖交互态） */
+.eri-selectable-row {
+  transition:
+    background-color var(--duration-ui) var(--ease-swift),
+    color var(--duration-ui) var(--ease-swift);
+}
+
+.eri-selectable-row:hover:not(:disabled):not([data-selected='true']),
+.eri-selectable-row:focus-visible:not(:disabled):not([data-selected='true']),
+.eri-selectable-row[data-highlighted]:not([data-selected='true']) {
+  background-color: var(--bg-hover);
+}
+
+.eri-selectable-row:active:not(:disabled):not([data-selected='true']) {
+  background-color: var(--bg-active);
+}
+
+.eri-selectable-row[data-selected='true'] {
+  background-color: var(--bg-active);
+}
+
+.eri-selectable-row[data-selected='soft'] {
+  background-color: var(--bg-hover);
 }
 
 /* 设置页选项卡片（协议单选等：避免内联 style.backgroundColor 覆盖 hover/active） */
@@ -608,7 +639,7 @@ button[data-state='open'] .eri-chevron-flip {
   color: var(--text-primary);
 }
 
-.eri-choice-card:active:not(:disabled) {
+.eri-choice-card:active:not(:disabled):not([aria-checked='true']) {
   background-color: var(--bg-active);
 }
 

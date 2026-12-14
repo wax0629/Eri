@@ -141,10 +141,8 @@ export function ModelCatalogSection({
             return (
               <div key={entry.id}>
                 <div
-                  className="flex items-center gap-2.5 px-1.5 py-2 transition-colors hover:bg-[var(--bg-hover)]"
-                  style={{
-                    backgroundColor: isExpanded ? 'var(--bg-hover)' : undefined,
-                  }}
+                  data-selected={isExpanded ? 'soft' : undefined}
+                  className="group eri-selectable-row flex items-center gap-2.5 px-1.5 py-2"
                 >
                   <input
                     type="checkbox"
@@ -173,8 +171,11 @@ export function ModelCatalogSection({
                           </span>
                           {hasDistinctDisplayName && (
                             <code
-                              className="truncate font-mono text-[11px]"
-                              style={{ color: 'var(--text-muted)' }}
+                              className={
+                                isExpanded
+                                  ? 'truncate font-mono text-[11px] text-[var(--text-secondary)]'
+                                  : 'truncate font-mono text-[11px] text-[var(--text-muted)] group-hover:text-[var(--text-secondary)]'
+                              }
                             >
                               {entry.id}
                             </code>
@@ -182,8 +183,11 @@ export function ModelCatalogSection({
                         </div>
                         {metaText && (
                           <div
-                            className="mt-0.5 truncate text-[11px]"
-                            style={{ color: 'var(--text-muted)' }}
+                            className={
+                              isExpanded
+                                ? 'mt-0.5 truncate text-[11px] text-[var(--text-secondary)]'
+                                : 'mt-0.5 truncate text-[11px] text-[var(--text-muted)] group-hover:text-[var(--text-secondary)]'
+                            }
                           >
                             {metaText}
                           </div>
@@ -215,19 +219,13 @@ export function ModelCatalogSection({
                             {entry.config.display_name || entry.id}
                           </span>
                           {hasDistinctDisplayName && (
-                            <code
-                              className="truncate font-mono text-[11px]"
-                              style={{ color: 'var(--text-muted)' }}
-                            >
+                            <code className="truncate font-mono text-[11px] text-[var(--text-muted)] group-hover:text-[var(--text-secondary)]">
                               {entry.id}
                             </code>
                           )}
                         </div>
                         {metaText && (
-                          <div
-                            className="mt-0.5 truncate text-[11px]"
-                            style={{ color: 'var(--text-muted)' }}
-                          >
+                          <div className="mt-0.5 truncate text-[11px] text-[var(--text-muted)] group-hover:text-[var(--text-secondary)]">
                             {metaText}
                           </div>
                         )}

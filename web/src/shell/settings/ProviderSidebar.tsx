@@ -64,9 +64,9 @@ export function ProviderSidebar({
                   disabled={disabled}
                   onClick={() => onSelectProvider(provider.provider_id)}
                   aria-current={isSelected ? 'true' : undefined}
-                  className="eri-pressable flex w-full items-center justify-between gap-2 rounded-md px-2 py-1.5 text-left hover:bg-[var(--bg-hover)]"
+                  data-selected={isSelected ? 'true' : undefined}
+                  className="eri-pressable eri-selectable-row flex w-full items-center justify-between gap-2 rounded-md px-2 py-1.5 text-left"
                   style={{
-                    backgroundColor: isSelected ? 'var(--bg-active)' : undefined,
                     color: isSelected ? 'var(--text-primary)' : 'var(--text-secondary)',
                     fontWeight: isSelected ? 500 : 400,
                   }}
@@ -100,9 +100,9 @@ export function ProviderSidebar({
           disabled={disabled}
           onClick={onStartCreate}
           aria-current={isCreating ? 'true' : undefined}
-          className="eri-pressable mt-1 flex h-8 w-full items-center gap-1.5 rounded-md px-2 text-left text-[12.5px] hover:bg-[var(--bg-hover)]"
+          data-selected={isCreating ? 'true' : undefined}
+          className="eri-pressable eri-selectable-row mt-1 flex h-8 w-full items-center gap-1.5 rounded-md px-2 text-left text-[12.5px]"
           style={{
-            backgroundColor: isCreating ? 'var(--bg-active)' : undefined,
             color: isCreating ? 'var(--text-primary)' : 'var(--text-secondary)',
             fontWeight: isCreating ? 500 : 400,
           }}

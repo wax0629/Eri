@@ -121,7 +121,7 @@ export function ProviderConnectionForm({
                 type="button"
                 disabled={isBusy}
                 onClick={() => onRequestDeleteProvider(true)}
-                className="eri-text-action-danger inline-flex items-center gap-1 text-[12px]"
+                className="eri-text-action-danger -mr-1.5 inline-flex items-center gap-1 rounded-md px-1.5 py-0.5 text-[12px]"
               >
                 <Trash2 size={12} />
                 <span>删除服务</span>

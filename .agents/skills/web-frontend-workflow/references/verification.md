@@ -8,7 +8,7 @@
    - 小数像素图标：`size={\d+\.\d+}`
    - 按压缩放：`active:scale`
    - 禁用视觉：`backdrop-blur`、`backdrop-filter`、`hover:underline`、`uppercase`、粗左边框（`border-l-2/4`）、品牌图 `invert` 滤镜
-   - 内联样式覆盖交互态：`hover:bg-*` 元素同时写 `backgroundColor: ... : 'transparent'` 或冲突内联背景/文字色
+   - 内联样式覆盖交互态：`hover:bg-*` 元素同时写内联 `backgroundColor`（选中态/展开态统一使用 `.eri-selectable-row` + `data-selected` 处理，禁止内联背景/文字色覆盖 hover/active）
    - 过小热区图标按钮：`h-4/h-5 w-4/w-5`
    - 可读文案使用 `--text-faint`（仅允许代码行号与纯装饰点号）
 

@@ -137,9 +137,9 @@ export function SettingsModal({
               <button
                 type="button"
                 onClick={() => setActiveTab('models')}
-                className="eri-pressable flex h-8 w-full items-center gap-2 rounded-lg px-2.5 text-left text-[13px] hover:bg-[var(--bg-hover)]"
+                data-selected={activeTab === 'models' ? 'true' : undefined}
+                className="eri-pressable eri-selectable-row flex h-8 w-full items-center gap-2 rounded-lg px-2.5 text-left text-[13px]"
                 style={{
-                  backgroundColor: activeTab === 'models' ? 'var(--bg-active)' : undefined,
                   color: activeTab === 'models' ? 'var(--text-primary)' : 'var(--text-secondary)',
                   fontWeight: activeTab === 'models' ? 500 : 400,
                 }}
@@ -150,9 +150,9 @@ export function SettingsModal({
               <button
                 type="button"
                 onClick={() => setActiveTab('storage')}
-                className="eri-pressable flex h-8 w-full items-center gap-2 rounded-lg px-2.5 text-left text-[13px] hover:bg-[var(--bg-hover)]"
+                data-selected={activeTab === 'storage' ? 'true' : undefined}
+                className="eri-pressable eri-selectable-row flex h-8 w-full items-center gap-2 rounded-lg px-2.5 text-left text-[13px]"
                 style={{
-                  backgroundColor: activeTab === 'storage' ? 'var(--bg-active)' : undefined,
                   color: activeTab === 'storage' ? 'var(--text-primary)' : 'var(--text-secondary)',
                   fontWeight: activeTab === 'storage' ? 500 : 400,
                 }}
@@ -166,9 +166,9 @@ export function SettingsModal({
                   key={tab.id}
                   type="button"
                   onClick={() => setActiveTab(tab.id)}
-                  className="eri-pressable flex h-8 w-full items-center gap-2 rounded-lg px-2.5 text-left text-[13px] hover:bg-[var(--bg-hover)]"
+                  data-selected={activeTab === tab.id ? 'true' : undefined}
+                  className="eri-pressable eri-selectable-row flex h-8 w-full items-center gap-2 rounded-lg px-2.5 text-left text-[13px]"
                   style={{
-                    backgroundColor: activeTab === tab.id ? 'var(--bg-active)' : undefined,
                     color: activeTab === tab.id ? 'var(--text-primary)' : 'var(--text-secondary)',
                     fontWeight: activeTab === tab.id ? 500 : 400,
                   }}
