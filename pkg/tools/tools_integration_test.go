@@ -277,7 +277,7 @@ func TestInvariant_ConcurrentOptimisticEditConflict(t *testing.T) {
 	close(start)
 	wg.Wait()
 
-	successes, conflicts := 0, 0
+	successes, conflicts, winnerIdx := 0, 0, -1
 	for i := range 2 {
 		if errs[i] != nil {
 			t.Fatalf("goroutine %d returned fatal error: %v", i, errs[i])
@@ -285,14 +285,24 @@ func TestInvariant_ConcurrentOptimisticEditConflict(t *testing.T) {
 		switch {
 		case !results[i].IsError:
 			successes++
+			winnerIdx = i
 		case results[i].Metadata["error_code"] == "version_conflict":
 			conflicts++
 		default:
 			t.Fatalf("goroutine %d returned unexpected error: %+v", i, results[i])
 		}
 	}
-	if successes != 1 || conflicts != 1 {
+	if successes != 1 || conflicts != 1 || winnerIdx < 0 {
 		t.Fatalf("expected exactly 1 success and 1 version_conflict, got successes=%d conflicts=%d", successes, conflicts)
+	}
+
+	finalRead, err := memFS.ReadFile(ctx, tools.ReadFileRequest{Path: "counter.txt"})
+	if err != nil {
+		t.Fatalf("ReadFile(counter.txt) after concurrent edit: %v", err)
+	}
+	wantContent := fmt.Sprintf("value=%d\n", winnerIdx+1)
+	if finalRead.Content != wantContent {
+		t.Fatalf("counter.txt content = %q, want winner[%d] content %q", finalRead.Content, winnerIdx, wantContent)
 	}
 }
 

@@ -44,17 +44,48 @@ func TestEditTool_ClassifyCallAndNonWorkspaceRejection(t *testing.T) {
 		t.Fatalf("meta = %+v, want workspace:pkg/app.go mutating", meta)
 	}
 
-	for _, uri := range []string{"https://example.com/a", "blob://act_1", "memory://global/MEMORY.md", "skill://dream/SKILL.md"} {
+	for _, uri := range []string{
+		"https://example.com/a",
+		"web:https://example.com/a",
+		"blob://act_1",
+		"blob:act_1",
+		"memory://global/MEMORY.md",
+		"memory:global/MEMORY.md",
+		"skill://dream/SKILL.md",
+		"skill:dream/SKILL.md",
+	} {
 		in, _ := json.Marshal(map[string]any{"path": uri, "old_text": "a", "new_text": "b"})
+		dm, derr := et.ClassifyCall(ctx, core.Call{ToolName: tools.ToolNameEdit, Input: in})
+		if !errors.Is(derr, tools.ErrUnsupportedTargetKind) || dm.SideEffect != core.SideEffectUnknown {
+			t.Fatalf("direct ClassifyCall(%s) = (%+v, %v), want ErrUnsupportedTargetKind + unknown", uri, dm, derr)
+		}
 		m, err := core.ResolveCallMetadata(ctx, et, core.Call{ToolName: tools.ToolNameEdit, Input: in})
 		if !errors.Is(err, tools.ErrUnsupportedTargetKind) || m.SideEffect != core.SideEffectUnknown {
-			t.Fatalf("ClassifyCall(%s) = (%+v, %v), want ErrUnsupportedTargetKind + unknown", uri, m, err)
+			t.Fatalf("ResolveCallMetadata(%s) = (%+v, %v), want ErrUnsupportedTargetKind + unknown", uri, m, err)
 		}
 	}
 
-	for _, raw := range []string{``, `{}`, `{"path":"../escape.go","old_text":"a","new_text":"b"}`} {
-		if _, err := core.ResolveCallMetadata(ctx, et, core.Call{ToolName: tools.ToolNameEdit, Input: json.RawMessage(raw)}); !errors.Is(err, tools.ErrInvalidResourceTarget) {
-			t.Fatalf("ClassifyCall(%s) err = %v, want ErrInvalidResourceTarget", raw, err)
+	// Canonical workspace: echo is accepted idempotently.
+	echoMeta, err := core.ResolveCallMetadata(ctx, et, core.Call{
+		ToolName: tools.ToolNameEdit,
+		Input:    json.RawMessage(`{"path":"workspace:pkg/app.go","old_text":"a","new_text":"b"}`),
+	})
+	if err != nil || echoMeta.ResolvedTarget != "workspace:pkg/app.go" || echoMeta.SideEffect != core.SideEffectMutating {
+		t.Fatalf("canonical workspace echo = (%+v, %v)", echoMeta, err)
+	}
+
+	for _, raw := range []string{
+		``,
+		`{}`,
+		`{"path":"../escape.go","old_text":"a","new_text":"b"}`,
+		`{"path":"file:/etc/passwd","old_text":"a","new_text":"b"}`,
+		`{"path":"workspace:workspace:a.go","old_text":"a","new_text":"b"}`,
+		`{"path":"a.go","old_text":"a","new_text":"b","replaceAll":true}`,
+		`{"path":"a.go","old_text":"a","new_text":"b","expectedVersion":"v1"}`,
+	} {
+		m, err := et.ClassifyCall(ctx, core.Call{ToolName: tools.ToolNameEdit, Input: json.RawMessage(raw)})
+		if !errors.Is(err, tools.ErrInvalidResourceTarget) || m.SideEffect != core.SideEffectUnknown {
+			t.Fatalf("ClassifyCall(%s) = (%+v, %v), want ErrInvalidResourceTarget + unknown", raw, m, err)
 		}
 	}
 
@@ -105,13 +136,24 @@ func TestEditTool_ExecuteSuccessPopulatesEditDiffRefAndMetadata(t *testing.T) {
 		}
 	}
 
-	// Deletion edit (new_text="") is valid.
-	delRes, err := et.Execute(ctx, core.Call{
-		ToolName: tools.ToolNameEdit,
-		Input:    json.RawMessage(`{"path":"pkg/app.go","old_text":"obsolete","new_text":""}`),
-	})
-	if err != nil || delRes.IsError || captured.NewText != "" {
-		t.Fatalf("deletion edit failed: res=%+v err=%v captured=%+v", delRes, err, captured)
+	// Table-driven ReplaceAll forwarding: true, explicit false, and omitted default (false).
+	for _, tc := range []struct {
+		name           string
+		input          string
+		wantReplaceAll bool
+		wantNewText    string
+	}{
+		{"explicit_true", `{"path":"pkg/app.go","old_text":"old","new_text":"new","replace_all":true}`, true, "new"},
+		{"explicit_false", `{"path":"pkg/app.go","old_text":"old","new_text":"new","replace_all":false}`, false, "new"},
+		{"omitted_defaults_false_and_delete", `{"path":"pkg/app.go","old_text":"obsolete","new_text":""}`, false, ""},
+	} {
+		r, err := et.Execute(ctx, core.Call{ToolName: tools.ToolNameEdit, Input: json.RawMessage(tc.input)})
+		if err != nil || r.IsError {
+			t.Fatalf("%s failed: res=%+v err=%v", tc.name, r, err)
+		}
+		if captured.ReplaceAll != tc.wantReplaceAll || captured.NewText != tc.wantNewText {
+			t.Fatalf("%s captured=%+v, want ReplaceAll=%v NewText=%q", tc.name, captured, tc.wantReplaceAll, tc.wantNewText)
+		}
 	}
 }
 
@@ -147,9 +189,32 @@ func TestEditTool_SelfCorrectingErrorsAndValidation(t *testing.T) {
 		})
 	}
 
+	// Unknown guard fields must be rejected with zero calls to FileEditor.
+	editBackendCalls := 0
+	guardedET := tools.NewEditTool(stubFileEditor{fn: func(_ context.Context, _ tools.EditFileRequest) (tools.EditFileResult, error) {
+		editBackendCalls++
+		return tools.EditFileResult{}, nil
+	}})
+	for _, tc := range []struct {
+		input    string
+		wantHint string
+	}{
+		{`{"path":"src/main.go","old_text":"a","new_text":"b","replaceAll":true}`, "replaceAll"},
+		{`{"path":"src/main.go","old_text":"a","new_text":"b","expectedVersion":"v1"}`, "expectedVersion"},
+		{`{"path":"src/main.go","old_text":"a","new_text":"b"}{"extra":1}`, "single JSON object"},
+	} {
+		r, err := guardedET.Execute(ctx, core.Call{ToolName: tools.ToolNameEdit, Input: json.RawMessage(tc.input)})
+		if err != nil || !r.IsError || r.Metadata["error_code"] != "invalid_arguments" || !strings.Contains(r.Output, tc.wantHint) {
+			t.Fatalf("unknown field (%s) = (%+v, %v), want invalid_arguments containing %q", tc.input, r, err, tc.wantHint)
+		}
+	}
+	if editBackendCalls != 0 {
+		t.Fatalf("unknown fields must never reach FileEditor, got %d calls", editBackendCalls)
+	}
+
 	et := tools.NewEditTool(stubFileEditor{fn: func(_ context.Context, req tools.EditFileRequest) (tools.EditFileResult, error) {
 		switch req.Path {
-		case "zero.go":
+		case "zero.go", " leading.txt":
 			return tools.EditFileResult{}, tools.ErrEditMatchNotFound
 		case "multi.go":
 			return tools.EditFileResult{}, &tools.AmbiguousMatchError{Path: req.Path, MatchCount: 3}
@@ -169,8 +234,8 @@ func TestEditTool_SelfCorrectingErrorsAndValidation(t *testing.T) {
 			return tools.EditFileResult{}, fmt.Errorf("%w: workspace read-only", tools.ErrCapabilityUnavailable)
 		case "io.go":
 			return tools.EditFileResult{}, errors.New("permission denied")
-		case "cancel.go":
-			return tools.EditFileResult{}, context.Canceled
+		case "sub_timeout.go":
+			return tools.EditFileResult{}, fmt.Errorf("edit backend timed out: %w", context.DeadlineExceeded)
 		default:
 			return tools.EditFileResult{}, errors.New("unexpected")
 		}
@@ -184,6 +249,7 @@ func TestEditTool_SelfCorrectingErrorsAndValidation(t *testing.T) {
 		wantMetaVal string
 	}{
 		{"zero.go", "match_not_found", "call read", "", ""},
+		{"./ leading.txt", "match_not_found", `"./ leading.txt"`, "", ""},
 		{"multi.go", "ambiguous_match", "replace_all=true", "match_count", "3"},
 		{"multi_bare.go", "ambiguous_match", "replace_all=true", "", ""},
 		{"conflict.go", "version_conflict", "Call read", "current_version", "sha256:latest"},
@@ -191,6 +257,7 @@ func TestEditTool_SelfCorrectingErrorsAndValidation(t *testing.T) {
 		{"binary.png", "binary_file", "binary file", "", ""},
 		{"unavail.go", "capability_unavailable", "unavailable", "", ""},
 		{"io.go", "edit_failed", "permission denied", "", ""},
+		{"sub_timeout.go", "edit_failed", "timed out", "", ""},
 	}
 	for _, tc := range cases {
 		t.Run("err_"+tc.path, func(t *testing.T) {
@@ -217,7 +284,13 @@ func TestEditTool_SelfCorrectingErrorsAndValidation(t *testing.T) {
 		})
 	}
 
-	if _, err := et.Execute(ctx, core.Call{Input: json.RawMessage(`{"path":"cancel.go","old_text":"a","new_text":"b"}`)}); !errors.Is(err, context.Canceled) {
+	// Caller context cancellation propagates as Go error.
+	execCtx, cancel := context.WithCancel(ctx)
+	cancelET := tools.NewEditTool(stubFileEditor{fn: func(c context.Context, _ tools.EditFileRequest) (tools.EditFileResult, error) {
+		cancel()
+		return tools.EditFileResult{}, c.Err()
+	}})
+	if _, err := cancelET.Execute(execCtx, core.Call{Input: json.RawMessage(`{"path":"a.go","old_text":"a","new_text":"b"}`)}); !errors.Is(err, context.Canceled) {
 		t.Fatalf("canceled edit err = %v, want context.Canceled", err)
 	}
 }

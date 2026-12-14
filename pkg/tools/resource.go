@@ -6,7 +6,6 @@ import (
 	"fmt"
 	"net/url"
 	"path"
-	"path/filepath"
 	"strings"
 	"unicode"
 	"unicode/utf8"
@@ -123,14 +122,16 @@ type ResourceTarget struct {
 // ParseResourceTarget parses raw into a canonical ResourceTarget.
 //
 // Routing rules:
-//   - http:// / https:// -> web_url (ResolvedTarget: web:<url>)
-//   - blob://<action_id> -> blob (ResolvedTarget: blob:<action_id>)
-//   - memory://<rel-path> -> memory (ResolvedTarget: memory:<rel-path>)
-//   - skill://<rel-path> -> skill (ResolvedTarget: skill:<rel-path>)
-//   - file://<rel-path> or plain workspace relative path -> workspace_file (ResolvedTarget: workspace:<rel-path>)
+//   - http:// / https:// (or canonical web:http(s)://...) -> web_url (ResolvedTarget: web:<url>)
+//   - blob://<action_id> (or canonical blob:<action_id>) -> blob (ResolvedTarget: blob:<action_id>)
+//   - memory://<rel-path> (or canonical memory:<rel-path>) -> memory (ResolvedTarget: memory:<rel-path>)
+//   - skill://<rel-path> (or canonical skill:<rel-path>) -> skill (ResolvedTarget: skill:<rel-path>)
+//   - file://<rel-path>, canonical workspace:<rel-path>, or plain workspace relative path -> workspace_file (ResolvedTarget: workspace:<rel-path>)
 //
-// Empty strings, invalid UTF-8, control characters, unknown URI schemes, absolute paths,
-// drive-qualified paths, and parent-directory escapes are rejected with ErrInvalidResourceTarget.
+// Empty strings, invalid UTF-8, control characters, unknown URI schemes, single-colon URIs
+// (such as file:/..., data:..., mailto:...) per RFC 3986 §4.2, nested canonical prefixes,
+// absolute paths, drive-qualified paths, and parent-directory escapes are rejected with
+// ErrInvalidResourceTarget.
 func ParseResourceTarget(raw string) (ResourceTarget, error) {
 	if !utf8.ValidString(raw) {
 		return ResourceTarget{}, fmt.Errorf("%w: target must be valid UTF-8", ErrInvalidResourceTarget)
@@ -156,13 +157,65 @@ func ParseResourceTarget(raw string) (ResourceTarget, error) {
 		case "skill":
 			return parseRelativeSchemeTarget(raw, ResourceKindSkill, TargetPrefixSkill, rest)
 		case "file":
-			return parseWorkspaceTarget(raw, rest)
+			return parseCanonicalWorkspaceTarget(raw, rest)
 		default:
 			return ResourceTarget{}, fmt.Errorf("%w: unsupported URI scheme %q", ErrInvalidResourceTarget, scheme)
 		}
 	}
 
+	// RFC 3986 §4.2: a relative-path reference cannot contain a colon in its first path segment.
+	// Accept the five canonical ResolvedTarget prefixes idempotently (so echoed tool output headers
+	// round-trip safely and stay properly classified) and reject all other single-colon URIs.
+	if prefix, rest, hasColon := splitFirstSegmentColon(trimmed); hasColon {
+		switch strings.ToLower(prefix) {
+		case "workspace":
+			return parseCanonicalWorkspaceTarget(raw, rest)
+		case "blob":
+			return parseBlobTarget(raw, rest)
+		case "web":
+			return parseCanonicalWebTarget(raw, rest)
+		case "memory":
+			return parseRelativeSchemeTarget(raw, ResourceKindMemory, TargetPrefixMemory, rest)
+		case "skill":
+			return parseRelativeSchemeTarget(raw, ResourceKindSkill, TargetPrefixSkill, rest)
+		default:
+			return ResourceTarget{}, fmt.Errorf("%w: unsupported colon-prefixed target %q", ErrInvalidResourceTarget, raw)
+		}
+	}
+
 	return parseWorkspaceTarget(raw, trimmed)
+}
+
+func splitFirstSegmentColon(s string) (prefix, rest string, ok bool) {
+	segEnd := strings.IndexAny(s, `/\`)
+	colonIdx := strings.IndexByte(s, ':')
+	if colonIdx < 0 {
+		return "", "", false
+	}
+	if segEnd >= 0 && colonIdx > segEnd {
+		return "", "", false
+	}
+	return s[:colonIdx], s[colonIdx+1:], true
+}
+
+func parseCanonicalWebTarget(raw, rest string) (ResourceTarget, error) {
+	trimmed := strings.TrimSpace(rest)
+	scheme, _, hasScheme := splitURIScheme(trimmed)
+	if !hasScheme || (scheme != "http" && scheme != "https") {
+		return ResourceTarget{}, fmt.Errorf("%w: web target must contain an http(s):// URL", ErrInvalidResourceTarget)
+	}
+	return parseWebTarget(raw, trimmed)
+}
+
+func parseCanonicalWorkspaceTarget(raw, rest string) (ResourceTarget, error) {
+	trimmed := strings.TrimSpace(rest)
+	if _, _, hasScheme := splitURIScheme(trimmed); hasScheme {
+		return ResourceTarget{}, fmt.Errorf("%w: workspace path must not contain a URI scheme", ErrInvalidResourceTarget)
+	}
+	if _, _, hasColon := splitFirstSegmentColon(trimmed); hasColon {
+		return ResourceTarget{}, fmt.Errorf("%w: workspace path must not contain a colon prefix in its first segment", ErrInvalidResourceTarget)
+	}
+	return parseWorkspaceTarget(raw, rest)
 }
 
 func splitURIScheme(s string) (scheme, rest string, ok bool) {
@@ -245,13 +298,20 @@ func ValidateBlobActionID(actionID string) error {
 	if strings.HasPrefix(actionID, ".") {
 		return fmt.Errorf("%w: blob action_id %q must not start with '.'", ErrInvalidResourceTarget, actionID)
 	}
-	if strings.ContainsAny(actionID, `/\:?#`) || filepath.IsAbs(actionID) || filepath.Base(actionID) != actionID {
+	if strings.ContainsAny(actionID, `/\:?#`) {
 		return fmt.Errorf("%w: invalid blob action_id %q", ErrInvalidResourceTarget, actionID)
 	}
 	return nil
 }
 
 func parseRelativeSchemeTarget(raw string, kind ResourceKind, prefix, rel string) (ResourceTarget, error) {
+	trimmed := strings.TrimSpace(rel)
+	if _, _, hasScheme := splitURIScheme(trimmed); hasScheme {
+		return ResourceTarget{}, fmt.Errorf("%w: %s path must not contain a URI scheme", ErrInvalidResourceTarget, kind)
+	}
+	if _, _, hasColon := splitFirstSegmentColon(trimmed); hasColon {
+		return ResourceTarget{}, fmt.Errorf("%w: %s path must not contain a colon prefix in its first segment", ErrInvalidResourceTarget, kind)
+	}
 	clean, err := normalizeRelativeLocator(rel, string(kind))
 	if err != nil {
 		return ResourceTarget{}, err
@@ -262,6 +322,15 @@ func parseRelativeSchemeTarget(raw string, kind ResourceKind, prefix, rel string
 		Locator:        clean,
 		ResolvedTarget: prefix + clean,
 	}, nil
+}
+
+// formatRetryPath formats a workspace locator so passing it back to ParseResourceTarget
+// round-trips to the exact same file even when the file name has leading whitespace.
+func formatRetryPath(locator string) string {
+	if strings.TrimSpace(locator) != locator {
+		return "./" + locator
+	}
+	return locator
 }
 
 func parseWorkspaceTarget(raw, rel string) (ResourceTarget, error) {
@@ -387,21 +456,23 @@ type FileEditor interface {
 
 // ReadBlobRequest describes a bounded read of an externalized action output blob.
 type ReadBlobRequest struct {
-	ActionID string
-	Offset   int // 1-based starting line; <= 0 defaults to 1.
-	Limit    int // Maximum lines to return; <= 0 uses reader default.
+	SessionID string
+	ActionID  string
+	Offset    int // 1-based starting line/chunk; 0 defaults to 1, negative values are invalid.
+	Limit     int // Maximum lines/chunks to return; 0 uses reader default, negative values are invalid.
 }
 
 // ReadBlobResult returns a bounded slice of an action output blob.
 type ReadBlobResult struct {
-	ActionID   string
-	Content    string
-	StartLine  int
-	EndLine    int
-	TotalLines int
-	TotalBytes int64
-	Truncated  bool
-	NextOffset int
+	ActionID         string
+	Content          string
+	StartLine        int
+	EndLine          int
+	TotalLines       int
+	TotalBytes       int64
+	Truncated        bool
+	NextOffset       int
+	WrappedLongLines bool // True when any physical line exceeded the per-read byte budget and was wrapped into UTF-8-safe chunks.
 }
 
 // BlobReader reads oversized action output blobs stored under <HomeDir>/blobs/<action_id>.txt.

@@ -82,7 +82,7 @@ func (t *EditTool) ClassifyCall(ctx context.Context, call core.Call) (core.CallM
 	if err != nil {
 		return core.CallMetadata{
 			ResolvedTarget: target.ResolvedTarget,
-			SideEffect:     core.SideEffectMutating,
+			SideEffect:     core.SideEffectUnknown,
 		}, err
 	}
 	return core.CallMetadata{
@@ -183,14 +183,14 @@ func (t *EditTool) Execute(ctx context.Context, call core.Call) (core.Result, er
 }
 
 func handleEditError(ctx context.Context, target ResourceTarget, reqExpectedVersion string, err error) (core.Result, error) {
-	if isContextError(ctx, err) {
-		return core.Result{}, err
+	if ctxErr := ctx.Err(); ctxErr != nil {
+		return core.Result{}, ctxErr
 	}
 	switch {
 	case errors.Is(err, ErrVersionConflict):
 		return versionConflictResult("edit", target, reqExpectedVersion, err), nil
 	case errors.Is(err, ErrEditMatchNotFound):
-		msg := fmt.Sprintf("old_text was not found in %s; call read on %q to inspect the exact current text, indentation, and line endings before retrying edit", target.ResolvedTarget, target.Locator)
+		msg := fmt.Sprintf("old_text was not found in %s; call read on %q to inspect the exact current text, indentation, and line endings before retrying edit", target.ResolvedTarget, formatRetryPath(target.Locator))
 		return errorResult("match_not_found", target.ResolvedTarget, msg, "resource_kind", string(target.Kind)), nil
 	case errors.Is(err, ErrEditAmbiguousMatch):
 		matchCount := ""

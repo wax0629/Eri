@@ -23,6 +23,14 @@ func (s stubFileReader) ReadFile(ctx context.Context, req tools.ReadFileRequest)
 	return s.fn(ctx, req)
 }
 
+type stubBlobReader struct {
+	fn func(ctx context.Context, req tools.ReadBlobRequest) (tools.ReadBlobResult, error)
+}
+
+func (s stubBlobReader) ReadBlob(ctx context.Context, req tools.ReadBlobRequest) (tools.ReadBlobResult, error) {
+	return s.fn(ctx, req)
+}
+
 type stubWebReader struct {
 	fn func(ctx context.Context, req tools.ReadWebRequest) (tools.ReadWebResult, error)
 }
@@ -57,10 +65,15 @@ func TestReadTool_SchemaIsolationAndClassifyCall(t *testing.T) {
 	}{
 		{"workspace_path", `{"path":"src/main.go"}`, "workspace:src/main.go"},
 		{"workspace_dot_slash", `{"path":"./src/main.go"}`, "workspace:src/main.go"},
+		{"canonical_echo_workspace", `{"path":"workspace:src/main.go"}`, "workspace:src/main.go"},
 		{"blob_uri", `{"path":"blob://act_123"}`, "blob:act_123"},
+		{"canonical_echo_blob", `{"path":"blob:act_123"}`, "blob:act_123"},
 		{"web_uri", `{"path":"https://example.com/guide"}`, "web:https://example.com/guide"},
+		{"canonical_echo_web", `{"path":"web:https://example.com/guide"}`, "web:https://example.com/guide"},
 		{"memory_uri", `{"path":"memory://global/MEMORY.md"}`, "memory:global/MEMORY.md"},
+		{"canonical_echo_memory", `{"path":"memory:global/MEMORY.md"}`, "memory:global/MEMORY.md"},
 		{"skill_uri", `{"path":"skill://dream/SKILL.md"}`, "skill:dream/SKILL.md"},
+		{"canonical_echo_skill", `{"path":"skill:dream/SKILL.md"}`, "skill:dream/SKILL.md"},
 	}
 
 	for _, tc := range validCases {
@@ -87,9 +100,12 @@ func TestReadTool_SchemaIsolationAndClassifyCall(t *testing.T) {
 		{"non_object", `["a.go"]`},
 		{"malformed_json", `{"path":`},
 		{"missing_path", `{}`},
+		{"unknown_field", `{"path":"a.go","start_line":50}`},
+		{"trailing_json_object", `{"path":"a.go"}{"extra":1}`},
 		{"negative_offset", `{"path":"a.go","offset":-1}`},
 		{"negative_limit", `{"path":"a.go","limit":-5}`},
 		{"parent_escape", `{"path":"../etc/passwd"}`},
+		{"single_colon_file_uri", `{"path":"file:/etc/passwd"}`},
 	}
 
 	for _, tc := range invalidCases {
@@ -163,8 +179,8 @@ func TestReadTool_WorkspaceReadPaginationVersionAndErrors(t *testing.T) {
 				return tools.ReadFileResult{}, fmt.Errorf("%w: workspace not mounted", tools.ErrCapabilityUnavailable)
 			case "io_err.go":
 				return tools.ReadFileResult{}, errors.New("disk read timeout")
-			case "cancel.go":
-				return tools.ReadFileResult{}, context.DeadlineExceeded
+			case "sub_timeout.go":
+				return tools.ReadFileResult{}, fmt.Errorf("backend read timed out: %w", context.DeadlineExceeded)
 			default:
 				return tools.ReadFileResult{}, errors.New("unexpected path")
 			}
@@ -219,6 +235,7 @@ func TestReadTool_WorkspaceReadPaginationVersionAndErrors(t *testing.T) {
 		{"bin_err.dat", "binary_file"},
 		{"unavail.go", "capability_unavailable"},
 		{"io_err.go", "read_failed"},
+		{"sub_timeout.go", "read_failed"},
 	}
 	for _, tc := range errCases {
 		r, err := rt.Execute(ctx, core.Call{Input: json.RawMessage(`{"path":"` + tc.path + `"}`)})
@@ -230,9 +247,16 @@ func TestReadTool_WorkspaceReadPaginationVersionAndErrors(t *testing.T) {
 		}
 	}
 
-	// Context error propagates as Go error (never swallowed as tool result).
-	if _, err := rt.Execute(ctx, core.Call{Input: json.RawMessage(`{"path":"cancel.go"}`)}); !errors.Is(err, context.DeadlineExceeded) {
-		t.Fatalf("context error = %v, want DeadlineExceeded", err)
+	// Caller context cancellation propagates as Go error (never swallowed as tool result).
+	execCtx, cancel := context.WithCancel(ctx)
+	cancelRT := tools.NewReadTool(tools.ReadDeps{
+		Files: stubFileReader{fn: func(c context.Context, _ tools.ReadFileRequest) (tools.ReadFileResult, error) {
+			cancel()
+			return tools.ReadFileResult{}, c.Err()
+		}},
+	})
+	if _, err := cancelRT.Execute(execCtx, core.Call{Input: json.RawMessage(`{"path":"a.go"}`)}); !errors.Is(err, context.Canceled) {
+		t.Fatalf("caller cancel err = %v, want context.Canceled", err)
 	}
 }
 
@@ -263,21 +287,40 @@ func TestReadTool_BlobWebKnowledgeAndMissingBackends(t *testing.T) {
 	blobDir := t.TempDir()
 	writeBlobFile(t, blobDir, "act_9.txt", "first\nsecond\n")
 
+	var capturedKnowledge []tools.ReadKnowledgeRequest
+	var capturedBlobReq tools.ReadBlobRequest
+	fsBlobs := tools.NewFSBlobReader(blobDir)
 	rt := tools.NewReadTool(tools.ReadDeps{
-		Blobs: tools.NewFSBlobReader(blobDir),
+		Blobs: stubBlobReader{fn: func(c context.Context, req tools.ReadBlobRequest) (tools.ReadBlobResult, error) {
+			capturedBlobReq = req
+			return fsBlobs.ReadBlob(c, req)
+		}},
 		Web: stubWebReader{fn: func(_ context.Context, req tools.ReadWebRequest) (tools.ReadWebResult, error) {
-			return tools.ReadWebResult{
-				URL:         req.URL,
-				FinalURL:    "https://docs.example.com/v2",
-				Title:       "Example Docs",
-				ContentType: "text/markdown",
-				Content:     "# Hello Web",
-				StartLine:   1,
-				EndLine:     1,
-				TotalLines:  1,
-			}, nil
+			switch req.URL {
+			case "https://slow.example/doc":
+				return tools.ReadWebResult{}, fmt.Errorf("Get %s: %w", req.URL, context.DeadlineExceeded)
+			case "https://stream.example/page":
+				return tools.ReadWebResult{
+					URL:        req.URL,
+					Content:    "partial web content",
+					Truncated:  true,
+					NextOffset: 51,
+				}, nil
+			default:
+				return tools.ReadWebResult{
+					URL:         req.URL,
+					FinalURL:    "https://docs.example.com/v2",
+					Title:       "Example Docs",
+					ContentType: "text/markdown",
+					Content:     "# Hello Web",
+					StartLine:   1,
+					EndLine:     1,
+					TotalLines:  1,
+				}, nil
+			}
 		}},
 		Knowledge: stubKnowledgeReader{fn: func(_ context.Context, req tools.ReadKnowledgeRequest) (tools.ReadKnowledgeResult, error) {
+			capturedKnowledge = append(capturedKnowledge, req)
 			return tools.ReadKnowledgeResult{
 				Kind:       req.Kind,
 				Path:       req.Path,
@@ -289,6 +332,12 @@ func TestReadTool_BlobWebKnowledgeAndMissingBackends(t *testing.T) {
 			}, nil
 		}},
 	})
+
+	// Blob read forwards SessionID and canonical echo "blob:act_9" works idempotently.
+	okBlob, err := rt.Execute(ctx, core.Call{SessionID: "sess_blob", Input: json.RawMessage(`{"path":"blob:act_9"}`)})
+	if err != nil || okBlob.IsError || capturedBlobReq.SessionID != "sess_blob" || capturedBlobReq.ActionID != "act_9" {
+		t.Fatalf("blob read = (%+v, %v), captured=%+v", okBlob, err, capturedBlobReq)
+	}
 
 	// Missing blob with accidental .txt suffix gets actionable hint.
 	missBlob, err := rt.Execute(ctx, core.Call{Input: json.RawMessage(`{"path":"blob://act_9.txt"}`)})
@@ -305,15 +354,57 @@ func TestReadTool_BlobWebKnowledgeAndMissingBackends(t *testing.T) {
 		t.Fatalf("web read unexpected result: %+v", webRes)
 	}
 
-	// Valid memory and skill reads route through KnowledgeReader with version preserved.
-	for _, uri := range []string{"memory://global/MEMORY.md", "skill://dream/SKILL.md"} {
-		in, _ := json.Marshal(map[string]string{"path": uri})
-		kRes, err := rt.Execute(ctx, core.Call{Input: in})
+	// Truncated web page with unknown total lines still shows continuation cursor (never "(empty)").
+	streamRes, err := rt.Execute(ctx, core.Call{Input: json.RawMessage(`{"path":"https://stream.example/page"}`)})
+	if err != nil || streamRes.IsError {
+		t.Fatalf("stream web read failed: res=%+v err=%v", streamRes, err)
+	}
+	if strings.Contains(streamRes.Output, "(empty)") || !strings.Contains(streamRes.Output, "pass offset=51 to continue") {
+		t.Fatalf("truncated unknown-total web header wrong:\n%s", streamRes.Output)
+	}
+
+	// Sub-timeout inside WebReader while parent ctx is alive returns recoverable read_failed tool result.
+	slowRes, err := rt.Execute(ctx, core.Call{Input: json.RawMessage(`{"path":"https://slow.example/doc"}`)})
+	if err != nil {
+		t.Fatalf("backend sub-timeout must not abort as fatal Go error, got: %v", err)
+	}
+	if !slowRes.IsError || slowRes.Metadata["error_code"] != "read_failed" {
+		t.Fatalf("backend sub-timeout result = %+v, want read_failed", slowRes)
+	}
+
+	// Contrast: when parent ctx itself is canceled inside WebReader, Execute propagates context.Canceled.
+	webCtx, webCancel := context.WithCancel(ctx)
+	cancelWebRT := tools.NewReadTool(tools.ReadDeps{
+		Web: stubWebReader{fn: func(c context.Context, _ tools.ReadWebRequest) (tools.ReadWebResult, error) {
+			webCancel()
+			return tools.ReadWebResult{}, c.Err()
+		}},
+	})
+	if _, err := cancelWebRT.Execute(webCtx, core.Call{Input: json.RawMessage(`{"path":"https://slow.example/doc"}`)}); !errors.Is(err, context.Canceled) {
+		t.Fatalf("parent canceled web read err = %v, want context.Canceled", err)
+	}
+
+	// Valid memory and skill reads route through KnowledgeReader with exact Kind and Path asserted.
+	wantKnowledge := []struct {
+		uri      string
+		wantKind tools.ResourceKind
+		wantPath string
+	}{
+		{"memory://global/MEMORY.md", tools.ResourceKindMemory, "global/MEMORY.md"},
+		{"skill://dream/SKILL.md", tools.ResourceKindSkill, "dream/SKILL.md"},
+	}
+	for i, tc := range wantKnowledge {
+		in, _ := json.Marshal(map[string]string{"path": tc.uri})
+		kRes, err := rt.Execute(ctx, core.Call{SessionID: "sess_k", Input: in})
 		if err != nil || kRes.IsError {
-			t.Fatalf("knowledge read(%s) failed: res=%+v err=%v", uri, kRes, err)
+			t.Fatalf("knowledge read(%s) failed: res=%+v err=%v", tc.uri, kRes, err)
 		}
 		if kRes.Metadata["version"] != "mem:v3" || !strings.Contains(kRes.Output, "remembered fact") {
-			t.Fatalf("knowledge read(%s) unexpected result: %+v", uri, kRes)
+			t.Fatalf("knowledge read(%s) unexpected result: %+v", tc.uri, kRes)
+		}
+		gotReq := capturedKnowledge[i]
+		if gotReq.SessionID != "sess_k" || gotReq.Kind != tc.wantKind || gotReq.Path != tc.wantPath {
+			t.Fatalf("knowledge req[%d] = %+v, want kind=%q path=%q", i, gotReq, tc.wantKind, tc.wantPath)
 		}
 	}
 }

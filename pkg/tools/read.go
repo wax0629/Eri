@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"io/fs"
 	"strconv"
 	"strings"
@@ -115,7 +116,7 @@ func (t *ReadTool) Execute(ctx context.Context, call core.Call) (core.Result, er
 	case ResourceKindWorkspaceFile:
 		return t.execWorkspaceRead(ctx, call, in, target)
 	case ResourceKindBlob:
-		return t.execBlobRead(ctx, in, target)
+		return t.execBlobRead(ctx, call, in, target)
 	case ResourceKindWebURL:
 		return t.execWebRead(ctx, call, in, target)
 	case ResourceKindMemory, ResourceKindSkill:
@@ -171,7 +172,7 @@ func (t *ReadTool) execWorkspaceRead(ctx context.Context, call core.Call, in rea
 		fmt.Fprintf(&b, "binary: true (bytes=%d; binary file cannot be edited as text)", res.TotalBytes)
 		return core.Result{Output: b.String(), Metadata: meta}, nil
 	}
-	writeLineHeader(&b, in.Offset, res.StartLine, res.EndLine, res.TotalLines, res.Truncated, res.NextOffset)
+	writeLineHeader(&b, in.Offset, res.StartLine, res.EndLine, res.TotalLines, res.Truncated, res.NextOffset, false)
 	if res.Content != "" || res.StartLine > 0 {
 		b.WriteString("\n---\n")
 		b.WriteString(res.Content)
@@ -179,18 +180,19 @@ func (t *ReadTool) execWorkspaceRead(ctx context.Context, call core.Call, in rea
 	return core.Result{Output: b.String(), Metadata: meta}, nil
 }
 
-func (t *ReadTool) execBlobRead(ctx context.Context, in readInput, target ResourceTarget) (core.Result, error) {
+func (t *ReadTool) execBlobRead(ctx context.Context, call core.Call, in readInput, target ResourceTarget) (core.Result, error) {
 	if t.deps.Blobs == nil {
 		return unavailableResult(target, "action blob reader is not configured in this runtime"), nil
 	}
 	res, err := t.deps.Blobs.ReadBlob(ctx, ReadBlobRequest{
-		ActionID: target.Locator,
-		Offset:   in.Offset,
-		Limit:    in.Limit,
+		SessionID: call.SessionID,
+		ActionID:  target.Locator,
+		Offset:    in.Offset,
+		Limit:     in.Limit,
 	})
 	if err != nil {
-		if isContextError(ctx, err) {
-			return core.Result{}, err
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return core.Result{}, ctxErr
 		}
 		if errors.Is(err, ErrNotFound) || errors.Is(err, fs.ErrNotExist) {
 			msg := fmt.Sprintf("action output blob %s was not found on this machine (it may only exist on the original execution device or have no externalized blob)", target.ResolvedTarget)
@@ -217,10 +219,13 @@ func (t *ReadTool) execBlobRead(ctx context.Context, in readInput, target Resour
 	if res.Truncated && res.NextOffset > 0 {
 		meta["next_offset"] = strconv.Itoa(res.NextOffset)
 	}
+	if res.WrappedLongLines {
+		meta["wrapped_long_lines"] = "true"
+	}
 
 	var b strings.Builder
 	fmt.Fprintf(&b, "target: %s\n", target.ResolvedTarget)
-	writeLineHeader(&b, in.Offset, res.StartLine, res.EndLine, res.TotalLines, res.Truncated, res.NextOffset)
+	writeLineHeader(&b, in.Offset, res.StartLine, res.EndLine, res.TotalLines, res.Truncated, res.NextOffset, res.WrappedLongLines)
 	if res.Content != "" || res.StartLine > 0 {
 		b.WriteString("\n---\n")
 		b.WriteString(res.Content)
@@ -279,7 +284,7 @@ func (t *ReadTool) execWebRead(ctx context.Context, call core.Call, in readInput
 		fmt.Fprintf(&b, "content_type: %s\n", res.ContentType)
 	}
 	if res.TotalLines > 0 || res.StartLine > 0 || res.Truncated {
-		writeLineHeader(&b, in.Offset, res.StartLine, res.EndLine, res.TotalLines, res.Truncated, res.NextOffset)
+		writeLineHeader(&b, in.Offset, res.StartLine, res.EndLine, res.TotalLines, res.Truncated, res.NextOffset, false)
 		b.WriteString("\n")
 	}
 	b.WriteString("---\n")
@@ -324,7 +329,7 @@ func (t *ReadTool) execKnowledgeRead(ctx context.Context, call core.Call, in rea
 	if res.Version != "" {
 		fmt.Fprintf(&b, "version: %s\n", res.Version)
 	}
-	writeLineHeader(&b, in.Offset, res.StartLine, res.EndLine, res.TotalLines, res.Truncated, res.NextOffset)
+	writeLineHeader(&b, in.Offset, res.StartLine, res.EndLine, res.TotalLines, res.Truncated, res.NextOffset, false)
 	if res.Content != "" || res.StartLine > 0 {
 		b.WriteString("\n---\n")
 		b.WriteString(res.Content)
@@ -333,8 +338,8 @@ func (t *ReadTool) execKnowledgeRead(ctx context.Context, call core.Call, in rea
 }
 
 func handleReadError(ctx context.Context, target ResourceTarget, err error) (core.Result, error) {
-	if isContextError(ctx, err) {
-		return core.Result{}, err
+	if ctxErr := ctx.Err(); ctxErr != nil {
+		return core.Result{}, ctxErr
 	}
 	switch {
 	case errors.Is(err, ErrCapabilityUnavailable):
@@ -357,20 +362,33 @@ func unavailableResult(target ResourceTarget, detail string) core.Result {
 	)
 }
 
-func writeLineHeader(b *strings.Builder, reqOffset, startLine, endLine, totalLines int, truncated bool, nextOffset int) {
+func writeLineHeader(b *strings.Builder, reqOffset, startLine, endLine, totalLines int, truncated bool, nextOffset int, wrappedLongLines bool) {
 	switch {
-	case totalLines == 0 && startLine == 0:
+	case totalLines == 0 && startLine == 0 && !truncated:
 		b.WriteString("lines: 0 / 0 (empty)")
+	case totalLines == 0 && startLine == 0 && truncated:
+		if nextOffset > 0 {
+			fmt.Fprintf(b, "lines: unknown (truncated; pass offset=%d to continue)", nextOffset)
+		} else {
+			b.WriteString("lines: unknown (truncated)")
+		}
 	case startLine == 0 && reqOffset > totalLines && totalLines > 0:
 		fmt.Fprintf(b, "lines: 0 / %d (offset %d exceeds total lines %d)", totalLines, reqOffset, totalLines)
 	default:
 		fmt.Fprintf(b, "lines: %d-%d / %d", startLine, endLine, totalLines)
+		var notes []string
+		if wrappedLongLines {
+			notes = append(notes, "long lines wrapped into byte-bounded chunks")
+		}
 		if truncated {
 			if nextOffset > 0 {
-				fmt.Fprintf(b, " (truncated; pass offset=%d to continue)", nextOffset)
+				notes = append(notes, fmt.Sprintf("truncated; pass offset=%d to continue", nextOffset))
 			} else {
-				b.WriteString(" (truncated)")
+				notes = append(notes, "truncated")
 			}
+		}
+		if len(notes) > 0 {
+			fmt.Fprintf(b, " (%s)", strings.Join(notes, "; "))
 		}
 	}
 }
@@ -382,10 +400,6 @@ func normalizeContext(ctx context.Context) context.Context {
 	return ctx
 }
 
-func isContextError(ctx context.Context, err error) bool {
-	return ctx.Err() != nil || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded)
-}
-
 func decodeJSONObject(raw json.RawMessage, dst any) error {
 	trimmed := bytes.TrimSpace(raw)
 	if len(trimmed) == 0 {
@@ -394,8 +408,14 @@ func decodeJSONObject(raw json.RawMessage, dst any) error {
 	if trimmed[0] != '{' {
 		return fmt.Errorf("%w: input must be a JSON object", ErrInvalidResourceTarget)
 	}
-	if err := json.Unmarshal(trimmed, dst); err != nil {
-		return fmt.Errorf("%w: malformed input JSON: %w", ErrInvalidResourceTarget, err)
+	dec := json.NewDecoder(bytes.NewReader(trimmed))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(dst); err != nil {
+		return fmt.Errorf("%w: invalid input JSON: %w", ErrInvalidResourceTarget, err)
+	}
+	var trailing any
+	if err := dec.Decode(&trailing); !errors.Is(err, io.EOF) {
+		return fmt.Errorf("%w: input must contain a single JSON object", ErrInvalidResourceTarget)
 	}
 	return nil
 }

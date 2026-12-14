@@ -1,6 +1,7 @@
 package tools_test
 
 import (
+	"encoding/json"
 	"errors"
 	"strings"
 	"testing"
@@ -146,6 +147,48 @@ func TestParseResourceTarget_Valid(t *testing.T) {
 			wantLocator:    "custom/references/checklist.md",
 			wantResolvedTo: "skill:custom/references/checklist.md",
 		},
+		{
+			name:           "workspace_nested_colon_in_second_segment",
+			raw:            "dir/file:v1.txt",
+			wantKind:       tools.ResourceKindWorkspaceFile,
+			wantLocator:    "dir/file:v1.txt",
+			wantResolvedTo: "workspace:dir/file:v1.txt",
+		},
+		{
+			name:           "canonical_echo_workspace",
+			raw:            "workspace:src/main.go",
+			wantKind:       tools.ResourceKindWorkspaceFile,
+			wantLocator:    "src/main.go",
+			wantResolvedTo: "workspace:src/main.go",
+		},
+		{
+			name:           "canonical_echo_blob",
+			raw:            "blob:act_123",
+			wantKind:       tools.ResourceKindBlob,
+			wantLocator:    "act_123",
+			wantResolvedTo: "blob:act_123",
+		},
+		{
+			name:           "canonical_echo_web",
+			raw:            "web:https://example.com/a?x=1",
+			wantKind:       tools.ResourceKindWebURL,
+			wantLocator:    "https://example.com/a?x=1",
+			wantResolvedTo: "web:https://example.com/a?x=1",
+		},
+		{
+			name:           "canonical_echo_memory",
+			raw:            "memory:global/MEMORY.md",
+			wantKind:       tools.ResourceKindMemory,
+			wantLocator:    "global/MEMORY.md",
+			wantResolvedTo: "memory:global/MEMORY.md",
+		},
+		{
+			name:           "canonical_echo_skill",
+			raw:            "skill:dream/SKILL.md",
+			wantKind:       tools.ResourceKindSkill,
+			wantLocator:    "dream/SKILL.md",
+			wantResolvedTo: "skill:dream/SKILL.md",
+		},
 	}
 
 	for _, tc := range cases {
@@ -168,6 +211,18 @@ func TestParseResourceTarget_Valid(t *testing.T) {
 				t.Errorf("Raw = %q, want %q", got.Raw, tc.raw)
 			}
 			testkit.AssertJSONRoundtrip(t, got)
+
+			rawJSON, err := json.Marshal(got)
+			if err != nil {
+				t.Fatalf("json.Marshal(ResourceTarget): %v", err)
+			}
+			var wire map[string]any
+			if err := json.Unmarshal(rawJSON, &wire); err != nil {
+				t.Fatalf("json.Unmarshal into map: %v", err)
+			}
+			if len(wire) != 4 || wire["kind"] != string(tc.wantKind) || wire["raw"] != tc.raw || wire["locator"] != tc.wantLocator || wire["resolved_target"] != tc.wantResolvedTo {
+				t.Fatalf("unexpected wire JSON keys/values: %v", wire)
+			}
 		})
 	}
 }
@@ -232,6 +287,19 @@ func TestParseResourceTarget_Invalid(t *testing.T) {
 		{"unsupported_ftp_scheme", "ftp://example.com/file.txt"},
 		{"unsupported_ssh_scheme", "ssh://host/file.txt"},
 		{"empty_scheme", "://missing"},
+		{"single_colon_file_uri", "file:/etc/passwd"},
+		{"single_colon_data_uri", "data:text/plain,hi"},
+		{"single_colon_mailto_uri", "mailto:dev@example.com"},
+		{"leading_colon", ":foo.txt"},
+		{"nested_workspace_prefix", "workspace:workspace:src/main.go"},
+		{"nested_workspace_blob_prefix", "workspace:blob:act_1"},
+		{"nested_workspace_file_uri", "workspace:file://src/main.go"},
+		{"file_uri_with_colon_prefix", "file://workspace:src/main.go"},
+		{"nested_blob_prefix", "blob:blob:act_1"},
+		{"web_prefix_non_http", "web:ftp://example.com/a"},
+		{"nested_web_prefix", "web:web:https://example.com/a"},
+		{"nested_memory_prefix", "memory:memory:global/MEMORY.md"},
+		{"nested_skill_prefix", "skill:skill:dream/SKILL.md"},
 	}
 
 	for _, tc := range cases {

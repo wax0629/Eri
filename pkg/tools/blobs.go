@@ -12,7 +12,7 @@ import (
 )
 
 const (
-	// DefaultBlobReadLimit is the default line limit per ReadBlob call when req.Limit <= 0.
+	// DefaultBlobReadLimit is the default line/chunk limit per ReadBlob call when req.Limit == 0.
 	DefaultBlobReadLimit = 200
 	// DefaultBlobReadMaxBytes bounds each ReadBlob payload (48 KiB) so read responses
 	// stay comfortably below core.DefaultInlineActionResultBytes (64 KiB) with headers.
@@ -22,7 +22,7 @@ const (
 // BlobReaderOption configures an FSBlobReader.
 type BlobReaderOption func(*FSBlobReader)
 
-// WithBlobDefaultLimit overrides the default line limit used when ReadBlobRequest.Limit <= 0.
+// WithBlobDefaultLimit overrides the default line/chunk limit used when ReadBlobRequest.Limit == 0.
 func WithBlobDefaultLimit(limit int) BlobReaderOption {
 	return func(r *FSBlobReader) {
 		if limit > 0 {
@@ -42,6 +42,8 @@ func WithBlobMaxBytes(maxBytes int) BlobReaderOption {
 
 // FSBlobReader implements BlobReader over <HomeDir>/blobs/<action_id>.txt using
 // Go 1.24 os.OpenRoot for kernel-enforced directory confinement and symlink safety.
+// Physical lines exceeding maxBytes are automatically wrapped at UTF-8 rune boundaries
+// into sequential chunks so oversized single-line outputs remain 100% readable via offset.
 // It is safe for concurrent use.
 type FSBlobReader struct {
 	dir          string
@@ -64,7 +66,7 @@ func NewFSBlobReader(blobsDir string, opts ...BlobReaderOption) *FSBlobReader {
 	return r
 }
 
-// ReadBlob reads a bounded line slice from <blobsDir>/<action_id>.txt.
+// ReadBlob reads a bounded line/chunk slice from <blobsDir>/<action_id>.txt.
 func (r *FSBlobReader) ReadBlob(ctx context.Context, req ReadBlobRequest) (ReadBlobResult, error) {
 	if ctx == nil {
 		ctx = context.Background()
@@ -125,15 +127,17 @@ func (r *FSBlobReader) ReadBlob(ctx context.Context, req ReadBlobRequest) (ReadB
 }
 
 func readBoundedBlobLines(ctx context.Context, src io.Reader, actionID string, totalBytes int64, offset, limit, maxBytes int) (ReadBlobResult, error) {
-	br := bufio.NewReader(src)
+	scanner := newBlobChunkReader(src, maxBytes)
 	var (
-		buf           strings.Builder
-		totalLines    int
-		startLine     int
-		endLine       int
-		linesTaken    int
-		truncated     bool
-		byteTruncated bool
+		buf               strings.Builder
+		totalLines        int
+		startLine         int
+		endLine           int
+		linesTaken        int
+		truncated         bool
+		pageFull          bool
+		wrappedLongLines  bool
+		lastHasMoreOfLine bool
 	)
 
 	for {
@@ -143,49 +147,41 @@ func readBoundedBlobLines(ctx context.Context, src io.Reader, actionID string, t
 			}
 		}
 
-		nextLineNo := totalLines + 1
-		wantCollect := nextLineNo >= offset && !byteTruncated && linesTaken < limit
+		chunk, wrapped, hasMoreOfLine, hasChunk, err := scanner.next()
+		if err != nil {
+			return ReadBlobResult{}, fmt.Errorf("read blob %q: %w", actionID, err)
+		}
+		if !hasChunk {
+			break
+		}
+		totalLines++
+		if wrapped {
+			wrappedLongLines = true
+		}
+
+		if totalLines < offset {
+			continue
+		}
+		if pageFull || linesTaken >= limit {
+			truncated = true
+			continue
+		}
+
+		// Do not join a continuation chunk onto an unfinished wrapped line with '\n',
+		// so single-line payloads (such as compact JSON) reconstruct without synthetic newlines.
+		if linesTaken > 0 && lastHasMoreOfLine {
+			truncated = true
+			pageFull = true
+			continue
+		}
+
 		sepLen := 0
 		if linesTaken > 0 {
 			sepLen = 1
 		}
-		remaining := maxBytes - buf.Len() - sepLen
-
-		captureCap := 0
-		if wantCollect && remaining > 0 {
-			captureCap = remaining
-		}
-		lineText, exceededCap, hasLine, err := readLineBounded(br, captureCap)
-		if err != nil {
-			return ReadBlobResult{}, fmt.Errorf("read blob %q: %w", actionID, err)
-		}
-		if !hasLine {
-			break
-		}
-		totalLines++
-
-		if !wantCollect {
-			if totalLines >= offset {
-				truncated = true
-			}
-			continue
-		}
-
-		if remaining <= 0 && linesTaken > 0 {
+		if linesTaken > 0 && buf.Len()+sepLen+len(chunk) > maxBytes {
 			truncated = true
-			byteTruncated = true
-			continue
-		}
-
-		if exceededCap {
-			if linesTaken == 0 {
-				buf.WriteString(lineText)
-				startLine = totalLines
-				endLine = totalLines
-				linesTaken = 1
-			}
-			truncated = true
-			byteTruncated = true
+			pageFull = true
 			continue
 		}
 
@@ -194,9 +190,10 @@ func readBoundedBlobLines(ctx context.Context, src io.Reader, actionID string, t
 		} else {
 			buf.WriteByte('\n')
 		}
-		buf.WriteString(lineText)
+		buf.WriteString(chunk)
 		endLine = totalLines
 		linesTaken++
+		lastHasMoreOfLine = hasMoreOfLine
 	}
 
 	nextOffset := 0
@@ -206,55 +203,103 @@ func readBoundedBlobLines(ctx context.Context, src io.Reader, actionID string, t
 	}
 
 	return ReadBlobResult{
-		ActionID:   actionID,
-		Content:    buf.String(),
-		StartLine:  startLine,
-		EndLine:    endLine,
-		TotalLines: totalLines,
-		TotalBytes: totalBytes,
-		Truncated:  truncated,
-		NextOffset: nextOffset,
+		ActionID:         actionID,
+		Content:          buf.String(),
+		StartLine:        startLine,
+		EndLine:          endLine,
+		TotalLines:       totalLines,
+		TotalBytes:       totalBytes,
+		Truncated:        truncated,
+		NextOffset:       nextOffset,
+		WrappedLongLines: wrappedLongLines,
 	}, nil
 }
 
-// readLineBounded reads one logical line from br without retaining bytes beyond captureCap.
-// It strips a single trailing '\n' (and optional preceding '\r') and reports exceededCap
-// when the line length exceeds captureCap.
-func readLineBounded(br *bufio.Reader, captureCap int) (text string, exceededCap bool, hasLine bool, err error) {
-	var collected []byte
-	for {
-		chunk, isPrefix, readErr := br.ReadLine()
+// blobChunkReader streams logical lines from a reader while softly wrapping any physical line
+// longer than maxBytes into sequential UTF-8-safe chunks using O(maxBytes) memory.
+type blobChunkReader struct {
+	br        *bufio.Reader
+	maxBytes  int
+	pending   []byte
+	inLine    bool
+	continued bool
+	eof       bool
+}
+
+func newBlobChunkReader(r io.Reader, maxBytes int) *blobChunkReader {
+	return &blobChunkReader{
+		br:       bufio.NewReader(r),
+		maxBytes: maxBytes,
+	}
+}
+
+func (r *blobChunkReader) next() (chunk string, wrapped bool, hasMoreOfLine bool, ok bool, err error) {
+	if !r.inLine && len(r.pending) == 0 {
+		if r.eof {
+			return "", false, false, false, nil
+		}
+		line, isPrefix, readErr := r.br.ReadLine()
 		if errors.Is(readErr, io.EOF) {
-			if !hasLine && len(chunk) == 0 {
-				return "", false, false, nil
+			r.eof = true
+			if len(line) == 0 {
+				return "", false, false, false, nil
 			}
 		} else if readErr != nil {
-			return "", false, false, readErr
+			return "", false, false, false, readErr
 		}
-		hasLine = true
-
-		if captureCap > 0 && !exceededCap {
-			if len(collected)+len(chunk) > captureCap {
-				need := captureCap - len(collected)
-				if need > 0 {
-					collected = append(collected, chunk[:need]...)
-				}
-				exceededCap = true
-			} else {
-				collected = append(collected, chunk...)
-			}
-		} else if captureCap == 0 && len(chunk) > 0 {
-			exceededCap = true
-		}
-
-		if !isPrefix || errors.Is(readErr, io.EOF) {
-			break
+		r.pending = append(r.pending[:0], line...)
+		r.inLine = isPrefix
+		r.continued = false
+		if len(r.pending) == 0 && !r.inLine {
+			return "", false, false, true, nil
 		}
 	}
-	if exceededCap && len(collected) > 0 {
-		collected = trimIncompleteUTF8Tail(collected)
+
+	for r.inLine && len(r.pending) <= r.maxBytes {
+		more, isPrefix, readErr := r.br.ReadLine()
+		switch {
+		case errors.Is(readErr, io.EOF):
+			r.eof = true
+			r.inLine = false
+		case readErr != nil:
+			return "", false, false, false, readErr
+		default:
+			r.inLine = isPrefix
+		}
+		r.pending = append(r.pending, more...)
 	}
-	return string(collected), exceededCap, true, nil
+
+	if len(r.pending) <= r.maxBytes && !r.inLine {
+		out := string(r.pending)
+		wasWrapped := r.continued
+		r.pending = r.pending[:0]
+		r.continued = false
+		return out, wasWrapped, false, true, nil
+	}
+
+	cut := utf8SafeCut(r.pending, r.maxBytes)
+	out := string(r.pending[:cut])
+	n := copy(r.pending, r.pending[cut:])
+	r.pending = r.pending[:n]
+	r.continued = true
+	return out, true, true, true, nil
+}
+
+// utf8SafeCut returns the largest cut <= limit that does not split a multi-byte UTF-8 rune,
+// always advancing by at least one rune/byte so scanning makes strict forward progress.
+func utf8SafeCut(b []byte, limit int) int {
+	if len(b) <= limit {
+		return len(b)
+	}
+	trimmed := trimIncompleteUTF8Tail(b[:limit])
+	if len(trimmed) > 0 {
+		return len(trimmed)
+	}
+	_, size := utf8.DecodeRune(b)
+	if size <= 0 {
+		return 1
+	}
+	return size
 }
 
 // trimIncompleteUTF8Tail removes a trailing truncated multi-byte UTF-8 sequence

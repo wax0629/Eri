@@ -84,44 +84,103 @@ func TestFSBlobReader_PaginatedReadAndEdgeCases(t *testing.T) {
 	}
 }
 
-func TestFSBlobReader_ByteBudgetAndUTF8Safety(t *testing.T) {
+func TestFSBlobReader_ByteBudgetWrappingAndUTF8Safety(t *testing.T) {
 	t.Parallel()
 	ctx := context.Background()
 	dir := t.TempDir()
 
-	// Line 1 fits, line 2 exceeds remaining byte budget, line 3 follows.
-	longUTF8 := strings.Repeat("中", 10) // 30 bytes
+	// Line 1 fits, line 2 exceeds byte budget (30 bytes of 3-byte UTF-8 runes), line 3 follows.
+	longUTF8 := strings.Repeat("中", 10)
 	writeBlobFile(t, dir, "act_utf8.txt", "hi\n"+longUTF8+"\ntail\n")
 
-	// maxBytes=10: first page collects line 1 ("hi") and stops before line 2.
 	reader := tools.NewFSBlobReader(dir, tools.WithBlobDefaultLimit(10), tools.WithBlobMaxBytes(10))
+
+	// Page 1 returns line 1 ("hi") and advertises wrapped long lines + continuation.
 	p1, err := reader.ReadBlob(ctx, tools.ReadBlobRequest{ActionID: "act_utf8", Offset: 1, Limit: 10})
 	if err != nil {
 		t.Fatalf("p1 error = %v", err)
 	}
-	if p1.Content != "hi" || p1.StartLine != 1 || p1.EndLine != 1 || p1.TotalLines != 3 || !p1.Truncated || p1.NextOffset != 2 {
+	if p1.Content != "hi" || p1.StartLine != 1 || p1.EndLine != 1 || p1.TotalLines != 6 || !p1.Truncated || p1.NextOffset != 2 || !p1.WrappedLongLines {
 		t.Fatalf("p1 = %+v", p1)
 	}
 
-	// Starting on line 2 (30 bytes > maxBytes=10): truncates on a valid UTF-8 rune boundary (9 bytes = 3 runes).
-	p2, err := reader.ReadBlob(ctx, tools.ReadBlobRequest{ActionID: "act_utf8", Offset: 2, Limit: 10})
-	if err != nil {
-		t.Fatalf("p2 error = %v", err)
+	// Walk the wrapped UTF-8 chunks through the final line without losing a single byte.
+	var utf8Parts []string
+	offset := p1.NextOffset
+	for steps := 0; offset > 0 && steps < 10; steps++ {
+		pg, err := reader.ReadBlob(ctx, tools.ReadBlobRequest{ActionID: "act_utf8", Offset: offset, Limit: 10})
+		if err != nil {
+			t.Fatalf("offset=%d error = %v", offset, err)
+		}
+		if !utf8.ValidString(pg.Content) {
+			t.Fatalf("offset=%d produced invalid UTF-8: %q", offset, pg.Content)
+		}
+		if !pg.WrappedLongLines {
+			t.Fatalf("offset=%d expected WrappedLongLines=true", offset)
+		}
+		utf8Parts = append(utf8Parts, pg.Content)
+		offset = pg.NextOffset
 	}
-	if !utf8.ValidString(p2.Content) {
-		t.Fatalf("p2.Content is invalid UTF-8: %q", p2.Content)
+	if offset != 0 {
+		t.Fatalf("expected pagination to terminate cleanly, remaining offset=%d", offset)
 	}
-	if p2.Content != "中中中" || p2.StartLine != 2 || p2.EndLine != 2 || p2.TotalLines != 3 || !p2.Truncated || p2.NextOffset != 3 {
-		t.Fatalf("p2 = %+v", p2)
+	// Chunks 2..5 are the wrapped 30-byte line (9B+9B+9B+3B) and chunk 6 is "tail" (appended after chunk 5 with '\n').
+	if got := strings.Join(utf8Parts, ""); got != longUTF8+"\ntail" {
+		t.Fatalf("reconstructed wrapped UTF-8 + tail mismatch:\n got: %q\nwant: %q", got, longUTF8+"\ntail")
 	}
 
-	// Page 3 reads the remaining line cleanly.
-	p3, err := reader.ReadBlob(ctx, tools.ReadBlobRequest{ActionID: "act_utf8", Offset: 3, Limit: 10})
-	if err != nil {
-		t.Fatalf("p3 error = %v", err)
+	// Single-line 60-byte compact JSON is 100% reachable via ReadTool pagination without synthetic newlines.
+	singleJSON := `{"a":"1234567890","b":"1234567890","c":"123456789012345678"}`
+	if len(singleJSON) != 60 {
+		t.Fatalf("test fixture len = %d, want 60", len(singleJSON))
 	}
-	if p3.Content != "tail" || p3.StartLine != 3 || p3.EndLine != 3 || p3.Truncated {
-		t.Fatalf("p3 = %+v", p3)
+	writeBlobFile(t, dir, "act_single_json.txt", singleJSON)
+
+	rt := tools.NewReadTool(tools.ReadDeps{
+		Blobs: tools.NewFSBlobReader(dir, tools.WithBlobDefaultLimit(10), tools.WithBlobMaxBytes(16)),
+	})
+	var jsonBuf strings.Builder
+	offset = 1
+	pages := 0
+	for pages < 10 {
+		pages++
+		in, _ := json.Marshal(map[string]any{"path": "blob://act_single_json", "offset": offset, "limit": 10})
+		res, err := rt.Execute(ctx, core.Call{ToolName: tools.ToolNameRead, Input: in})
+		if err != nil || res.IsError {
+			t.Fatalf("single JSON page %d failed: res=%+v err=%v", pages, res, err)
+		}
+		if res.Metadata["wrapped_long_lines"] != "true" {
+			t.Fatalf("page %d missing wrapped_long_lines metadata: %+v", pages, res.Metadata)
+		}
+		if !strings.Contains(res.Output, "long lines wrapped into byte-bounded chunks") {
+			t.Fatalf("page %d header missing wrapped hint:\n%s", pages, res.Output)
+		}
+		parts := strings.SplitN(res.Output, "\n---\n", 2)
+		if len(parts) != 2 {
+			t.Fatalf("page %d malformed output:\n%s", pages, res.Output)
+		}
+		jsonBuf.WriteString(parts[1])
+		if res.Metadata["truncated"] != "true" {
+			break
+		}
+		if _, err := fmt.Sscanf(res.Metadata["next_offset"], "%d", &offset); err != nil {
+			t.Fatalf("parse next_offset %q: %v", res.Metadata["next_offset"], err)
+		}
+	}
+	if pages != 4 || jsonBuf.String() != singleJSON {
+		t.Fatalf("reconstructed single-line JSON: pages=%d got=%q want=%q", pages, jsonBuf.String(), singleJSON)
+	}
+
+	// Extreme maxBytes smaller than a single UTF-8 rune still advances cleanly without infinite loop.
+	tinyReader := tools.NewFSBlobReader(dir, tools.WithBlobMaxBytes(2))
+	writeBlobFile(t, dir, "act_tiny.txt", "中文")
+	t1, err := tinyReader.ReadBlob(ctx, tools.ReadBlobRequest{ActionID: "act_tiny", Offset: 1, Limit: 1})
+	if err != nil || t1.Content != "中" || t1.NextOffset != 2 || !t1.WrappedLongLines {
+		t.Fatalf("tiny chunk 1 = (%+v, %v)", t1, err)
+	}
+	t2, err := tinyReader.ReadBlob(ctx, tools.ReadBlobRequest{ActionID: "act_tiny", Offset: 2, Limit: 1})
+	if err != nil || t2.Content != "文" || t2.Truncated || t2.NextOffset != 0 {
+		t.Fatalf("tiny chunk 2 = (%+v, %v)", t2, err)
 	}
 }
 
@@ -343,25 +402,45 @@ func TestFSBlobReader_ActionExecutorRealBlobRoundtrip(t *testing.T) {
 		t.Fatalf("expected externalized blob %s.txt, got %+v", actionID, act)
 	}
 
-	// Now read the real externalized blob back via ReadTool + FSBlobReader in two pages.
+	// Now read the real externalized blob back via ReadTool + FSBlobReader in exactly 3 bounded pages.
 	readTool := tools.NewReadTool(tools.ReadDeps{
 		Blobs: tools.NewFSBlobReader(filepath.Join(homeDir, "blobs")),
 	})
 
+	wantPages := []struct {
+		startLine  string
+		endLine    string
+		truncated  string
+		nextOffset string
+	}{
+		{startLine: "1", endLine: "5", truncated: "true", nextOffset: "6"},
+		{startLine: "6", endLine: "10", truncated: "true", nextOffset: "11"},
+		{startLine: "11", endLine: "12", truncated: "false", nextOffset: ""},
+	}
+
 	var reconstructed []string
 	offset := 1
-	for {
+	for pageIdx := 0; pageIdx < len(wantPages)+1; pageIdx++ {
+		if pageIdx >= len(wantPages) {
+			t.Fatalf("pagination exceeded expected %d pages (next offset=%d)", len(wantPages), offset)
+		}
 		in, _ := json.Marshal(map[string]any{
 			"path":   "blob://" + actionID,
 			"offset": offset,
 			"limit":  5,
 		})
-		res, err := readTool.Execute(ctx, core.Call{ToolName: tools.ToolNameRead, Input: in})
+		res, err := readTool.Execute(ctx, core.Call{ToolName: tools.ToolNameRead, SessionID: sess.ID, Input: in})
 		if err != nil {
 			t.Fatalf("read blob offset=%d err = %v", offset, err)
 		}
 		if res.IsError {
 			t.Fatalf("read blob offset=%d returned error result: %s", offset, res.Output)
+		}
+		wp := wantPages[pageIdx]
+		if res.Metadata["start_line"] != wp.startLine || res.Metadata["end_line"] != wp.endLine ||
+			res.Metadata["total_lines"] != "12" || res.Metadata["truncated"] != wp.truncated ||
+			res.Metadata["next_offset"] != wp.nextOffset {
+			t.Fatalf("page %d metadata = %+v, want %+v", pageIdx+1, res.Metadata, wp)
 		}
 		parts := strings.SplitN(res.Output, "\n---\n", 2)
 		if len(parts) != 2 {
@@ -369,6 +448,9 @@ func TestFSBlobReader_ActionExecutorRealBlobRoundtrip(t *testing.T) {
 		}
 		reconstructed = append(reconstructed, parts[1])
 		if res.Metadata["truncated"] != "true" {
+			if pageIdx != len(wantPages)-1 {
+				t.Fatalf("stopped early at page %d, want %d pages", pageIdx+1, len(wantPages))
+			}
 			break
 		}
 		if _, err := fmt.Sscanf(res.Metadata["next_offset"], "%d", &offset); err != nil {

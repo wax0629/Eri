@@ -33,13 +33,14 @@ func TestWriteTool_ClassifyCallAndNonWorkspaceRejection(t *testing.T) {
 		t.Fatalf("Schema() did not return an independent clone")
 	}
 
-	// Valid workspace paths resolve to workspace:<rel-path> with SideEffectMutating.
+	// Valid workspace paths (including canonical workspace: echo) resolve to workspace:<rel-path> with SideEffectMutating.
 	for _, tc := range []struct {
 		input      string
 		wantTarget string
 	}{
 		{`{"path":"src/new.go","content":"package src"}`, "workspace:src/new.go"},
 		{`{"path":"file://./docs/readme.md","content":"hi"}`, "workspace:docs/readme.md"},
+		{`{"path":"workspace:src/new.go","content":"hi"}`, "workspace:src/new.go"},
 	} {
 		meta, err := core.ResolveCallMetadata(ctx, wt, core.Call{ToolName: tools.ToolNameWrite, Input: json.RawMessage(tc.input)})
 		if err != nil {
@@ -50,32 +51,52 @@ func TestWriteTool_ClassifyCallAndNonWorkspaceRejection(t *testing.T) {
 		}
 	}
 
-	// Non-workspace targets must be rejected by ClassifyCall with ErrUnsupportedTargetKind.
+	// Non-workspace targets (both URI schemes and echoed canonical ResolvedTarget forms) must be rejected.
 	nonWorkspace := []struct {
 		target       string
 		wantResolved string
 	}{
 		{"https://example.com/file.txt", "web:https://example.com/file.txt"},
 		{"http://example.com/a", "web:http://example.com/a"},
+		{"web:https://example.com/a", "web:https://example.com/a"},
 		{"blob://act_123", "blob:act_123"},
+		{"blob:act_123", "blob:act_123"},
 		{"memory://global/MEMORY.md", "memory:global/MEMORY.md"},
+		{"memory:global/MEMORY.md", "memory:global/MEMORY.md"},
 		{"skill://dream/SKILL.md", "skill:dream/SKILL.md"},
+		{"skill:dream/SKILL.md", "skill:dream/SKILL.md"},
 	}
 	for _, tc := range nonWorkspace {
 		in, _ := json.Marshal(map[string]any{"path": tc.target, "content": "x"})
+		directMeta, directErr := wt.ClassifyCall(ctx, core.Call{ToolName: tools.ToolNameWrite, Input: in})
+		if !errors.Is(directErr, tools.ErrUnsupportedTargetKind) || directMeta.SideEffect != core.SideEffectUnknown || directMeta.ResolvedTarget != tc.wantResolved {
+			t.Fatalf("direct ClassifyCall(%s) = (%+v, %v), want ErrUnsupportedTargetKind + unknown", tc.target, directMeta, directErr)
+		}
 		meta, err := core.ResolveCallMetadata(ctx, wt, core.Call{ToolName: tools.ToolNameWrite, Input: in})
 		if !errors.Is(err, tools.ErrUnsupportedTargetKind) {
-			t.Fatalf("ClassifyCall(%s) err = %v, want ErrUnsupportedTargetKind", tc.target, err)
+			t.Fatalf("ResolveCallMetadata(%s) err = %v, want ErrUnsupportedTargetKind", tc.target, err)
 		}
 		if meta.ResolvedTarget != tc.wantResolved || meta.SideEffect != core.SideEffectUnknown {
-			t.Fatalf("ClassifyCall(%s) meta = %+v, want target=%q unknown", tc.target, meta, tc.wantResolved)
+			t.Fatalf("ResolveCallMetadata(%s) meta = %+v, want target=%q unknown", tc.target, meta, tc.wantResolved)
 		}
 	}
 
-	// Invalid path/JSON rejected.
-	for _, raw := range []string{``, `{}`, `{"path":"../escape.go","content":"x"}`, `{"path":"/etc/passwd","content":"x"}`} {
-		if _, err := core.ResolveCallMetadata(ctx, wt, core.Call{ToolName: tools.ToolNameWrite, Input: json.RawMessage(raw)}); !errors.Is(err, tools.ErrInvalidResourceTarget) {
-			t.Fatalf("ClassifyCall(%s) err = %v, want ErrInvalidResourceTarget", raw, err)
+	// Invalid path/JSON/single-colon/nested/unknown-field rejected with SideEffectUnknown.
+	for _, raw := range []string{
+		``,
+		`{}`,
+		`{"path":"../escape.go","content":"x"}`,
+		`{"path":"/etc/passwd","content":"x"}`,
+		`{"path":"file:/etc/passwd","content":"x"}`,
+		`{"path":"data:text/plain,hi","content":"x"}`,
+		`{"path":"workspace:workspace:src/main.go","content":"x"}`,
+		`{"path":"src/main.go","content":"x","expectedVersion":"v1"}`,
+		`{"path":"src/main.go","content":"x","createOnly":true}`,
+		`{"path":"src/main.go","content":"x"}{"extra":1}`,
+	} {
+		m, err := wt.ClassifyCall(ctx, core.Call{ToolName: tools.ToolNameWrite, Input: json.RawMessage(raw)})
+		if !errors.Is(err, tools.ErrInvalidResourceTarget) || m.SideEffect != core.SideEffectUnknown {
+			t.Fatalf("ClassifyCall(%s) = (%+v, %v), want ErrInvalidResourceTarget + unknown", raw, m, err)
 		}
 	}
 
@@ -210,17 +231,42 @@ func TestWriteTool_ValidationAndErrorMappings(t *testing.T) {
 		t.Fatalf("non-workspace target = (%+v, %v), want unsupported_target", badScheme, err)
 	}
 
+	// Unknown fields and concatenated JSON objects must be rejected before calling FileWriter (guards #5 §3.2 #8).
+	backendCalls := 0
+	guarded := tools.NewWriteTool(stubFileWriter{fn: func(_ context.Context, _ tools.WriteFileRequest) (tools.WriteFileResult, error) {
+		backendCalls++
+		return tools.WriteFileResult{}, nil
+	}})
+	for _, tc := range []struct {
+		name     string
+		input    string
+		wantHint string
+	}{
+		{"typo_expectedVersion", `{"path":"src/main.go","content":"clobber","expectedVersion":"sha256:stale"}`, "expectedVersion"},
+		{"typo_createOnly", `{"path":"src/main.go","content":"clobber","createOnly":true}`, "createOnly"},
+		{"typo_create_ony", `{"path":"src/main.go","content":"clobber","create_ony":true}`, "create_ony"},
+		{"concatenated_json", `{"path":"a.go","content":"x"}{"extra":1}`, "single JSON object"},
+	} {
+		r, err := guarded.Execute(ctx, core.Call{ToolName: tools.ToolNameWrite, Input: json.RawMessage(tc.input)})
+		if err != nil || !r.IsError || r.Metadata["error_code"] != "invalid_arguments" || !strings.Contains(r.Output, tc.wantHint) {
+			t.Fatalf("%s: got (%+v, %v), want invalid_arguments containing %q", tc.name, r, err, tc.wantHint)
+		}
+	}
+	if backendCalls != 0 {
+		t.Fatalf("unknown/malformed inputs must never reach FileWriter, got %d calls", backendCalls)
+	}
+
 	// Backend error mappings.
 	wt := tools.NewWriteTool(stubFileWriter{fn: func(_ context.Context, req tools.WriteFileRequest) (tools.WriteFileResult, error) {
 		switch req.Path {
-		case "exists.go":
+		case "exists.go", " leading.txt":
 			return tools.WriteFileResult{}, fs.ErrExist
 		case "unavail.go":
 			return tools.WriteFileResult{}, fmt.Errorf("%w: untrusted", tools.ErrCapabilityUnavailable)
 		case "io.go":
 			return tools.WriteFileResult{}, errors.New("disk full")
-		case "cancel.go":
-			return tools.WriteFileResult{}, context.Canceled
+		case "sub_timeout.go":
+			return tools.WriteFileResult{}, fmt.Errorf("lock wait timed out: %w", context.DeadlineExceeded)
 		default:
 			return tools.WriteFileResult{}, tools.ErrVersionConflict
 		}
@@ -233,6 +279,7 @@ func TestWriteTool_ValidationAndErrorMappings(t *testing.T) {
 		{"exists.go", "already_exists"},
 		{"unavail.go", "capability_unavailable"},
 		{"io.go", "write_failed"},
+		{"sub_timeout.go", "write_failed"},
 		{"bare_vc.go", "version_conflict"},
 	} {
 		r, err := wt.Execute(ctx, core.Call{Input: json.RawMessage(`{"path":"` + tc.path + `","content":"x"}`)})
@@ -241,7 +288,23 @@ func TestWriteTool_ValidationAndErrorMappings(t *testing.T) {
 		}
 	}
 
-	if _, err := wt.Execute(ctx, core.Call{Input: json.RawMessage(`{"path":"cancel.go","content":"x"}`)}); !errors.Is(err, context.Canceled) {
+	// Retry hint preserves leading-space filenames via "./ " so re-calling read round-trips to the exact file.
+	leadRes, err := wt.Execute(ctx, core.Call{Input: json.RawMessage(`{"path":"./ leading.txt","content":"x","create_only":true}`)})
+	if err != nil || !leadRes.IsError || !strings.Contains(leadRes.Output, `"./ leading.txt"`) {
+		t.Fatalf("leading space retry hint = (%+v, %v), want quoted ./ leading.txt", leadRes, err)
+	}
+	roundtripTarget, err := tools.ParseResourceTarget("./ leading.txt")
+	if err != nil || roundtripTarget.Locator != " leading.txt" {
+		t.Fatalf("roundtrip leading-space target = (%+v, %v)", roundtripTarget, err)
+	}
+
+	// Caller context cancellation propagates as Go error.
+	execCtx, cancel := context.WithCancel(ctx)
+	cancelWT := tools.NewWriteTool(stubFileWriter{fn: func(c context.Context, _ tools.WriteFileRequest) (tools.WriteFileResult, error) {
+		cancel()
+		return tools.WriteFileResult{}, c.Err()
+	}})
+	if _, err := cancelWT.Execute(execCtx, core.Call{Input: json.RawMessage(`{"path":"a.go","content":"x"}`)}); !errors.Is(err, context.Canceled) {
 		t.Fatalf("canceled write err = %v, want context.Canceled", err)
 	}
 }

@@ -81,7 +81,7 @@ func (t *WriteTool) ClassifyCall(ctx context.Context, call core.Call) (core.Call
 	if err != nil {
 		return core.CallMetadata{
 			ResolvedTarget: target.ResolvedTarget,
-			SideEffect:     core.SideEffectMutating,
+			SideEffect:     core.SideEffectUnknown,
 		}, err
 	}
 	return core.CallMetadata{
@@ -181,14 +181,14 @@ func (t *WriteTool) Execute(ctx context.Context, call core.Call) (core.Result, e
 }
 
 func handleWriteError(ctx context.Context, target ResourceTarget, reqExpectedVersion string, err error) (core.Result, error) {
-	if isContextError(ctx, err) {
-		return core.Result{}, err
+	if ctxErr := ctx.Err(); ctxErr != nil {
+		return core.Result{}, ctxErr
 	}
 	switch {
 	case errors.Is(err, ErrVersionConflict):
 		return versionConflictResult("write", target, reqExpectedVersion, err), nil
 	case errors.Is(err, ErrAlreadyExists), errors.Is(err, fs.ErrExist):
-		msg := fmt.Sprintf("cannot create %s because it already exists (create_only=true); call read on %s first and retry write with expected_version or use edit", target.ResolvedTarget, target.Locator)
+		msg := fmt.Sprintf("cannot create %s because it already exists (create_only=true); call read on %q first and retry write with expected_version or use edit", target.ResolvedTarget, formatRetryPath(target.Locator))
 		return errorResult("already_exists", target.ResolvedTarget, msg, "resource_kind", string(target.Kind)), nil
 	case errors.Is(err, ErrCapabilityUnavailable):
 		return errorResult("capability_unavailable", target.ResolvedTarget, fmt.Sprintf("workspace file writer is unavailable for %s: %v", target.ResolvedTarget, err), "resource_kind", string(target.Kind)), nil
@@ -215,7 +215,7 @@ func versionConflictResult(op string, target ResourceTarget, reqExpectedVersion 
 		}
 		b.WriteByte(')')
 	}
-	fmt.Fprintf(&b, ". Call read on %q to inspect the latest content and version fingerprint, then retry %s with the updated expected_version.", target.Locator, op)
+	fmt.Fprintf(&b, ". Call read on %q to inspect the latest content and version fingerprint, then retry %s with the updated expected_version.", formatRetryPath(target.Locator), op)
 
 	return errorResult(
 		"version_conflict",
