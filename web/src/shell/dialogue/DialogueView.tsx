@@ -247,35 +247,66 @@ export function DialogueView() {
   };
 
   /*
-   * 仅在「同一会话追加新消息 / 流式增量（含思考与工具展开）」或「运行启动」时滚动到底部；
-   * 首次挂载与切换视图停靠时不强制滚动，切换会话时回到顶部。
+   * 滚动跟随策略：
+   * - 切入已有会话（含首次挂载打开已有会话或异步历史加载完成）时，自动直达底部查看最新消息；
+   * - 同一会话追加新消息或运行启动时，平滑滚动到底部；
+   * - 流式增量与内容增高期间，仅在用户停留在底部附近时跟随，不打断向上翻看历史。
    */
-  const prevSessionIdRef = useRef(activeSession.id);
+  const prevSessionIdRef = useRef<string | null>(null);
   const prevMessageCountRef = useRef(activeMessages.length);
   const prevRunActiveRef = useRef(isRunActive);
+  const pendingBottomScrollSessionRef = useRef<string | null>(activeSession.id || null);
 
   useEffect(() => {
     const el = scrollContainerRef.current;
-    const sessionChanged = prevSessionIdRef.current !== activeSession.id;
+    const isInitialMount = prevSessionIdRef.current === null;
+    const sessionChanged = !isInitialMount && prevSessionIdRef.current !== activeSession.id;
     const messageAppended =
-      !sessionChanged && activeMessages.length > prevMessageCountRef.current;
+      !isInitialMount && !sessionChanged && activeMessages.length > prevMessageCountRef.current;
     const runStarted = !prevRunActiveRef.current && isRunActive;
 
     prevSessionIdRef.current = activeSession.id;
     prevMessageCountRef.current = activeMessages.length;
     prevRunActiveRef.current = isRunActive;
 
+    if (sessionChanged) {
+      pendingBottomScrollSessionRef.current = activeSession.id || null;
+    }
+
     if (!el) return;
+
+    const needsSessionBottomSnap =
+      Boolean(activeSession.id) &&
+      pendingBottomScrollSessionRef.current === activeSession.id;
+
+    if (needsSessionBottomSnap) {
+      if (initialLoading || sessionLoading) {
+        return;
+      }
+      pendingBottomScrollSessionRef.current = null;
+      el.scrollTop = el.scrollHeight;
+      isNearBottomRef.current = true;
+      return;
+    }
+
     if (sessionChanged) {
       el.scrollTop = 0;
-      isNearBottomRef.current = el.scrollHeight - el.clientHeight < 120;
+      isNearBottomRef.current = true;
     } else if (messageAppended || runStarted) {
       isNearBottomRef.current = true;
       el.scrollTo({ top: el.scrollHeight, behavior: 'smooth' });
     } else if (hasStreamingDraft && isNearBottomRef.current) {
       el.scrollTop = el.scrollHeight;
     }
-  }, [activeMessages.length, streamSignature, hasStreamingDraft, isRunActive, activeSession.id]);
+  }, [
+    activeMessages.length,
+    streamSignature,
+    hasStreamingDraft,
+    isRunActive,
+    activeSession.id,
+    initialLoading,
+    sessionLoading,
+  ]);
 
   useEffect(() => {
     const contentEl = scrollContentRef.current;

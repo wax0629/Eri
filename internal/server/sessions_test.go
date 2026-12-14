@@ -1141,17 +1141,31 @@ func TestSessionAndRunThinkingLevelHTTPContract(t *testing.T) {
 		`{"up_to_seq":0,"thinking_level":"bad"}`)
 	assertAPIError(t, forkBad, http.StatusBadRequest, ErrCodeInvalidInput)
 
-	forkInherit := decodeBodyJSON[sessionResponse](t, doSessionRequest(handler, http.MethodPost, "/api/sessions/"+sess.ID+"/fork", `{"up_to_seq":0}`))
-	if forkInherit.ThinkingLevel != model.ThinkingLevelLow {
-		t.Fatalf("fork inherit thinking_level = %q, want low", forkInherit.ThinkingLevel)
+	forkInheritRec := doSessionRequest(handler, http.MethodPost, "/api/sessions/"+sess.ID+"/fork", `{"up_to_seq":0}`)
+	if forkInheritRec.Code != http.StatusCreated {
+		t.Fatalf("POST /fork (inherit) status = %d, want 201 (body=%s)", forkInheritRec.Code, forkInheritRec.Body.String())
 	}
-	forkOverride := decodeBodyJSON[sessionResponse](t, doSessionRequest(handler, http.MethodPost, "/api/sessions/"+sess.ID+"/fork", `{"up_to_seq":0,"thinking_level":"max"}`))
-	if forkOverride.ThinkingLevel != model.ThinkingLevelMax {
-		t.Fatalf("fork override thinking_level = %q, want max", forkOverride.ThinkingLevel)
+	forkInherit := decodeBodyJSON[sessionResponse](t, forkInheritRec)
+	if forkInherit.ID == "" || forkInherit.ID == sess.ID || forkInherit.ParentSessionID != sess.ID || forkInherit.ThinkingLevel != model.ThinkingLevelLow {
+		t.Fatalf("fork inherit = %+v, want child of %s with thinking_level=low", forkInherit, sess.ID)
 	}
-	forkClear := decodeBodyJSON[sessionResponse](t, doSessionRequest(handler, http.MethodPost, "/api/sessions/"+sess.ID+"/fork", `{"up_to_seq":0,"thinking_level":""}`))
-	if forkClear.ThinkingLevel != "" {
-		t.Fatalf("fork clear thinking_level = %q, want empty", forkClear.ThinkingLevel)
+
+	forkOverrideRec := doSessionRequest(handler, http.MethodPost, "/api/sessions/"+sess.ID+"/fork", `{"up_to_seq":0,"thinking_level":"max"}`)
+	if forkOverrideRec.Code != http.StatusCreated {
+		t.Fatalf("POST /fork (override) status = %d, want 201 (body=%s)", forkOverrideRec.Code, forkOverrideRec.Body.String())
+	}
+	forkOverride := decodeBodyJSON[sessionResponse](t, forkOverrideRec)
+	if forkOverride.ID == "" || forkOverride.ID == sess.ID || forkOverride.ParentSessionID != sess.ID || forkOverride.ThinkingLevel != model.ThinkingLevelMax {
+		t.Fatalf("fork override = %+v, want child of %s with thinking_level=max", forkOverride, sess.ID)
+	}
+
+	forkClearRec := doSessionRequest(handler, http.MethodPost, "/api/sessions/"+sess.ID+"/fork", `{"up_to_seq":0,"thinking_level":""}`)
+	if forkClearRec.Code != http.StatusCreated {
+		t.Fatalf("POST /fork (clear) status = %d, want 201 (body=%s)", forkClearRec.Code, forkClearRec.Body.String())
+	}
+	forkClear := decodeBodyJSON[sessionResponse](t, forkClearRec)
+	if forkClear.ID == "" || forkClear.ID == sess.ID || forkClear.ParentSessionID != sess.ID || forkClear.ThinkingLevel != "" {
+		t.Fatalf("fork clear = %+v, want child of %s with empty thinking_level", forkClear, sess.ID)
 	}
 
 	// 4. POST /messages and /steer validate thinking_level and pass valid overrides through to provider.

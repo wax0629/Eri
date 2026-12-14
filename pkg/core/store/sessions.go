@@ -16,7 +16,16 @@ const (
 	projectCols = `id, name, repo_ref, metadata_json, created_at, updated_at`
 	sessionCols = `id, project_id, parent_session_id, forked_up_to_seq,
 		title, active_model, thinking_level, paused, archived_at, version, metadata_json, created_at, updated_at`
+	sessionColsLegacyNoThinking = `id, project_id, parent_session_id, forked_up_to_seq,
+		title, active_model, '' AS thinking_level, paused, archived_at, version, metadata_json, created_at, updated_at`
 )
+
+func (s *Store) sessionSelectCols() string {
+	if s != nil && s.legacySessionsNoThinkingLevel {
+		return sessionColsLegacyNoThinking
+	}
+	return sessionCols
+}
 
 func validateSessionThinkingLevel(level model.ThinkingLevel) error {
 	if level != "" && !level.IsValid() {
@@ -167,7 +176,7 @@ func (s *Store) CreateSession(ctx context.Context, sess Session) (Session, error
 
 // GetSession loads a Session by ID, returning ErrNotFound when absent.
 func (s *Store) GetSession(ctx context.Context, id string) (Session, error) {
-	return readOne(ctx, s, `SELECT `+sessionCols+` FROM sessions WHERE id = ?`, scanSession, id)
+	return readOne(ctx, s, `SELECT `+s.sessionSelectCols()+` FROM sessions WHERE id = ?`, scanSession, id)
 }
 
 func sessionFilterClauses(filter ListSessionsFilter) ([]string, []any) {
@@ -187,7 +196,7 @@ func sessionFilterClauses(filter ListSessionsFilter) ([]string, []any) {
 // By default archived sessions are excluded unless filter.IncludeArchived is true.
 func (s *Store) ListSessions(ctx context.Context, filter ListSessionsFilter) ([]Session, error) {
 	conds, args := sessionFilterClauses(filter)
-	query := `SELECT ` + sessionCols + ` FROM sessions`
+	query := `SELECT ` + s.sessionSelectCols() + ` FROM sessions`
 	if len(conds) > 0 {
 		query += ` WHERE ` + strings.Join(conds, ` AND `)
 	}
@@ -221,7 +230,7 @@ func (s *Store) ListSessionsPage(ctx context.Context, filter ListSessionsFilter,
 			conds = append(conds, `(updated_at < ? OR (updated_at = ? AND id < ?))`)
 			args = append(args, anchorUpdatedAt, anchorUpdatedAt, page.Marker)
 		}
-		query := `SELECT ` + sessionCols + ` FROM sessions`
+		query := `SELECT ` + s.sessionSelectCols() + ` FROM sessions`
 		if len(conds) > 0 {
 			query += ` WHERE ` + strings.Join(conds, ` AND `)
 		}

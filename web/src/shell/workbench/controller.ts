@@ -946,18 +946,27 @@ export class WorkbenchController {
 
   private async patchSessionWithRetry(
     sessionId: string,
-    patch: Omit<DTO.SessionPatch, 'version'>
+    patchOrBuilder:
+      | Omit<DTO.SessionPatch, 'version'>
+      | ((current: Partial<DTO.Session> | undefined) => Omit<DTO.SessionPatch, 'version'>)
   ): Promise<DTO.Session> {
-    const current = this.collectMergedSessions().get(sessionId);
+    let current: Partial<DTO.Session> | undefined = this.collectMergedSessions().get(sessionId);
     let version = current?.version;
     if (!version || version < 1) {
       const fetched = await this.client.getSession(sessionId);
       this.sessionMutations.set(sessionId, fetched);
+      current = fetched;
       version = fetched.version;
     }
 
+    const resolvePatch = (sess: Partial<DTO.Session> | undefined): Omit<DTO.SessionPatch, 'version'> =>
+      typeof patchOrBuilder === 'function' ? patchOrBuilder(sess) : patchOrBuilder;
+
     try {
-      const updated = await this.client.patchSession(sessionId, { ...patch, version });
+      const updated = await this.client.patchSession(sessionId, {
+        ...resolvePatch(current),
+        version,
+      });
       this.sessionMutations.set(sessionId, updated);
       this.emit();
       return updated;
@@ -967,7 +976,7 @@ export class WorkbenchController {
         this.sessionMutations.set(sessionId, latest);
         this.emit();
         const retried = await this.client.patchSession(sessionId, {
-          ...patch,
+          ...resolvePatch(latest),
           version: latest.version,
         });
         this.sessionMutations.set(sessionId, retried);
@@ -1048,15 +1057,16 @@ export class WorkbenchController {
       this.notify(`已选择默认模型 ${label}`);
       return;
     }
-    const current = this.collectMergedSessions().get(sessionId);
-    const currentThinking = current?.thinking_level ?? '';
-    const alignedThinking = alignThinkingLevelForModel(currentThinking, targetCap);
-    const patch: Omit<DTO.SessionPatch, 'version'> = { active_model: modelId };
-    if (alignedThinking !== currentThinking) {
-      patch.thinking_level = alignedThinking;
-    }
     try {
-      await this.patchSessionWithRetry(sessionId, patch);
+      await this.patchSessionWithRetry(sessionId, (latest) => {
+        const currentThinking = latest?.thinking_level ?? '';
+        const alignedThinking = alignThinkingLevelForModel(currentThinking, targetCap);
+        const patch: Omit<DTO.SessionPatch, 'version'> = { active_model: modelId };
+        if (alignedThinking !== currentThinking) {
+          patch.thinking_level = alignedThinking;
+        }
+        return patch;
+      });
       this.notify(`已切换至 ${label}`);
     } catch (error) {
       this.notify(formatApiError(error, '切换模型失败'));
@@ -1096,14 +1106,14 @@ export class WorkbenchController {
       this.notify(`已切换至 ${label} ${levelDesc}`);
       return;
     }
-    const current = this.collectMergedSessions().get(sessionId);
-    const sameModel = current?.active_model === modelId;
-    const patch: Omit<DTO.SessionPatch, 'version'> = sameModel
-      ? { thinking_level: level }
-      : { active_model: modelId, thinking_level: level };
+    const sameModelInitially = this.collectMergedSessions().get(sessionId)?.active_model === modelId;
     try {
-      await this.patchSessionWithRetry(sessionId, patch);
-      this.notify(sameModel ? `${label} · ${levelDesc}` : `已切换至 ${label} ${levelDesc}`);
+      await this.patchSessionWithRetry(sessionId, (latest) =>
+        latest?.active_model === modelId
+          ? { thinking_level: level }
+          : { active_model: modelId, thinking_level: level }
+      );
+      this.notify(sameModelInitially ? `${label} · ${levelDesc}` : `已切换至 ${label} ${levelDesc}`);
     } catch (error) {
       this.notify(formatApiError(error, '切换模型与思考强度失败'));
     }

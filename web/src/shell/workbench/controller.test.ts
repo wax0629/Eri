@@ -1639,4 +1639,125 @@ describe('WorkbenchController live integration', () => {
       thinking_level: 'medium',
     });
   });
+
+  it('recomputes aligned thinking_level against latest session on 409 conflict retry', async () => {
+    const groupedModels: DTO.GroupedModels = {
+      favorites: [],
+      providers: [
+        {
+          provider_id: 'openai',
+          provider_name: 'OpenAI',
+          models: [
+            {
+              ref: 'openai/gpt-5',
+              provider_id: 'openai',
+              spec: {
+                provider: 'openai',
+                wire_api: 'openai-responses',
+                model: 'gpt-5',
+                display_name: 'GPT-5',
+                context_window: 400000,
+                reasoning: true,
+                default_thinking: 'medium',
+                thinking_level_map: {
+                  off: 'none',
+                  low: 'low',
+                  medium: 'medium',
+                  high: 'high',
+                },
+              },
+            },
+            {
+              ref: 'openai/o4-mini',
+              provider_id: 'openai',
+              spec: {
+                provider: 'openai',
+                wire_api: 'openai-responses',
+                model: 'o4-mini',
+                display_name: 'o4-mini',
+                context_window: 200000,
+                reasoning: true,
+                default_thinking: 'medium',
+                thinking_level_map: {
+                  low: 'low',
+                  medium: 'medium',
+                },
+              },
+            },
+          ],
+        },
+      ],
+    };
+    let serverSession = makeSession({
+      id: 'ses_race',
+      active_model: 'openai/gpt-5',
+      thinking_level: 'high',
+      version: 1,
+    });
+    const patchBodies: Record<string, unknown>[] = [];
+
+    const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      const method = init?.method ?? 'GET';
+      if (url === '/api/capabilities') return jsonRes(CAPS, { seq: 1 });
+      if (url === '/api/models') return jsonRes(groupedModels, { seq: 1 });
+      if (method === 'GET' && url.startsWith('/api/projects')) return jsonRes(pageBody([]), { seq: 1 });
+      if (method === 'GET' && url === '/api/sessions/ses_race') {
+        return jsonRes(serverSession, { seq: 2 });
+      }
+      if (method === 'GET' && url.startsWith('/api/sessions/ses_race/messages')) {
+        return jsonRes(pageBody([]), { seq: 1 });
+      }
+      if (method === 'GET' && url.startsWith('/api/sessions/ses_race/runs')) {
+        return jsonRes(pageBody([]), { seq: 1 });
+      }
+      if (method === 'GET' && url.startsWith('/api/sessions')) {
+        return jsonRes(pageBody([serverSession]), { seq: 1 });
+      }
+      if (method === 'PATCH' && url === '/api/sessions/ses_race') {
+        const body = parseBody(init);
+        patchBodies.push(body);
+        if (body.version === 1) {
+          // Concurrent client saved thinking_level="low" at version 2.
+          serverSession = { ...serverSession, version: 2, thinking_level: 'low' };
+          return jsonRes(
+            { error: { code: 'conflict', message: 'version mismatch' } },
+            { status: 409, seq: 2 }
+          );
+        }
+        serverSession = {
+          ...serverSession,
+          version: (body.version as number) + 1,
+          active_model: (body.active_model as string) ?? serverSession.active_model,
+          thinking_level:
+            'thinking_level' in body
+              ? (body.thinking_level as DTO.ThinkingLevel | '')
+              : serverSession.thinking_level,
+        };
+        return jsonRes(serverSession, { seq: 3 });
+      }
+      throw new Error(`Unexpected: ${method} ${url}`);
+    });
+    vi.stubGlobal('fetch', fetchMock);
+
+    const controller = new WorkbenchController();
+    stop = controller.start();
+    await waitForSSE(0);
+
+    await controller.setSessionModel('ses_race', 'openai/o4-mini');
+
+    // Attempt 1 clamped stale local "high" -> "medium", then hit 409.
+    expect(patchBodies[0]).toEqual({
+      version: 1,
+      active_model: 'openai/o4-mini',
+      thinking_level: 'medium',
+    });
+    // Attempt 2 recomputed against latest server "low" (supported by o4-mini) and preserved it.
+    expect(patchBodies[1]).toEqual({
+      version: 2,
+      active_model: 'openai/o4-mini',
+    });
+    expect(controller.getSnapshot().activeSession.modelId).toBe('openai/o4-mini');
+    expect(controller.getSnapshot().activeSession.thinkingLevel).toBe('low');
+  });
 });

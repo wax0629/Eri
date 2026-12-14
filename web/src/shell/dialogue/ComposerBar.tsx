@@ -274,12 +274,16 @@ export function ComposerBar({ isDocked = false }: { isDocked?: boolean }) {
               >
                 Thinking effort
               </div>
-              <div className="space-y-0.5">
+              <DropdownMenu.RadioGroup
+                value={rowThinkingLevel}
+                className="space-y-0.5"
+              >
                 {availableLevels.map((level) => {
                   const tierSelected = level === rowThinkingLevel;
                   return (
-                    <DropdownMenu.Item
+                    <DropdownMenu.RadioItem
                       key={`${item.key}:${level}`}
+                      value={level}
                       onSelect={() => {
                         if (setSessionModelAndThinking) {
                           void setSessionModelAndThinking(activeSession.id, item.id, level);
@@ -300,17 +304,17 @@ export function ComposerBar({ isDocked = false }: { isDocked?: boolean }) {
                       >
                         {getThinkingLevelLabel(level)}
                       </span>
-                      {tierSelected && (
+                      <DropdownMenu.ItemIndicator asChild>
                         <Check
                           size={14}
                           className="shrink-0"
                           style={{ color: 'var(--accent-text)' }}
                         />
-                      )}
-                    </DropdownMenu.Item>
+                      </DropdownMenu.ItemIndicator>
+                    </DropdownMenu.RadioItem>
                   );
                 })}
-              </div>
+              </DropdownMenu.RadioGroup>
             </DropdownMenu.SubContent>
           </DropdownMenu.Portal>
         </DropdownMenu.Sub>
