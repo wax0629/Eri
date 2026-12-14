@@ -1,4 +1,4 @@
-package tool
+package core
 
 import (
 	"context"
@@ -10,8 +10,6 @@ import (
 const profilePolicyHookName = "profile"
 
 // ToolProfile controls which registered tools are exposed to a Run.
-//
-//nolint:revive // ToolProfile is the canonical type name specified in Issues #5, #6, and #41.
 type ToolProfile string
 
 const (

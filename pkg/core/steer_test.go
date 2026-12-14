@@ -14,7 +14,6 @@ import (
 	"github.com/wax0629/eri/pkg/core"
 	"github.com/wax0629/eri/pkg/core/model"
 	"github.com/wax0629/eri/pkg/core/store"
-	"github.com/wax0629/eri/pkg/core/tool"
 )
 
 func waitForChan(t *testing.T, ch <-chan struct{}, label string) {
@@ -753,11 +752,11 @@ func TestAbortRunIsolationAndSlowToolCancellation(t *testing.T) {
 		slowStarted := make(chan struct{})
 		slowTool := &countTool{
 			name:       "slow_read",
-			sideEffect: tool.SideEffectReadOnly,
-			execFn: func(ctx context.Context, _ tool.Call) (tool.Result, error) {
+			sideEffect: core.SideEffectReadOnly,
+			execFn: func(ctx context.Context, _ core.Call) (core.Result, error) {
 				close(slowStarted)
 				<-ctx.Done()
-				return tool.Result{}, ctx.Err()
+				return core.Result{}, ctx.Err()
 			},
 		}
 		provA := model.NewReplayProvider([]model.ReplayTurn{
@@ -810,14 +809,14 @@ func TestAbortRunIsolationAndSlowToolCancellation(t *testing.T) {
 		})
 		quickTool := &countTool{
 			name:       "gated_read",
-			sideEffect: tool.SideEffectReadOnly,
-			execFn: func(ctx context.Context, _ tool.Call) (tool.Result, error) {
+			sideEffect: core.SideEffectReadOnly,
+			execFn: func(ctx context.Context, _ core.Call) (core.Result, error) {
 				close(toolBStarted)
 				select {
 				case <-releaseToolB:
-					return tool.Result{Output: "file-content"}, nil
+					return core.Result{Output: "file-content"}, nil
 				case <-ctx.Done():
-					return tool.Result{}, ctx.Err()
+					return core.Result{}, ctx.Err()
 				}
 			},
 		}

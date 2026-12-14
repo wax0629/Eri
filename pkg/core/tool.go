@@ -1,4 +1,4 @@
-package tool
+package core
 
 import (
 	"bytes"
@@ -7,7 +7,6 @@ import (
 	"errors"
 	"fmt"
 	"maps"
-	"reflect"
 	"unicode/utf8"
 
 	"github.com/wax0629/eri/pkg/core/model"
@@ -122,7 +121,7 @@ func (r Result) ToContentBlock(toolUseID, toolName string) model.ContentBlock {
 	}
 }
 
-// Tool defines the stateless contract implemented by core and extension tools.
+// Tool defines the stateless contract implemented by standard, module, and custom SDK tools.
 // Read-only implementations must be safe for concurrent Execute calls.
 type Tool interface {
 	Name() string
@@ -256,17 +255,4 @@ func normalizeSchema(raw json.RawMessage) (json.RawMessage, error) {
 		return nil, fmt.Errorf("%w: %w", ErrInvalidSchema, err)
 	}
 	return json.RawMessage(buf.Bytes()), nil
-}
-
-func isNilValue(x any) bool {
-	if x == nil {
-		return true
-	}
-	v := reflect.ValueOf(x)
-	switch v.Kind() {
-	case reflect.Chan, reflect.Ptr, reflect.Interface, reflect.Func, reflect.Map, reflect.Slice:
-		return v.IsNil()
-	default:
-		return false
-	}
 }

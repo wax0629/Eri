@@ -16,7 +16,7 @@ export const inspectorPack: PackDefinition = {
   tagline: '5-Bucket Trace 耗时与计费、4-Layer Context 构成与 WAL Inbox',
   description: '独立提供 Trace、Context、Inbox 三项检视视图，与其他 Pack 零耦合。',
   category: 'builtin',
-  backendModules: ['pkg/ext/telemetry', 'pkg/ext/context'],
+  backendModules: ['pkg/modules/telemetry', 'pkg/modules/context'],
   contributedSlots: ['sidebar'],
   sidebarViews: [
     {

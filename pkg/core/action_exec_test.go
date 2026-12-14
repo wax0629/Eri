@@ -19,7 +19,6 @@ import (
 	"github.com/wax0629/eri/pkg/core"
 	"github.com/wax0629/eri/pkg/core/model"
 	"github.com/wax0629/eri/pkg/core/store"
-	"github.com/wax0629/eri/pkg/core/tool"
 )
 
 type execEnv struct {
@@ -47,7 +46,7 @@ func newExecEnv(t *testing.T) *execEnv {
 	return &execEnv{store: st, bus: bus, session: sess}
 }
 
-func (e *execEnv) createRun(t *testing.T, profile tool.ToolProfile) store.Run {
+func (e *execEnv) createRun(t *testing.T, profile core.ToolProfile) store.Run {
 	t.Helper()
 	run, err := e.store.CreateRun(context.Background(), store.Run{
 		SessionID: e.session.ID, ToolProfile: string(profile), Status: store.RunStatusRunning,
@@ -87,35 +86,35 @@ func (e *execEnv) prepareAndCommit(t *testing.T, exec *core.ActionExecutor, run 
 
 type testTool struct {
 	name       string
-	sideEffect tool.SideEffect
+	sideEffect core.SideEffect
 	calls      atomic.Int32
-	execFn     func(ctx context.Context, call tool.Call) (tool.Result, error)
+	execFn     func(ctx context.Context, call core.Call) (core.Result, error)
 }
 
 func (t *testTool) Name() string                { return t.name }
 func (t *testTool) Description() string         { return "test tool " + t.name }
 func (t *testTool) Schema() json.RawMessage     { return json.RawMessage(`{"type":"object"}`) }
-func (t *testTool) SideEffect() tool.SideEffect { return t.sideEffect }
-func (t *testTool) Execute(ctx context.Context, call tool.Call) (tool.Result, error) {
+func (t *testTool) SideEffect() core.SideEffect { return t.sideEffect }
+func (t *testTool) Execute(ctx context.Context, call core.Call) (core.Result, error) {
 	t.calls.Add(1)
 	if t.execFn != nil {
 		return t.execFn(ctx, call)
 	}
-	return tool.Result{Output: t.name + ":" + call.ToolUseID}, nil
+	return core.Result{Output: t.name + ":" + call.ToolUseID}, nil
 }
 
 type testClassifierTool struct {
 	testTool
-	classifyFn func(ctx context.Context, call tool.Call) (tool.CallMetadata, error)
+	classifyFn func(ctx context.Context, call core.Call) (core.CallMetadata, error)
 }
 
-func (t *testClassifierTool) ClassifyCall(ctx context.Context, call tool.Call) (tool.CallMetadata, error) {
+func (t *testClassifierTool) ClassifyCall(ctx context.Context, call core.Call) (core.CallMetadata, error) {
 	return t.classifyFn(ctx, call)
 }
 
-func mustRegistry(t *testing.T, tools ...tool.Tool) *tool.Registry {
+func mustRegistry(t *testing.T, tools ...core.Tool) *core.Registry {
 	t.Helper()
-	reg := tool.NewRegistry()
+	reg := core.NewRegistry()
 	if err := reg.Register(tools...); err != nil {
 		t.Fatalf("Registry.Register() error: %v", err)
 	}
@@ -163,7 +162,7 @@ func TestActionExecutorConfigAndInputValidation(t *testing.T) {
 	}
 
 	env := newExecEnv(t)
-	run := env.createRun(t, tool.ToolProfileFull)
+	run := env.createRun(t, core.ToolProfileFull)
 	exec := mustExecutor(t, core.ActionExecutorConfig{Store: env.store})
 
 	if got, err := exec.PrepareStepActions(context.Background(), run, 1, nil); err != nil || len(got) != 0 {
@@ -225,29 +224,29 @@ func TestPrepareStepActionsConservativeSideEffectAndBadArgsCommit(t *testing.T) 
 	t.Parallel()
 
 	env := newExecEnv(t)
-	run := env.createRun(t, tool.ToolProfileFull)
+	run := env.createRun(t, core.ToolProfileFull)
 
 	mcp := &testClassifierTool{
-		testTool: testTool{name: "call_mcp_tool", sideEffect: tool.SideEffectUnknown},
-		classifyFn: func(_ context.Context, call tool.Call) (tool.CallMetadata, error) {
+		testTool: testTool{name: "call_mcp_tool", sideEffect: core.SideEffectUnknown},
+		classifyFn: func(_ context.Context, call core.Call) (core.CallMetadata, error) {
 			var args struct {
 				Target string `json:"target"`
 			}
 			_ = json.Unmarshal(call.Input, &args)
 			switch args.Target {
 			case "ro":
-				return tool.CallMetadata{ResolvedTarget: "srv/ro", SideEffect: tool.SideEffectReadOnly}, nil
+				return core.CallMetadata{ResolvedTarget: "srv/ro", SideEffect: core.SideEffectReadOnly}, nil
 			case "rw":
-				return tool.CallMetadata{ResolvedTarget: "srv/rw", SideEffect: tool.SideEffectMutating}, nil
+				return core.CallMetadata{ResolvedTarget: "srv/rw", SideEffect: core.SideEffectMutating}, nil
 			default:
-				return tool.CallMetadata{ResolvedTarget: "srv/bad"}, errors.New("unknown mcp target")
+				return core.CallMetadata{ResolvedTarget: "srv/bad"}, errors.New("unknown mcp target")
 			}
 		},
 	}
 	reg := mustRegistry(t,
-		&testTool{name: "read", sideEffect: tool.SideEffectReadOnly},
-		&testTool{name: "write", sideEffect: tool.SideEffectMutating},
-		&testTool{name: "opaque", sideEffect: tool.SideEffectUnknown},
+		&testTool{name: "read", sideEffect: core.SideEffectReadOnly},
+		&testTool{name: "write", sideEffect: core.SideEffectMutating},
+		&testTool{name: "opaque", sideEffect: core.SideEffectUnknown},
 		mcp,
 	)
 	exec := mustExecutor(t, core.ActionExecutorConfig{Store: env.store, Tools: reg})
@@ -297,10 +296,10 @@ func TestPrepareStepActionsConservativeSideEffectAndBadArgsCommit(t *testing.T) 
 	// Cancellation during PrepareStepActions classifier call aborts immediately.
 	ctx, cancel := context.WithCancel(context.Background())
 	cancelTool := &testClassifierTool{
-		testTool: testTool{name: "cancel_cls", sideEffect: tool.SideEffectUnknown},
-		classifyFn: func(c context.Context, _ tool.Call) (tool.CallMetadata, error) {
+		testTool: testTool{name: "cancel_cls", sideEffect: core.SideEffectUnknown},
+		classifyFn: func(c context.Context, _ core.Call) (core.CallMetadata, error) {
 			cancel()
-			return tool.CallMetadata{}, c.Err()
+			return core.CallMetadata{}, c.Err()
 		},
 	}
 	exec2 := mustExecutor(t, core.ActionExecutorConfig{Store: env.store, Tools: mustRegistry(t, cancelTool)})
@@ -313,7 +312,7 @@ func TestExecuteStepActionsReadOnlyConcurrentBarrier(t *testing.T) {
 	t.Parallel()
 
 	env := newExecEnv(t)
-	run := env.createRun(t, tool.ToolProfileFull)
+	run := env.createRun(t, core.ToolProfileFull)
 	sub := mustSubscribe(t, env.bus, core.SubscribeOptions{SessionID: env.session.ID})
 	t.Cleanup(func() { _ = sub.Close() })
 
@@ -321,8 +320,8 @@ func TestExecuteStepActionsReadOnlyConcurrentBarrier(t *testing.T) {
 	allArrived, slot2Done := make(chan struct{}), make(chan struct{})
 
 	readTool := &testTool{
-		name: "read", sideEffect: tool.SideEffectReadOnly,
-		execFn: func(ctx context.Context, call tool.Call) (tool.Result, error) {
+		name: "read", sideEffect: core.SideEffectReadOnly,
+		execFn: func(ctx context.Context, call core.Call) (core.Result, error) {
 			recordMax(&maxInFlight, inFlight.Add(1))
 			defer inFlight.Add(-1)
 			if arrived.Add(1) == 3 {
@@ -331,19 +330,19 @@ func TestExecuteStepActionsReadOnlyConcurrentBarrier(t *testing.T) {
 			select {
 			case <-allArrived:
 			case <-ctx.Done():
-				return tool.Result{}, ctx.Err()
+				return core.Result{}, ctx.Err()
 			}
 			if call.ToolUseID == "call_0" {
 				select {
 				case <-slot2Done:
 				case <-ctx.Done():
-					return tool.Result{}, ctx.Err()
+					return core.Result{}, ctx.Err()
 				}
 			}
 			if call.ToolUseID == "call_2" {
 				close(slot2Done)
 			}
-			return tool.Result{Output: "ok:" + call.ToolUseID}, nil
+			return core.Result{Output: "ok:" + call.ToolUseID}, nil
 		},
 	}
 
@@ -413,21 +412,21 @@ func TestExecuteStepActionsSerialWhenAnySideEffect(t *testing.T) {
 
 	cases := []struct {
 		name           string
-		middleSE       tool.SideEffect
-		dynamicPrepare tool.SideEffect
-		dynamicExec    tool.SideEffect
+		middleSE       core.SideEffect
+		dynamicPrepare core.SideEffect
+		dynamicExec    core.SideEffect
 	}{
-		{"static mutating", tool.SideEffectMutating, "", ""},
-		{"static unknown", tool.SideEffectUnknown, "", ""},
-		{"classifier unknown", tool.SideEffectUnknown, tool.SideEffectUnknown, tool.SideEffectUnknown},
-		{"snapshot side_effect=true stays serial", tool.SideEffectUnknown, tool.SideEffectMutating, tool.SideEffectReadOnly},
+		{"static mutating", core.SideEffectMutating, "", ""},
+		{"static unknown", core.SideEffectUnknown, "", ""},
+		{"classifier unknown", core.SideEffectUnknown, core.SideEffectUnknown, core.SideEffectUnknown},
+		{"snapshot side_effect=true stays serial", core.SideEffectUnknown, core.SideEffectMutating, core.SideEffectReadOnly},
 	}
 
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
 			env := newExecEnv(t)
-			run := env.createRun(t, tool.ToolProfileFull)
+			run := env.createRun(t, core.ToolProfileFull)
 
 			var (
 				inFlight, maxInFlight atomic.Int32
@@ -435,24 +434,24 @@ func TestExecuteStepActionsSerialWhenAnySideEffect(t *testing.T) {
 				execOrder             []string
 				liveSE                atomic.Value
 			)
-			probeExec := func(_ context.Context, call tool.Call) (tool.Result, error) {
+			probeExec := func(_ context.Context, call core.Call) (core.Result, error) {
 				recordMax(&maxInFlight, inFlight.Add(1))
 				defer inFlight.Add(-1)
 				runtime.Gosched()
 				mu.Lock()
 				execOrder = append(execOrder, call.ToolUseID)
 				mu.Unlock()
-				return tool.Result{Output: "done:" + call.ToolUseID}, nil
+				return core.Result{Output: "done:" + call.ToolUseID}, nil
 			}
 
-			readT := &testTool{name: "read", sideEffect: tool.SideEffectReadOnly, execFn: probeExec}
-			var midT tool.Tool = &testTool{name: "mid", sideEffect: tc.middleSE, execFn: probeExec}
+			readT := &testTool{name: "read", sideEffect: core.SideEffectReadOnly, execFn: probeExec}
+			var midT core.Tool = &testTool{name: "mid", sideEffect: tc.middleSE, execFn: probeExec}
 			if tc.dynamicPrepare != "" {
 				liveSE.Store(tc.dynamicPrepare)
 				midT = &testClassifierTool{
 					testTool: testTool{name: "mid", sideEffect: tc.middleSE, execFn: probeExec},
-					classifyFn: func(_ context.Context, _ tool.Call) (tool.CallMetadata, error) {
-						return tool.CallMetadata{ResolvedTarget: "srv/mid", SideEffect: liveSE.Load().(tool.SideEffect)}, nil
+					classifyFn: func(_ context.Context, _ core.Call) (core.CallMetadata, error) {
+						return core.CallMetadata{ResolvedTarget: "srv/mid", SideEffect: liveSE.Load().(core.SideEffect)}, nil
 					},
 				}
 			}
@@ -488,39 +487,39 @@ func TestExecuteStepActionsPreExecutionBlockedZeroExec(t *testing.T) {
 	t.Parallel()
 
 	env := newExecEnv(t)
-	run := env.createRun(t, tool.ToolProfileReadOnly)
+	run := env.createRun(t, core.ToolProfileReadOnly)
 	sub := mustSubscribe(t, env.bus, core.SubscribeOptions{SessionID: env.session.ID})
 	t.Cleanup(func() { _ = sub.Close() })
 
 	var observedInput string
 	readT := &testTool{
-		name: "read", sideEffect: tool.SideEffectReadOnly,
-		execFn: func(_ context.Context, call tool.Call) (tool.Result, error) {
+		name: "read", sideEffect: core.SideEffectReadOnly,
+		execFn: func(_ context.Context, call core.Call) (core.Result, error) {
 			observedInput = string(call.Input)
-			return tool.Result{Output: "read:" + call.ToolUseID}, nil
+			return core.Result{Output: "read:" + call.ToolUseID}, nil
 		},
 	}
-	writeT := &testTool{name: "write", sideEffect: tool.SideEffectMutating}
-	deniedReadT := &testTool{name: "secret_read", sideEffect: tool.SideEffectReadOnly}
-	errPolicyT := &testTool{name: "flaky_policy_read", sideEffect: tool.SideEffectReadOnly}
+	writeT := &testTool{name: "write", sideEffect: core.SideEffectMutating}
+	deniedReadT := &testTool{name: "secret_read", sideEffect: core.SideEffectReadOnly}
+	errPolicyT := &testTool{name: "flaky_policy_read", sideEffect: core.SideEffectReadOnly}
 	mcpT := &testClassifierTool{
-		testTool: testTool{name: "call_mcp_tool", sideEffect: tool.SideEffectUnknown},
-		classifyFn: func(_ context.Context, call tool.Call) (tool.CallMetadata, error) {
+		testTool: testTool{name: "call_mcp_tool", sideEffect: core.SideEffectUnknown},
+		classifyFn: func(_ context.Context, call core.Call) (core.CallMetadata, error) {
 			switch {
 			case strings.Contains(string(call.Input), `"fail"`):
-				return tool.CallMetadata{}, errors.New("mcp server offline")
+				return core.CallMetadata{}, errors.New("mcp server offline")
 			case strings.Contains(string(call.Input), `"mutating"`):
-				return tool.CallMetadata{ResolvedTarget: "mcp/rw", SideEffect: tool.SideEffectMutating}, nil
+				return core.CallMetadata{ResolvedTarget: "mcp/rw", SideEffect: core.SideEffectMutating}, nil
 			case strings.Contains(string(call.Input), `"unknown"`):
-				return tool.CallMetadata{ResolvedTarget: "mcp/unk", SideEffect: tool.SideEffectUnknown}, nil
+				return core.CallMetadata{ResolvedTarget: "mcp/unk", SideEffect: core.SideEffectUnknown}, nil
 			default:
-				return tool.CallMetadata{ResolvedTarget: "mcp/ro", SideEffect: tool.SideEffectReadOnly}, nil
+				return core.CallMetadata{ResolvedTarget: "mcp/ro", SideEffect: core.SideEffectReadOnly}, nil
 			}
 		},
 	}
 
-	var sawMCPReq tool.PolicyRequest
-	customPolicies := tool.NewPolicyChain(tool.PolicyHookFunc(func(_ context.Context, req tool.PolicyRequest) (tool.PolicyDecision, error) {
+	var sawMCPReq core.PolicyRequest
+	customPolicies := core.NewPolicyChain(core.PolicyHookFunc(func(_ context.Context, req core.PolicyRequest) (core.PolicyDecision, error) {
 		// Mutate copies inside PolicyHook to prove isolation from Tool.Execute.
 		if len(req.Call.Input) > 0 {
 			req.Call.Input[0] = 'X'
@@ -530,14 +529,14 @@ func TestExecuteStepActionsPreExecutionBlockedZeroExec(t *testing.T) {
 		}
 		switch req.Call.ToolName {
 		case "secret_read":
-			return tool.DenyDecision("forbidden secret path"), nil
+			return core.DenyDecision("forbidden secret path"), nil
 		case "flaky_policy_read":
-			return tool.PolicyDecision{}, errors.New("policy backend unavailable")
+			return core.PolicyDecision{}, errors.New("policy backend unavailable")
 		case "call_mcp_tool":
 			sawMCPReq = req
-			return tool.AllowDecision(), nil
+			return core.AllowDecision(), nil
 		default:
-			return tool.AllowDecision(), nil
+			return core.AllowDecision(), nil
 		}
 	}))
 
@@ -546,7 +545,7 @@ func TestExecuteStepActionsPreExecutionBlockedZeroExec(t *testing.T) {
 		Tools:      mustRegistry(t, readT, writeT, deniedReadT, errPolicyT, mcpT),
 		Policies:   customPolicies,
 		Events:     env.bus,
-		FilterOpts: []tool.FilterOption{tool.WithAllowReadOnlyUnknown("call_mcp_tool")},
+		FilterOpts: []core.FilterOption{core.WithAllowReadOnlyUnknown("call_mcp_tool")},
 	})
 
 	actions := env.prepareAndCommit(t, exec, run, 1,
@@ -577,8 +576,8 @@ func TestExecuteStepActionsPreExecutionBlockedZeroExec(t *testing.T) {
 	if readT.calls.Load() != 1 || mcpT.calls.Load() != 1 || observedInput != `{"path":"ok.go","note":"__eri_invalid_args__"}` {
 		t.Fatalf("allowed counts read=%d mcp=%d observedInput=%q", readT.calls.Load(), mcpT.calls.Load(), observedInput)
 	}
-	if sawMCPReq.Profile != tool.ToolProfileReadOnly || sawMCPReq.ResolvedTarget != "mcp/ro" ||
-		sawMCPReq.EffectiveSideEffect != tool.SideEffectReadOnly || sawMCPReq.Call.ActionID != actions[13].ID ||
+	if sawMCPReq.Profile != core.ToolProfileReadOnly || sawMCPReq.ResolvedTarget != "mcp/ro" ||
+		sawMCPReq.EffectiveSideEffect != core.SideEffectReadOnly || sawMCPReq.Call.ActionID != actions[13].ID ||
 		sawMCPReq.Call.RunID != run.ID || sawMCPReq.Call.SessionID != env.session.ID || sawMCPReq.Call.StepNo != 1 {
 		t.Fatalf("unexpected PolicyRequest forwarded to custom hook: %+v", sawMCPReq)
 	}
@@ -630,19 +629,19 @@ func TestExecuteStepActionsPreExecutionBlockedZeroExec(t *testing.T) {
 	// Risk escalation after commit (read_only snapshot -> live mutating/unknown under full profile)
 	// must fail closed to BLOCKED with zero execution so SideEffect=false can never run a mutation.
 	envEsc := newExecEnv(t)
-	fullRun := envEsc.createRun(t, tool.ToolProfileFull)
+	fullRun := envEsc.createRun(t, core.ToolProfileFull)
 	var liveSE atomic.Value
-	liveSE.Store(tool.SideEffectReadOnly)
+	liveSE.Store(core.SideEffectReadOnly)
 	escalatingT := &testClassifierTool{
-		testTool: testTool{name: "dyn_mcp", sideEffect: tool.SideEffectUnknown},
-		classifyFn: func(_ context.Context, call tool.Call) (tool.CallMetadata, error) {
-			if strings.Contains(string(call.Input), `"unk"`) && liveSE.Load() != tool.SideEffectReadOnly {
-				return tool.CallMetadata{ResolvedTarget: "srv/unk", SideEffect: tool.SideEffectUnknown}, nil
+		testTool: testTool{name: "dyn_mcp", sideEffect: core.SideEffectUnknown},
+		classifyFn: func(_ context.Context, call core.Call) (core.CallMetadata, error) {
+			if strings.Contains(string(call.Input), `"unk"`) && liveSE.Load() != core.SideEffectReadOnly {
+				return core.CallMetadata{ResolvedTarget: "srv/unk", SideEffect: core.SideEffectUnknown}, nil
 			}
-			return tool.CallMetadata{ResolvedTarget: "srv/mut", SideEffect: liveSE.Load().(tool.SideEffect)}, nil
+			return core.CallMetadata{ResolvedTarget: "srv/mut", SideEffect: liveSE.Load().(core.SideEffect)}, nil
 		},
 	}
-	safeReadT := &testTool{name: "read", sideEffect: tool.SideEffectReadOnly}
+	safeReadT := &testTool{name: "read", sideEffect: core.SideEffectReadOnly}
 	escExec := mustExecutor(t, core.ActionExecutorConfig{Store: envEsc.store, Tools: mustRegistry(t, escalatingT, safeReadT)})
 	escActions := envEsc.prepareAndCommit(t, escExec, fullRun, 1,
 		testkit.ToolUseBlock("e0", "dyn_mcp", `{"kind":"mut"}`),
@@ -652,7 +651,7 @@ func TestExecuteStepActionsPreExecutionBlockedZeroExec(t *testing.T) {
 	if escActions[0].SideEffect || escActions[1].SideEffect {
 		t.Fatalf("expected initial read_only snapshot (SideEffect=false), got (%v, %v)", escActions[0].SideEffect, escActions[1].SideEffect)
 	}
-	liveSE.Store(tool.SideEffectMutating)
+	liveSE.Store(core.SideEffectMutating)
 
 	escResults, err := escExec.ExecuteStepActions(context.Background(), fullRun, escActions)
 	if err != nil {
@@ -686,26 +685,26 @@ func TestExecuteStepActionsToolErrorsSummariesAndClosedBus(t *testing.T) {
 	t.Parallel()
 
 	env := newExecEnv(t)
-	run := env.createRun(t, tool.ToolProfileFull)
+	run := env.createRun(t, core.ToolProfileFull)
 	_ = env.bus.Close()
 
 	longOut := strings.Repeat("中文", 300)
 	errTool := &testTool{
-		name: "boom", sideEffect: tool.SideEffectReadOnly,
-		execFn: func(context.Context, tool.Call) (tool.Result, error) { return tool.Result{}, errors.New("io timeout") },
+		name: "boom", sideEffect: core.SideEffectReadOnly,
+		execFn: func(context.Context, core.Call) (core.Result, error) { return core.Result{}, errors.New("io timeout") },
 	}
 	editTool := &testTool{
-		name: "edit", sideEffect: tool.SideEffectMutating,
-		execFn: func(context.Context, tool.Call) (tool.Result, error) {
-			return tool.Result{
+		name: "edit", sideEffect: core.SideEffectMutating,
+		execFn: func(context.Context, core.Call) (core.Result, error) {
+			return core.Result{
 				Output: longOut, EditDiffRef: "diff_act_1",
 				Media: &model.Media{MIME: "image/png", URL: "file://x.png"},
 			}, nil
 		},
 	}
 	emptyErrTool := &testTool{
-		name: "empty_err", sideEffect: tool.SideEffectReadOnly,
-		execFn: func(context.Context, tool.Call) (tool.Result, error) { return tool.Result{IsError: true}, nil },
+		name: "empty_err", sideEffect: core.SideEffectReadOnly,
+		execFn: func(context.Context, core.Call) (core.Result, error) { return core.Result{IsError: true}, nil },
 	}
 
 	exec := mustExecutor(t, core.ActionExecutorConfig{
@@ -745,8 +744,8 @@ func TestExecuteStepActionsStaleEpochAndCancellation(t *testing.T) {
 	t.Run("stale epoch aborts before invoking tool", func(t *testing.T) {
 		t.Parallel()
 		env := newExecEnv(t)
-		run := env.createRun(t, tool.ToolProfileFull)
-		readT := &testTool{name: "read", sideEffect: tool.SideEffectReadOnly}
+		run := env.createRun(t, core.ToolProfileFull)
+		readT := &testTool{name: "read", sideEffect: core.SideEffectReadOnly}
 		exec := mustExecutor(t, core.ActionExecutorConfig{Store: env.store, Tools: mustRegistry(t, readT)})
 		actions := env.prepareAndCommit(t, exec, run, 1,
 			testkit.ToolUseBlock("s0", "read", `{}`),
@@ -772,26 +771,26 @@ func TestExecuteStepActionsStaleEpochAndCancellation(t *testing.T) {
 	t.Run("stale epoch mid-concurrent step cancels siblings and returns ErrStaleEpoch", func(t *testing.T) {
 		t.Parallel()
 		env := newExecEnv(t)
-		run := env.createRun(t, tool.ToolProfileFull)
+		run := env.createRun(t, core.ToolProfileFull)
 		started, siblingCanceled := make(chan struct{}), make(chan struct{})
 		readT := &testTool{
-			name: "read", sideEffect: tool.SideEffectReadOnly,
-			execFn: func(ctx context.Context, call tool.Call) (tool.Result, error) {
+			name: "read", sideEffect: core.SideEffectReadOnly,
+			execFn: func(ctx context.Context, call core.Call) (core.Result, error) {
 				if call.ToolUseID == "c0" {
 					select {
 					case <-started:
 					case <-ctx.Done():
-						return tool.Result{}, ctx.Err()
+						return core.Result{}, ctx.Err()
 					}
 					if _, err := env.store.AcquireRunLease(context.Background(), run.ID, run.Epoch); err != nil {
-						return tool.Result{}, err
+						return core.Result{}, err
 					}
-					return tool.Result{Output: "stale on accept"}, nil
+					return core.Result{Output: "stale on accept"}, nil
 				}
 				close(started)
 				<-ctx.Done()
 				close(siblingCanceled)
-				return tool.Result{}, ctx.Err()
+				return core.Result{}, ctx.Err()
 			},
 		}
 		exec := mustExecutor(t, core.ActionExecutorConfig{Store: env.store, Tools: mustRegistry(t, readT)})
@@ -814,16 +813,16 @@ func TestExecuteStepActionsStaleEpochAndCancellation(t *testing.T) {
 	t.Run("ctx cancellation during tool execution stops remaining actions", func(t *testing.T) {
 		t.Parallel()
 		env := newExecEnv(t)
-		run := env.createRun(t, tool.ToolProfileFull)
+		run := env.createRun(t, core.ToolProfileFull)
 		entered := make(chan struct{})
-		secondT := &testTool{name: "second", sideEffect: tool.SideEffectMutating}
+		secondT := &testTool{name: "second", sideEffect: core.SideEffectMutating}
 		firstT := &testTool{
-			name: "first", sideEffect: tool.SideEffectMutating,
-			execFn: func(ctx context.Context, _ tool.Call) (tool.Result, error) {
+			name: "first", sideEffect: core.SideEffectMutating,
+			execFn: func(ctx context.Context, _ core.Call) (core.Result, error) {
 				close(entered)
 				<-ctx.Done()
 				// Even a non-cooperative tool returning nil error after cancel must never be marked ACCEPTED.
-				return tool.Result{Output: "late output"}, nil
+				return core.Result{Output: "late output"}, nil
 			},
 		}
 		exec := mustExecutor(t, core.ActionExecutorConfig{Store: env.store, Tools: mustRegistry(t, firstT, secondT)})
@@ -856,8 +855,8 @@ func TestExecuteStepActionsStaleEpochAndCancellation(t *testing.T) {
 		// instead of overwriting running -> BLOCKED or masking unconfirmed side effects.
 		denyAllExec := mustExecutor(t, core.ActionExecutorConfig{
 			Store: env.store, Tools: mustRegistry(t, firstT, secondT),
-			Policies: tool.NewPolicyChain(tool.PolicyHookFunc(func(context.Context, tool.PolicyRequest) (tool.PolicyDecision, error) {
-				return tool.DenyDecision("deny on resubmission"), nil
+			Policies: core.NewPolicyChain(core.PolicyHookFunc(func(context.Context, core.PolicyRequest) (core.PolicyDecision, error) {
+				return core.DenyDecision("deny on resubmission"), nil
 			})),
 		})
 		if _, err := denyAllExec.ExecuteStepActions(context.Background(), run, stored); !errors.Is(err, core.ErrInvalidActionInput) {
@@ -872,12 +871,12 @@ func TestExecuteStepActionsStaleEpochAndCancellation(t *testing.T) {
 	t.Run("ctx cancellation during policy hook aborts without marking BLOCKED", func(t *testing.T) {
 		t.Parallel()
 		env := newExecEnv(t)
-		run := env.createRun(t, tool.ToolProfileFull)
+		run := env.createRun(t, core.ToolProfileFull)
 		ctx, cancel := context.WithCancel(context.Background())
-		readT := &testTool{name: "read", sideEffect: tool.SideEffectReadOnly}
-		policies := tool.NewPolicyChain(tool.PolicyHookFunc(func(c context.Context, _ tool.PolicyRequest) (tool.PolicyDecision, error) {
+		readT := &testTool{name: "read", sideEffect: core.SideEffectReadOnly}
+		policies := core.NewPolicyChain(core.PolicyHookFunc(func(c context.Context, _ core.PolicyRequest) (core.PolicyDecision, error) {
 			cancel()
-			return tool.PolicyDecision{}, c.Err()
+			return core.PolicyDecision{}, c.Err()
 		}))
 		exec := mustExecutor(t, core.ActionExecutorConfig{
 			Store: env.store, Tools: mustRegistry(t, readT), Policies: policies,
@@ -898,17 +897,17 @@ func TestExecuteStepActionsStaleEpochAndCancellation(t *testing.T) {
 	t.Run("ctx cancellation during ClassifyCall in ExecuteStepActions aborts without marking BLOCKED", func(t *testing.T) {
 		t.Parallel()
 		env := newExecEnv(t)
-		run := env.createRun(t, tool.ToolProfileFull)
+		run := env.createRun(t, core.ToolProfileFull)
 		var cancelOnExec atomic.Bool
 		ctx, cancel := context.WithCancel(context.Background())
 		clsT := &testClassifierTool{
-			testTool: testTool{name: "cls", sideEffect: tool.SideEffectUnknown},
-			classifyFn: func(c context.Context, _ tool.Call) (tool.CallMetadata, error) {
+			testTool: testTool{name: "cls", sideEffect: core.SideEffectUnknown},
+			classifyFn: func(c context.Context, _ core.Call) (core.CallMetadata, error) {
 				if cancelOnExec.Load() {
 					cancel()
-					return tool.CallMetadata{}, c.Err()
+					return core.CallMetadata{}, c.Err()
 				}
-				return tool.CallMetadata{ResolvedTarget: "srv/ok", SideEffect: tool.SideEffectReadOnly}, nil
+				return core.CallMetadata{ResolvedTarget: "srv/ok", SideEffect: core.SideEffectReadOnly}, nil
 			},
 		}
 		exec := mustExecutor(t, core.ActionExecutorConfig{Store: env.store, Tools: mustRegistry(t, clsT)})

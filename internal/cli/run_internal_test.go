@@ -15,7 +15,6 @@ import (
 	"github.com/wax0629/eri/pkg/core"
 	"github.com/wax0629/eri/pkg/core/model"
 	"github.com/wax0629/eri/pkg/core/store"
-	"github.com/wax0629/eri/pkg/core/tool"
 )
 
 type internalSyncBuffer struct {
@@ -37,17 +36,17 @@ func (b *internalSyncBuffer) String() string {
 
 type cliCounterTool struct {
 	name       string
-	sideEffect tool.SideEffect
+	sideEffect core.SideEffect
 	calls      atomic.Int32
 }
 
 func (t *cliCounterTool) Name() string                { return t.name }
 func (t *cliCounterTool) Description() string         { return "cli counter tool" }
 func (t *cliCounterTool) Schema() json.RawMessage     { return json.RawMessage(`{"type":"object"}`) }
-func (t *cliCounterTool) SideEffect() tool.SideEffect { return t.sideEffect }
-func (t *cliCounterTool) Execute(context.Context, tool.Call) (tool.Result, error) {
+func (t *cliCounterTool) SideEffect() core.SideEffect { return t.sideEffect }
+func (t *cliCounterTool) Execute(context.Context, core.Call) (core.Result, error) {
 	t.calls.Add(1)
-	return tool.Result{Output: "tool-ran"}, nil
+	return core.Result{Output: "tool-ran"}, nil
 }
 
 type cliScriptedProvider struct {
@@ -144,8 +143,8 @@ func TestRunModeBSingleSessionIsolationNormalAndCancel(t *testing.T) {
 	t.Run("normal completion leaves Session B tool count 0 and inbox untouched", func(t *testing.T) {
 		t.Parallel()
 		home, sessA, sessB, orphanB := seedInternalIsolationHome(t)
-		toolB := &cliCounterTool{name: "counted_tool", sideEffect: tool.SideEffectMutating}
-		toolA := &cliCounterTool{name: "tool_a", sideEffect: tool.SideEffectReadOnly}
+		toolB := &cliCounterTool{name: "counted_tool", sideEffect: core.SideEffectMutating}
+		toolA := &cliCounterTool{name: "tool_a", sideEffect: core.SideEffectReadOnly}
 		var llmCallsB atomic.Int32
 		var stepA atomic.Int32
 
@@ -205,7 +204,7 @@ func TestRunModeBSingleSessionIsolationNormalAndCancel(t *testing.T) {
 	t.Run("mid-run cancellation aborts Session A only and leaves Session B tool count 0", func(t *testing.T) {
 		t.Parallel()
 		home, sessA, sessB, orphanB := seedInternalIsolationHome(t)
-		toolB := &cliCounterTool{name: "counted_tool", sideEffect: tool.SideEffectMutating}
+		toolB := &cliCounterTool{name: "counted_tool", sideEffect: core.SideEffectMutating}
 		var llmCallsB atomic.Int32
 		startedA := make(chan struct{})
 
@@ -294,7 +293,7 @@ func TestRunModeBCancelBeforeRunIDAssigned(t *testing.T) {
 	t.Parallel()
 
 	home, sessA, sessB, orphanB := seedInternalIsolationHome(t)
-	toolB := &cliCounterTool{name: "counted_tool", sideEffect: tool.SideEffectMutating}
+	toolB := &cliCounterTool{name: "counted_tool", sideEffect: core.SideEffectMutating}
 	var llmCallsB atomic.Int32
 	ready := make(chan struct{})
 	defer close(ready)

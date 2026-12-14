@@ -3,7 +3,6 @@ package core
 import (
 	"errors"
 	"fmt"
-	"reflect"
 	"slices"
 	"strings"
 
@@ -309,7 +308,7 @@ func cloneOverrides(src map[string]model.Provider) (map[string]model.Provider, e
 		if key == "" || strings.ContainsAny(key, "/ \t\r\n") {
 			return nil, fmt.Errorf("%w: invalid override key %q", ErrInvalidProviderRouterConfig, key)
 		}
-		if isNilProvider(prov) {
+		if isNilValue(prov) {
 			return nil, fmt.Errorf("%w: override %q has nil provider", ErrInvalidProviderRouterConfig, key)
 		}
 		dst[key] = prov
@@ -354,17 +353,4 @@ func splitModelRef(ref string) (providerID, modelID string, hasSlash, valid bool
 		return prov, mod, true, true
 	}
 	return "", ref, false, true
-}
-
-func isNilProvider(p model.Provider) bool {
-	if p == nil {
-		return true
-	}
-	v := reflect.ValueOf(p)
-	switch v.Kind() {
-	case reflect.Ptr, reflect.Map, reflect.Slice, reflect.Func, reflect.Chan:
-		return v.IsNil()
-	default:
-		return false
-	}
 }

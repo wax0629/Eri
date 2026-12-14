@@ -1,5 +1,5 @@
 // Command checkcoverage enforces Eri's tiered statement coverage thresholds
-// (pkg/core >= 80%, pkg/ext & internal/{cli,server,builtin} >= 70%)
+// (pkg/core/... >= 80%, pkg/{tools,modules}/... & internal/{cli,server,builtin} >= 70%)
 // while excluding cmd/, internal/testkit/, internal/webui/, internal/e2e/, and scripts/.
 package main
 
@@ -16,9 +16,18 @@ import (
 )
 
 const (
-	modulePath    = "github.com/wax0629/eri"
-	coreThreshold = 80.0
-	extThreshold  = 70.0
+	modulePath        = "github.com/wax0629/eri"
+	coreThreshold     = 80.0
+	standardThreshold = 70.0
+)
+
+type coverageTier int
+
+const (
+	tierUnknown coverageTier = iota
+	tierExcluded
+	tierCore
+	tierStandard
 )
 
 type blockKey struct {
@@ -51,10 +60,10 @@ func main() {
 	}
 }
 
-func runFile(path string, w io.Writer) error {
-	f, err := os.Open(path)
+func runFile(filePath string, w io.Writer) error {
+	f, err := os.Open(filePath)
 	if err != nil {
-		return fmt.Errorf("open %s: %w", path, err)
+		return fmt.Errorf("open %s: %w", filePath, err)
 	}
 	defer func() { _ = f.Close() }()
 	return evaluate(f, w)
@@ -67,12 +76,21 @@ func evaluate(r io.Reader, w io.Writer) error {
 	}
 
 	pkgTotals := map[string]struct{ covered, total int }{}
+	unclassifiedSet := map[string]struct{}{}
 	coreTier := tierStats{name: "pkg/core/...", threshold: coreThreshold}
-	extTier := tierStats{name: "pkg/ext & internal/{cli,server,builtin}", threshold: extThreshold}
+	standardTier := tierStats{name: "pkg/{tools,modules} & internal/{cli,server,builtin}", threshold: standardThreshold}
 
 	for key, count := range blocks {
 		relPkg, ok := packageRelPath(modulePath, key.file)
-		if !ok || isExcluded(relPkg, key.file) {
+		if !ok {
+			continue
+		}
+		tier := classifyTier(relPkg, key.file)
+		if tier == tierExcluded {
+			continue
+		}
+		if tier == tierUnknown {
+			unclassifiedSet[relPkg] = struct{}{}
 			continue
 		}
 
@@ -83,17 +101,26 @@ func evaluate(r io.Reader, w io.Writer) error {
 		}
 		pkgTotals[relPkg] = cur
 
-		if isCorePackage(relPkg) {
+		if tier == tierCore {
 			coreTier.total += key.stmts
 			if count > 0 {
 				coreTier.covered += key.stmts
 			}
 		} else {
-			extTier.total += key.stmts
+			standardTier.total += key.stmts
 			if count > 0 {
-				extTier.covered += key.stmts
+				standardTier.covered += key.stmts
 			}
 		}
+	}
+
+	if len(unclassifiedSet) > 0 {
+		unclassified := make([]string, 0, len(unclassifiedSet))
+		for name := range unclassifiedSet {
+			unclassified = append(unclassified, name)
+		}
+		sort.Strings(unclassified)
+		return fmt.Errorf("unclassified packages (update scripts/checkcoverage tier mapping): %s", strings.Join(unclassified, ", "))
 	}
 
 	names := make([]string, 0, len(pkgTotals))
@@ -105,13 +132,13 @@ func evaluate(r io.Reader, w io.Writer) error {
 	for _, name := range names {
 		st := pkgTotals[name]
 		pct := float64(st.covered) * 100.0 / float64(st.total)
-		_, _ = fmt.Fprintf(w, "  %-32s %5.1f%% (%d/%d stmts)\n", name, pct, st.covered, st.total)
+		_, _ = fmt.Fprintf(w, "  %-36s %5.1f%% (%d/%d stmts)\n", name, pct, st.covered, st.total)
 	}
 
 	var failures []string
-	for _, tier := range []tierStats{coreTier, extTier} {
+	for _, tier := range []tierStats{coreTier, standardTier} {
 		if tier.total == 0 {
-			_, _ = fmt.Fprintf(w, "tier %-40s: no executable statements yet (skipped)\n", tier.name)
+			_, _ = fmt.Fprintf(w, "tier %-52s: no executable statements yet (skipped)\n", tier.name)
 			continue
 		}
 		pct := tier.pct()
@@ -120,7 +147,7 @@ func evaluate(r io.Reader, w io.Writer) error {
 			status = "FAIL"
 			failures = append(failures, fmt.Sprintf("%s %.1f%% < %.1f%%", tier.name, pct, tier.threshold))
 		}
-		_, _ = fmt.Fprintf(w, "tier %-40s: %5.1f%% (%d/%d) [min %.1f%%] %s\n",
+		_, _ = fmt.Fprintf(w, "tier %-52s: %5.1f%% (%d/%d) [min %.1f%%] %s\n",
 			tier.name, pct, tier.covered, tier.total, tier.threshold, status)
 	}
 
@@ -183,8 +210,27 @@ func packageRelPath(mod, filePath string) (string, bool) {
 	return "", false
 }
 
-func isCorePackage(relPkg string) bool {
-	return relPkg == "pkg/core" || strings.HasPrefix(relPkg, "pkg/core/")
+func classifyTier(relPkg, filePath string) coverageTier {
+	if isExcluded(relPkg, filePath) {
+		return tierExcluded
+	}
+	if hasPrefixDir(relPkg, "pkg/core") {
+		return tierCore
+	}
+	if strings.HasPrefix(relPkg, "pkg/modules/") {
+		return tierStandard
+	}
+	for _, prefix := range []string{
+		"pkg/tools",
+		"internal/cli",
+		"internal/server",
+		"internal/builtin",
+	} {
+		if hasPrefixDir(relPkg, prefix) {
+			return tierStandard
+		}
+	}
+	return tierUnknown
 }
 
 func isExcluded(relPkg, filePath string) bool {
@@ -193,9 +239,13 @@ func isExcluded(relPkg, filePath string) bool {
 		return true
 	}
 	for _, prefix := range []string{"cmd", "internal/testkit", "internal/webui", "internal/e2e", "scripts"} {
-		if relPkg == prefix || strings.HasPrefix(relPkg, prefix+"/") {
+		if hasPrefixDir(relPkg, prefix) {
 			return true
 		}
 	}
 	return false
+}
+
+func hasPrefixDir(p, dir string) bool {
+	return p == dir || strings.HasPrefix(p, dir+"/")
 }

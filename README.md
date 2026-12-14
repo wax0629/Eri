@@ -17,7 +17,7 @@
 
 **Eri** 是一个从零使用 **Go（零 CGO 单二进制）** 构建的**可裁剪、可嵌入通用 Agent 微内核（SDK + Runtime）**，并附带一套开箱即用的**可扩展本地 Web 工作台与 CLI（`cmd/eri`）**。
 
-Eri 采用 **Core（极简底座）/ Module（前后端解耦实现层）/ Pack（面向用户的自包含扩展包）/ View（界面视图偏好）** 四层“搭积木”架构：开发者既可以直接运行 `eri` 作为日常助理，也可以将纯 Headless 的 `pkg/core` 与 `pkg/ext/*` 嵌入自定义 Go 应用，或通过零跨包依赖的自包含 `Pack` 组装垂类工作台（如交易复盘时空画布），无需重复编写多模型适配、执行循环、记忆管理、定时调度与流式推流底座。
+Eri 采用 **Core（极简底座）/ Module（前后端解耦实现层）/ Pack（面向用户的自包含扩展包）/ View（界面视图偏好）** 四层“搭积木”架构：开发者既可以直接运行 `eri` 作为日常助理，也可以将纯 Headless 的 `pkg/core`、`pkg/tools` 与 `pkg/modules/*` 嵌入自定义 Go 应用，或通过零跨包依赖的自包含 `Pack` 组装垂类工作台（如交易复盘时空画布），无需重复编写多模型适配、执行循环、记忆管理、定时调度与流式推流底座。
 
 ---
 
@@ -25,7 +25,7 @@ Eri 采用 **Core（极简底座）/ Module（前后端解耦实现层）/ Pack�
 
 1. **微内核与前后端解耦模块（`Core` + `Modules`）**
    * **后端微内核（`pkg/core`）**：内置四大线协议流式模型适配（OpenAI Chat Completions / OpenAI Responses / Anthropic Messages / Google Gemini）、跨厂商消息清洗、5 桶互斥计费、`$0` 离线录制回放、纯 Go SQLite WAL 状态存储、单主循环与生命周期钩子、统一 `Tool` 接口及本地 HTTP + 单连接 SSE 事件总线与 `GET /api/capabilities` 能力声明。
-   * **纯 Headless 后端模块（`pkg/ext/*`）**：通过 Go Functional Options 按需挂载上下文两级压缩（`ext/context`）、`SKILL.md` 与白盒 Markdown 记忆（`ext/knowledge`）、自研 Go MCP Host（`ext/mcp`）、逐 Action 崩溃恢复与熔断（`ext/reliability`）、文件/命令工具与 Worktree 隔离（`ext/coding`）、定时触发与外部 IM 通道（`ext/automation`）及 Span 追踪与外部基准关联（`ext/telemetry`），零前端假设。
+   * **标准工具与纯 Headless 后端模块（`pkg/tools` + `pkg/modules/*`）**：`pkg/tools` 定义模型可见的标准工具；宿主通过 Go Functional Options 按需装配工作区与文件/命令/Worktree（`modules/workspace`）、网络搜索与网页抓取（`modules/web`）、上下文两级压缩（`modules/context`）、`SKILL.md` 与白盒 Markdown 记忆（`modules/knowledge`）、自研 Go MCP Host（`modules/mcp`）、逐 Action 崩溃恢复与熔断（`modules/reliability`）、定时触发与 Dreaming（`modules/automation`）及 Span 追踪与外部基准关联（`modules/telemetry`），零前端假设。
    * **前端极简底座（`Core Shell`）**：与 `pkg/core` 1:1 对应，仅内置跨设备 `Project`/会话树、主对话与运行控制流（切模型、`Steer`、`Abort`、`Fork`）、模型设置以及 6 大标准 UI 扩展点（`sidebar` / `workspace` / `session-header` & `composer` / `message-renderer` / `settings` / `theme`）。
 2. **自包含扩展包与视图个性化（`Pack` + `View`）**
    * **零跨包依赖**：`Pack` 是用户启停与分发的最小完整单位，只依赖 `Core` 契约、彼此不互相依赖（所需增强模块直接内置进本 Pack）；涵盖纯后端能力 Pack、纯前端界面增强 Pack 及前后端一体的完整功能/场景 Pack。

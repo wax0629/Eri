@@ -34,7 +34,7 @@ func main() {
 }
 
 func run(w io.Writer) error {
-	cmd := exec.Command("go", "list", "-json", "./...")
+	cmd := exec.Command("go", "list", "-json", "-tags=e2e", "./...")
 	var stdout, stderr bytes.Buffer
 	cmd.Stdout = &stdout
 	cmd.Stderr = &stderr
@@ -81,6 +81,10 @@ func validatePackages(mod string, pkgs []goListPkg) []string {
 		}
 		if !isAllowedTopLevel(relPkg) {
 			violations = append(violations, fmt.Sprintf("  - %s: public Go packages are only allowed under pkg/ (plus cmd/, internal/, scripts/)", relPkg))
+			continue
+		}
+		if !isAllowedPackage(relPkg) {
+			violations = append(violations, fmt.Sprintf("  - %s: package path is not whitelisted by the 5-layer topology", relPkg))
 			continue
 		}
 
@@ -139,31 +143,46 @@ func isAllowedTopLevel(rel string) bool {
 		hasPrefixDir(rel, "scripts")
 }
 
+func isAllowedPackage(rel string) bool {
+	return hasPrefixDir(rel, "pkg/core/model") ||
+		hasPrefixDir(rel, "pkg/core/store") ||
+		rel == "pkg/core" ||
+		hasPrefixDir(rel, "pkg/tools") ||
+		moduleRoot(rel) != "" ||
+		hasPrefixDir(rel, "internal/webui") ||
+		hasPrefixDir(rel, "internal/builtin") ||
+		hasPrefixDir(rel, "internal/server") ||
+		hasPrefixDir(rel, "internal/cli") ||
+		hasPrefixDir(rel, "internal/testkit") ||
+		hasPrefixDir(rel, "internal/e2e") ||
+		hasPrefixDir(rel, "cmd/eri") ||
+		hasPrefixDir(rel, "scripts")
+}
+
 func isAllowedEdge(src, dst string) bool {
 	switch {
 	case hasPrefixDir(src, "pkg/core/model"):
 		// Layer 1 leaf: only own subpackages.
 		return hasPrefixDir(dst, "pkg/core/model")
 
-	case hasPrefixDir(src, "pkg/core/tool"):
-		// Layer 2: only model and own subpackages.
-		return hasPrefixDir(dst, "pkg/core/model") || hasPrefixDir(dst, "pkg/core/tool")
-
 	case hasPrefixDir(src, "pkg/core/store"):
 		// Layer 2: only model and own subpackages.
 		return hasPrefixDir(dst, "pkg/core/model") || hasPrefixDir(dst, "pkg/core/store")
 
-	case src == "pkg/core" || hasPrefixDir(src, "pkg/core"):
-		// Layer 3: only pkg/core/... (never pkg/ext/* or internal/*).
-		return hasPrefixDir(dst, "pkg/core")
+	case src == "pkg/core":
+		// Layer 3: only pkg/core/model and pkg/core/store (never pkg/tools, pkg/modules/*, or internal/*).
+		return hasPrefixDir(dst, "pkg/core/model") || hasPrefixDir(dst, "pkg/core/store")
 
-	case hasPrefixDir(src, "pkg/ext"):
-		// Layer 4: only pkg/core/... and own extension subtree (zero cross-ext imports).
+	case hasPrefixDir(src, "pkg/tools"):
+		// Layer 4 standard tools: only pkg/core/... and own pkg/tools/... subtree (never pkg/modules/* or internal/*).
+		return hasPrefixDir(dst, "pkg/core") || hasPrefixDir(dst, "pkg/tools")
+
+	case moduleRoot(src) != "":
+		// Layer 4 native modules: only pkg/core/... and own module subtree (zero cross-module, pkg/tools, or internal/* imports).
 		if hasPrefixDir(dst, "pkg/core") {
 			return true
 		}
-		srcExt := extRoot(src)
-		return srcExt != "" && hasPrefixDir(dst, srcExt)
+		return hasPrefixDir(dst, moduleRoot(src))
 
 	case hasPrefixDir(src, "internal/webui"):
 		return hasPrefixDir(dst, "internal/webui")
@@ -173,14 +192,16 @@ func isAllowedEdge(src, dst string) bool {
 
 	case hasPrefixDir(src, "internal/server"):
 		return hasPrefixDir(dst, "pkg/core") ||
-			hasPrefixDir(dst, "pkg/ext") ||
+			hasPrefixDir(dst, "pkg/tools") ||
+			moduleRoot(dst) != "" ||
 			hasPrefixDir(dst, "internal/webui") ||
 			hasPrefixDir(dst, "internal/builtin") ||
 			hasPrefixDir(dst, "internal/server")
 
 	case hasPrefixDir(src, "internal/cli"):
 		return hasPrefixDir(dst, "pkg/core") ||
-			hasPrefixDir(dst, "pkg/ext") ||
+			hasPrefixDir(dst, "pkg/tools") ||
+			moduleRoot(dst) != "" ||
 			hasPrefixDir(dst, "internal/server") ||
 			hasPrefixDir(dst, "internal/cli")
 
@@ -198,9 +219,9 @@ func isAllowedEdge(src, dst string) bool {
 	}
 }
 
-func extRoot(rel string) string {
+func moduleRoot(rel string) string {
 	parts := strings.Split(rel, "/")
-	if len(parts) < 3 || parts[0] != "pkg" || parts[1] != "ext" {
+	if len(parts) < 3 || parts[0] != "pkg" || parts[1] != "modules" || parts[2] == "" {
 		return ""
 	}
 	return strings.Join(parts[:3], "/")

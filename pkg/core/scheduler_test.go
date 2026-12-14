@@ -18,7 +18,6 @@ import (
 	"github.com/wax0629/eri/pkg/core"
 	"github.com/wax0629/eri/pkg/core/model"
 	"github.com/wax0629/eri/pkg/core/store"
-	"github.com/wax0629/eri/pkg/core/tool"
 )
 
 type funcStreamProvider struct {
@@ -180,8 +179,8 @@ func TestSchedulerOptionsLockAndLifecycle(t *testing.T) {
 			{name: "negative poll interval", opt: core.WithPollInterval(-time.Millisecond), wantErr: core.ErrInvalidConfig},
 			{name: "zero coalesce limit", opt: core.WithCoalesceLimit(0), wantErr: core.ErrInvalidConfig},
 			{name: "negative coalesce limit", opt: core.WithCoalesceLimit(-1), wantErr: core.ErrInvalidConfig},
-			{name: "invalid tool profile", opt: core.WithDefaultToolProfile(tool.ToolProfile("admin")), wantErr: core.ErrInvalidConfig},
-			{name: "empty tool profile", opt: core.WithDefaultToolProfile(tool.ToolProfile("")), wantErr: tool.ErrInvalidProfile},
+			{name: "invalid tool profile", opt: core.WithDefaultToolProfile(core.ToolProfile("admin")), wantErr: core.ErrInvalidConfig},
+			{name: "empty tool profile", opt: core.WithDefaultToolProfile(core.ToolProfile("")), wantErr: core.ErrInvalidProfile},
 			{name: "nil scheduler lock", opt: core.WithSchedulerLock(nil), wantErr: core.ErrInvalidConfig},
 			{name: "released scheduler lock", opt: core.WithSchedulerLock(releasedLock), wantErr: core.ErrInvalidConfig},
 			{name: "mismatched home scheduler lock", opt: core.WithSchedulerLock(otherHomeLock), wantErr: core.ErrInvalidConfig},
@@ -810,16 +809,16 @@ func TestSchedulerToolProfileCustomEventsAndShutdown(t *testing.T) {
 		})
 		rt := newSchedulerTestRuntime(t, prov,
 			core.WithWorkerCount(1),
-			core.WithTools(sampleTool{name: "read", sideEffect: tool.SideEffectReadOnly}, sampleTool{name: "write", sideEffect: tool.SideEffectMutating}),
-			core.WithDefaultToolProfile(tool.ToolProfileReadOnly),
+			core.WithTools(sampleTool{name: "read", sideEffect: core.SideEffectReadOnly}, sampleTool{name: "write", sideEffect: core.SideEffectMutating}),
+			core.WithDefaultToolProfile(core.ToolProfileReadOnly),
 		)
 		sess := mustCreateSession(t, rt, store.Session{Title: "ReadOnlyProfile"})
 		mustStartScheduler(t, rt)
 		mustSendMsg(t, rt, sess.ID, "prof-1", "inspect only")
 
 		runs := waitForRunCount(t, rt, sess.ID, store.RunStatusCompleted, 1)
-		if runs[0].ToolProfile != string(tool.ToolProfileReadOnly) {
-			t.Fatalf("Run.ToolProfile = %q, want %q", runs[0].ToolProfile, tool.ToolProfileReadOnly)
+		if runs[0].ToolProfile != string(core.ToolProfileReadOnly) {
+			t.Fatalf("Run.ToolProfile = %q, want %q", runs[0].ToolProfile, core.ToolProfileReadOnly)
 		}
 		if calls := prov.Calls(); len(calls) != 1 || len(calls[0].Request.Tools) != 1 || calls[0].Request.Tools[0].Name != "read" {
 			t.Fatalf("Request.Tools = %+v, want only [read]", calls[0].Request.Tools)
@@ -1399,7 +1398,7 @@ func TestReconcileReusedToolUseIDAcrossRunsAndStepsPreservesFork(t *testing.T) {
 
 	ctx := context.Background()
 	home := t.TempDir()
-	sideTool := &testTool{name: "write_file", sideEffect: tool.SideEffectMutating}
+	sideTool := &testTool{name: "write_file", sideEffect: core.SideEffectMutating}
 
 	var (
 		sessCrossRunID, run1ID, run2ID string
@@ -1725,7 +1724,7 @@ func TestWithSchedulerSessionIsolatesClaimAndOrphanRecovery(t *testing.T) {
 	var llmCallsB atomic.Int32
 	countedTool := &testTool{
 		name:       "counted_tool",
-		sideEffect: tool.SideEffectMutating,
+		sideEffect: core.SideEffectMutating,
 	}
 	prov := &funcStreamProvider{
 		name: "anthropic",

@@ -11,7 +11,6 @@ import (
 
 	"github.com/wax0629/eri/pkg/core/model"
 	"github.com/wax0629/eri/pkg/core/store"
-	"github.com/wax0629/eri/pkg/core/tool"
 )
 
 const (
@@ -28,7 +27,7 @@ const (
 	// DefaultCoalesceLimit is the maximum number of adjacent inbox events coalesced at Run start.
 	DefaultCoalesceLimit = 32
 	// DefaultToolProfile is the default tool visibility profile for scheduler-claimed Runs.
-	DefaultToolProfile = tool.ToolProfileFull
+	DefaultToolProfile = ToolProfileFull
 )
 
 var (
@@ -53,9 +52,9 @@ type Config struct {
 	storeMigrations    []storeMigration
 	models             *model.ModelRegistry
 	auth               *model.AuthStore
-	tools              []tool.Tool
-	toolFilterOpts     []tool.FilterOption
-	policyHooks        []tool.PolicyHook
+	tools              []Tool
+	toolFilterOpts     []FilterOption
+	policyHooks        []PolicyHook
 	eventBus           *EventBus
 	eventBusOpts       []EventBusOption
 	defaultModel       string
@@ -64,7 +63,7 @@ type Config struct {
 	workerCount        int
 	pollInterval       time.Duration
 	coalesceLimit      int
-	defaultToolProfile tool.ToolProfile
+	defaultToolProfile ToolProfile
 	schedulerLock      *SchedulerLock
 	schedulerReady     <-chan struct{}
 	schedulerSessionID string
@@ -79,7 +78,7 @@ type Config struct {
 }
 
 // Option configures a core Runtime during construction.
-// Extension packages in pkg/ext/* export their own Option constructors to attach
+// Native module packages in pkg/modules/* export their own Option constructors to attach
 // capabilities without introducing reverse dependencies from pkg/core.
 type Option func(*Config) error
 
@@ -149,7 +148,7 @@ func WithAuthStore(auth *model.AuthStore) Option {
 }
 
 // WithTools registers one or more stateless tools into the runtime tool registry.
-func WithTools(tools ...tool.Tool) Option {
+func WithTools(tools ...Tool) Option {
 	copied := slices.Clone(tools)
 	return func(c *Config) error {
 		c.tools = append(c.tools, copied...)
@@ -158,7 +157,7 @@ func WithTools(tools ...tool.Tool) Option {
 }
 
 // WithToolFilterOptions appends tool visibility filter options applied when assembling tool declarations.
-func WithToolFilterOptions(opts ...tool.FilterOption) Option {
+func WithToolFilterOptions(opts ...FilterOption) Option {
 	copied := slices.Clone(opts)
 	return func(c *Config) error {
 		for _, opt := range copied {
@@ -171,7 +170,7 @@ func WithToolFilterOptions(opts ...tool.FilterOption) Option {
 }
 
 // WithPolicyHooks appends pre-execution tool PolicyHooks to the runtime PolicyChain (nil hooks ignored).
-func WithPolicyHooks(hooks ...tool.PolicyHook) Option {
+func WithPolicyHooks(hooks ...PolicyHook) Option {
 	copied := slices.Clone(hooks)
 	return func(c *Config) error {
 		c.policyHooks = append(c.policyHooks, copied...)
@@ -268,10 +267,10 @@ func WithCoalesceLimit(n int) Option {
 
 // WithDefaultToolProfile sets the ToolProfile assigned to Runs claimed from event_inbox
 // (defaults to DefaultToolProfile).
-func WithDefaultToolProfile(p tool.ToolProfile) Option {
+func WithDefaultToolProfile(p ToolProfile) Option {
 	return func(c *Config) error {
 		if !p.IsValid() {
-			return fmt.Errorf("%w: %w %q", ErrInvalidConfig, tool.ErrInvalidProfile, p)
+			return fmt.Errorf("%w: %w %q", ErrInvalidConfig, ErrInvalidProfile, p)
 		}
 		c.defaultToolProfile = p
 		return nil

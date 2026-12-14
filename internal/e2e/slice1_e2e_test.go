@@ -32,7 +32,6 @@ import (
 	"github.com/wax0629/eri/pkg/core"
 	"github.com/wax0629/eri/pkg/core/model"
 	"github.com/wax0629/eri/pkg/core/store"
-	"github.com/wax0629/eri/pkg/core/tool"
 )
 
 const slice1WaitTimeout = 10 * time.Second
@@ -43,7 +42,7 @@ const slice1WaitTimeout = 10 * time.Second
 
 type slice1CountingTool struct {
 	name       string
-	sideEffect tool.SideEffect
+	sideEffect core.SideEffect
 	prefix     string
 	calls      atomic.Int32
 	mu         sync.Mutex
@@ -53,14 +52,14 @@ type slice1CountingTool struct {
 func (ct *slice1CountingTool) Name() string                { return ct.name }
 func (ct *slice1CountingTool) Description() string         { return "slice1 e2e counting tool: " + ct.name }
 func (ct *slice1CountingTool) Schema() json.RawMessage     { return json.RawMessage(`{"type":"object"}`) }
-func (ct *slice1CountingTool) SideEffect() tool.SideEffect { return ct.sideEffect }
-func (ct *slice1CountingTool) Execute(_ context.Context, call tool.Call) (tool.Result, error) {
+func (ct *slice1CountingTool) SideEffect() core.SideEffect { return ct.sideEffect }
+func (ct *slice1CountingTool) Execute(_ context.Context, call core.Call) (core.Result, error) {
 	ct.calls.Add(1)
 	raw := string(bytes.TrimSpace(call.Input))
 	ct.mu.Lock()
 	ct.inputs = append(ct.inputs, raw)
 	ct.mu.Unlock()
-	return tool.Result{
+	return core.Result{
 		Output: ct.prefix + ":" + raw,
 		Metadata: map[string]string{
 			"tool": ct.name,
@@ -988,8 +987,8 @@ func TestSlice1ComponentClosedLoop(t *testing.T) {
 		t.Fatalf("OpenAuthStore: %v", err)
 	}
 
-	readTool := &slice1CountingTool{name: "slice1_read", sideEffect: tool.SideEffectReadOnly, prefix: "read"}
-	mutateTool := &slice1CountingTool{name: "slice1_mutate", sideEffect: tool.SideEffectMutating, prefix: "mutated"}
+	readTool := &slice1CountingTool{name: "slice1_read", sideEffect: core.SideEffectReadOnly, prefix: "read"}
+	mutateTool := &slice1CountingTool{name: "slice1_mutate", sideEffect: core.SideEffectMutating, prefix: "mutated"}
 
 	// Priced provider runs a 3-step loop (with distinct non-zero cache_write across all 3 steps)
 	// plus a 4th turn used to verify independent continuation on the forked child session.
@@ -1954,7 +1953,7 @@ func TestSlice1InvariantsAndControlPlane(t *testing.T) {
 		t.Parallel()
 
 		home := filepath.Join(t.TempDir(), "inv6-home")
-		readTool := &slice1CountingTool{name: "inv6_read", sideEffect: tool.SideEffectReadOnly, prefix: "ok"}
+		readTool := &slice1CountingTool{name: "inv6_read", sideEffect: core.SideEffectReadOnly, prefix: "ok"}
 
 		// Model "partial" has exact rates for uncached/cache_read/output but omits CacheWritePer1M:
 		// - Run 1: single no-cache-breakdown call -> main_cache_hit_rate MUST be explicit JSON null; exact cost computed.
@@ -2069,7 +2068,7 @@ func TestSlice1InvariantsAndControlPlane(t *testing.T) {
 		t.Parallel()
 
 		home := filepath.Join(t.TempDir(), "inv1-length-home")
-		mutateTool := &slice1CountingTool{name: "danger_mutate", sideEffect: tool.SideEffectMutating, prefix: "mutated"}
+		mutateTool := &slice1CountingTool{name: "danger_mutate", sideEffect: core.SideEffectMutating, prefix: "mutated"}
 
 		replay := model.NewReplayProvider([]model.ReplayTurn{
 			{

@@ -93,7 +93,7 @@ tasks:
         printf '==> [lint:go] 3/3 校验 5 层包依赖白名单与零 CGO 禁令...\n'
         if ! go run ./scripts/checkdeps; then
           printf '\n✖ [lint:go] 依赖方向或零 CGO 校验未通过\n' >&2
-          printf '  HINT: 核对 Issue #6 §2.2 的 5 层单向依赖白名单（pkg/core 禁引 pkg/ext/*，ext 彼此零互引）\n\n' >&2
+          printf '  HINT: 核对 Issue #6 §2.2 的 5 层单向依赖白名单（pkg/core 禁引 pkg/tools 与 pkg/modules/*，tools 与 modules 彼此零互引）\n\n' >&2
           exit 1
         fi
 

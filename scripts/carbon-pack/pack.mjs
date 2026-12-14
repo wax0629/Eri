@@ -412,7 +412,11 @@ function collectReviewContextFiles(baseDir, changedFiles, minimal) {
   }
 
   const touchesBackend = changedFiles.some(
-    (f) => f.startsWith('pkg/core/') || f.startsWith('pkg/ext/') || f.startsWith('internal/'),
+    (f) =>
+      f.startsWith('pkg/core/') ||
+      f.startsWith('pkg/tools/') ||
+      f.startsWith('pkg/modules/') ||
+      f.startsWith('internal/'),
   );
   const touchesApiSurface = changedFiles.some(
     (f) =>
