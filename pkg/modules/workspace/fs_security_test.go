@@ -238,6 +238,20 @@ func TestPathSafety_InWorkspaceSymlinksAndCycleProtection(t *testing.T) {
 	if listRes.Truncated {
 		t.Fatalf("ListDir unexpectedly truncated on tiny workspace: %+v", listRes.Entries)
 	}
+
+	// File operations targeting a symlink to workspace root must fail with ErrIsDirectory cleanly
+	// (including on Go 1.24.0 without triggering os.Root symlink-to-root panics).
+	for _, loopTarget := range []string{"self_loop", "real/parent_loop"} {
+		if _, err := env.mgr.ReadFile(ctx, workspace.ReadFileRequest{SessionID: sess.ID, Path: loopTarget}); !errors.Is(err, workspace.ErrIsDirectory) {
+			t.Fatalf("ReadFile(%q) = %v, want ErrIsDirectory", loopTarget, err)
+		}
+		if _, err := env.mgr.WriteFile(ctx, workspace.WriteFileRequest{SessionID: sess.ID, Path: loopTarget, Content: "x"}); !errors.Is(err, workspace.ErrIsDirectory) {
+			t.Fatalf("WriteFile(%q) = %v, want ErrIsDirectory", loopTarget, err)
+		}
+		if _, err := env.mgr.EditFile(ctx, workspace.EditFileRequest{SessionID: sess.ID, Path: loopTarget, OldText: "a", NewText: "b"}); !errors.Is(err, workspace.ErrIsDirectory) {
+			t.Fatalf("EditFile(%q) = %v, want ErrIsDirectory", loopTarget, err)
+		}
+	}
 }
 
 func mustSymlink(t *testing.T, target, linkPath string) {

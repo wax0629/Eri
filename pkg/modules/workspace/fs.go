@@ -233,7 +233,7 @@ func (m *Manager) ListDir(ctx context.Context, req ListDirRequest) (ListDirResul
 	if err := checkPathChainForEscape(h.root, h.realRoot, relDir); err != nil {
 		return ListDirResult{}, err
 	}
-	dirInfo, err := h.root.Stat(relDir)
+	dirInfo, err := statSafeInRoot(h.root, h.realRoot, relDir)
 	if err != nil {
 		return ListDirResult{}, classifyRootErr(h.root, h.realRoot, relDir, err)
 	}
@@ -279,7 +279,11 @@ func walkWorkspaceDir(
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	f, err := root.Open(relDir)
+	openDir := relDir
+	if isSymlinkToRoot(root, realRoot, relDir) {
+		openDir = "."
+	}
+	f, err := root.Open(openDir)
 	if err != nil {
 		return classifyRootErr(root, realRoot, relDir, err)
 	}
@@ -310,7 +314,7 @@ func walkWorkspaceDir(
 			if checkPathChainForEscape(root, realRoot, entryRel) != nil {
 				continue
 			}
-			sinfo, serr := root.Stat(entryRel)
+			sinfo, serr := statSafeInRoot(root, realRoot, entryRel)
 			if serr != nil {
 				continue
 			}
@@ -828,7 +832,7 @@ func validateExistingParents(root *os.Root, realRoot, relPath string) error {
 			if err := checkSymlinkWithinRoot(root, realRoot, cur); err != nil {
 				return err
 			}
-			sinfo, serr := root.Stat(cur)
+			sinfo, serr := statSafeInRoot(root, realRoot, cur)
 			if serr != nil {
 				return classifyRootErr(root, realRoot, cur, serr)
 			}
@@ -862,7 +866,7 @@ func mkdirAllInRoot(root *os.Root, realRoot, parentRel string) error {
 				if err := checkSymlinkWithinRoot(root, realRoot, cur); err != nil {
 					return err
 				}
-				sinfo, serr := root.Stat(cur)
+				sinfo, serr := statSafeInRoot(root, realRoot, cur)
 				if serr != nil {
 					return classifyRootErr(root, realRoot, cur, serr)
 				}
@@ -890,7 +894,7 @@ func validateWriteSymlinkTarget(root *os.Root, realRoot, relPath string) error {
 	if err := checkSymlinkWithinRoot(root, realRoot, relPath); err != nil {
 		return err
 	}
-	sinfo, serr := root.Stat(relPath)
+	sinfo, serr := statSafeInRoot(root, realRoot, relPath)
 	if serr != nil {
 		if errors.Is(serr, os.ErrNotExist) {
 			return fmt.Errorf("%w: dangling symlink %s", ErrFileNotFound, relPath)
@@ -938,49 +942,83 @@ func checkPathChainForEscape(root *os.Root, realRoot, relPath string) error {
 }
 
 func checkSymlinkWithinRoot(root *os.Root, realRoot, relPath string) error {
-	_, serr := root.Stat(relPath)
-	if serr != nil {
-		if isEscapeErr(serr) {
+	parentRel := path.Dir(relPath)
+	baseName := path.Base(relPath)
+	parentOS := realRoot
+	if parentRel != "." {
+		parentOS = filepath.Join(realRoot, filepath.FromSlash(parentRel))
+	}
+	realParent, err := filepath.EvalSymlinks(parentOS)
+	if err != nil {
+		return fmt.Errorf("%w: symlink %q parent cannot be verified", ErrPathEscape, relPath)
+	}
+	realParent = filepath.Clean(realParent)
+	if err := checkWithinRealRoot(realRoot, realParent); err != nil {
+		return err
+	}
+
+	linkOS := filepath.Join(realParent, baseName)
+	linkTarget, err := os.Readlink(linkOS)
+	if err != nil {
+		return fmt.Errorf("%w: symlink %q cannot be inspected", ErrPathEscape, relPath)
+	}
+	if filepath.IsAbs(linkTarget) || strings.HasPrefix(linkTarget, "/") || strings.HasPrefix(linkTarget, "\\") || hasWindowsDrivePrefix(linkTarget) {
+		return fmt.Errorf("%w: absolute symlink %q is forbidden", ErrPathEscape, relPath)
+	}
+	joined := filepath.Clean(filepath.Join(realParent, linkTarget))
+	if err := checkWithinRealRoot(realRoot, joined); err != nil {
+		return fmt.Errorf("%w: symlink %q targets outside workspace", ErrPathEscape, relPath)
+	}
+
+	resolved, evalErr := filepath.EvalSymlinks(linkOS)
+	if evalErr == nil {
+		resolved = filepath.Clean(resolved)
+		if err := checkWithinRealRoot(realRoot, resolved); err != nil {
+			return fmt.Errorf("%w: symlink %q resolves outside workspace", ErrPathEscape, relPath)
+		}
+		// Guard against Go 1.24.0 os.Root.Stat panic when a symlink resolves directly to the root directory itself.
+		if resolved == realRoot {
+			return nil
+		}
+		if _, serr := root.Stat(relPath); serr != nil && isEscapeErr(serr) {
 			return fmt.Errorf("%w: symlink %q escapes workspace root", ErrPathEscape, relPath)
-		}
-		// Inspect dangling symlink target to ensure it does not point outside the workspace.
-		parentRel := path.Dir(relPath)
-		baseName := path.Base(relPath)
-		parentOS := realRoot
-		if parentRel != "." {
-			parentOS = filepath.Join(realRoot, filepath.FromSlash(parentRel))
-		}
-		realParent, err := filepath.EvalSymlinks(parentOS)
-		if err != nil {
-			return fmt.Errorf("%w: symlink %q parent cannot be verified", ErrPathEscape, relPath)
-		}
-		realParent = filepath.Clean(realParent)
-		if err := checkWithinRealRoot(realRoot, realParent); err != nil {
-			return err
-		}
-		linkTarget, err := os.Readlink(filepath.Join(realParent, baseName))
-		if err != nil {
-			return fmt.Errorf("%w: symlink %q cannot be inspected", ErrPathEscape, relPath)
-		}
-		if filepath.IsAbs(linkTarget) || strings.HasPrefix(linkTarget, "/") || strings.HasPrefix(linkTarget, "\\") || hasWindowsDrivePrefix(linkTarget) {
-			return fmt.Errorf("%w: absolute symlink %q is forbidden", ErrPathEscape, relPath)
-		}
-		joined := filepath.Clean(filepath.Join(realParent, linkTarget))
-		if err := checkWithinRealRoot(realRoot, joined); err != nil {
-			return fmt.Errorf("%w: dangling symlink %q targets outside workspace", ErrPathEscape, relPath)
 		}
 		return nil
 	}
 
-	resolved, err := filepath.EvalSymlinks(filepath.Join(realRoot, filepath.FromSlash(relPath)))
-	if err != nil {
-		return fmt.Errorf("%w: resolve symlink %q: %w", ErrPathEscape, relPath, err)
+	// Dangling or chained symlink: verify with os.Root unless it points directly to root itself.
+	if joined == realRoot {
+		return nil
 	}
-	resolved = filepath.Clean(resolved)
-	if err := checkWithinRealRoot(realRoot, resolved); err != nil {
-		return fmt.Errorf("%w: symlink %q resolves outside workspace", ErrPathEscape, relPath)
+	if _, serr := root.Stat(relPath); serr != nil && isEscapeErr(serr) {
+		return fmt.Errorf("%w: symlink %q escapes workspace root", ErrPathEscape, relPath)
 	}
 	return nil
+}
+
+// isSymlinkToRoot reports whether relPath is a symlink that resolves directly to realRoot.
+// Avoiding os.Root.Stat/Open directly on such paths prevents hitting Go 1.24.0's os/root_openat.go
+// index-out-of-range panic when symlink resolution yields an empty relative component slice.
+func isSymlinkToRoot(root *os.Root, realRoot, relPath string) bool {
+	if relPath == "." || relPath == "" {
+		return false
+	}
+	linfo, err := root.Lstat(relPath)
+	if err != nil || linfo.Mode()&os.ModeSymlink == 0 {
+		return false
+	}
+	resolved, err := filepath.EvalSymlinks(filepath.Join(realRoot, filepath.FromSlash(relPath)))
+	if err != nil {
+		return false
+	}
+	return filepath.Clean(resolved) == realRoot
+}
+
+func statSafeInRoot(root *os.Root, realRoot, relPath string) (os.FileInfo, error) {
+	if isSymlinkToRoot(root, realRoot, relPath) {
+		return root.Stat(".")
+	}
+	return root.Stat(relPath)
 }
 
 func checkWithinRealRoot(realRoot, candidate string) error {
@@ -1022,6 +1060,9 @@ func isEscapeErr(err error) bool {
 }
 
 func readRegularFileBounded(root *os.Root, realRoot, relPath string, maxBytes int64) ([]byte, os.FileInfo, error) {
+	if isSymlinkToRoot(root, realRoot, relPath) {
+		return nil, nil, fmt.Errorf("%w: %s", ErrIsDirectory, relPath)
+	}
 	f, err := root.Open(relPath)
 	if err != nil {
 		return nil, nil, classifyRootErr(root, realRoot, relPath, err)
