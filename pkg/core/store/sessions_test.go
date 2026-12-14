@@ -307,3 +307,75 @@ func TestForkSessionByRunAndStepBoundary(t *testing.T) {
 		t.Fatalf("explicit ForkSession = (%+v, %v)", explicitFork, err)
 	}
 }
+
+func TestSessionThinkingLevelPersistenceForkAndValidation(t *testing.T) {
+	t.Parallel()
+
+	st := openTestStore(t)
+	ctx := context.Background()
+
+	// Invalid thinking_level is rejected on CreateSession.
+	_, err := st.CreateSession(ctx, store.Session{Title: "Bad", ThinkingLevel: model.ThinkingLevel("turbo")})
+	assertErrIs(t, err, store.ErrInvalidInput)
+
+	// Empty thinking_level defaults to "" (follow model default).
+	defSess, err := st.CreateSession(ctx, store.Session{Title: "Default"})
+	if err != nil || defSess.ThinkingLevel != "" {
+		t.Fatalf("CreateSession(default) = (%+v, %v)", defSess, err)
+	}
+
+	// Valid thinking_level persists through CreateSession, GetSession, and UpdateSession.
+	sess, err := st.CreateSession(ctx, store.Session{Title: "Reasoning", ThinkingLevel: model.ThinkingLevelHigh})
+	if err != nil || sess.ThinkingLevel != model.ThinkingLevelHigh {
+		t.Fatalf("CreateSession(high) = (%+v, %v)", sess, err)
+	}
+	got, err := st.GetSession(ctx, sess.ID)
+	if err != nil || got.ThinkingLevel != model.ThinkingLevelHigh {
+		t.Fatalf("GetSession() = (%+v, %v)", got, err)
+	}
+
+	// UpdateSession rejects invalid thinking_level without mutating version.
+	badUpd := got
+	badUpd.ThinkingLevel = model.ThinkingLevel("invalid")
+	_, err = st.UpdateSession(ctx, badUpd)
+	assertErrIs(t, err, store.ErrInvalidInput)
+
+	// UpdateSession updates and clears thinking_level cleanly under optimistic lock.
+	got.ThinkingLevel = model.ThinkingLevelLow
+	updated, err := st.UpdateSession(ctx, got)
+	if err != nil || updated.ThinkingLevel != model.ThinkingLevelLow || updated.Version != 2 {
+		t.Fatalf("UpdateSession(low) = (%+v, %v)", updated, err)
+	}
+
+	// ForkSession inherits thinking_level when nil, overrides when set, clears when &"", rejects invalid.
+	inheritedFork, err := st.ForkSession(ctx, store.ForkSessionParams{SourceSessionID: updated.ID, UpToSeq: 0})
+	if err != nil || inheritedFork.ThinkingLevel != model.ThinkingLevelLow {
+		t.Fatalf("ForkSession(inherit) = (%+v, %v)", inheritedFork, err)
+	}
+	overrideLvl := model.ThinkingLevelMax
+	overrideFork, err := st.ForkSession(ctx, store.ForkSessionParams{
+		SourceSessionID: updated.ID, UpToSeq: 0, ThinkingLevel: &overrideLvl,
+	})
+	if err != nil || overrideFork.ThinkingLevel != model.ThinkingLevelMax {
+		t.Fatalf("ForkSession(override) = (%+v, %v)", overrideFork, err)
+	}
+	emptyLvl := model.ThinkingLevel("")
+	clearedFork, err := st.ForkSession(ctx, store.ForkSessionParams{
+		SourceSessionID: updated.ID, UpToSeq: 0, ThinkingLevel: &emptyLvl,
+	})
+	if err != nil || clearedFork.ThinkingLevel != "" {
+		t.Fatalf("ForkSession(clear) = (%+v, %v)", clearedFork, err)
+	}
+	invalidLvl := model.ThinkingLevel("bogus")
+	_, err = st.ForkSession(ctx, store.ForkSessionParams{
+		SourceSessionID: updated.ID, UpToSeq: 0, ThinkingLevel: &invalidLvl,
+	})
+	assertErrIs(t, err, store.ErrInvalidInput)
+
+	// Clear thinking_level back to "".
+	updated.ThinkingLevel = ""
+	cleared, err := st.UpdateSession(ctx, updated)
+	if err != nil || cleared.ThinkingLevel != "" || cleared.Version != 3 {
+		t.Fatalf("UpdateSession(clear) = (%+v, %v)", cleared, err)
+	}
+}

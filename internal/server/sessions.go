@@ -17,18 +17,19 @@ import (
 )
 
 type sessionResponse struct {
-	ID              string          `json:"id"`
-	ProjectID       string          `json:"project_id"`
-	ParentSessionID string          `json:"parent_session_id"`
-	ForkedUpToSeq   int64           `json:"forked_up_to_seq"`
-	Title           string          `json:"title"`
-	ActiveModel     string          `json:"active_model"`
-	Paused          bool            `json:"paused"`
-	ArchivedAt      *time.Time      `json:"archived_at"`
-	Version         int64           `json:"version"`
-	Metadata        json.RawMessage `json:"metadata"`
-	CreatedAt       time.Time       `json:"created_at"`
-	UpdatedAt       time.Time       `json:"updated_at"`
+	ID              string              `json:"id"`
+	ProjectID       string              `json:"project_id"`
+	ParentSessionID string              `json:"parent_session_id"`
+	ForkedUpToSeq   int64               `json:"forked_up_to_seq"`
+	Title           string              `json:"title"`
+	ActiveModel     string              `json:"active_model"`
+	ThinkingLevel   model.ThinkingLevel `json:"thinking_level"`
+	Paused          bool                `json:"paused"`
+	ArchivedAt      *time.Time          `json:"archived_at"`
+	Version         int64               `json:"version"`
+	Metadata        json.RawMessage     `json:"metadata"`
+	CreatedAt       time.Time           `json:"created_at"`
+	UpdatedAt       time.Time           `json:"updated_at"`
 }
 
 type messageResponse struct {
@@ -70,41 +71,45 @@ func (p *patchField[T]) UnmarshalJSON(data []byte) error {
 }
 
 type createSessionRequest struct {
-	ProjectID   patchField[string]          `json:"project_id"`
-	Title       patchField[string]          `json:"title"`
-	ActiveModel patchField[string]          `json:"active_model"`
-	Metadata    patchField[json.RawMessage] `json:"metadata"`
+	ProjectID     patchField[string]          `json:"project_id"`
+	Title         patchField[string]          `json:"title"`
+	ActiveModel   patchField[string]          `json:"active_model"`
+	ThinkingLevel patchField[string]          `json:"thinking_level"`
+	Metadata      patchField[json.RawMessage] `json:"metadata"`
 }
 
 type patchSessionRequest struct {
-	Version     patchField[int64]           `json:"version"`
-	ProjectID   patchField[string]          `json:"project_id"`
-	Title       patchField[string]          `json:"title"`
-	ActiveModel patchField[string]          `json:"active_model"`
-	Archived    patchField[bool]            `json:"archived"`
-	Metadata    patchField[json.RawMessage] `json:"metadata"`
+	Version       patchField[int64]           `json:"version"`
+	ProjectID     patchField[string]          `json:"project_id"`
+	Title         patchField[string]          `json:"title"`
+	ActiveModel   patchField[string]          `json:"active_model"`
+	ThinkingLevel patchField[string]          `json:"thinking_level"`
+	Archived      patchField[bool]            `json:"archived"`
+	Metadata      patchField[json.RawMessage] `json:"metadata"`
 }
 
 type forkSessionRequest struct {
-	RunID       patchField[string] `json:"run_id"`
-	StepNo      *int               `json:"step_no"`
-	UpToSeq     *int64             `json:"up_to_seq"`
-	Title       patchField[string] `json:"title"`
-	ActiveModel patchField[string] `json:"active_model"`
+	RunID         patchField[string] `json:"run_id"`
+	StepNo        *int               `json:"step_no"`
+	UpToSeq       *int64             `json:"up_to_seq"`
+	Title         patchField[string] `json:"title"`
+	ActiveModel   patchField[string] `json:"active_model"`
+	ThinkingLevel patchField[string] `json:"thinking_level"`
 }
 
 type sessionEventData struct {
-	Action          string     `json:"action"`
-	SessionID       string     `json:"session_id"`
-	ProjectID       string     `json:"project_id"`
-	ParentSessionID string     `json:"parent_session_id"`
-	ForkedUpToSeq   int64      `json:"forked_up_to_seq"`
-	Title           string     `json:"title"`
-	ActiveModel     string     `json:"active_model"`
-	Paused          bool       `json:"paused"`
-	ArchivedAt      *time.Time `json:"archived_at"`
-	Version         int64      `json:"version"`
-	UpdatedAt       time.Time  `json:"updated_at"`
+	Action          string              `json:"action"`
+	SessionID       string              `json:"session_id"`
+	ProjectID       string              `json:"project_id"`
+	ParentSessionID string              `json:"parent_session_id"`
+	ForkedUpToSeq   int64               `json:"forked_up_to_seq"`
+	Title           string              `json:"title"`
+	ActiveModel     string              `json:"active_model"`
+	ThinkingLevel   model.ThinkingLevel `json:"thinking_level"`
+	Paused          bool                `json:"paused"`
+	ArchivedAt      *time.Time          `json:"archived_at"`
+	Version         int64               `json:"version"`
+	UpdatedAt       time.Time           `json:"updated_at"`
 }
 
 type sessionDeletedEventData struct {
@@ -163,7 +168,11 @@ func (s *Server) handleCreateSession(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	created, err := st.CreateSession(r.Context(), store.Session{
-		ProjectID: req.ProjectID.value, Title: req.Title.value, ActiveModel: activeModel, Metadata: req.Metadata.value,
+		ProjectID:     req.ProjectID.value,
+		Title:         req.Title.value,
+		ActiveModel:   activeModel,
+		ThinkingLevel: model.ThinkingLevel(req.ThinkingLevel.value),
+		Metadata:      req.Metadata.value,
 	})
 	if err != nil {
 		writeAPIError(w, err)
@@ -369,6 +378,23 @@ func validateOptionalID(val, field string) error {
 	return nil
 }
 
+func validateOptionalThinkingLevel(field patchField[string]) (model.ThinkingLevel, error) {
+	if !field.set {
+		return "", nil
+	}
+	if field.null {
+		return "", invalidFieldError("thinking_level", "thinking_level must not be null")
+	}
+	if field.value == "" {
+		return "", nil
+	}
+	lvl := model.ThinkingLevel(field.value)
+	if !lvl.IsValid() {
+		return "", invalidFieldError("thinking_level", fmt.Sprintf("invalid thinking_level %q", field.value))
+	}
+	return lvl, nil
+}
+
 func validateCreateSessionRequest(req createSessionRequest) error {
 	for _, chk := range []struct {
 		field       string
@@ -382,6 +408,9 @@ func validateCreateSessionRequest(req createSessionRequest) error {
 		if chk.set && chk.isNull {
 			return invalidFieldError(chk.field, fmt.Sprintf("%s must not be null", chk.field))
 		}
+	}
+	if _, err := validateOptionalThinkingLevel(req.ThinkingLevel); err != nil {
+		return err
 	}
 	if err := validateOptionalID(req.ProjectID.value, "project_id"); err != nil {
 		return err
@@ -436,7 +465,7 @@ func validatePatchSessionRequest(req patchSessionRequest) error {
 	if !req.Version.set || req.Version.null || req.Version.value < 1 {
 		return invalidFieldError("version", "version must be an integer >= 1")
 	}
-	if !req.ProjectID.set && !req.Title.set && !req.ActiveModel.set && !req.Archived.set && !req.Metadata.set {
+	if !req.ProjectID.set && !req.Title.set && !req.ActiveModel.set && !req.ThinkingLevel.set && !req.Archived.set && !req.Metadata.set {
 		return newAPIError(http.StatusBadRequest, ErrCodeInvalidInput, "at least one mutable field must be provided", nil)
 	}
 	if req.ProjectID.set && !req.ProjectID.null {
@@ -456,6 +485,9 @@ func validatePatchSessionRequest(req patchSessionRequest) error {
 		if chk.set && chk.isNull {
 			return invalidFieldError(chk.field, fmt.Sprintf("%s must not be null", chk.field))
 		}
+	}
+	if _, err := validateOptionalThinkingLevel(req.ThinkingLevel); err != nil {
+		return err
 	}
 	if req.Metadata.set {
 		if err := validateMetadataObject(req.Metadata.value); err != nil {
@@ -488,6 +520,9 @@ func applySessionPatch(rt *core.Runtime, cur store.Session, req patchSessionRequ
 			next.ActiveModel = resolved
 		}
 	}
+	if req.ThinkingLevel.set {
+		next.ThinkingLevel = model.ThinkingLevel(req.ThinkingLevel.value)
+	}
 	if req.Archived.set {
 		if req.Archived.value && next.ArchivedAt == nil {
 			now := time.Now().UTC()
@@ -514,6 +549,10 @@ func buildForkRequest(rt *core.Runtime, sessionID string, req forkSessionRequest
 		if chk.set && chk.isNull {
 			return core.ForkRequest{}, invalidFieldError(chk.field, fmt.Sprintf("%s must not be null", chk.field))
 		}
+	}
+	thinkingLevel, err := validateOptionalThinkingLevel(req.ThinkingLevel)
+	if err != nil {
+		return core.ForkRequest{}, err
 	}
 	runID := req.RunID.value
 	if err := validateOptionalID(runID, "run_id"); err != nil {
@@ -544,6 +583,9 @@ func buildForkRequest(rt *core.Runtime, sessionID string, req forkSessionRequest
 	}
 	out := core.ForkRequest{
 		SourceSessionID: sessionID, RunID: runID, Title: req.Title.value, ActiveModel: activeModel,
+	}
+	if req.ThinkingLevel.set {
+		out.ThinkingLevel = &thinkingLevel
 	}
 	if req.StepNo != nil {
 		out.StepNo = *req.StepNo
@@ -602,6 +644,7 @@ func (s *Server) publishSessionEvent(action string, sess store.Session) {
 		ForkedUpToSeq:   sess.ForkedUpToSeq,
 		Title:           sess.Title,
 		ActiveModel:     sess.ActiveModel,
+		ThinkingLevel:   sess.ThinkingLevel,
 		Paused:          sess.Paused,
 		ArchivedAt:      utcTimePtr(sess.ArchivedAt),
 		Version:         sess.Version,
@@ -630,6 +673,7 @@ func toSessionResponse(sess store.Session) sessionResponse {
 		ForkedUpToSeq:   sess.ForkedUpToSeq,
 		Title:           sess.Title,
 		ActiveModel:     sess.ActiveModel,
+		ThinkingLevel:   sess.ThinkingLevel,
 		Paused:          sess.Paused,
 		ArchivedAt:      utcTimePtr(sess.ArchivedAt),
 		Version:         sess.Version,

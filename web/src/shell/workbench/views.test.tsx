@@ -515,4 +515,155 @@ describe('Core Shell UI invariants', () => {
     expect(sessionButton).toContain('group-focus-within:pr-[32px]');
     expect(html).not.toContain('color:var(--text-faint)');
   });
+
+  it('shows inline English thinking tier on ComposerBar model trigger only for reasoning models with mapped tiers', () => {
+    const reasoningGrouped = {
+      favorites: [],
+      providers: [
+        {
+          provider_id: 'openai',
+          provider_name: 'OpenAI',
+          models: [
+            {
+              ref: 'openai/gpt-5',
+              provider_id: 'openai',
+              spec: {
+                provider: 'openai',
+                model: 'gpt-5',
+                display_name: 'GPT-5',
+                wire_api: 'openai-responses' as const,
+                reasoning: true,
+                default_thinking: 'medium' as const,
+                thinking_level_map: {
+                  off: 'none',
+                  low: 'low',
+                  medium: 'medium',
+                  high: 'high',
+                },
+              },
+            },
+            {
+              ref: 'openai/gpt-4o-mini',
+              provider_id: 'openai',
+              spec: {
+                provider: 'openai',
+                model: 'gpt-4o-mini',
+                display_name: 'GPT-4o mini',
+                wire_api: 'openai-responses' as const,
+                reasoning: false,
+                default_thinking: 'off' as const,
+              },
+            },
+          ],
+        },
+      ],
+    };
+
+    const models = [
+      {
+        id: 'openai/gpt-5',
+        label: 'GPT-5',
+        provider: 'openai',
+        wireProtocol: 'OpenAI Responses',
+        contextWindow: '400K',
+        reasoning: true,
+        defaultThinking: 'medium' as const,
+        thinkingLevelMap: { off: 'none', low: 'low', medium: 'medium', high: 'high' },
+      },
+      {
+        id: 'openai/gpt-4o-mini',
+        label: 'GPT-4o mini',
+        provider: 'openai',
+        wireProtocol: 'OpenAI Responses',
+        contextWindow: '128K',
+        reasoning: false,
+        defaultThinking: 'off' as const,
+      },
+    ];
+
+    // 1. Reasoning model with default thinking_level="" renders inline English tier ("Medium") directly.
+    const defaultHtml = renderWithWorkbench(
+      {
+        models,
+        groupedModels: reasoningGrouped,
+        activeSession: {
+          ...EMPTY_DRAFT_SESSION,
+          id: 'ses_r1',
+          modelId: 'openai/gpt-5',
+          thinkingLevel: '',
+        },
+      },
+      <ComposerBar />
+    );
+    expect(defaultHtml).toContain('data-testid="model-selector-trigger"');
+    expect(defaultHtml).toContain('data-testid="model-selector-thinking"');
+    expect(defaultHtml).toContain('>Medium<');
+    expect(defaultHtml).not.toContain('thinking-level-trigger');
+    expect(defaultHtml).not.toContain('active:scale');
+    expect(defaultHtml).not.toContain('background-color:transparent');
+
+    // 2. Explicit thinking_level="high" renders inline "High".
+    const highHtml = renderWithWorkbench(
+      {
+        models,
+        groupedModels: reasoningGrouped,
+        activeSession: {
+          ...EMPTY_DRAFT_SESSION,
+          id: 'ses_r2',
+          modelId: 'openai/gpt-5',
+          thinkingLevel: 'high',
+        },
+      },
+      <ComposerBar />
+    );
+    expect(highHtml).toContain('data-testid="model-selector-thinking"');
+    expect(highHtml).toContain('>High<');
+
+    // 3. Non-reasoning model omits the inline thinking tier completely.
+    const plainHtml = renderWithWorkbench(
+      {
+        models,
+        groupedModels: reasoningGrouped,
+        activeSession: {
+          ...EMPTY_DRAFT_SESSION,
+          id: 'ses_plain',
+          modelId: 'openai/gpt-4o-mini',
+          thinkingLevel: '',
+        },
+      },
+      <ComposerBar />
+    );
+    expect(plainHtml).toContain('data-testid="model-selector-trigger"');
+    expect(plainHtml).not.toContain('data-testid="model-selector-thinking"');
+  });
+
+  it('renders Markdown formatting inside ThinkingBlock summaries cleanly', () => {
+    const html = renderWithWorkbench(
+      {
+        activeMessages: [
+          {
+            id: 'm_think_md',
+            sessionId: 'ses_1',
+            role: 'assistant',
+            stepNumber: 1,
+            timestamp: '13:45',
+            modelLabel: 'Gemini 4 Hydrogen',
+            isStreaming: true,
+            thinking: {
+              content: '**Analyzing Classifications**\n\nChecking *Uma Musume* lyrics with `code`.',
+            },
+            content: '',
+          },
+        ],
+      },
+      <DialogueView />
+    );
+
+    expect(html).toContain('<strong');
+    expect(html).toContain('Analyzing Classifications');
+    expect(html).toContain('<em');
+    expect(html).toContain('Uma Musume');
+    expect(html).toContain('<code');
+    expect(html).not.toContain('**Analyzing Classifications**');
+  });
 });

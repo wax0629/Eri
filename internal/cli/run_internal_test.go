@@ -407,11 +407,16 @@ func TestRunOutputTrackerResyncDefersInFlightStepAndPreservesInstanceID(t *testi
 		var stdout, stderr bytes.Buffer
 		tr := newRunOutputTracker("sess_1", "ev_1", "run_1", "inst_old", true, &stdout)
 		tr.setInstanceID("inst_new")
-		if err := tr.reconcileMessages([]reconciledMessage{{
+		reconciled := storedMessagesToReconciled([]store.StoredMessage{{
 			ID: "m1", SessionID: "sess_1", Seq: 2, RunID: "run_1", StepNo: 1,
-			Role:    model.RoleAssistant,
-			Content: []model.ContentBlock{{Type: model.BlockTypeText, Text: "recovered"}},
-		}}); err != nil {
+			Role:          model.RoleAssistant,
+			ThinkingLevel: model.ThinkingLevelHigh,
+			Content:       []model.ContentBlock{{Type: model.BlockTypeText, Text: "recovered"}},
+		}})
+		if len(reconciled) != 1 || reconciled[0].ThinkingLevel != model.ThinkingLevelHigh {
+			t.Fatalf("storedMessagesToReconciled = %+v, want ThinkingLevel=high", reconciled)
+		}
+		if err := tr.reconcileMessages(reconciled); err != nil {
 			t.Fatal(err)
 		}
 		if err := tr.emitRecoveredRunFinished(reconciledRun{
@@ -426,13 +431,22 @@ func TestRunOutputTrackerResyncDefersInFlightStepAndPreservesInstanceID(t *testi
 		if len(lines) != 2 {
 			t.Fatalf("got %d NDJSON lines, want 2: %s", len(lines), stdout.String())
 		}
-		for _, line := range lines {
+		for i, line := range lines {
 			var ev core.Event
 			if err := json.Unmarshal([]byte(line), &ev); err != nil {
 				t.Fatalf("unmarshal NDJSON: %v", err)
 			}
 			if ev.InstanceID != "inst_new" {
 				t.Fatalf("recovered event instance_id = %q, want %q", ev.InstanceID, "inst_new")
+			}
+			if i == 0 {
+				var msgData core.MessageEventData
+				if err := json.Unmarshal(ev.Data, &msgData); err != nil {
+					t.Fatalf("unmarshal recovered message event: %v", err)
+				}
+				if msgData.ThinkingLevel != model.ThinkingLevelHigh {
+					t.Fatalf("recovered message thinking_level = %q, want high", msgData.ThinkingLevel)
+				}
 			}
 		}
 	})

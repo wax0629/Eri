@@ -1109,10 +1109,19 @@ func applyGeminiDefaults(cfg *ModelConfig, norm string) {
 	cfg.Reasoning = boolPtr(true)
 	cfg.DefaultThinking = ThinkingLevelMedium
 	levels := []ThinkingLevel{ThinkingLevelLow, ThinkingLevelMedium, ThinkingLevelHigh}
-	if strings.Contains(norm, "gemini-3") || strings.Contains(norm, "deep-think") {
+	switch {
+	case strings.Contains(norm, "gemini-4"):
+		if !strings.Contains(norm, "carbon") && !strings.Contains(norm, "argon") && !strings.Contains(norm, "flash") && !strings.Contains(norm, "lite") {
+			levels = append(levels, ThinkingLevelXHigh)
+			cfg.DefaultThinking = ThinkingLevelHigh
+		}
+		cfg.ThinkingLevelMap = standardThinkingMap("", levels)
+	case strings.Contains(norm, "gemini-3") || strings.Contains(norm, "deep-think"):
 		levels = append(levels, ThinkingLevelUltra)
+		cfg.ThinkingLevelMap = standardThinkingMap("off", levels)
+	default:
+		cfg.ThinkingLevelMap = standardThinkingMap("off", levels)
 	}
-	cfg.ThinkingLevelMap = standardThinkingMap("off", levels)
 	if strings.Contains(norm, "flash") {
 		cfg.Pricing = estimatedPricing(0.30, 0.075, 0, 2.50, nil)
 	} else {
@@ -1166,8 +1175,12 @@ func standardThinkingMap(offParam string, enabled []ThinkingLevel) map[ThinkingL
 	}
 	for _, lvl := range thinkingOrder {
 		if lvl == ThinkingLevelOff {
-			v := offParam
-			m[lvl] = &v
+			if strings.TrimSpace(offParam) != "" {
+				v := offParam
+				m[lvl] = &v
+			} else {
+				m[lvl] = nil
+			}
 			continue
 		}
 		if _, ok := enabledSet[lvl]; ok {

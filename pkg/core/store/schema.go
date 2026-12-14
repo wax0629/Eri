@@ -102,4 +102,6 @@ var coreMigrations = []string{
 	ALTER TABLE event_inbox ADD COLUMN status TEXT NOT NULL DEFAULT 'pending' CHECK (status IN ('pending', 'claimed', 'discarded'));
 	ALTER TABLE event_inbox ADD COLUMN discarded_at TEXT;
 	UPDATE event_inbox SET status = 'claimed' WHERE claimed_at IS NOT NULL;`,
+	// Core v4 (v3 is pinned to event_inbox.expedited via init() in inbox_control.go).
+	`ALTER TABLE sessions ADD COLUMN thinking_level TEXT NOT NULL DEFAULT '';`,
 }

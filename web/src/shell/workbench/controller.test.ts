@@ -110,6 +110,7 @@ function makeSession(overrides: Partial<DTO.Session> = {}): DTO.Session {
     forked_up_to_seq: 0,
     title: '默认会话',
     active_model: 'anthropic/claude-sonnet-4-5',
+    thinking_level: '',
     paused: false,
     archived_at: null,
     version: 1,
@@ -1404,5 +1405,359 @@ describe('WorkbenchController live integration', () => {
     expect(controller.getSnapshot().draftProjectId).toBe('prj_1');
     await controller.deleteProject('prj_1');
     expect(controller.getSnapshot().draftProjectId).toBe('');
+  });
+
+  it('persists session thinking_level, aligns on model switches, syncs SSE clears, and forwards per-turn overrides', async () => {
+    const thinkingModels: DTO.GroupedModels = {
+      favorites: [],
+      providers: [
+        {
+          provider_id: 'openai',
+          provider_name: 'OpenAI',
+          models: [
+            {
+              ref: 'openai/gpt-5',
+              provider_id: 'openai',
+              spec: {
+                provider: 'openai',
+                model: 'gpt-5',
+                display_name: 'GPT-5',
+                wire_api: 'openai-responses',
+                context_window: 400000,
+                reasoning: true,
+                default_thinking: 'medium',
+                thinking_level_map: {
+                  off: 'none',
+                  low: 'low',
+                  medium: 'medium',
+                  high: 'high',
+                  xhigh: 'xhigh',
+                },
+              },
+            },
+            {
+              ref: 'openai/o4-mini',
+              provider_id: 'openai',
+              spec: {
+                provider: 'openai',
+                model: 'o4-mini',
+                display_name: 'o4-mini',
+                wire_api: 'openai-responses',
+                context_window: 200000,
+                reasoning: true,
+                default_thinking: 'low',
+                thinking_level_map: {
+                  low: 'low',
+                  medium: 'medium',
+                },
+              },
+            },
+            {
+              ref: 'openai/gpt-4o-mini',
+              provider_id: 'openai',
+              spec: {
+                provider: 'openai',
+                model: 'gpt-4o-mini',
+                display_name: 'GPT-4o mini',
+                wire_api: 'openai-responses',
+                context_window: 128000,
+                reasoning: false,
+                default_thinking: 'off',
+              },
+            },
+          ],
+        },
+      ],
+    };
+
+    let currentSess = makeSession({
+      id: 'ses_think',
+      active_model: 'openai/gpt-5',
+      thinking_level: '',
+      version: 1,
+    });
+    const createdBodies: Record<string, unknown>[] = [];
+    const patchBodies: Record<string, unknown>[] = [];
+    const sentBodies: Record<string, unknown>[] = [];
+
+    const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      const method = init?.method ?? 'GET';
+      if (url === '/api/capabilities') return jsonRes(CAPS, { seq: 1 });
+      if (url === '/api/models') return jsonRes(thinkingModels, { seq: 1 });
+      if (method === 'GET' && url.startsWith('/api/projects')) return jsonRes(pageBody([]), { seq: 1 });
+      if (method === 'GET' && url.startsWith('/api/sessions/ses_think/messages')) {
+        return jsonRes(pageBody([]), { seq: 1 });
+      }
+      if (method === 'GET' && url.startsWith('/api/sessions/ses_think/runs')) {
+        return jsonRes(pageBody([]), { seq: 1 });
+      }
+      if (method === 'GET' && url.startsWith('/api/sessions')) {
+        return jsonRes(pageBody([currentSess]), { seq: 1 });
+      }
+      if (method === 'POST' && url === '/api/sessions') {
+        const body = parseBody(init);
+        createdBodies.push(body);
+        const created = makeSession({
+          id: 'ses_draft_created',
+          active_model: (body.active_model as string) ?? 'openai/gpt-5',
+          thinking_level: (body.thinking_level as DTO.ThinkingLevel | '') ?? '',
+          version: 1,
+        });
+        return jsonRes(created, { status: 201, seq: 10 });
+      }
+      if (method === 'PATCH' && url === '/api/sessions/ses_think') {
+        const body = parseBody(init);
+        patchBodies.push(body);
+        const baseVersion = Math.max(currentSess.version, Number(body.version) || 0);
+        currentSess = {
+          ...currentSess,
+          active_model:
+            body.active_model !== undefined ? (body.active_model as string) : currentSess.active_model,
+          thinking_level:
+            body.thinking_level !== undefined
+              ? (body.thinking_level as DTO.ThinkingLevel | '')
+              : currentSess.thinking_level,
+          version: baseVersion + 1,
+        };
+        return jsonRes(currentSess, { seq: 2 + patchBodies.length });
+      }
+      if (method === 'POST' && url.endsWith('/messages')) {
+        const body = parseBody(init);
+        sentBodies.push(body);
+        return jsonRes(
+          {
+            event_id: `evt_${sentBodies.length}`,
+            idempotency_key: body.idempotency_key,
+            session_id: currentSess.id,
+            status: 'pending',
+            run_id: '',
+            deduplicated: false,
+          },
+          { status: 202, seq: 20 }
+        );
+      }
+      throw new Error(`Unexpected: ${method} ${url}`);
+    });
+    vi.stubGlobal('fetch', fetchMock);
+
+    const controller = new WorkbenchController();
+    stop = controller.start();
+    const es = await waitForSSE(0);
+
+    // 1. Live session thinking_level update via PATCH.
+    await controller.setSessionThinkingLevel('ses_think', 'xhigh');
+    expect(patchBodies[0]).toEqual({ version: 1, thinking_level: 'xhigh' });
+    expect(controller.getSnapshot().activeSession.thinkingLevel).toBe('xhigh');
+
+    // 2. Switching to lower-ceiling reasoning model clamps xhigh -> medium atomically in one PATCH.
+    await controller.setSessionModel('ses_think', 'openai/o4-mini');
+    expect(patchBodies[1]).toEqual({
+      version: 2,
+      active_model: 'openai/o4-mini',
+      thinking_level: 'medium',
+    });
+    expect(controller.getSnapshot().activeSession.thinkingLevel).toBe('medium');
+
+    // 3. Switching to non-reasoning model clears thinking_level to '' atomically.
+    await controller.setSessionModel('ses_think', 'openai/gpt-4o-mini');
+    expect(patchBodies[2]).toEqual({
+      version: 3,
+      active_model: 'openai/gpt-4o-mini',
+      thinking_level: '',
+    });
+    expect(controller.getSnapshot().activeSession.thinkingLevel).toBe('');
+
+    // 4. SSE session.updated syncs thinking_level set & explicit clear.
+    es.emit('session.updated', 8, {
+      session_id: 'ses_think',
+      data: {
+        action: 'updated',
+        session_id: 'ses_think',
+        project_id: 'prj_1',
+        parent_session_id: '',
+        forked_up_to_seq: 0,
+        title: '默认会话',
+        active_model: 'openai/gpt-5',
+        thinking_level: 'high',
+        paused: false,
+        archived_at: null,
+        version: 5,
+        updated_at: '2026-12-13T09:05:00Z',
+      },
+    });
+    expect(controller.getSnapshot().activeSession.thinkingLevel).toBe('high');
+
+    es.emit('session.updated', 9, {
+      session_id: 'ses_think',
+      data: {
+        action: 'updated',
+        session_id: 'ses_think',
+        project_id: 'prj_1',
+        parent_session_id: '',
+        forked_up_to_seq: 0,
+        title: '默认会话',
+        active_model: 'openai/gpt-5',
+        thinking_level: '',
+        paused: false,
+        archived_at: null,
+        version: 6,
+        updated_at: '2026-12-13T09:06:00Z',
+      },
+    });
+    expect(controller.getSnapshot().activeSession.thinkingLevel).toBe('');
+
+    // 5. Atomic setSessionModelAndThinking switches model & thinking_level in a single PATCH.
+    await controller.setSessionModelAndThinking('ses_think', 'openai/o4-mini', 'low');
+    expect(patchBodies[3]).toEqual({
+      version: 6,
+      active_model: 'openai/o4-mini',
+      thinking_level: 'low',
+    });
+    expect(controller.getSnapshot().activeSession.modelId).toBe('openai/o4-mini');
+    expect(controller.getSnapshot().activeSession.thinkingLevel).toBe('low');
+
+    // 6. Per-turn thinking_level override forwards cleanly to POST /messages.
+    await controller.sendUserMessage('单轮高强度推理', 'send', { thinkingLevel: 'high' });
+    expect(sentBodies[0]).toMatchObject({
+      text: '单轮高强度推理',
+      thinking_level: 'high',
+    });
+
+    // 7. Draft session preserves & aligns draftThinkingLevel and sends it on first POST /api/sessions.
+    controller.startDraftSession('');
+    await controller.setSessionModelAndThinking('', 'openai/gpt-5', 'xhigh');
+    expect(controller.getSnapshot().activeSession.modelId).toBe('openai/gpt-5');
+    expect(controller.getSnapshot().activeSession.thinkingLevel).toBe('xhigh');
+    await controller.setSessionModel('', 'openai/o4-mini');
+    expect(controller.getSnapshot().activeSession.thinkingLevel).toBe('medium');
+
+    await controller.sendUserMessage('草稿首条消息');
+    expect(createdBodies[0]).toEqual({
+      title: '草稿首条消息',
+      active_model: 'openai/o4-mini',
+      thinking_level: 'medium',
+    });
+  });
+
+  it('recomputes aligned thinking_level against latest session on 409 conflict retry', async () => {
+    const groupedModels: DTO.GroupedModels = {
+      favorites: [],
+      providers: [
+        {
+          provider_id: 'openai',
+          provider_name: 'OpenAI',
+          models: [
+            {
+              ref: 'openai/gpt-5',
+              provider_id: 'openai',
+              spec: {
+                provider: 'openai',
+                wire_api: 'openai-responses',
+                model: 'gpt-5',
+                display_name: 'GPT-5',
+                context_window: 400000,
+                reasoning: true,
+                default_thinking: 'medium',
+                thinking_level_map: {
+                  off: 'none',
+                  low: 'low',
+                  medium: 'medium',
+                  high: 'high',
+                },
+              },
+            },
+            {
+              ref: 'openai/o4-mini',
+              provider_id: 'openai',
+              spec: {
+                provider: 'openai',
+                wire_api: 'openai-responses',
+                model: 'o4-mini',
+                display_name: 'o4-mini',
+                context_window: 200000,
+                reasoning: true,
+                default_thinking: 'medium',
+                thinking_level_map: {
+                  low: 'low',
+                  medium: 'medium',
+                },
+              },
+            },
+          ],
+        },
+      ],
+    };
+    let serverSession = makeSession({
+      id: 'ses_race',
+      active_model: 'openai/gpt-5',
+      thinking_level: 'high',
+      version: 1,
+    });
+    const patchBodies: Record<string, unknown>[] = [];
+
+    const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      const method = init?.method ?? 'GET';
+      if (url === '/api/capabilities') return jsonRes(CAPS, { seq: 1 });
+      if (url === '/api/models') return jsonRes(groupedModels, { seq: 1 });
+      if (method === 'GET' && url.startsWith('/api/projects')) return jsonRes(pageBody([]), { seq: 1 });
+      if (method === 'GET' && url === '/api/sessions/ses_race') {
+        return jsonRes(serverSession, { seq: 2 });
+      }
+      if (method === 'GET' && url.startsWith('/api/sessions/ses_race/messages')) {
+        return jsonRes(pageBody([]), { seq: 1 });
+      }
+      if (method === 'GET' && url.startsWith('/api/sessions/ses_race/runs')) {
+        return jsonRes(pageBody([]), { seq: 1 });
+      }
+      if (method === 'GET' && url.startsWith('/api/sessions')) {
+        return jsonRes(pageBody([serverSession]), { seq: 1 });
+      }
+      if (method === 'PATCH' && url === '/api/sessions/ses_race') {
+        const body = parseBody(init);
+        patchBodies.push(body);
+        if (body.version === 1) {
+          // Concurrent client saved thinking_level="low" at version 2.
+          serverSession = { ...serverSession, version: 2, thinking_level: 'low' };
+          return jsonRes(
+            { error: { code: 'conflict', message: 'version mismatch' } },
+            { status: 409, seq: 2 }
+          );
+        }
+        serverSession = {
+          ...serverSession,
+          version: (body.version as number) + 1,
+          active_model: (body.active_model as string) ?? serverSession.active_model,
+          thinking_level:
+            'thinking_level' in body
+              ? (body.thinking_level as DTO.ThinkingLevel | '')
+              : serverSession.thinking_level,
+        };
+        return jsonRes(serverSession, { seq: 3 });
+      }
+      throw new Error(`Unexpected: ${method} ${url}`);
+    });
+    vi.stubGlobal('fetch', fetchMock);
+
+    const controller = new WorkbenchController();
+    stop = controller.start();
+    await waitForSSE(0);
+
+    await controller.setSessionModel('ses_race', 'openai/o4-mini');
+
+    // Attempt 1 clamped stale local "high" -> "medium", then hit 409.
+    expect(patchBodies[0]).toEqual({
+      version: 1,
+      active_model: 'openai/o4-mini',
+      thinking_level: 'medium',
+    });
+    // Attempt 2 recomputed against latest server "low" (supported by o4-mini) and preserved it.
+    expect(patchBodies[1]).toEqual({
+      version: 2,
+      active_model: 'openai/o4-mini',
+    });
+    expect(controller.getSnapshot().activeSession.modelId).toBe('openai/o4-mini');
+    expect(controller.getSnapshot().activeSession.thinkingLevel).toBe('low');
   });
 });

@@ -38,6 +38,7 @@ type SteerRequest struct {
 	SessionID      string               `json:"session_id"`
 	Text           string               `json:"text,omitempty"`
 	Blocks         []model.ContentBlock `json:"blocks,omitempty"`
+	ThinkingLevel  model.ThinkingLevel  `json:"thinking_level,omitempty"`
 }
 
 // SteerResult describes the persistence and routing outcome of Runtime.Steer.
@@ -73,7 +74,7 @@ func (r *Runtime) Steer(ctx context.Context, req SteerRequest) (SteerResult, err
 	if req.IdempotencyKey == "" || req.SessionID == "" {
 		return SteerResult{}, fmt.Errorf("%w: idempotency_key and session_id are required", store.ErrInvalidInput)
 	}
-	raw, blocks, err := marshalUserPayload(req.Text, req.Blocks, "steer")
+	raw, blocks, err := marshalUserPayload(req.Text, req.Blocks, req.ThinkingLevel, "steer")
 	if err != nil {
 		return SteerResult{}, err
 	}
@@ -136,9 +137,10 @@ func (r *Runtime) Steer(ctx context.Context, req SteerRequest) (SteerResult, err
 				steerText = ""
 			}
 			slot.steerQueue = append(slot.steerQueue, SteerInput{
-				EventID: ev.ID,
-				Text:    steerText,
-				Blocks:  blocks,
+				EventID:       ev.ID,
+				Text:          steerText,
+				Blocks:        blocks,
+				ThinkingLevel: req.ThinkingLevel,
 			})
 			runID := slot.runID
 			slot.mu.Unlock()

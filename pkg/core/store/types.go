@@ -91,6 +91,7 @@ type Session struct {
 	ID, ProjectID, ParentSessionID string
 	ForkedUpToSeq                  int64
 	Title, ActiveModel             string
+	ThinkingLevel                  model.ThinkingLevel
 	Paused                         bool
 	ArchivedAt                     *time.Time
 	Version                        int64
@@ -131,6 +132,7 @@ type ForkSessionParams struct {
 	StepNo                               int
 	UpToSeq                              int64
 	Title, ActiveModel                   string
+	ThinkingLevel                        *model.ThinkingLevel
 }
 
 // Run represents a single execution run within a Session under a monotonic lease epoch.

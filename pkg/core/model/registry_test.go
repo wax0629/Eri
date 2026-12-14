@@ -594,6 +594,22 @@ func TestInferModelConfigAndValidation(t *testing.T) {
 		})
 	}
 
+	// Gemini 4 Neon / Hydrogen infer xhigh (default high); Carbon / Argon cap at high (default medium).
+	neon := model.InferModelConfig(model.WireAPIGoogleGemini, model.MetadataHint{ID: "gemini-4-neon"})
+	if neon.DefaultThinking != model.ThinkingLevelHigh ||
+		neon.ThinkingLevelMap[model.ThinkingLevelXHigh] == nil ||
+		*neon.ThinkingLevelMap[model.ThinkingLevelXHigh] != "xhigh" ||
+		neon.ThinkingLevelMap[model.ThinkingLevelOff] != nil {
+		t.Fatalf("InferModelConfig(gemini-4-neon) = %#v", neon)
+	}
+	carbon := model.InferModelConfig(model.WireAPIGoogleGemini, model.MetadataHint{ID: "gemini-4-carbon"})
+	if carbon.DefaultThinking != model.ThinkingLevelMedium ||
+		carbon.ThinkingLevelMap[model.ThinkingLevelHigh] == nil ||
+		carbon.ThinkingLevelMap[model.ThinkingLevelXHigh] != nil ||
+		carbon.ThinkingLevelMap[model.ThinkingLevelOff] != nil {
+		t.Fatalf("InferModelConfig(gemini-4-carbon) = %#v", carbon)
+	}
+
 	reg, err := model.OpenModelRegistry(filepath.Join(t.TempDir(), "models.json"))
 	if err != nil {
 		t.Fatal(err)

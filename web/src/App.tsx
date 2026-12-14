@@ -245,6 +245,8 @@ export default function App() {
       refreshModels: controller.refreshModels,
       setSessionBindingMode,
       setSessionModel: controller.setSessionModel,
+      setSessionThinkingLevel: controller.setSessionThinkingLevel,
+      setSessionModelAndThinking: controller.setSessionModelAndThinking,
       inboxPausedBySession: live.inboxPausedBySession,
       toggleSessionPause: controller.toggleSessionPause,
       messagesBySession: live.messagesBySession,

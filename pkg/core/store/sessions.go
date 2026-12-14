@@ -8,13 +8,31 @@ import (
 	"fmt"
 	"strings"
 	"time"
+
+	"github.com/wax0629/eri/pkg/core/model"
 )
 
 const (
 	projectCols = `id, name, repo_ref, metadata_json, created_at, updated_at`
 	sessionCols = `id, project_id, parent_session_id, forked_up_to_seq,
-		title, active_model, paused, archived_at, version, metadata_json, created_at, updated_at`
+		title, active_model, thinking_level, paused, archived_at, version, metadata_json, created_at, updated_at`
+	sessionColsLegacyNoThinking = `id, project_id, parent_session_id, forked_up_to_seq,
+		title, active_model, '' AS thinking_level, paused, archived_at, version, metadata_json, created_at, updated_at`
 )
+
+func (s *Store) sessionSelectCols() string {
+	if s != nil && s.legacySessionsNoThinkingLevel {
+		return sessionColsLegacyNoThinking
+	}
+	return sessionCols
+}
+
+func validateSessionThinkingLevel(level model.ThinkingLevel) error {
+	if level != "" && !level.IsValid() {
+		return fmt.Errorf("%w: invalid thinking_level %q", ErrInvalidInput, level)
+	}
+	return nil
+}
 
 // CreateProject persists a new Project, generating a stable ID when p.ID is empty.
 func (s *Store) CreateProject(ctx context.Context, p Project) (Project, error) {
@@ -121,6 +139,9 @@ func (s *Store) CreateSession(ctx context.Context, sess Session) (Session, error
 	if sess.ForkedUpToSeq < 0 {
 		return Session{}, fmt.Errorf("%w: negative forked_up_to_seq", ErrInvalidInput)
 	}
+	if err := validateSessionThinkingLevel(sess.ThinkingLevel); err != nil {
+		return Session{}, err
+	}
 	id, err := resolveID(sess.ID, IDPrefixSession)
 	if err != nil {
 		return Session{}, err
@@ -139,14 +160,14 @@ func (s *Store) CreateSession(ctx context.Context, sess Session) (Session, error
 	out := Session{
 		ID: id, ProjectID: sess.ProjectID, ParentSessionID: sess.ParentSessionID,
 		ForkedUpToSeq: sess.ForkedUpToSeq, Title: sess.Title, ActiveModel: sess.ActiveModel,
-		Paused: sess.Paused, ArchivedAt: archivedAt,
+		ThinkingLevel: sess.ThinkingLevel, Paused: sess.Paused, ArchivedAt: archivedAt,
 		Version: 1, Metadata: json.RawMessage(meta), CreatedAt: now, UpdatedAt: now,
 	}
 	err = s.WithTx(ctx, func(tx *sql.Tx) error {
 		return execSQL(ctxOrBG(ctx), tx,
-			`INSERT INTO sessions (`+sessionCols+`) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?)`,
+			`INSERT INTO sessions (`+sessionCols+`) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?)`,
 			out.ID, nullString(out.ProjectID), nullString(out.ParentSessionID),
-			out.ForkedUpToSeq, out.Title, out.ActiveModel, boolToInt(out.Paused),
+			out.ForkedUpToSeq, out.Title, out.ActiveModel, string(out.ThinkingLevel), boolToInt(out.Paused),
 			nullTime(out.ArchivedAt), meta, nowStr, nowStr,
 		)
 	})
@@ -155,7 +176,7 @@ func (s *Store) CreateSession(ctx context.Context, sess Session) (Session, error
 
 // GetSession loads a Session by ID, returning ErrNotFound when absent.
 func (s *Store) GetSession(ctx context.Context, id string) (Session, error) {
-	return readOne(ctx, s, `SELECT `+sessionCols+` FROM sessions WHERE id = ?`, scanSession, id)
+	return readOne(ctx, s, `SELECT `+s.sessionSelectCols()+` FROM sessions WHERE id = ?`, scanSession, id)
 }
 
 func sessionFilterClauses(filter ListSessionsFilter) ([]string, []any) {
@@ -175,7 +196,7 @@ func sessionFilterClauses(filter ListSessionsFilter) ([]string, []any) {
 // By default archived sessions are excluded unless filter.IncludeArchived is true.
 func (s *Store) ListSessions(ctx context.Context, filter ListSessionsFilter) ([]Session, error) {
 	conds, args := sessionFilterClauses(filter)
-	query := `SELECT ` + sessionCols + ` FROM sessions`
+	query := `SELECT ` + s.sessionSelectCols() + ` FROM sessions`
 	if len(conds) > 0 {
 		query += ` WHERE ` + strings.Join(conds, ` AND `)
 	}
@@ -209,7 +230,7 @@ func (s *Store) ListSessionsPage(ctx context.Context, filter ListSessionsFilter,
 			conds = append(conds, `(updated_at < ? OR (updated_at = ? AND id < ?))`)
 			args = append(args, anchorUpdatedAt, anchorUpdatedAt, page.Marker)
 		}
-		query := `SELECT ` + sessionCols + ` FROM sessions`
+		query := `SELECT ` + s.sessionSelectCols() + ` FROM sessions`
 		if len(conds) > 0 {
 			query += ` WHERE ` + strings.Join(conds, ` AND `)
 		}
@@ -231,15 +252,18 @@ func (s *Store) UpdateSession(ctx context.Context, sess Session) (Session, error
 	if sess.ID == "" || sess.Version < 1 {
 		return Session{}, fmt.Errorf("%w: session id and positive version are required", ErrInvalidInput)
 	}
+	if err := validateSessionThinkingLevel(sess.ThinkingLevel); err != nil {
+		return Session{}, err
+	}
 	meta, err := normalizeJSON(sess.Metadata, "{}", true)
 	if err != nil {
 		return Session{}, err
 	}
 	return withTxVal(ctx, s, func(c context.Context, tx *sql.Tx) (Session, error) {
 		res, err := tx.ExecContext(c,
-			`UPDATE sessions SET project_id = ?, title = ?, active_model = ?, paused = ?, archived_at = ?,
+			`UPDATE sessions SET project_id = ?, title = ?, active_model = ?, thinking_level = ?, paused = ?, archived_at = ?,
 			 metadata_json = ?, version = version + 1, updated_at = ? WHERE id = ? AND version = ?`,
-			nullString(sess.ProjectID), sess.Title, sess.ActiveModel, boolToInt(sess.Paused),
+			nullString(sess.ProjectID), sess.Title, sess.ActiveModel, string(sess.ThinkingLevel), boolToInt(sess.Paused),
 			nullTime(sess.ArchivedAt), meta, formatTime(nowUTC()), sess.ID, sess.Version,
 		)
 		if err != nil {
@@ -274,6 +298,11 @@ func (s *Store) ForkSession(ctx context.Context, p ForkSessionParams) (Session, 
 	if p.SourceSessionID == "" || p.UpToSeq < 0 || p.StepNo < 0 {
 		return Session{}, fmt.Errorf("%w: invalid fork session parameters", ErrInvalidInput)
 	}
+	if p.ThinkingLevel != nil {
+		if err := validateSessionThinkingLevel(*p.ThinkingLevel); err != nil {
+			return Session{}, err
+		}
+	}
 	newIDVal, err := resolveID(p.NewSessionID, IDPrefixSession)
 	if err != nil {
 		return Session{}, err
@@ -293,19 +322,22 @@ func (s *Store) ForkSession(ctx context.Context, p ForkSessionParams) (Session, 
 				return Session{}, err
 			}
 		}
-		title, activeModel := src.Title, src.ActiveModel
+		title, activeModel, thinkingLevel := src.Title, src.ActiveModel, src.ThinkingLevel
 		if p.Title != "" {
 			title = p.Title
 		}
 		if p.ActiveModel != "" {
 			activeModel = p.ActiveModel
 		}
+		if p.ThinkingLevel != nil {
+			thinkingLevel = *p.ThinkingLevel
+		}
 		now := nowUTC()
 		nowStr := formatTime(now)
 		if err := execSQL(c, tx,
-			`INSERT INTO sessions (`+sessionCols+`) VALUES (?, ?, ?, ?, ?, ?, 0, NULL, 1, ?, ?, ?)`,
+			`INSERT INTO sessions (`+sessionCols+`) VALUES (?, ?, ?, ?, ?, ?, ?, 0, NULL, 1, ?, ?, ?)`,
 			newIDVal, nullString(src.ProjectID), nullString(src.ID),
-			upToSeq, title, activeModel, string(src.Metadata), nowStr, nowStr,
+			upToSeq, title, activeModel, string(thinkingLevel), string(src.Metadata), nowStr, nowStr,
 		); err != nil {
 			return Session{}, err
 		}
@@ -326,8 +358,8 @@ func (s *Store) ForkSession(ctx context.Context, p ForkSessionParams) (Session, 
 		}
 		return Session{
 			ID: newIDVal, ProjectID: src.ProjectID, ParentSessionID: src.ID,
-			ForkedUpToSeq: upToSeq, Title: title, ActiveModel: activeModel, Version: 1,
-			Metadata: src.Metadata, CreatedAt: now, UpdatedAt: now,
+			ForkedUpToSeq: upToSeq, Title: title, ActiveModel: activeModel, ThinkingLevel: thinkingLevel,
+			Version: 1, Metadata: src.Metadata, CreatedAt: now, UpdatedAt: now,
 		}, nil
 	})
 }
@@ -346,14 +378,15 @@ func scanSession(s rowScanner) (Session, error) {
 	var sess Session
 	var projID, parentID, archivedRaw sql.NullString
 	var pausedInt int
-	var meta, created, updated string
+	var thinkStr, meta, created, updated string
 	if err := s.Scan(
 		&sess.ID, &projID, &parentID, &sess.ForkedUpToSeq,
-		&sess.Title, &sess.ActiveModel, &pausedInt, &archivedRaw, &sess.Version, &meta, &created, &updated,
+		&sess.Title, &sess.ActiveModel, &thinkStr, &pausedInt, &archivedRaw, &sess.Version, &meta, &created, &updated,
 	); err != nil {
 		return Session{}, err
 	}
 	sess.ProjectID, sess.ParentSessionID = projID.String, parentID.String
+	sess.ThinkingLevel = model.ThinkingLevel(thinkStr)
 	sess.Paused, sess.Metadata = pausedInt == 1, json.RawMessage(meta)
 	var err error
 	if sess.ArchivedAt, err = parseTimePtr(archivedRaw); err != nil {

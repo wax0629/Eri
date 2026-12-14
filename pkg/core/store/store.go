@@ -77,11 +77,12 @@ func WithMigration(namespace string, sqls []string) Option {
 
 // Store owns the pure-Go SQLite WAL pool, core 6-table schema, transactions, and extension migrations.
 type Store struct {
-	db       *sql.DB
-	path     string
-	readOnly bool
-	writeSem chan struct{}
-	closed   atomic.Bool
+	db                            *sql.DB
+	path                          string
+	readOnly                      bool
+	legacySessionsNoThinkingLevel bool
+	writeSem                      chan struct{}
+	closed                        atomic.Bool
 }
 
 // OpenReadOnly opens an existing SQLite database in strict read-only mode (?mode=ro and
@@ -123,7 +124,49 @@ func OpenReadOnly(path string, opts ...Option) (*Store, error) {
 	if err != nil {
 		return nil, err
 	}
-	return &Store{db: db, path: absPath, readOnly: true, writeSem: make(chan struct{}, 1)}, nil
+	legacyNoThinking, err := readOnlySessionsMissingThinkingLevel(ctx, db)
+	if err != nil {
+		_ = db.Close()
+		return nil, err
+	}
+	return &Store{
+		db:                            db,
+		path:                          absPath,
+		readOnly:                      true,
+		legacySessionsNoThinkingLevel: legacyNoThinking,
+		writeSem:                      make(chan struct{}, 1),
+	}, nil
+}
+
+func readOnlySessionsMissingThinkingLevel(ctx context.Context, db *sql.DB) (bool, error) {
+	rows, err := db.QueryContext(ctx, `PRAGMA table_info(sessions)`)
+	if err != nil {
+		return false, fmt.Errorf("inspect sessions schema: %w", err)
+	}
+	defer func() { _ = rows.Close() }()
+
+	hasTable := false
+	for rows.Next() {
+		hasTable = true
+		var (
+			cid       int
+			name      string
+			colType   string
+			notNull   int
+			dfltValue sql.NullString
+			pk        int
+		)
+		if err := rows.Scan(&cid, &name, &colType, &notNull, &dfltValue, &pk); err != nil {
+			return false, fmt.Errorf("scan sessions schema: %w", err)
+		}
+		if name == "thinking_level" {
+			return false, nil
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return false, fmt.Errorf("iterate sessions schema: %w", err)
+	}
+	return hasTable, nil
 }
 
 func openReadOnlySQLite(ctx context.Context, absPath string, busyTimeout time.Duration, maxOpenConns int, immutable bool) (*sql.DB, error) {

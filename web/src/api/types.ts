@@ -148,19 +148,22 @@ export interface Session extends Resource {
   forked_up_to_seq: number;
   title: string;
   active_model: string;
+  thinking_level: ThinkingLevel | '';
   paused: boolean;
   archived_at: string | null;
   version: number;
 }
 
-export type CreateSession = Partial<Pick<Session, 'project_id' | 'title' | 'active_model' | 'metadata'>>;
+export type CreateSession = Partial<
+  Pick<Session, 'project_id' | 'title' | 'active_model' | 'thinking_level' | 'metadata'>
+>;
 export interface SessionPatch extends Omit<CreateSession, 'project_id'> {
   version: number;
   project_id?: string | null;
   archived?: boolean;
 }
 
-export type ForkSession = Pick<CreateSession, 'title' | 'active_model'> & (
+export type ForkSession = Pick<CreateSession, 'title' | 'active_model' | 'thinking_level'> & (
   | { run_id: string; step_no: number; up_to_seq?: never }
   | { up_to_seq: number; run_id?: never; step_no?: never }
 );
@@ -175,7 +178,10 @@ export type InputBlock =
   | { type: 'text'; text: string }
   | { type: 'media'; media: Media & ({ url: string } | { data: string }) };
 
-export type UserInput = { idempotency_key?: string } & (
+export type UserInput = {
+  idempotency_key?: string;
+  thinking_level?: ThinkingLevel | '';
+} & (
   | { text: string; blocks?: never }
   | { blocks: InputBlock[]; text?: never }
 );

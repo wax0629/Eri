@@ -105,12 +105,12 @@ data: {"instance_id":"eb_new9876543210ab","seq":0,"type":"resync_required","time
 
 | `type` | 典型携带字段 | 语义说明 |
 | :--- | :--- | :--- |
-| `session.updated` | `session_id`, `data` | 会话元数据或生命周期变更（创建、标题、模型、暂停/恢复、Fork 等）。 |
+| `session.updated` | `session_id`, `data` | 会话元数据或生命周期变更（创建、标题、模型、思考强度、暂停/恢复、Fork 等）。 |
 | `inbox.updated` | `session_id`, `run_id`, `data` | `event_inbox` 入队、认领或丢弃状态变化。 |
 | `run.started` | `session_id`, `run_id`, `data` | Run 已被调度器认领并开始执行。 |
-| `run.step.started` | `session_id`, `run_id`, `step_no`, `data` | Run 内新推理/工具执行步骤开始（`step_no >= 1`）。 |
+| `run.step.started` | `session_id`, `run_id`, `step_no`, `data` | Run 内新推理/工具执行步骤开始（`step_no >= 1`，含钳位后的生效 `thinking_level`）。 |
 | `run.stream` | `session_id`, `run_id`, `step_no`, `stream` | 模型增量流式片段（`stream.type` 支持 `text_delta`、`thinking_delta`、`thinking_signature`、`redacted_thinking`、`tool_use_start`、`tool_use_delta`、`tool_use_end`、`usage`、`done`、`error`）。 |
-| `message.appended` | `session_id`, `run_id`, `step_no`, `data` | 规范化 IR 消息已事务落盘到会话历史。 |
+| `message.appended` | `session_id`, `run_id`, `step_no`, `data` | 规范化 IR 消息已事务落盘到会话历史（`assistant` 消息含生效 `thinking_level`）。 |
 | `action.updated` | `session_id`, `run_id`, `step_no`, `data` | 工具动作状态变更（`pending` / `running` / `ACCEPTED` / `BLOCKED` / `UNKNOWN`）。 |
 | `run.finished` | `session_id`, `run_id`, `step_no`, `data` | Run 达到终态（`completed` / `aborted` / `failed`）。 |
 | `resync_required` | `seq=0`, `resync`, 可选 `session_id` | 带外重同步控制帧，指示客户端重拉 HTTP 快照并重新建连。 |

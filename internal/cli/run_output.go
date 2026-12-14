@@ -13,21 +13,22 @@ import (
 )
 
 type reconciledMessage struct {
-	ID           string               `json:"id"`
-	SessionID    string               `json:"session_id"`
-	Seq          int64                `json:"seq"`
-	RunID        string               `json:"run_id"`
-	StepNo       int                  `json:"step_no"`
-	Role         model.Role           `json:"role"`
-	Content      []model.ContentBlock `json:"content"`
-	Provider     string               `json:"provider"`
-	WireAPI      model.WireAPI        `json:"wire_api"`
-	Model        string               `json:"model"`
-	StopReason   model.StopReason     `json:"stop_reason"`
-	ErrorMessage string               `json:"error_message"`
-	Usage        *model.Usage         `json:"usage"`
-	Cost         model.Cost           `json:"cost"`
-	CreatedAt    time.Time            `json:"created_at"`
+	ID            string               `json:"id"`
+	SessionID     string               `json:"session_id"`
+	Seq           int64                `json:"seq"`
+	RunID         string               `json:"run_id"`
+	StepNo        int                  `json:"step_no"`
+	Role          model.Role           `json:"role"`
+	Content       []model.ContentBlock `json:"content"`
+	Provider      string               `json:"provider"`
+	WireAPI       model.WireAPI        `json:"wire_api"`
+	Model         string               `json:"model"`
+	ThinkingLevel model.ThinkingLevel  `json:"thinking_level,omitempty"`
+	StopReason    model.StopReason     `json:"stop_reason"`
+	ErrorMessage  string               `json:"error_message"`
+	Usage         *model.Usage         `json:"usage"`
+	Cost          model.Cost           `json:"cost"`
+	CreatedAt     time.Time            `json:"created_at"`
 }
 
 type reconciledRun struct {
@@ -223,20 +224,21 @@ func (t *runOutputTracker) reconcileMessages(msgs []reconciledMessage) error {
 				content = []model.ContentBlock{}
 			}
 			raw, err := json.Marshal(core.MessageEventData{
-				MessageID:    m.ID,
-				SessionID:    m.SessionID,
-				Seq:          m.Seq,
-				RunID:        m.RunID,
-				StepNo:       m.StepNo,
-				Role:         m.Role,
-				Content:      content,
-				Provider:     m.Provider,
-				WireAPI:      m.WireAPI,
-				Model:        m.Model,
-				StopReason:   m.StopReason,
-				ErrorMessage: m.ErrorMessage,
-				Usage:        m.Usage.Clone(),
-				Cost:         m.Cost.Clone(),
+				MessageID:     m.ID,
+				SessionID:     m.SessionID,
+				Seq:           m.Seq,
+				RunID:         m.RunID,
+				StepNo:        m.StepNo,
+				Role:          m.Role,
+				Content:       content,
+				Provider:      m.Provider,
+				WireAPI:       m.WireAPI,
+				Model:         m.Model,
+				ThinkingLevel: m.ThinkingLevel,
+				StopReason:    m.StopReason,
+				ErrorMessage:  m.ErrorMessage,
+				Usage:         m.Usage.Clone(),
+				Cost:          m.Cost.Clone(),
 			})
 			if err != nil {
 				return err
@@ -396,21 +398,22 @@ func storedMessagesToReconciled(msgs []store.StoredMessage) []reconciledMessage 
 	for i := range msgs {
 		m := msgs[i]
 		out[i] = reconciledMessage{
-			ID:           m.ID,
-			SessionID:    m.SessionID,
-			Seq:          m.Seq,
-			RunID:        m.RunID,
-			StepNo:       m.StepNo,
-			Role:         m.Role,
-			Content:      m.Content,
-			Provider:     m.Provider,
-			WireAPI:      m.WireAPI,
-			Model:        m.Model,
-			StopReason:   m.StopReason,
-			ErrorMessage: m.ErrorMessage,
-			Usage:        m.Usage,
-			Cost:         m.Cost,
-			CreatedAt:    m.CreatedAt,
+			ID:            m.ID,
+			SessionID:     m.SessionID,
+			Seq:           m.Seq,
+			RunID:         m.RunID,
+			StepNo:        m.StepNo,
+			Role:          m.Role,
+			Content:       m.Content,
+			Provider:      m.Provider,
+			WireAPI:       m.WireAPI,
+			Model:         m.Model,
+			ThinkingLevel: m.ThinkingLevel,
+			StopReason:    m.StopReason,
+			ErrorMessage:  m.ErrorMessage,
+			Usage:         m.Usage,
+			Cost:          m.Cost,
+			CreatedAt:     m.CreatedAt,
 		}
 	}
 	return out
