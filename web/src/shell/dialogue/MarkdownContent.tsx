@@ -456,3 +456,116 @@ export function MarkdownContent({ content }: { content: string }) {
     </div>
   );
 }
+
+const thinkingMarkdownComponents: Components = {
+  p: ({ children }) => (
+    <p
+      className="mb-2 text-[13.5px] leading-[1.7] last:mb-0"
+      style={{ color: 'var(--text-secondary)' }}
+    >
+      {children}
+    </p>
+  ),
+  strong: ({ children }) => (
+    <strong className="font-semibold" style={{ color: 'var(--text-primary)' }}>
+      {children}
+    </strong>
+  ),
+  em: ({ children }) => <em className="italic">{children}</em>,
+  h1: ({ children }) => (
+    <div
+      className="mb-1 mt-2.5 text-[13.5px] font-semibold first:mt-0"
+      style={{ color: 'var(--text-primary)' }}
+    >
+      {children}
+    </div>
+  ),
+  h2: ({ children }) => (
+    <div
+      className="mb-1 mt-2.5 text-[13.5px] font-semibold first:mt-0"
+      style={{ color: 'var(--text-primary)' }}
+    >
+      {children}
+    </div>
+  ),
+  h3: ({ children }) => (
+    <div
+      className="mb-1 mt-2 text-[13.5px] font-semibold first:mt-0"
+      style={{ color: 'var(--text-primary)' }}
+    >
+      {children}
+    </div>
+  ),
+  ul: ({ children }) => (
+    <ul
+      className="my-1.5 list-disc space-y-1 pl-5 text-[13.5px] leading-[1.65]"
+      style={{ color: 'var(--text-secondary)' }}
+    >
+      {children}
+    </ul>
+  ),
+  ol: ({ children }) => (
+    <ol
+      className="my-1.5 list-decimal space-y-1 pl-5 text-[13.5px] leading-[1.65]"
+      style={{ color: 'var(--text-secondary)' }}
+    >
+      {children}
+    </ol>
+  ),
+  li: ({ children }) => <li>{children}</li>,
+  blockquote: ({ children }) => (
+    <blockquote
+      className="my-1.5 pl-3 text-[13px] leading-[1.65]"
+      style={{
+        borderLeft: '1px solid var(--border-default)',
+        color: 'var(--text-muted)',
+      }}
+    >
+      {children}
+    </blockquote>
+  ),
+  pre: ({ children }) => (
+    <pre
+      className="my-2 overflow-x-auto rounded-lg px-3 py-2 font-mono text-[12px] leading-[1.6]"
+      style={{
+        backgroundColor: 'var(--bg-code)',
+        border: '1px solid var(--border-subtle)',
+        color: 'var(--text-primary)',
+      }}
+    >
+      {children}
+    </pre>
+  ),
+  code: ({ children }) => (
+    <code
+      className="rounded px-1 py-0.5 font-mono text-[12.5px]"
+      style={{
+        backgroundColor: 'var(--bg-subtle)',
+        color: 'var(--text-primary)',
+      }}
+    >
+      {children}
+    </code>
+  ),
+  a: ({ href, children }) => (
+    <a
+      href={href}
+      target="_blank"
+      rel="noopener noreferrer"
+      className="underline underline-offset-4 transition-colors"
+      style={{ color: 'var(--accent-text)' }}
+    >
+      {children}
+    </a>
+  ),
+};
+
+export function ThinkingMarkdown({ content }: { content: string }) {
+  return (
+    <div className="w-full min-w-0 break-words">
+      <ReactMarkdown remarkPlugins={[remarkGfm]} components={thinkingMarkdownComponents}>
+        {content}
+      </ReactMarkdown>
+    </div>
+  );
+}

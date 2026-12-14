@@ -539,12 +539,22 @@ func isGemini30Pro(norm string) bool {
 		strings.Contains(norm, "gemini-3-0-pro")
 }
 
+func isGemini4XHighSupported(norm string) bool {
+	if !strings.Contains(norm, "gemini-4") {
+		return false
+	}
+	return !strings.Contains(norm, "carbon") &&
+		!strings.Contains(norm, "argon") &&
+		!strings.Contains(norm, "flash") &&
+		!strings.Contains(norm, "lite")
+}
+
 func mapGeminiThinkingLevelEnum(norm, param string) string {
 	key := strings.ToLower(strings.TrimSpace(param))
 	var level string
 	switch key {
-	case "xhigh":
-		if strings.Contains(norm, "gemini-4") {
+	case "xhigh", "extra high", "extra_high", "extra-high":
+		if isGemini4XHighSupported(norm) {
 			level = "XHIGH"
 		} else {
 			level = "HIGH"

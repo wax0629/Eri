@@ -405,6 +405,11 @@ export interface WorkbenchStateContextValue {
     sessionId: string,
     level: ThinkingLevel | ''
   ) => void | Promise<void>;
+  setSessionModelAndThinking?: (
+    sessionId: string,
+    modelId: string,
+    level: ThinkingLevel
+  ) => void | Promise<void>;
   inboxEvents?: InboxEvent[];
   inboxPausedBySession: Record<string, boolean>;
   toggleSessionPause: (sessionId: string) => void | Promise<void>;

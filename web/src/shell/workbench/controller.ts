@@ -1067,18 +1067,45 @@ export class WorkbenchController {
     sessionId: string,
     level: DTO.ThinkingLevel | ''
   ): Promise<void> => {
-    const levelDesc = level ? getThinkingLevelLabel(level) : '默认（跟随模型）';
+    const levelDesc = level ? getThinkingLevelLabel(level) : 'Default';
     if (!sessionId) {
       this.draftThinkingLevel = level;
       this.emit();
-      this.notify(`思考强度已设为${levelDesc}`);
+      this.notify(`Thinking effort: ${levelDesc}`);
       return;
     }
     try {
       await this.patchSessionWithRetry(sessionId, { thinking_level: level });
-      this.notify(`思考强度已设为${levelDesc}`);
+      this.notify(`Thinking effort: ${levelDesc}`);
     } catch (error) {
       this.notify(formatApiError(error, '切换思考强度失败'));
+    }
+  };
+
+  setSessionModelAndThinking = async (
+    sessionId: string,
+    modelId: string,
+    level: DTO.ThinkingLevel
+  ): Promise<void> => {
+    const label = resolveModelLabel(modelId, this.cachedSnapshot.models) || modelId;
+    const levelDesc = getThinkingLevelLabel(level);
+    if (!sessionId) {
+      this.draftModelId = modelId;
+      this.draftThinkingLevel = level;
+      this.emit();
+      this.notify(`已切换至 ${label} ${levelDesc}`);
+      return;
+    }
+    const current = this.collectMergedSessions().get(sessionId);
+    const sameModel = current?.active_model === modelId;
+    const patch: Omit<DTO.SessionPatch, 'version'> = sameModel
+      ? { thinking_level: level }
+      : { active_model: modelId, thinking_level: level };
+    try {
+      await this.patchSessionWithRetry(sessionId, patch);
+      this.notify(sameModel ? `${label} · ${levelDesc}` : `已切换至 ${label} ${levelDesc}`);
+    } catch (error) {
+      this.notify(formatApiError(error, '切换模型与思考强度失败'));
     }
   };
 

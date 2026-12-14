@@ -516,7 +516,7 @@ describe('Core Shell UI invariants', () => {
     expect(html).not.toContain('color:var(--text-faint)');
   });
 
-  it('shows borderless thinking-level switcher in ComposerBar only for reasoning models with mapped tiers', () => {
+  it('shows inline English thinking tier on ComposerBar model trigger only for reasoning models with mapped tiers', () => {
     const reasoningGrouped = {
       favorites: [],
       providers: [
@@ -581,7 +581,7 @@ describe('Core Shell UI invariants', () => {
       },
     ];
 
-    // 1. Reasoning model with default thinking_level="" shows effective default label ("中").
+    // 1. Reasoning model with default thinking_level="" renders inline English tier ("Medium") directly.
     const defaultHtml = renderWithWorkbench(
       {
         models,
@@ -595,12 +595,14 @@ describe('Core Shell UI invariants', () => {
       },
       <ComposerBar />
     );
-    expect(defaultHtml).toContain('data-testid="thinking-level-trigger"');
-    expect(defaultHtml).toContain('aria-label="思考强度：默认（中）"');
+    expect(defaultHtml).toContain('data-testid="model-selector-trigger"');
+    expect(defaultHtml).toContain('data-testid="model-selector-thinking"');
+    expect(defaultHtml).toContain('>Medium<');
+    expect(defaultHtml).not.toContain('thinking-level-trigger');
     expect(defaultHtml).not.toContain('active:scale');
     expect(defaultHtml).not.toContain('background-color:transparent');
 
-    // 2. Explicit thinking_level="high" updates label and aria-label.
+    // 2. Explicit thinking_level="high" renders inline "High".
     const highHtml = renderWithWorkbench(
       {
         models,
@@ -614,10 +616,10 @@ describe('Core Shell UI invariants', () => {
       },
       <ComposerBar />
     );
-    expect(highHtml).toContain('data-testid="thinking-level-trigger"');
-    expect(highHtml).toContain('aria-label="思考强度：高"');
+    expect(highHtml).toContain('data-testid="model-selector-thinking"');
+    expect(highHtml).toContain('>High<');
 
-    // 3. Non-reasoning model hides the thinking switcher completely.
+    // 3. Non-reasoning model omits the inline thinking tier completely.
     const plainHtml = renderWithWorkbench(
       {
         models,
@@ -631,6 +633,37 @@ describe('Core Shell UI invariants', () => {
       },
       <ComposerBar />
     );
-    expect(plainHtml).not.toContain('data-testid="thinking-level-trigger"');
+    expect(plainHtml).toContain('data-testid="model-selector-trigger"');
+    expect(plainHtml).not.toContain('data-testid="model-selector-thinking"');
+  });
+
+  it('renders Markdown formatting inside ThinkingBlock summaries cleanly', () => {
+    const html = renderWithWorkbench(
+      {
+        activeMessages: [
+          {
+            id: 'm_think_md',
+            sessionId: 'ses_1',
+            role: 'assistant',
+            stepNumber: 1,
+            timestamp: '13:45',
+            modelLabel: 'Gemini 4 Hydrogen',
+            isStreaming: true,
+            thinking: {
+              content: '**Analyzing Classifications**\n\nChecking *Uma Musume* lyrics with `code`.',
+            },
+            content: '',
+          },
+        ],
+      },
+      <DialogueView />
+    );
+
+    expect(html).toContain('<strong');
+    expect(html).toContain('Analyzing Classifications');
+    expect(html).toContain('<em');
+    expect(html).toContain('Uma Musume');
+    expect(html).toContain('<code');
+    expect(html).not.toContain('**Analyzing Classifications**');
   });
 });

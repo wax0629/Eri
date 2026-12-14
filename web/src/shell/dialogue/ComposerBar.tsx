@@ -11,9 +11,9 @@ import {
 import * as DropdownMenu from '@radix-ui/react-dropdown-menu';
 import {
   ArrowUp,
-  Brain,
   Check,
   ChevronDown,
+  ChevronRight,
   CornerDownLeft,
   CornerDownRight,
   Play,
@@ -29,6 +29,7 @@ import {
   getAvailableThinkingLevels,
   getThinkingLevelLabel,
   hasSelectableThinkingLevels,
+  type ThinkingCapability,
 } from '../workbench/thinking';
 
 export function ComposerBar({ isDocked = false }: { isDocked?: boolean }) {
@@ -38,6 +39,7 @@ export function ComposerBar({ isDocked = false }: { isDocked?: boolean }) {
     activeSession,
     setSessionModel,
     setSessionThinkingLevel,
+    setSessionModelAndThinking,
     inboxPausedBySession,
     toggleSessionPause,
     isRunActive,
@@ -53,6 +55,7 @@ export function ComposerBar({ isDocked = false }: { isDocked?: boolean }) {
 
   const [draftsBySession, setDraftsBySession] = useState<Record<string, string>>({});
   const [submitting, setSubmitting] = useState(false);
+  const [modelMenuOpen, setModelMenuOpen] = useState(false);
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
 
   const draftKey = activeSession.id || '__draft__';
@@ -110,25 +113,15 @@ export function ComposerBar({ isDocked = false }: { isDocked?: boolean }) {
     () => findModelThinkingCapability(currentModelId, groupedModels, models),
     [currentModelId, groupedModels, models]
   );
-  const availableThinkingLevels = useMemo(
-    () => getAvailableThinkingLevels(currentModelCapability),
-    [currentModelCapability]
-  );
-  const showThinkingSwitcher = hasSelectableThinkingLevels(currentModelCapability);
+  const showCurrentThinking = hasSelectableThinkingLevels(currentModelCapability);
   const explicitThinkingLevel = activeSession.thinkingLevel || '';
-  const defaultEffectiveThinking = useMemo(
-    () => clampThinkingLevel(currentModelCapability, ''),
-    [currentModelCapability]
-  );
   const effectiveThinkingLevel = useMemo(
     () => clampThinkingLevel(currentModelCapability, explicitThinkingLevel),
     [currentModelCapability, explicitThinkingLevel]
   );
-  const isDefaultThinkingSelected = explicitThinkingLevel === '';
-  const thinkingTriggerLabel = getThinkingLevelLabel(effectiveThinkingLevel);
-  const thinkingAriaLabel = isDefaultThinkingSelected
-    ? `思考强度：默认（${thinkingTriggerLabel}）`
-    : `思考强度：${thinkingTriggerLabel}`;
+  const currentThinkingLabel = showCurrentThinking
+    ? getThinkingLevelLabel(effectiveThinkingLevel)
+    : '';
 
   const isInboxPaused = Boolean(activeSession.id && inboxPausedBySession[activeSession.id]);
 
@@ -197,6 +190,167 @@ export function ComposerBar({ isDocked = false }: { isDocked?: boolean }) {
     (g) => (g.models?.length ?? 0) > 0
   );
   const hasGroupedCatalog = favorites.length > 0 || providerGroups.length > 0;
+
+  const renderModelMenuRow = (item: {
+    key: string;
+    id: string;
+    label: string;
+    wireProtocol: string;
+    contextWindow: string;
+    capability: ThinkingCapability | null;
+  }) => {
+    const selected = item.id === currentModelId;
+    const availableLevels = getAvailableThinkingLevels(item.capability);
+    const hasThinkingSubmenu = hasSelectableThinkingLevels(item.capability);
+    const rowThinkingLevel = selected
+      ? clampThinkingLevel(item.capability, explicitThinkingLevel)
+      : clampThinkingLevel(item.capability, '');
+    const rowThinkingLabel = hasThinkingSubmenu ? getThinkingLevelLabel(rowThinkingLevel) : '';
+
+    if (hasThinkingSubmenu) {
+      return (
+        <DropdownMenu.Sub key={item.key}>
+          <DropdownMenu.SubTrigger
+            data-selected={selected ? 'true' : undefined}
+            data-model-ref={item.id}
+            onClick={(e) => {
+              if (!selected) {
+                e.preventDefault();
+                void setSessionModel(activeSession.id, item.id);
+                setModelMenuOpen(false);
+              }
+            }}
+            className="eri-selectable-row flex cursor-pointer items-center justify-between gap-2 rounded-md px-2.5 py-1.5 text-[13px] outline-none"
+          >
+            <div className="min-w-0 flex-1">
+              <div className="flex items-center gap-1.5 min-w-0">
+                <span
+                  className="truncate font-medium"
+                  style={{ color: 'var(--text-primary)' }}
+                >
+                  {item.label}
+                </span>
+                <span
+                  className="shrink-0 text-[12.5px]"
+                  style={{ color: 'var(--text-muted)' }}
+                >
+                  {rowThinkingLabel}
+                </span>
+              </div>
+              <div
+                className="truncate text-[11px] tabular-nums"
+                style={{ color: 'var(--text-muted)' }}
+              >
+                {item.wireProtocol}
+                {item.contextWindow !== '—' ? ` · ${item.contextWindow}` : ''}
+              </div>
+            </div>
+
+            {selected ? (
+              <Check
+                size={14}
+                className="shrink-0"
+                style={{ color: 'var(--accent-text)' }}
+              />
+            ) : (
+              <ChevronRight
+                size={14}
+                className="shrink-0"
+                style={{ color: 'var(--text-muted)' }}
+              />
+            )}
+          </DropdownMenu.SubTrigger>
+
+          <DropdownMenu.Portal>
+            <DropdownMenu.SubContent
+              sideOffset={8}
+              alignOffset={-6}
+              data-testid="thinking-effort-submenu"
+              className="eri-popover-surface min-w-[168px] p-1.5 focus:outline-none"
+            >
+              <div
+                className="px-2.5 py-1 text-[11px] font-medium"
+                style={{ color: 'var(--text-muted)' }}
+              >
+                Thinking effort
+              </div>
+              <div className="space-y-0.5">
+                {availableLevels.map((level) => {
+                  const tierSelected = level === rowThinkingLevel;
+                  return (
+                    <DropdownMenu.Item
+                      key={`${item.key}:${level}`}
+                      onSelect={() => {
+                        if (setSessionModelAndThinking) {
+                          void setSessionModelAndThinking(activeSession.id, item.id, level);
+                        } else if (selected) {
+                          void setSessionThinkingLevel?.(activeSession.id, level);
+                        } else {
+                          void setSessionModel(activeSession.id, item.id);
+                        }
+                        setModelMenuOpen(false);
+                      }}
+                      data-selected={tierSelected ? 'true' : undefined}
+                      data-thinking-level={level}
+                      className="eri-selectable-row flex cursor-pointer items-center justify-between gap-3 rounded-md px-2.5 py-1.5 text-[13px] outline-none"
+                    >
+                      <span
+                        className="font-medium"
+                        style={{ color: 'var(--text-primary)' }}
+                      >
+                        {getThinkingLevelLabel(level)}
+                      </span>
+                      {tierSelected && (
+                        <Check
+                          size={14}
+                          className="shrink-0"
+                          style={{ color: 'var(--accent-text)' }}
+                        />
+                      )}
+                    </DropdownMenu.Item>
+                  );
+                })}
+              </div>
+            </DropdownMenu.SubContent>
+          </DropdownMenu.Portal>
+        </DropdownMenu.Sub>
+      );
+    }
+
+    return (
+      <DropdownMenu.Item
+        key={item.key}
+        onSelect={() => void setSessionModel(activeSession.id, item.id)}
+        data-selected={selected ? 'true' : undefined}
+        data-model-ref={item.id}
+        className="eri-selectable-row flex cursor-pointer items-center justify-between gap-2 rounded-md px-2.5 py-1.5 text-[13px] outline-none"
+      >
+        <div className="min-w-0">
+          <div
+            className="truncate font-medium"
+            style={{ color: 'var(--text-primary)' }}
+          >
+            {item.label}
+          </div>
+          <div
+            className="truncate text-[11px] tabular-nums"
+            style={{ color: 'var(--text-muted)' }}
+          >
+            {item.wireProtocol}
+            {item.contextWindow !== '—' ? ` · ${item.contextWindow}` : ''}
+          </div>
+        </div>
+
+        {selected && (
+          <Check
+            size={14}
+            className="shrink-0"
+            style={{ color: 'var(--accent-text)' }}
+          />
+        )}
+      </DropdownMenu.Item>
+    );
+  };
 
   return (
     <div
@@ -338,17 +492,27 @@ export function ComposerBar({ isDocked = false }: { isDocked?: boolean }) {
               className="flex flex-wrap items-center gap-0.5 min-w-0"
               data-slot="composer"
             >
-              <DropdownMenu.Root>
+              <DropdownMenu.Root open={modelMenuOpen} onOpenChange={setModelMenuOpen}>
                 <DropdownMenu.Trigger asChild>
                   <button
                     type="button"
-                    className="eri-pressable inline-flex h-7 items-center gap-1 rounded-lg px-2 text-[12.5px] hover:bg-[var(--bg-hover)]"
+                    data-testid="model-selector-trigger"
+                    className="eri-pressable inline-flex h-7 items-center gap-1.5 rounded-lg px-2 text-[12.5px] hover:bg-[var(--bg-hover)]"
                     style={{
                       color:
                         models.length === 0 ? 'var(--text-muted)' : 'var(--text-secondary)',
                     }}
                   >
                     <span className="max-w-[220px] truncate">{currentModelLabel}</span>
+                    {showCurrentThinking && (
+                      <span
+                        data-testid="model-selector-thinking"
+                        className="shrink-0"
+                        style={{ color: 'var(--text-muted)' }}
+                      >
+                        {currentThinkingLabel}
+                      </span>
+                    )}
                     <ChevronDown
                       size={12}
                       className="eri-chevron eri-chevron-flip shrink-0"
@@ -362,7 +526,7 @@ export function ComposerBar({ isDocked = false }: { isDocked?: boolean }) {
                     align="start"
                     side="top"
                     sideOffset={6}
-                    className="eri-popover-surface max-h-[340px] w-[288px] overflow-y-auto p-1.5 focus:outline-none"
+                    className="eri-popover-surface max-h-[340px] w-[304px] overflow-y-auto p-1.5 focus:outline-none"
                   >
                     {models.length === 0 ? (
                       <div className="p-2.5 space-y-2">
@@ -409,48 +573,19 @@ export function ComposerBar({ isDocked = false }: { isDocked?: boolean }) {
                                   <Star size={12} />
                                   <span>收藏模型</span>
                                 </div>
-                                {favorites.map((entry) => {
-                                  const selected = entry.ref === currentModelId;
-                                  const label =
-                                    entry.spec.display_name?.trim() ||
-                                    entry.spec.model ||
-                                    entry.ref;
-                                  const ctx = formatContextWindow(entry.spec.context_window);
-                                  return (
-                                    <DropdownMenu.Item
-                                      key={`fav:${entry.ref}`}
-                                      onSelect={() =>
-                                        void setSessionModel(activeSession.id, entry.ref)
-                                      }
-                                      data-selected={selected ? 'true' : undefined}
-                                      className="eri-selectable-row flex cursor-pointer items-center justify-between gap-2 rounded-md px-2.5 py-1.5 text-[13px] outline-none"
-                                    >
-                                      <div className="min-w-0">
-                                        <div
-                                          className="truncate font-medium"
-                                          style={{ color: 'var(--text-primary)' }}
-                                        >
-                                          {label}
-                                        </div>
-                                        <div
-                                          className="truncate text-[11px] tabular-nums"
-                                          style={{ color: 'var(--text-muted)' }}
-                                        >
-                                          {formatWireAPI(entry.spec.wire_api)}
-                                          {ctx !== '—' ? ` · ${ctx}` : ''}
-                                        </div>
-                                      </div>
-
-                                      {selected && (
-                                        <Check
-                                          size={14}
-                                          className="shrink-0"
-                                          style={{ color: 'var(--accent-text)' }}
-                                        />
-                                      )}
-                                    </DropdownMenu.Item>
-                                  );
-                                })}
+                                {favorites.map((entry) =>
+                                  renderModelMenuRow({
+                                    key: `fav:${entry.ref}`,
+                                    id: entry.ref,
+                                    label:
+                                      entry.spec.display_name?.trim() ||
+                                      entry.spec.model ||
+                                      entry.ref,
+                                    wireProtocol: formatWireAPI(entry.spec.wire_api),
+                                    contextWindow: formatContextWindow(entry.spec.context_window),
+                                    capability: entry.spec,
+                                  })
+                                )}
                               </div>
                             )}
 
@@ -462,90 +597,38 @@ export function ComposerBar({ isDocked = false }: { isDocked?: boolean }) {
                                 >
                                   {group.provider_name || group.provider_id}
                                 </div>
-                                {group.models.map((entry) => {
-                                  const selected = entry.ref === currentModelId;
-                                  const label =
-                                    entry.spec.display_name?.trim() ||
-                                    entry.spec.model ||
-                                    entry.ref;
-                                  const ctx = formatContextWindow(entry.spec.context_window);
-                                  return (
-                                    <DropdownMenu.Item
-                                      key={entry.ref}
-                                      onSelect={() =>
-                                        void setSessionModel(activeSession.id, entry.ref)
-                                      }
-                                      data-selected={selected ? 'true' : undefined}
-                                      className="eri-selectable-row flex cursor-pointer items-center justify-between gap-2 rounded-md px-2.5 py-1.5 text-[13px] outline-none"
-                                    >
-                                      <div className="min-w-0">
-                                        <div
-                                          className="truncate font-medium"
-                                          style={{ color: 'var(--text-primary)' }}
-                                        >
-                                          {label}
-                                        </div>
-                                        <div
-                                          className="truncate text-[11px] tabular-nums"
-                                          style={{ color: 'var(--text-muted)' }}
-                                        >
-                                          {formatWireAPI(entry.spec.wire_api)}
-                                          {ctx !== '—' ? ` · ${ctx}` : ''}
-                                        </div>
-                                      </div>
-
-                                      {selected && (
-                                        <Check
-                                          size={14}
-                                          className="shrink-0"
-                                          style={{ color: 'var(--accent-text)' }}
-                                        />
-                                      )}
-                                    </DropdownMenu.Item>
-                                  );
-                                })}
+                                {group.models.map((entry) =>
+                                  renderModelMenuRow({
+                                    key: entry.ref,
+                                    id: entry.ref,
+                                    label:
+                                      entry.spec.display_name?.trim() ||
+                                      entry.spec.model ||
+                                      entry.ref,
+                                    wireProtocol: formatWireAPI(entry.spec.wire_api),
+                                    contextWindow: formatContextWindow(entry.spec.context_window),
+                                    capability: entry.spec,
+                                  })
+                                )}
                               </div>
                             ))}
                           </div>
                         ) : (
                           <div className="py-1 space-y-0.5">
-                            {models.map((m) => {
-                              const selected = m.id === currentModelId;
-                              return (
-                                <DropdownMenu.Item
-                                  key={m.id}
-                                  onSelect={() =>
-                                    void setSessionModel(activeSession.id, m.id)
-                                  }
-                                  data-selected={selected ? 'true' : undefined}
-                                  className="eri-selectable-row flex cursor-pointer items-center justify-between gap-2 rounded-md px-2.5 py-1.5 text-[13px] outline-none"
-                                >
-                                  <div className="min-w-0">
-                                    <div
-                                      className="truncate font-medium"
-                                      style={{ color: 'var(--text-primary)' }}
-                                    >
-                                      {m.label}
-                                    </div>
-                                    <div
-                                      className="truncate text-[11px] tabular-nums"
-                                      style={{ color: 'var(--text-muted)' }}
-                                    >
-                                      {m.wireProtocol}
-                                      {m.contextWindow !== '—' ? ` · ${m.contextWindow}` : ''}
-                                    </div>
-                                  </div>
-
-                                  {selected && (
-                                    <Check
-                                      size={14}
-                                      className="shrink-0"
-                                      style={{ color: 'var(--accent-text)' }}
-                                    />
-                                  )}
-                                </DropdownMenu.Item>
-                              );
-                            })}
+                            {models.map((m) =>
+                              renderModelMenuRow({
+                                key: m.id,
+                                id: m.id,
+                                label: m.label,
+                                wireProtocol: m.wireProtocol,
+                                contextWindow: m.contextWindow,
+                                capability: {
+                                  reasoning: m.reasoning,
+                                  default_thinking: m.defaultThinking,
+                                  thinking_level_map: m.thinkingLevelMap,
+                                },
+                              })
+                            )}
                           </div>
                         )}
                       </>
@@ -553,126 +636,6 @@ export function ComposerBar({ isDocked = false }: { isDocked?: boolean }) {
                   </DropdownMenu.Content>
                 </DropdownMenu.Portal>
               </DropdownMenu.Root>
-
-              {showThinkingSwitcher && (
-                <DropdownMenu.Root>
-                  <DropdownMenu.Trigger asChild>
-                    <button
-                      type="button"
-                      data-testid="thinking-level-trigger"
-                      aria-label={thinkingAriaLabel}
-                      title={thinkingAriaLabel}
-                      className="eri-pressable inline-flex h-7 items-center gap-1 rounded-lg px-2 text-[12.5px] hover:bg-[var(--bg-hover)]"
-                      style={{
-                        color: isDefaultThinkingSelected
-                          ? 'var(--text-secondary)'
-                          : 'var(--text-primary)',
-                      }}
-                    >
-                      <Brain
-                        size={12}
-                        className="shrink-0"
-                        style={{ color: 'var(--text-muted)' }}
-                      />
-                      <span className="truncate">{thinkingTriggerLabel}</span>
-                      <ChevronDown
-                        size={12}
-                        className="eri-chevron eri-chevron-flip shrink-0"
-                        style={{ color: 'var(--text-muted)' }}
-                      />
-                    </button>
-                  </DropdownMenu.Trigger>
-
-                  <DropdownMenu.Portal>
-                    <DropdownMenu.Content
-                      align="start"
-                      side="top"
-                      sideOffset={6}
-                      className="eri-popover-surface w-[208px] p-1.5 focus:outline-none"
-                    >
-                      <div
-                        className="px-2.5 py-1 text-[11px] font-medium"
-                        style={{ color: 'var(--text-muted)' }}
-                      >
-                        思考强度
-                      </div>
-                      <div className="space-y-0.5">
-                        <DropdownMenu.Item
-                          onSelect={() =>
-                            void setSessionThinkingLevel?.(activeSession.id, '')
-                          }
-                          data-selected={isDefaultThinkingSelected ? 'true' : undefined}
-                          className="eri-selectable-row flex cursor-pointer items-center justify-between gap-2 rounded-md px-2.5 py-1.5 text-[13px] outline-none"
-                        >
-                          <div className="min-w-0">
-                            <div
-                              className="truncate font-medium"
-                              style={{ color: 'var(--text-primary)' }}
-                            >
-                              默认
-                            </div>
-                            <div
-                              className="truncate text-[11px]"
-                              style={{ color: 'var(--text-muted)' }}
-                            >
-                              跟随模型 · {getThinkingLevelLabel(defaultEffectiveThinking)}
-                            </div>
-                          </div>
-                          {isDefaultThinkingSelected && (
-                            <Check
-                              size={14}
-                              className="shrink-0"
-                              style={{ color: 'var(--accent-text)' }}
-                            />
-                          )}
-                        </DropdownMenu.Item>
-
-                        <div className="my-1 eri-hairline-b" />
-
-                        {availableThinkingLevels.map((level) => {
-                          const selected =
-                            !isDefaultThinkingSelected &&
-                            (explicitThinkingLevel === level ||
-                              (!availableThinkingLevels.includes(explicitThinkingLevel) &&
-                                effectiveThinkingLevel === level));
-                          return (
-                            <DropdownMenu.Item
-                              key={level}
-                              onSelect={() =>
-                                void setSessionThinkingLevel?.(activeSession.id, level)
-                              }
-                              data-selected={selected ? 'true' : undefined}
-                              className="eri-selectable-row flex cursor-pointer items-center justify-between gap-2 rounded-md px-2.5 py-1.5 text-[13px] outline-none"
-                            >
-                              <span
-                                className="truncate font-medium"
-                                style={{ color: 'var(--text-primary)' }}
-                              >
-                                {getThinkingLevelLabel(level)}
-                              </span>
-                              <div className="flex shrink-0 items-center gap-1.5">
-                                <span
-                                  className="font-mono text-[11px]"
-                                  style={{ color: 'var(--text-muted)' }}
-                                >
-                                  {level}
-                                </span>
-                                {selected && (
-                                  <Check
-                                    size={14}
-                                    className="shrink-0"
-                                    style={{ color: 'var(--accent-text)' }}
-                                  />
-                                )}
-                              </div>
-                            </DropdownMenu.Item>
-                          );
-                        })}
-                      </div>
-                    </DropdownMenu.Content>
-                  </DropdownMenu.Portal>
-                </DropdownMenu.Root>
-              )}
 
               {packComposerNodes.map((item) => (
                 <Fragment key={item.packId}>{item.node}</Fragment>

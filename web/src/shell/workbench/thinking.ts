@@ -12,13 +12,13 @@ export const THINKING_LEVEL_ORDER: readonly ThinkingLevel[] = [
 ];
 
 export const THINKING_LEVEL_LABELS: Record<ThinkingLevel, string> = {
-  off: '关闭',
-  low: '低',
-  medium: '中',
-  high: '高',
-  xhigh: '极高',
-  max: '最大',
-  ultra: '极限',
+  off: 'Off',
+  low: 'Low',
+  medium: 'Medium',
+  high: 'High',
+  xhigh: 'XHigh',
+  max: 'Max',
+  ultra: 'Ultra',
 };
 
 export interface ThinkingCapability {

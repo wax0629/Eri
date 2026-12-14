@@ -12,6 +12,7 @@ import {
   type ActionItem,
   type Session,
 } from '../../types/eri';
+import { ThinkingMarkdown } from './MarkdownContent';
 
 /* ============================================================================
  * 1. 可折叠思考过程（安静无边框单行披露：已思考 2.4 秒）
@@ -44,10 +45,10 @@ export function ThinkingBlock({
         type="button"
         onClick={() => setExpanded((v) => !v)}
         aria-expanded={expanded}
-        className="eri-disclosure-trigger-muted inline-flex items-center gap-1.5 py-0.5 text-[13px]"
+        className="eri-disclosure-trigger-muted inline-flex items-center gap-1.5 rounded py-0.5 text-[13px] focus:outline-none focus-visible:ring-1 focus-visible:ring-[var(--border-focus)]"
       >
         <ChevronRight
-          size={13}
+          size={14}
           className="eri-chevron"
           style={{
             transform: expanded ? 'rotate(90deg)' : 'rotate(0deg)',
@@ -64,13 +65,13 @@ export function ThinkingBlock({
 
       {expanded && (
         <div
-          className="eri-disclosure-enter mt-1.5 ml-1.5 pl-3.5 py-0.5 whitespace-pre-wrap text-[13.5px] leading-[1.7]"
+          className="eri-disclosure-enter mt-1.5 ml-1.5 pl-3.5 py-0.5"
           style={{
             borderLeft: '1px solid var(--border-default)',
             color: 'var(--text-secondary)',
           }}
         >
-          {content}
+          <ThinkingMarkdown content={content} />
         </div>
       )}
     </div>

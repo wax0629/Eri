@@ -609,7 +609,8 @@ button[data-state='open'] .eri-chevron-flip {
 
 .eri-selectable-row:hover:not(:disabled):not([data-selected='true']),
 .eri-selectable-row:focus-visible:not(:disabled):not([data-selected='true']),
-.eri-selectable-row[data-highlighted]:not([data-selected='true']) {
+.eri-selectable-row[data-highlighted]:not([data-selected='true']),
+.eri-selectable-row[data-state='open']:not([data-selected='true']) {
   background-color: var(--bg-hover);
 }
 

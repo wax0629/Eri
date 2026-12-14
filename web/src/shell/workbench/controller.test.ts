@@ -1509,6 +1509,7 @@ describe('WorkbenchController live integration', () => {
       if (method === 'PATCH' && url === '/api/sessions/ses_think') {
         const body = parseBody(init);
         patchBodies.push(body);
+        const baseVersion = Math.max(currentSess.version, Number(body.version) || 0);
         currentSess = {
           ...currentSess,
           active_model:
@@ -1517,7 +1518,7 @@ describe('WorkbenchController live integration', () => {
             body.thinking_level !== undefined
               ? (body.thinking_level as DTO.ThinkingLevel | '')
               : currentSess.thinking_level,
-          version: currentSess.version + 1,
+          version: baseVersion + 1,
         };
         return jsonRes(currentSess, { seq: 2 + patchBodies.length });
       }
@@ -1606,17 +1607,27 @@ describe('WorkbenchController live integration', () => {
     });
     expect(controller.getSnapshot().activeSession.thinkingLevel).toBe('');
 
-    // 5. Per-turn thinking_level override forwards cleanly to POST /messages.
+    // 5. Atomic setSessionModelAndThinking switches model & thinking_level in a single PATCH.
+    await controller.setSessionModelAndThinking('ses_think', 'openai/o4-mini', 'low');
+    expect(patchBodies[3]).toEqual({
+      version: 6,
+      active_model: 'openai/o4-mini',
+      thinking_level: 'low',
+    });
+    expect(controller.getSnapshot().activeSession.modelId).toBe('openai/o4-mini');
+    expect(controller.getSnapshot().activeSession.thinkingLevel).toBe('low');
+
+    // 6. Per-turn thinking_level override forwards cleanly to POST /messages.
     await controller.sendUserMessage('单轮高强度推理', 'send', { thinkingLevel: 'high' });
     expect(sentBodies[0]).toMatchObject({
       text: '单轮高强度推理',
       thinking_level: 'high',
     });
 
-    // 6. Draft session preserves & aligns draftThinkingLevel and sends it on first POST /api/sessions.
+    // 7. Draft session preserves & aligns draftThinkingLevel and sends it on first POST /api/sessions.
     controller.startDraftSession('');
-    await controller.setSessionModel('', 'openai/gpt-5');
-    await controller.setSessionThinkingLevel('', 'xhigh');
+    await controller.setSessionModelAndThinking('', 'openai/gpt-5', 'xhigh');
+    expect(controller.getSnapshot().activeSession.modelId).toBe('openai/gpt-5');
     expect(controller.getSnapshot().activeSession.thinkingLevel).toBe('xhigh');
     await controller.setSessionModel('', 'openai/o4-mini');
     expect(controller.getSnapshot().activeSession.thinkingLevel).toBe('medium');
