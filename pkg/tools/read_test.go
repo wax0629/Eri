@@ -55,13 +55,12 @@ func TestReadTool_SchemaIsolationAndClassifyCall(t *testing.T) {
 		input      string
 		wantTarget string
 	}{
-		{"workspace_via_target", `{"target":"src/main.go"}`, "workspace:src/main.go"},
-		{"workspace_via_path_alias", `{"path":"./src/main.go"}`, "workspace:src/main.go"},
-		{"matching_target_and_path", `{"target":"src/main.go","path":"./src/main.go"}`, "workspace:src/main.go"},
-		{"blob_uri", `{"target":"blob://act_123"}`, "blob:act_123"},
-		{"web_uri", `{"target":"https://example.com/guide"}`, "web:https://example.com/guide"},
-		{"memory_uri", `{"target":"memory://global/MEMORY.md"}`, "memory:global/MEMORY.md"},
-		{"skill_uri", `{"target":"skill://dream/SKILL.md"}`, "skill:dream/SKILL.md"},
+		{"workspace_path", `{"path":"src/main.go"}`, "workspace:src/main.go"},
+		{"workspace_dot_slash", `{"path":"./src/main.go"}`, "workspace:src/main.go"},
+		{"blob_uri", `{"path":"blob://act_123"}`, "blob:act_123"},
+		{"web_uri", `{"path":"https://example.com/guide"}`, "web:https://example.com/guide"},
+		{"memory_uri", `{"path":"memory://global/MEMORY.md"}`, "memory:global/MEMORY.md"},
+		{"skill_uri", `{"path":"skill://dream/SKILL.md"}`, "skill:dream/SKILL.md"},
 	}
 
 	for _, tc := range validCases {
@@ -86,13 +85,10 @@ func TestReadTool_SchemaIsolationAndClassifyCall(t *testing.T) {
 	}{
 		{"empty_body", ``},
 		{"non_object", `["a.go"]`},
-		{"malformed_json", `{"target":`},
-		{"missing_target_and_path", `{}`},
-		{"disagreeing_target_and_path", `{"target":"a.go","path":"b.go"}`},
-		{"invalid_target_with_valid_path", `{"target":"../escape","path":"a.go"}`},
-		{"valid_target_with_invalid_path", `{"target":"a.go","path":"../escape"}`},
-		{"negative_offset", `{"target":"a.go","offset":-1}`},
-		{"negative_limit", `{"target":"a.go","limit":-5}`},
+		{"malformed_json", `{"path":`},
+		{"missing_path", `{}`},
+		{"negative_offset", `{"path":"a.go","offset":-1}`},
+		{"negative_limit", `{"path":"a.go","limit":-5}`},
 		{"parent_escape", `{"path":"../etc/passwd"}`},
 	}
 
@@ -114,7 +110,7 @@ func TestReadTool_SchemaIsolationAndClassifyCall(t *testing.T) {
 
 	canceledCtx, cancel := context.WithCancel(ctx)
 	cancel()
-	if _, err := rt.ClassifyCall(canceledCtx, core.Call{Input: json.RawMessage(`{"target":"a.go"}`)}); !errors.Is(err, context.Canceled) {
+	if _, err := rt.ClassifyCall(canceledCtx, core.Call{Input: json.RawMessage(`{"path":"a.go"}`)}); !errors.Is(err, context.Canceled) {
 		t.Fatalf("ClassifyCall(canceled) err = %v, want context.Canceled", err)
 	}
 }
@@ -197,19 +193,19 @@ func TestReadTool_WorkspaceReadPaginationVersionAndErrors(t *testing.T) {
 	}
 
 	// Empty file.
-	emptyRes, err := rt.Execute(ctx, core.Call{Input: json.RawMessage(`{"target":"empty.txt"}`)})
+	emptyRes, err := rt.Execute(ctx, core.Call{Input: json.RawMessage(`{"path":"empty.txt"}`)})
 	if err != nil || emptyRes.IsError || !strings.Contains(emptyRes.Output, "lines: 0 / 0 (empty)") {
 		t.Fatalf("empty file res=%+v err=%v", emptyRes, err)
 	}
 
 	// Offset past EOF.
-	pastRes, err := rt.Execute(ctx, core.Call{Input: json.RawMessage(`{"target":"short.txt","offset":20}`)})
+	pastRes, err := rt.Execute(ctx, core.Call{Input: json.RawMessage(`{"path":"short.txt","offset":20}`)})
 	if err != nil || pastRes.IsError || !strings.Contains(pastRes.Output, "offset 20 exceeds total lines 3") {
 		t.Fatalf("past EOF res=%+v err=%v", pastRes, err)
 	}
 
 	// Binary result flagged in ReadFileResult.
-	binRes, err := rt.Execute(ctx, core.Call{Input: json.RawMessage(`{"target":"image.png"}`)})
+	binRes, err := rt.Execute(ctx, core.Call{Input: json.RawMessage(`{"path":"image.png"}`)})
 	if err != nil || binRes.IsError || binRes.Metadata["is_binary"] != "true" || !strings.Contains(binRes.Output, "binary: true") {
 		t.Fatalf("binary result res=%+v err=%v", binRes, err)
 	}
@@ -225,7 +221,7 @@ func TestReadTool_WorkspaceReadPaginationVersionAndErrors(t *testing.T) {
 		{"io_err.go", "read_failed"},
 	}
 	for _, tc := range errCases {
-		r, err := rt.Execute(ctx, core.Call{Input: json.RawMessage(`{"target":"` + tc.path + `"}`)})
+		r, err := rt.Execute(ctx, core.Call{Input: json.RawMessage(`{"path":"` + tc.path + `"}`)})
 		if err != nil {
 			t.Fatalf("path %s returned fatal err = %v, want tool error result", tc.path, err)
 		}
@@ -235,7 +231,7 @@ func TestReadTool_WorkspaceReadPaginationVersionAndErrors(t *testing.T) {
 	}
 
 	// Context error propagates as Go error (never swallowed as tool result).
-	if _, err := rt.Execute(ctx, core.Call{Input: json.RawMessage(`{"target":"cancel.go"}`)}); !errors.Is(err, context.DeadlineExceeded) {
+	if _, err := rt.Execute(ctx, core.Call{Input: json.RawMessage(`{"path":"cancel.go"}`)}); !errors.Is(err, context.DeadlineExceeded) {
 		t.Fatalf("context error = %v, want DeadlineExceeded", err)
 	}
 }
@@ -247,7 +243,7 @@ func TestReadTool_BlobWebKnowledgeAndMissingBackends(t *testing.T) {
 	// All readers nil -> structured capability_unavailable, never panics.
 	unwired := tools.NewReadTool(tools.ReadDeps{})
 	for _, rawTarget := range []string{"src/main.go", "blob://act_1", "https://example.com", "memory://global/MEMORY.md", "skill://dream/SKILL.md"} {
-		in, _ := json.Marshal(map[string]string{"target": rawTarget})
+		in, _ := json.Marshal(map[string]string{"path": rawTarget})
 		res, err := unwired.Execute(ctx, core.Call{ToolName: tools.ToolNameRead, Input: in})
 		if err != nil {
 			t.Fatalf("unwired Execute(%s) err = %v", rawTarget, err)
@@ -258,7 +254,7 @@ func TestReadTool_BlobWebKnowledgeAndMissingBackends(t *testing.T) {
 	}
 
 	// Invalid arguments return IsError result cleanly.
-	badRes, err := unwired.Execute(ctx, core.Call{Input: json.RawMessage(`{"target":"../escape"}`)})
+	badRes, err := unwired.Execute(ctx, core.Call{Input: json.RawMessage(`{"path":"../escape"}`)})
 	if err != nil || !badRes.IsError || badRes.Metadata["error_code"] != "invalid_arguments" {
 		t.Fatalf("invalid args res=%+v err=%v", badRes, err)
 	}
@@ -295,13 +291,13 @@ func TestReadTool_BlobWebKnowledgeAndMissingBackends(t *testing.T) {
 	})
 
 	// Missing blob with accidental .txt suffix gets actionable hint.
-	missBlob, err := rt.Execute(ctx, core.Call{Input: json.RawMessage(`{"target":"blob://act_9.txt"}`)})
+	missBlob, err := rt.Execute(ctx, core.Call{Input: json.RawMessage(`{"path":"blob://act_9.txt"}`)})
 	if err != nil || !missBlob.IsError || missBlob.Metadata["error_code"] != "not_found" || !strings.Contains(missBlob.Output, "without the .txt suffix") {
 		t.Fatalf("missing blob .txt hint res=%+v err=%v", missBlob, err)
 	}
 
 	// Valid web read preserves redirect FinalURL and metadata.
-	webRes, err := rt.Execute(ctx, core.Call{Input: json.RawMessage(`{"target":"https://example.com/old"}`)})
+	webRes, err := rt.Execute(ctx, core.Call{Input: json.RawMessage(`{"path":"https://example.com/old"}`)})
 	if err != nil || webRes.IsError {
 		t.Fatalf("web read failed: res=%+v err=%v", webRes, err)
 	}
@@ -311,7 +307,7 @@ func TestReadTool_BlobWebKnowledgeAndMissingBackends(t *testing.T) {
 
 	// Valid memory and skill reads route through KnowledgeReader with version preserved.
 	for _, uri := range []string{"memory://global/MEMORY.md", "skill://dream/SKILL.md"} {
-		in, _ := json.Marshal(map[string]string{"target": uri})
+		in, _ := json.Marshal(map[string]string{"path": uri})
 		kRes, err := rt.Execute(ctx, core.Call{Input: in})
 		if err != nil || kRes.IsError {
 			t.Fatalf("knowledge read(%s) failed: res=%+v err=%v", uri, kRes, err)
@@ -347,7 +343,7 @@ func TestReadTool_ConcurrentExecute(t *testing.T) {
 		go func(idx int) {
 			defer wg.Done()
 			p := fmt.Sprintf("dir/file_%d.go", idx)
-			in, _ := json.Marshal(map[string]string{"target": p})
+			in, _ := json.Marshal(map[string]string{"path": p})
 			res, err := rt.Execute(ctx, core.Call{ToolName: tools.ToolNameRead, Input: in})
 			if err != nil || res.IsError || res.Metadata["version"] != "v-"+p {
 				errCh <- fmt.Errorf("goroutine %d failed: res=%+v err=%w", idx, res, err)

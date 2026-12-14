@@ -68,7 +68,7 @@ func TestStandardTools_RegistryProfileAndResolveCallMetadata(t *testing.T) {
 	// ResolveCallMetadata validates canonical ResolvedTarget and SideEffect for all 3 tools.
 	readMeta, err := core.ResolveCallMetadata(ctx, readTool, core.Call{
 		ToolName: tools.ToolNameRead,
-		Input:    json.RawMessage(`{"target":"pkg/tools/read.go"}`),
+		Input:    json.RawMessage(`{"path":"pkg/tools/read.go"}`),
 	})
 	if err != nil || readMeta != (core.CallMetadata{ResolvedTarget: "workspace:pkg/tools/read.go", SideEffect: core.SideEffectReadOnly}) {
 		t.Fatalf("read ResolveCallMetadata = (%+v, %v)", readMeta, err)
@@ -153,8 +153,8 @@ func TestStandardTools_ActionExecutorPolicyAndConcurrencyIntegration(t *testing.
 		t.Fatalf("CreateRun(readonly): %v", err)
 	}
 	roResults := executeTestStep(ctx, t, st, exec, roRun, 1, []model.ContentBlock{
-		{Type: model.BlockTypeToolUse, ToolUseID: "u_blob", ToolName: "read", ToolInput: json.RawMessage(`{"target":"blob://act_seed"}`)},
-		{Type: model.BlockTypeToolUse, ToolUseID: "u_untrusted_read", ToolName: "read", ToolInput: json.RawMessage(`{"target":"README.md"}`)},
+		{Type: model.BlockTypeToolUse, ToolUseID: "u_blob", ToolName: "read", ToolInput: json.RawMessage(`{"path":"blob://act_seed"}`)},
+		{Type: model.BlockTypeToolUse, ToolUseID: "u_untrusted_read", ToolName: "read", ToolInput: json.RawMessage(`{"path":"README.md"}`)},
 		{Type: model.BlockTypeToolUse, ToolUseID: "u_ro_write", ToolName: "write", ToolInput: json.RawMessage(`{"path":"x.go","content":"hi"}`)},
 		{Type: model.BlockTypeToolUse, ToolUseID: "u_ro_edit", ToolName: "edit", ToolInput: json.RawMessage(`{"path":"src/main.go","old_text":"old","new_text":"new"}`)},
 	})
@@ -191,8 +191,8 @@ func TestStandardTools_ActionExecutorPolicyAndConcurrencyIntegration(t *testing.
 
 	// Step 1: two concurrent read calls (verify both read_only and persisted SideEffect=false).
 	readBlocks := executeTestStep(ctx, t, st, exec, fullRun, 1, []model.ContentBlock{
-		{Type: model.BlockTypeToolUse, ToolUseID: "u_r1", ToolName: "read", ToolInput: json.RawMessage(`{"target":"README.md"}`)},
-		{Type: model.BlockTypeToolUse, ToolUseID: "u_r2", ToolName: "read", ToolInput: json.RawMessage(`{"target":"src/main.go"}`)},
+		{Type: model.BlockTypeToolUse, ToolUseID: "u_r1", ToolName: "read", ToolInput: json.RawMessage(`{"path":"README.md"}`)},
+		{Type: model.BlockTypeToolUse, ToolUseID: "u_r2", ToolName: "read", ToolInput: json.RawMessage(`{"path":"src/main.go"}`)},
 	})
 	if readBlocks[0].IsError || readBlocks[1].IsError {
 		t.Fatalf("trusted reads failed: %+v", readBlocks)

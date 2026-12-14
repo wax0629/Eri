@@ -352,7 +352,7 @@ func TestFSBlobReader_ActionExecutorRealBlobRoundtrip(t *testing.T) {
 	offset := 1
 	for {
 		in, _ := json.Marshal(map[string]any{
-			"target": "blob://" + actionID,
+			"path":   "blob://" + actionID,
 			"offset": offset,
 			"limit":  5,
 		})

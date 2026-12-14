@@ -19,7 +19,7 @@ const (
 	ToolNameRead = "read"
 )
 
-var readToolSchema = []byte(`{"type":"object","properties":{"target":{"type":"string","description":"Resource to read: workspace relative path (e.g. src/main.go), blob://<action_id>, http(s)://<url>, memory://<path>, or skill://<path>."},"path":{"type":"string","description":"Alias for target when reading a workspace file or resource URI."},"offset":{"type":"integer","minimum":1,"description":"Optional 1-based starting line number for paginated reads."},"limit":{"type":"integer","minimum":1,"description":"Optional maximum number of lines to return."}},"additionalProperties":false}`)
+var readToolSchema = []byte(`{"type":"object","properties":{"path":{"type":"string","description":"Resource path or URI to read: workspace relative path (e.g. src/main.go), blob://<action_id>, http(s)://<url>, memory://<path>, or skill://<path>."},"offset":{"type":"integer","minimum":1,"description":"Optional 1-based starting line number for paginated reads."},"limit":{"type":"integer","minimum":1,"description":"Optional maximum number of lines to return."}},"required":["path"],"additionalProperties":false}`)
 
 // ReadDeps wires optional narrow resource readers into ReadTool.
 // Any nil reader returns a structured capability-unavailable error for its ResourceKind without panicking.
@@ -56,8 +56,7 @@ func (t *ReadTool) Schema() json.RawMessage { return bytes.Clone(readToolSchema)
 func (t *ReadTool) SideEffect() core.SideEffect { return core.SideEffectReadOnly }
 
 type readInput struct {
-	Target string `json:"target,omitempty"`
-	Path   string `json:"path,omitempty"`
+	Path   string `json:"path"`
 	Offset int    `json:"offset,omitempty"`
 	Limit  int    `json:"limit,omitempty"`
 }
@@ -67,36 +66,20 @@ func parseReadInput(raw json.RawMessage) (readInput, ResourceTarget, error) {
 	if err := decodeJSONObject(raw, &in); err != nil {
 		return readInput{}, ResourceTarget{}, err
 	}
+	if in.Path == "" {
+		return readInput{}, ResourceTarget{}, fmt.Errorf("%w: path is required", ErrInvalidResourceTarget)
+	}
 	if in.Offset < 0 {
 		return readInput{}, ResourceTarget{}, fmt.Errorf("%w: offset must be >= 1, got %d", ErrInvalidResourceTarget, in.Offset)
 	}
 	if in.Limit < 0 {
 		return readInput{}, ResourceTarget{}, fmt.Errorf("%w: limit must be >= 1, got %d", ErrInvalidResourceTarget, in.Limit)
 	}
-
-	switch {
-	case in.Target != "" && in.Path != "":
-		tTarget, err := ParseResourceTarget(in.Target)
-		if err != nil {
-			return readInput{}, ResourceTarget{}, err
-		}
-		tPath, err := ParseResourceTarget(in.Path)
-		if err != nil {
-			return readInput{}, ResourceTarget{}, err
-		}
-		if tTarget.ResolvedTarget != tPath.ResolvedTarget {
-			return readInput{}, ResourceTarget{}, fmt.Errorf("%w: target (%q) and path (%q) disagree; provide only one", ErrInvalidResourceTarget, in.Target, in.Path)
-		}
-		return in, tTarget, nil
-	case in.Target != "":
-		parsed, err := ParseResourceTarget(in.Target)
-		return in, parsed, err
-	case in.Path != "":
-		parsed, err := ParseResourceTarget(in.Path)
-		return in, parsed, err
-	default:
-		return readInput{}, ResourceTarget{}, fmt.Errorf("%w: target (or path) is required", ErrInvalidResourceTarget)
+	parsed, err := ParseResourceTarget(in.Path)
+	if err != nil {
+		return readInput{}, ResourceTarget{}, err
 	}
+	return in, parsed, nil
 }
 
 // ClassifyCall resolves the canonical target (workspace:..., blob:..., web:..., memory:..., skill:...)
