@@ -15,6 +15,7 @@ import (
 	"github.com/wax0629/eri/pkg/core"
 	"github.com/wax0629/eri/pkg/core/model"
 	"github.com/wax0629/eri/pkg/core/store"
+	"github.com/wax0629/eri/pkg/modules/workspace"
 )
 
 const (
@@ -35,20 +36,25 @@ const (
 
 // Stable machine-readable API error codes documented in docs/api/README.md.
 const (
-	ErrCodeInvalidInput         = "invalid_input"
-	ErrCodeForbidden            = "forbidden"
-	ErrCodeNotFound             = "not_found"
-	ErrCodeMethodNotAllowed     = "method_not_allowed"
-	ErrCodeConflict             = "conflict"
-	ErrCodeStaleEpoch           = "stale_epoch"
-	ErrCodeInvalidTransition    = "invalid_transition"
-	ErrCodeRequestTooLarge      = "request_too_large"
-	ErrCodeUnsupportedMediaType = "unsupported_media_type"
-	ErrCodeAuthNotConfigured    = "auth_not_configured"
-	ErrCodeRateLimited          = "rate_limited"
-	ErrCodeUpstreamError        = "upstream_error"
-	ErrCodeRuntimeClosed        = "runtime_closed"
-	ErrCodeInternalError        = "internal_error"
+	ErrCodeInvalidInput              = "invalid_input"
+	ErrCodeForbidden                 = "forbidden"
+	ErrCodeNotFound                  = "not_found"
+	ErrCodeMethodNotAllowed          = "method_not_allowed"
+	ErrCodeConflict                  = "conflict"
+	ErrCodeStaleEpoch                = "stale_epoch"
+	ErrCodeInvalidTransition         = "invalid_transition"
+	ErrCodeRequestTooLarge           = "request_too_large"
+	ErrCodeUnsupportedMediaType      = "unsupported_media_type"
+	ErrCodeAuthNotConfigured         = "auth_not_configured"
+	ErrCodeWorkspaceUnbound          = "workspace_unbound"
+	ErrCodeWorkspaceUntrusted        = "workspace_untrusted"
+	ErrCodeWorkspaceMissing          = "workspace_missing"
+	ErrCodeDedicatedWorkspaceMissing = "dedicated_workspace_missing"
+	ErrCodeFileTooLarge              = "file_too_large"
+	ErrCodeRateLimited               = "rate_limited"
+	ErrCodeUpstreamError             = "upstream_error"
+	ErrCodeRuntimeClosed             = "runtime_closed"
+	ErrCodeInternalError             = "internal_error"
 )
 
 // ErrorEnvelope is the canonical JSON error response returned by all /api/* endpoints.
@@ -102,8 +108,10 @@ type domainErrorRule struct {
 }
 
 // domainErrorRules maps domain sentinel errors to HTTP statuses and client-safe messages.
-// Ordering is significant: store.ErrStaleEpoch must precede store.ErrConflict, and local
-// credential errors must precede model.ErrDiscoveryAuth.
+// Ordering is significant: store.ErrStaleEpoch must precede store.ErrConflict, local
+// credential errors must precede model.ErrDiscoveryAuth, workspace.ErrBindingNotFound must
+// precede store.ErrNotFound, workspace.ErrDedicatedWorkspaceMissing must precede
+// workspace.ErrWorkspaceMissing, and workspace.ErrFileTooLarge must precede workspace.ErrInvalidInput.
 var domainErrorRules = []domainErrorRule{
 	{store.ErrStaleEpoch, http.StatusConflict, ErrCodeStaleEpoch, "run lease epoch is stale"},
 	{store.ErrIncompleteStep, http.StatusConflict, ErrCodeConflict, "cannot fork an incomplete step boundary"},
@@ -116,9 +124,17 @@ var domainErrorRules = []domainErrorRule{
 	{model.ErrAuthNotConfigured, http.StatusUnprocessableEntity, ErrCodeAuthNotConfigured, "authentication credential is not configured"},
 	{model.ErrMissingEnvVar, http.StatusUnprocessableEntity, ErrCodeAuthNotConfigured, "required environment variable is not set"},
 
+	{workspace.ErrDedicatedWorkspaceMissing, http.StatusUnprocessableEntity, ErrCodeDedicatedWorkspaceMissing, "dedicated session workspace directory is missing or inaccessible"},
+	{workspace.ErrWorkspaceMissing, http.StatusUnprocessableEntity, ErrCodeWorkspaceMissing, "bound workspace directory is missing or inaccessible"},
+	{workspace.ErrWorkspaceUnbound, http.StatusUnprocessableEntity, ErrCodeWorkspaceUnbound, "no local workspace directory is bound"},
+	{workspace.ErrWorkspaceUntrusted, http.StatusForbidden, ErrCodeWorkspaceUntrusted, "workspace directory is not trusted"},
+	{workspace.ErrFileTooLarge, http.StatusUnprocessableEntity, ErrCodeFileTooLarge, "workspace file exceeds size limit"},
+
 	{model.ErrInvalidCredential, http.StatusBadRequest, ErrCodeInvalidInput, "invalid authentication credential"},
 	{model.ErrInvalidEnvPlaceholder, http.StatusBadRequest, ErrCodeInvalidInput, "invalid environment variable placeholder"},
 
+	{workspace.ErrBindingNotFound, http.StatusNotFound, ErrCodeNotFound, "workspace binding not found"},
+	{workspace.ErrFileNotFound, http.StatusNotFound, ErrCodeNotFound, "workspace file or directory not found"},
 	{store.ErrNotFound, http.StatusNotFound, ErrCodeNotFound, "resource not found"},
 	{model.ErrProviderNotFound, http.StatusNotFound, ErrCodeNotFound, "provider not found"},
 	{model.ErrModelNotFound, http.StatusNotFound, ErrCodeNotFound, "model not found"},
@@ -135,6 +151,9 @@ var domainErrorRules = []domainErrorRule{
 	{store.ErrConflict, http.StatusConflict, ErrCodeConflict, "resource conflict"},
 	{model.ErrAmbiguousModel, http.StatusConflict, ErrCodeConflict, "ambiguous model reference across multiple providers"},
 	{model.ErrProviderModified, http.StatusConflict, ErrCodeConflict, "provider configuration changed concurrently"},
+	{workspace.ErrVersionConflict, http.StatusConflict, ErrCodeConflict, "workspace file version conflict"},
+	{workspace.ErrEditTargetNotFound, http.StatusConflict, ErrCodeConflict, "edit target text not found"},
+	{workspace.ErrEditTargetAmbiguous, http.StatusConflict, ErrCodeConflict, "edit target text matched multiple locations"},
 
 	{store.ErrInvalidInput, http.StatusBadRequest, ErrCodeInvalidInput, "invalid input"},
 	{model.ErrInvalidModelConfig, http.StatusBadRequest, ErrCodeInvalidInput, "invalid model configuration"},
@@ -143,6 +162,11 @@ var domainErrorRules = []domainErrorRule{
 	{core.ErrUnsupportedWireAPI, http.StatusBadRequest, ErrCodeInvalidInput, "unsupported wire_api"},
 	{core.ErrInvalidEventType, http.StatusBadRequest, ErrCodeInvalidInput, "invalid event type"},
 	{core.ErrInvalidEventPayload, http.StatusBadRequest, ErrCodeInvalidInput, "invalid event payload"},
+	{workspace.ErrIsDirectory, http.StatusBadRequest, ErrCodeInvalidInput, "target path is a directory"},
+	{workspace.ErrNotDirectory, http.StatusBadRequest, ErrCodeInvalidInput, "target path is not a directory"},
+	{workspace.ErrBinaryFile, http.StatusBadRequest, ErrCodeInvalidInput, "target file is binary"},
+	{workspace.ErrInvalidInput, http.StatusBadRequest, ErrCodeInvalidInput, "invalid workspace input"},
+	{workspace.ErrInvalidConfig, http.StatusBadRequest, ErrCodeInvalidInput, "invalid workspace configuration"},
 }
 
 func mapDomainError(err error) APIError {
@@ -173,6 +197,14 @@ func mapDomainError(err error) APIError {
 			Code:    ErrCodeInvalidInput,
 			Message: "invalid or expired pagination marker",
 			Details: map[string]any{"field": "marker"},
+		}
+	}
+	if errors.Is(err, workspace.ErrPathEscape) {
+		return APIError{
+			Status:  http.StatusForbidden,
+			Code:    ErrCodeForbidden,
+			Message: "path escapes trusted workspace root",
+			Details: map[string]any{"reason": workspace.ReasonPathEscape},
 		}
 	}
 	for _, r := range domainErrorRules {

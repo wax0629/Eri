@@ -13,6 +13,7 @@ import (
 	"github.com/wax0629/eri/pkg/core"
 	"github.com/wax0629/eri/pkg/core/model"
 	"github.com/wax0629/eri/pkg/core/store"
+	"github.com/wax0629/eri/pkg/modules/workspace"
 )
 
 func assertAPIError(t *testing.T, rec *httptest.ResponseRecorder, wantStatus int, wantCode string) ErrorEnvelope {
@@ -98,6 +99,23 @@ func TestWriteAPIErrorDomainMapping(t *testing.T) {
 		{"core.ErrRuntimeClosed", wrap(core.ErrRuntimeClosed), http.StatusServiceUnavailable, ErrCodeRuntimeClosed},
 		{"core.ErrEventBusClosed", wrap(core.ErrEventBusClosed), http.StatusServiceUnavailable, ErrCodeRuntimeClosed},
 		{"store.ErrClosed", wrap(store.ErrClosed), http.StatusServiceUnavailable, ErrCodeRuntimeClosed},
+
+		{"workspace.ErrDedicatedWorkspaceMissing precedes ErrWorkspaceMissing", wrap(workspace.ErrDedicatedWorkspaceMissing), http.StatusUnprocessableEntity, ErrCodeDedicatedWorkspaceMissing},
+		{"workspace.ErrWorkspaceMissing", wrap(workspace.ErrWorkspaceMissing), http.StatusUnprocessableEntity, ErrCodeWorkspaceMissing},
+		{"workspace.ErrWorkspaceUnbound", wrap(workspace.ErrWorkspaceUnbound), http.StatusUnprocessableEntity, ErrCodeWorkspaceUnbound},
+		{"workspace.ErrWorkspaceUntrusted", wrap(workspace.ErrWorkspaceUntrusted), http.StatusForbidden, ErrCodeWorkspaceUntrusted},
+		{"workspace.ErrPathEscape", wrap(workspace.ErrPathEscape), http.StatusForbidden, ErrCodeForbidden},
+		{"workspace.ErrFileTooLarge precedes ErrInvalidInput", wrap(workspace.ErrFileTooLarge), http.StatusUnprocessableEntity, ErrCodeFileTooLarge},
+		{"workspace.ErrBindingNotFound precedes store.ErrNotFound", wrap(workspace.ErrBindingNotFound), http.StatusNotFound, ErrCodeNotFound},
+		{"workspace.ErrFileNotFound", wrap(workspace.ErrFileNotFound), http.StatusNotFound, ErrCodeNotFound},
+		{"workspace.ErrVersionConflict", wrap(workspace.ErrVersionConflict), http.StatusConflict, ErrCodeConflict},
+		{"workspace.ErrEditTargetNotFound", wrap(workspace.ErrEditTargetNotFound), http.StatusConflict, ErrCodeConflict},
+		{"workspace.ErrEditTargetAmbiguous", wrap(workspace.ErrEditTargetAmbiguous), http.StatusConflict, ErrCodeConflict},
+		{"workspace.ErrIsDirectory", wrap(workspace.ErrIsDirectory), http.StatusBadRequest, ErrCodeInvalidInput},
+		{"workspace.ErrNotDirectory", wrap(workspace.ErrNotDirectory), http.StatusBadRequest, ErrCodeInvalidInput},
+		{"workspace.ErrBinaryFile", wrap(workspace.ErrBinaryFile), http.StatusBadRequest, ErrCodeInvalidInput},
+		{"workspace.ErrInvalidInput", wrap(workspace.ErrInvalidInput), http.StatusBadRequest, ErrCodeInvalidInput},
+		{"workspace.ErrInvalidConfig", wrap(workspace.ErrInvalidConfig), http.StatusBadRequest, ErrCodeInvalidInput},
 
 		{"unknown error", errors.New("sqlite internal stack trace"), http.StatusInternalServerError, ErrCodeInternalError},
 		{"nil error", nil, http.StatusInternalServerError, ErrCodeInternalError},
