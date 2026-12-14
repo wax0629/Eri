@@ -2,9 +2,12 @@ package workspace_test
 
 import (
 	"context"
+	"database/sql"
 	"errors"
+	"math"
 	"os"
 	"path/filepath"
+	"runtime"
 	"testing"
 
 	"github.com/wax0629/eri/pkg/core"
@@ -46,6 +49,7 @@ func TestMigrations_IdempotentAndConfigValidation(t *testing.T) {
 		opt  workspace.ManagerOption
 	}{
 		{name: "maxReadBytes<=0", opt: workspace.WithMaxReadBytes(0)},
+		{name: "maxReadBytes==MaxInt64", opt: workspace.WithMaxReadBytes(math.MaxInt64)},
 		{name: "maxWriteBytes<=0", opt: workspace.WithMaxWriteBytes(-1)},
 		{name: "defaultReadLineLimit<=0", opt: workspace.WithDefaultReadLineLimit(0)},
 		{name: "defaultReadMaxBytes<=0", opt: workspace.WithDefaultReadMaxBytes(0)},
@@ -128,6 +132,14 @@ func TestBindings_ProjectAndSessionCRUDTrustAndCascade(t *testing.T) {
 	}
 	if revokedViaBind.Trusted || revokedViaBind.RevokedAt == nil {
 		t.Fatalf("expected revoked state, got %+v", revokedViaBind)
+	}
+	// Read back from SQLite before re-trusting to verify the upsert actually persisted revocation.
+	persistedRevoked, err := env.mgr.GetProjectBinding(ctx, proj.ID)
+	if err != nil {
+		t.Fatalf("GetProjectBinding after WithTrusted(false): %v", err)
+	}
+	if persistedRevoked.Trusted || persistedRevoked.RevokedAt == nil {
+		t.Fatalf("persisted revoked binding = %+v, want Trusted=false and non-nil RevokedAt", persistedRevoked)
 	}
 
 	// Re-trust, then re-bind to a DIFFERENT directory (dirB): MUST reset trust!
@@ -523,5 +535,158 @@ func TestInvariant3_DedicatedWorkspaceUntrustedNeverFallsBackToTrustedProject(t 
 	res, err := env.mgr.ReadFile(ctx, workspace.ReadFileRequest{SessionID: sess.ID, Path: "info.txt"})
 	if err != nil || res.Content != "from-project\n" {
 		t.Fatalf("ReadFile after unbinding dedicated worktree = (%+v, %v), want from-project", res, err)
+	}
+}
+
+func TestResolve_MissingEntitiesReturnStoreNotFoundAndPolicyDeniesCleanly(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	env := openTestEnv(t)
+
+	if _, err := env.mgr.ResolveProjectWorkspace(ctx, "no-such-proj"); !errors.Is(err, store.ErrNotFound) || errors.Is(err, workspace.ErrWorkspaceUnbound) {
+		t.Fatalf("ResolveProjectWorkspace missing = %v, want store.ErrNotFound (not ErrWorkspaceUnbound)", err)
+	}
+	if _, err := env.mgr.ResolveSessionWorkspace(ctx, "no-such-sess"); !errors.Is(err, store.ErrNotFound) || errors.Is(err, workspace.ErrWorkspaceUnbound) {
+		t.Fatalf("ResolveSessionWorkspace missing = %v, want store.ErrNotFound (not ErrWorkspaceUnbound)", err)
+	}
+	if _, err := env.mgr.ListDir(ctx, workspace.ListDirRequest{ProjectID: "no-such-proj"}); !errors.Is(err, store.ErrNotFound) || errors.Is(err, workspace.ErrWorkspaceUnbound) {
+		t.Fatalf("ListDir missing project = %v, want store.ErrNotFound", err)
+	}
+	if _, err := env.mgr.ReadFile(ctx, workspace.ReadFileRequest{SessionID: "no-such-sess", Path: "a.txt"}); !errors.Is(err, store.ErrNotFound) || errors.Is(err, workspace.ErrWorkspaceUnbound) {
+		t.Fatalf("ReadFile missing session = %v, want store.ErrNotFound", err)
+	}
+	if _, err := env.mgr.ReadFile(ctx, workspace.ReadFileRequest{SessionID: "no-such-sess", ProjectID: "no-such-proj", Path: "a.txt"}); !errors.Is(err, store.ErrNotFound) || errors.Is(err, workspace.ErrWorkspaceUnbound) {
+		t.Fatalf("ReadFile missing session+project = %v, want store.ErrNotFound", err)
+	}
+
+	// PolicyHook keeps mapping unknown/missing sessions smoothly to PolicyDeny(ReasonWorkspaceUnbound).
+	hook := workspace.NewPolicyHook(env.mgr)
+	dec, err := hook.Evaluate(ctx, core.PolicyRequest{
+		Call:           core.Call{SessionID: "no-such-sess", ToolName: "read"},
+		ResolvedTarget: "workspace:a.txt",
+	})
+	if err != nil {
+		t.Fatalf("PolicyHook missing session error: %v", err)
+	}
+	if !dec.IsDenied() || dec.Metadata["reason_code"] != workspace.ReasonWorkspaceUnbound {
+		t.Fatalf("PolicyHook missing session = %+v, want deny/%s", dec, workspace.ReasonWorkspaceUnbound)
+	}
+}
+
+func TestBindings_TrailingSpaceDirPreservedAndSchemaCheckRejectsNullFKs(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	env := openTestEnv(t)
+	proj, sess := createProjectAndSession(t, env.store)
+
+	// Verify SQLite CHECK enforces non-null scope foreign keys (preventing NULL=scope_id bypass).
+	err := env.store.WithTx(ctx, func(tx *sql.Tx) error {
+		_, err := tx.ExecContext(ctx,
+			`INSERT INTO local_dir_bindings (scope_type, scope_id, project_id, session_id, root_path, trusted, created_at, updated_at)
+			 VALUES ('project', ?, NULL, NULL, '/tmp', 0, '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')`,
+			proj.ID,
+		)
+		return err
+	})
+	if err == nil {
+		t.Fatal("expected CHECK constraint failure for project binding with NULL project_id")
+	}
+	err = env.store.WithTx(ctx, func(tx *sql.Tx) error {
+		_, err := tx.ExecContext(ctx,
+			`INSERT INTO local_dir_bindings (scope_type, scope_id, project_id, session_id, root_path, trusted, created_at, updated_at)
+			 VALUES ('session', ?, NULL, NULL, '/tmp', 0, '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')`,
+			sess.ID,
+		)
+		return err
+	})
+	if err == nil {
+		t.Fatal("expected CHECK constraint failure for session binding with NULL session_id")
+	}
+
+	if runtime.GOOS == "windows" {
+		return
+	}
+
+	// Distinct sibling directories differing only by a trailing space.
+	parent := t.TempDir()
+	trimmedDir := filepath.Join(parent, "project")
+	spacedDir := filepath.Join(parent, "project ")
+	if err := os.MkdirAll(trimmedDir, 0o750); err != nil {
+		t.Fatalf("MkdirAll trimmedDir: %v", err)
+	}
+	if err := os.MkdirAll(spacedDir, 0o750); err != nil {
+		t.Fatalf("MkdirAll spacedDir: %v", err)
+	}
+	writeDiskFile(t, trimmedDir, "marker.txt", "TRIMMED_DIR\n")
+	writeDiskFile(t, spacedDir, "marker.txt", "SPACED_DIR\n")
+
+	b, err := env.mgr.BindProjectDir(ctx, proj.ID, spacedDir, workspace.WithTrusted(true))
+	if err != nil {
+		t.Fatalf("BindProjectDir spacedDir: %v", err)
+	}
+	if b.RootPath != spacedDir {
+		t.Fatalf("RootPath = %q, want %q (trailing space lost)", b.RootPath, spacedDir)
+	}
+	res, err := env.mgr.ReadFile(ctx, workspace.ReadFileRequest{SessionID: sess.ID, Path: "marker.txt"})
+	if err != nil || res.Content != "SPACED_DIR\n" {
+		t.Fatalf("ReadFile from spacedDir = (%+v, %v), want SPACED_DIR", res, err)
+	}
+}
+
+func TestTrustAndInspect_Unopenable000DirectoryBlocked(t *testing.T) {
+	if runtime.GOOS == "windows" || os.Geteuid() == 0 {
+		t.Skip("000 directory permission enforcement requires non-root Unix")
+	}
+	t.Parallel()
+	ctx := context.Background()
+	env := openTestEnv(t)
+	proj, sess := createProjectAndSession(t, env.store)
+
+	projDir := filepath.Join(t.TempDir(), "locked-proj")
+	if err := os.MkdirAll(projDir, 0o750); err != nil {
+		t.Fatalf("MkdirAll projDir: %v", err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(projDir, 0o750) })
+
+	if _, err := env.mgr.BindProjectDir(ctx, proj.ID, projDir); err != nil {
+		t.Fatalf("BindProjectDir: %v", err)
+	}
+	if err := os.Chmod(projDir, 0o000); err != nil {
+		t.Fatalf("Chmod 0000: %v", err)
+	}
+
+	if _, err := env.mgr.TrustBinding(ctx, workspace.ScopeProject, proj.ID); !errors.Is(err, workspace.ErrWorkspaceMissing) {
+		t.Fatalf("TrustBinding on 000 dir = %v, want ErrWorkspaceMissing", err)
+	}
+	stProj, err := env.mgr.InspectProjectWorkspace(ctx, proj.ID)
+	if err != nil {
+		t.Fatalf("InspectProjectWorkspace: %v", err)
+	}
+	if stProj.DirReady {
+		t.Fatalf("expected DirReady=false for 000 dir, got %+v", stProj)
+	}
+
+	// Same check for a dedicated session directory: must report ErrDedicatedWorkspaceMissing.
+	wtDir := filepath.Join(t.TempDir(), "locked-wt")
+	if err := os.MkdirAll(wtDir, 0o750); err != nil {
+		t.Fatalf("MkdirAll wtDir: %v", err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(wtDir, 0o750) })
+
+	if _, err := env.mgr.BindSessionDir(ctx, sess.ID, wtDir, workspace.WithTrusted(true)); err != nil {
+		t.Fatalf("BindSessionDir: %v", err)
+	}
+	if err := os.Chmod(wtDir, 0o000); err != nil {
+		t.Fatalf("Chmod wtDir 0000: %v", err)
+	}
+	if _, err := env.mgr.ResolveSessionWorkspace(ctx, sess.ID); !errors.Is(err, workspace.ErrDedicatedWorkspaceMissing) {
+		t.Fatalf("ResolveSessionWorkspace on 000 dedicated dir = %v, want ErrDedicatedWorkspaceMissing", err)
+	}
+	stSess, err := env.mgr.InspectSessionWorkspace(ctx, sess.ID)
+	if err != nil {
+		t.Fatalf("InspectSessionWorkspace: %v", err)
+	}
+	if stSess.DirReady || stSess.BlockingReason != workspace.ReasonDedicatedWorkspaceMissing {
+		t.Fatalf("unexpected 000 dedicated status: %+v", stSess)
 	}
 }

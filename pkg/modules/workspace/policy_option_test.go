@@ -69,13 +69,14 @@ func TestPolicyHook_NonWorkspacePassthroughAndWorkspaceGuards(t *testing.T) {
 		})
 	}
 
-	// 3. Bound & trusted workspace allows both existing files and not-yet-created nested paths.
+	// 3. Bound & trusted workspace allows existing files, whitespace filenames, and not-yet-created nested paths.
 	wsDir := t.TempDir()
 	writeDiskFile(t, wsDir, "existing.txt", "ok\n")
+	writeDiskFile(t, wsDir, " ", "single-space-name\n")
 	if _, err := env.mgr.BindProjectDir(ctx, proj.ID, wsDir, workspace.WithTrusted(true)); err != nil {
 		t.Fatalf("BindProjectDir: %v", err)
 	}
-	for _, target := range []string{"workspace:existing.txt", "workspace:newdir/newfile.txt", "workspace:."} {
+	for _, target := range []string{"workspace:existing.txt", "workspace: ", "workspace:newdir/newfile.txt", "workspace:."} {
 		dec, err := hook.Evaluate(ctx, core.PolicyRequest{
 			Call:           core.Call{SessionID: sess.ID, ToolName: "write"},
 			ResolvedTarget: target,
@@ -86,6 +87,9 @@ func TestPolicyHook_NonWorkspacePassthroughAndWorkspaceGuards(t *testing.T) {
 		if !dec.IsAllowed() || dec.Metadata["workspace_scope"] != string(workspace.ScopeProject) {
 			t.Fatalf("PolicyHook(%q) = %+v, want allow with project scope", target, dec)
 		}
+	}
+	if rSpace, err := env.mgr.ReadFile(ctx, workspace.ReadFileRequest{SessionID: sess.ID, Path: " "}); err != nil || rSpace.Content != "single-space-name\n" {
+		t.Fatalf("ReadFile single-space filename = (%+v, %v)", rSpace, err)
 	}
 
 	// 4. Nil manager fails closed with ErrInvalidConfig on workspace targets.
@@ -247,4 +251,24 @@ func TestModuleOption_CoreRuntimeCapabilityAndActionExecutorEnforcement(t *testi
 	if a3.State != store.ActionStateBlocked || execCount.Load() != 1 {
 		t.Fatalf("revoked step action = %+v execCount=%d, want BLOCKED / 1", a3, execCount.Load())
 	}
+
+	// Step 4: ModuleOption supports read-only stores without attempting migrations.
+	roStore, err := store.OpenReadOnly(homeDir + "/state.db")
+	if err != nil {
+		t.Fatalf("store.OpenReadOnly: %v", err)
+	}
+	t.Cleanup(func() { _ = roStore.Close() })
+	roMgr, err := workspace.NewManager(roStore)
+	if err != nil {
+		t.Fatalf("NewManager(roStore): %v", err)
+	}
+	roRT, err := core.New(
+		core.WithHome(homeDir),
+		core.WithStore(roStore),
+		workspace.ModuleOption(roMgr),
+	)
+	if err != nil {
+		t.Fatalf("core.New with read-only store and ModuleOption failed: %v", err)
+	}
+	t.Cleanup(func() { _ = roRT.Close() })
 }

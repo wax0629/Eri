@@ -5,10 +5,10 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"math"
 	"os"
 	"path/filepath"
 	"strings"
-	"sync"
 	"time"
 
 	"github.com/wax0629/eri/pkg/core/store"
@@ -92,7 +92,6 @@ func WithTrusted(trusted bool) BindOption {
 
 type managerConfig struct {
 	ignoredNames     []string
-	hasCustomIgnores bool
 	maxReadBytes     int64
 	maxWriteBytes    int64
 	defaultReadLimit int
@@ -111,7 +110,6 @@ func WithIgnoredNames(names ...string) ManagerOption {
 		}
 	}
 	return func(cfg *managerConfig) error {
-		cfg.hasCustomIgnores = true
 		cfg.ignoredNames = copied
 		return nil
 	}
@@ -120,8 +118,8 @@ func WithIgnoredNames(names ...string) ManagerOption {
 // WithMaxReadBytes sets the maximum on-disk file size read by ReadFile and EditFile.
 func WithMaxReadBytes(n int64) ManagerOption {
 	return func(cfg *managerConfig) error {
-		if n <= 0 {
-			return fmt.Errorf("%w: max read bytes must be > 0, got %d", ErrInvalidConfig, n)
+		if n <= 0 || n == math.MaxInt64 {
+			return fmt.Errorf("%w: max read bytes must be in [1, %d], got %d", ErrInvalidConfig, int64(math.MaxInt64-1), n)
 		}
 		cfg.maxReadBytes = n
 		return nil
@@ -161,13 +159,13 @@ func WithDefaultReadMaxBytes(n int) ManagerOption {
 	}
 }
 
-type pathLockEntry struct {
-	mu   sync.RWMutex
-	refs int
-}
-
 // Manager coordinates local directory bindings, one-time workspace trust enforcement,
 // path-sandboxed filesystem operations, and optimistic version-locked writes/edits.
+//
+// Trust is keyed to the bound canonical path string (consistent with desktop IDE workspace trust
+// semantics, so re-cloning or recreating a directory at the same path does not invalidate trust).
+// Path-level write locks are shared process-wide by canonical target path so multiple Manager
+// instances within the same process serialize writes to the same file.
 type Manager struct {
 	store            *store.Store
 	ignoredNames     map[string]struct{}
@@ -175,9 +173,6 @@ type Manager struct {
 	maxWriteBytes    int64
 	defaultReadLimit int
 	defaultReadBytes int
-
-	locksMu   sync.Mutex
-	pathLocks map[string]*pathLockEntry
 }
 
 // NewManager constructs a concurrency-safe workspace Manager backed by st.
@@ -217,7 +212,6 @@ func NewManager(st *store.Store, opts ...ManagerOption) (*Manager, error) {
 		maxWriteBytes:    cfg.maxWriteBytes,
 		defaultReadLimit: cfg.defaultReadLimit,
 		defaultReadBytes: cfg.defaultReadBytes,
-		pathLocks:        make(map[string]*pathLockEntry),
 	}, nil
 }
 
@@ -433,11 +427,10 @@ func validateEntityID(field, id string) error {
 }
 
 func validateRootDirPath(raw string) (string, error) {
-	trimmed := strings.TrimSpace(raw)
-	if trimmed == "" || strings.ContainsRune(raw, '\x00') {
+	if strings.TrimSpace(raw) == "" || strings.ContainsRune(raw, '\x00') {
 		return "", fmt.Errorf("%w: root_path must be a non-empty local directory path", ErrInvalidInput)
 	}
-	cleaned := filepath.Clean(trimmed)
+	cleaned := filepath.Clean(raw)
 	if !filepath.IsAbs(cleaned) {
 		return "", fmt.Errorf("%w: root_path %q must be an absolute path", ErrInvalidInput, raw)
 	}

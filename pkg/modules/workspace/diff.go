@@ -4,12 +4,16 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"fmt"
+	"math/bits"
 	"strings"
 )
 
 const (
 	defaultDiffContextLines = 3
 	maxMyersEditDistance    = 4096
+	// maxMyersTraceBytes caps the backtracking snapshot memory used by Myers diff (4 MiB)
+	// before falling back to a linear replacement hunk.
+	maxMyersTraceBytes = 4 << 20
 )
 
 // DiffSummary captures a standard unified diff, line change counts, and a stable
@@ -33,7 +37,7 @@ const (
 
 type diffOp struct {
 	kind  diffOpKind
-	line  string
+	line  string // Preserves trailing '\n' when present so newline changes participate directly in diffing.
 	oldNo int
 	newNo int
 }
@@ -46,8 +50,8 @@ type diffHunk struct {
 // BuildUnifiedDiff computes a deterministic GNU/git-compatible unified diff and stable
 // EditDiffRef between oldContent and newContent for relPath.
 func BuildUnifiedDiff(relPath, oldContent, newContent string, isNewFile bool) DiffSummary {
-	oldLines, oldTrailingNL := splitDiffLines(oldContent)
-	newLines, newTrailingNL := splitDiffLines(newContent)
+	oldLines := splitLinesPreserveEnding(oldContent)
+	newLines := splitLinesPreserveEnding(newContent)
 
 	var ops []diffOp
 	if isNewFile {
@@ -57,15 +61,6 @@ func BuildUnifiedDiff(relPath, oldContent, newContent string, isNewFile bool) Di
 		}
 	} else {
 		ops = computeDiffOps(oldLines, newLines)
-		// If the only change on the final line is adding or removing a trailing newline,
-		// materialize it as delete + insert so the patch reflects the byte change accurately.
-		if oldTrailingNL != newTrailingNL && len(ops) > 0 && ops[len(ops)-1].kind == diffEqual {
-			last := ops[len(ops)-1]
-			ops = append(ops[:len(ops)-1],
-				diffOp{kind: diffDelete, line: last.line, oldNo: last.oldNo},
-				diffOp{kind: diffInsert, line: last.line, newNo: last.newNo},
-			)
-		}
 	}
 
 	added, removed := 0, 0
@@ -78,7 +73,7 @@ func BuildUnifiedDiff(relPath, oldContent, newContent string, isNewFile bool) Di
 		}
 	}
 
-	patch := renderUnifiedPatch(relPath, ops, len(oldLines), len(newLines), oldTrailingNL, newTrailingNL, isNewFile)
+	patch := renderUnifiedPatch(relPath, ops, isNewFile)
 	ref := buildEditDiffRef(relPath, oldContent, newContent, patch, isNewFile)
 	return DiffSummary{
 		RelPath:      relPath,
@@ -106,15 +101,6 @@ func buildEditDiffRef(relPath, oldContent, newContent, patch string, isNewFile b
 	_, _ = h.Write([]byte{0})
 	_, _ = h.Write([]byte(patch))
 	return fmt.Sprintf("diff:%s:%s", kind, hex.EncodeToString(h.Sum(nil))[:24])
-}
-
-func splitDiffLines(s string) ([]string, bool) {
-	if s == "" {
-		return nil, true
-	}
-	trailingNL := strings.HasSuffix(s, "\n")
-	trimmed := strings.TrimSuffix(s, "\n")
-	return strings.Split(trimmed, "\n"), trailingNL
 }
 
 func computeDiffOps(a, b []string) []diffOp {
@@ -171,16 +157,31 @@ func myersDiff(a, b []string, oldBase, newBase int) []diffOp {
 		return out
 	}
 
+	intBytes := bits.UintSize / 8
+	sliceHeaderBytes := 3 * intBytes
 	maxD := min(n+m, maxMyersEditDistance)
 	offset := maxD
 	v := make([]int, 2*maxD+1)
-	trace := make([][]int, 0, min(maxD+1, 64))
+
+	// trace[d] (for d >= 1) stores only the active diagonal window k in [-(d-1), +(d-1)]
+	// from the end of step d-1, keeping memory strictly bounded by maxMyersTraceBytes.
+	trace := make([][]int, 1, min(maxD+1, 64))
+	traceUsedBytes := sliceHeaderBytes
 
 	foundD := -1
 	for d := 0; d <= maxD; d++ {
-		snap := make([]int, len(v))
-		copy(snap, v)
-		trace = append(trace, snap)
+		if d > 0 {
+			prevRadius := d - 1
+			width := 2*prevRadius + 1
+			nextBytes := width*intBytes + sliceHeaderBytes
+			if traceUsedBytes+nextBytes > maxMyersTraceBytes {
+				break
+			}
+			snap := make([]int, width)
+			copy(snap, v[offset-prevRadius:offset+prevRadius+1])
+			trace = append(trace, snap)
+			traceUsedBytes += nextBytes
+		}
 		for k := -d; k <= d; k += 2 {
 			var x int
 			if k == -d || (k != d && v[k-1+offset] < v[k+1+offset]) {
@@ -205,7 +206,7 @@ func myersDiff(a, b []string, oldBase, newBase int) []diffOp {
 	}
 
 	if foundD < 0 {
-		// Edit distance exceeds bound: emit linear replace block without quadratic blowup.
+		// Edit distance or trace memory budget exceeded: emit a linear replacement block.
 		out := make([]diffOp, 0, n+m)
 		for i, line := range a {
 			out = append(out, diffOp{kind: diffDelete, line: line, oldNo: oldBase + i + 1})
@@ -220,14 +221,15 @@ func myersDiff(a, b []string, oldBase, newBase int) []diffOp {
 	x, y := n, m
 	for d := foundD; d > 0; d-- {
 		prevV := trace[d]
+		prevRadius := d - 1
 		k := x - y
 		var prevK int
-		if k == -d || (k != d && prevV[k-1+offset] < prevV[k+1+offset]) {
+		if k == -d || (k != d && prevV[k-1+prevRadius] < prevV[k+1+prevRadius]) {
 			prevK = k + 1
 		} else {
 			prevK = k - 1
 		}
-		prevX := prevV[prevK+offset]
+		prevX := prevV[prevK+prevRadius]
 		prevY := prevX - prevK
 		for x > prevX && y > prevY {
 			rev = append(rev, diffOp{kind: diffEqual, line: a[x-1], oldNo: oldBase + x, newNo: newBase + y})
@@ -254,22 +256,34 @@ func myersDiff(a, b []string, oldBase, newBase int) []diffOp {
 	return rev
 }
 
-func renderUnifiedPatch(relPath string, ops []diffOp, oldTotal, newTotal int, oldTrailingNL, newTrailingNL, isNewFile bool) string {
+func renderUnifiedPatch(relPath string, ops []diffOp, isNewFile bool) string {
+	oldHeader := "--- /dev/null\n"
+	if !isNewFile {
+		oldHeader = fmt.Sprintf("--- %s\n", formatDiffHeaderPath("a/", relPath))
+	}
+	newHeader := fmt.Sprintf("+++ %s\n", formatDiffHeaderPath("b/", relPath))
+
 	hunks := collectDiffHunks(ops, defaultDiffContextLines)
 	if len(hunks) == 0 {
 		if isNewFile {
-			return fmt.Sprintf("--- /dev/null\n+++ b/%s\n", relPath)
+			return oldHeader + newHeader
 		}
 		return ""
 	}
 
 	var b strings.Builder
-	if isNewFile {
-		b.WriteString("--- /dev/null\n")
-	} else {
-		_, _ = fmt.Fprintf(&b, "--- a/%s\n", relPath)
+	b.WriteString(oldHeader)
+	b.WriteString(newHeader)
+
+	writeLine := func(prefix byte, line string) {
+		b.WriteByte(prefix)
+		if strings.HasSuffix(line, "\n") {
+			b.WriteString(line)
+		} else {
+			b.WriteString(line)
+			b.WriteString("\n\\ No newline at end of file\n")
+		}
 	}
-	_, _ = fmt.Fprintf(&b, "+++ b/%s\n", relPath)
 
 	for _, h := range hunks {
 		oldStart, oldCount, newStart, newCount := hunkBounds(ops, h, isNewFile)
@@ -278,29 +292,67 @@ func renderUnifiedPatch(relPath string, ops []diffOp, oldTotal, newTotal int, ol
 			op := ops[i]
 			switch op.kind {
 			case diffEqual:
-				b.WriteByte(' ')
-				b.WriteString(op.line)
-				b.WriteByte('\n')
-				if op.oldNo == oldTotal && !oldTrailingNL && op.newNo == newTotal && !newTrailingNL {
-					b.WriteString("\\ No newline at end of file\n")
-				}
+				writeLine(' ', op.line)
 			case diffDelete:
-				b.WriteByte('-')
-				b.WriteString(op.line)
-				b.WriteByte('\n')
-				if op.oldNo == oldTotal && !oldTrailingNL {
-					b.WriteString("\\ No newline at end of file\n")
-				}
+				writeLine('-', op.line)
 			case diffInsert:
-				b.WriteByte('+')
-				b.WriteString(op.line)
-				b.WriteByte('\n')
-				if op.newNo == newTotal && !newTrailingNL {
-					b.WriteString("\\ No newline at end of file\n")
-				}
+				writeLine('+', op.line)
 			}
 		}
 	}
+	return b.String()
+}
+
+// formatDiffHeaderPath formats a unified diff header path using Git C-style quoting whenever
+// the path contains tabs, quotes, backslashes, or control characters so patch tools such as
+// git apply unambiguously identify the target file.
+func formatDiffHeaderPath(prefix, relPath string) string {
+	full := prefix + relPath
+	needsQuote := false
+	for i := 0; i < len(full); i++ {
+		c := full[i]
+		if c < 0x20 || c == 0x7f || c == '"' || c == '\\' {
+			needsQuote = true
+			break
+		}
+	}
+	if !needsQuote {
+		return full
+	}
+
+	var b strings.Builder
+	b.Grow(len(full) + 8)
+	b.WriteByte('"')
+	for i := 0; i < len(full); i++ {
+		c := full[i]
+		switch c {
+		case '\\':
+			b.WriteString(`\\`)
+		case '"':
+			b.WriteString(`\"`)
+		case '\a':
+			b.WriteString(`\a`)
+		case '\b':
+			b.WriteString(`\b`)
+		case '\t':
+			b.WriteString(`\t`)
+		case '\n':
+			b.WriteString(`\n`)
+		case '\v':
+			b.WriteString(`\v`)
+		case '\f':
+			b.WriteString(`\f`)
+		case '\r':
+			b.WriteString(`\r`)
+		default:
+			if c < 0x20 || c == 0x7f || c >= 0x80 {
+				_, _ = fmt.Fprintf(&b, "\\%03o", c)
+			} else {
+				b.WriteByte(c)
+			}
+		}
+	}
+	b.WriteByte('"')
 	return b.String()
 }
 

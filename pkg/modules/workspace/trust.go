@@ -131,6 +131,7 @@ func (m *Manager) RevokeTrust(ctx context.Context, scope BindingScope, scopeID s
 // Invariant #5 §3.2 #3: if sessionID has a dedicated session binding record, resolution strictly
 // uses that binding and NEVER falls back to the project default directory or process CWD when
 // the dedicated directory is untrusted or missing/inaccessible on disk.
+// Returns store.ErrNotFound when sessionID does not exist.
 func (m *Manager) ResolveSessionWorkspace(ctx context.Context, sessionID string) (ResolvedWorkspace, error) {
 	if err := m.requireReady(); err != nil {
 		return ResolvedWorkspace{}, err
@@ -146,6 +147,14 @@ func (m *Manager) ResolveSessionWorkspace(ctx context.Context, sessionID string)
 		dedicated bool
 	)
 	err := m.store.WithReadTx(c, func(tx *sql.Tx) error {
+		projectID, sessExists, err := lookupSessionProjectIDTx(c, tx, sessionID)
+		if err != nil {
+			return err
+		}
+		if !sessExists {
+			return fmt.Errorf("%w: session %s", store.ErrNotFound, sessionID)
+		}
+
 		sessBinding, hasDedicated, err := queryBindingTx(c, tx, ScopeSession, sessionID)
 		if err != nil {
 			return err
@@ -157,11 +166,7 @@ func (m *Manager) ResolveSessionWorkspace(ctx context.Context, sessionID string)
 			return nil
 		}
 
-		projectID, sessExists, err := lookupSessionProjectIDTx(c, tx, sessionID)
-		if err != nil {
-			return err
-		}
-		if !sessExists || projectID == "" {
+		if projectID == "" {
 			return nil
 		}
 
@@ -186,6 +191,7 @@ func (m *Manager) ResolveSessionWorkspace(ctx context.Context, sessionID string)
 }
 
 // ResolveProjectWorkspace resolves the active, trusted, ready-on-disk default workspace for projectID.
+// Returns store.ErrNotFound when projectID does not exist.
 func (m *Manager) ResolveProjectWorkspace(ctx context.Context, projectID string) (ResolvedWorkspace, error) {
 	if err := m.requireReady(); err != nil {
 		return ResolvedWorkspace{}, err
@@ -200,6 +206,9 @@ func (m *Manager) ResolveProjectWorkspace(ctx context.Context, projectID string)
 		found   bool
 	)
 	err := m.store.WithReadTx(c, func(tx *sql.Tx) error {
+		if err := ensureScopeEntityExistsTx(c, tx, ScopeProject, projectID); err != nil {
+			return err
+		}
 		var err error
 		binding, found, err = queryBindingTx(c, tx, ScopeProject, projectID)
 		return err
@@ -303,32 +312,65 @@ func (m *Manager) InspectSessionWorkspace(ctx context.Context, sessionID string)
 
 func (m *Manager) resolveTargetWorkspace(ctx context.Context, sessionID, projectID string) (ResolvedWorkspace, error) {
 	if sessionID != "" {
+		if err := validateEntityID("session_id", sessionID); err != nil {
+			return ResolvedWorkspace{}, err
+		}
 		if projectID != "" {
-			if err := validateEntityID("session_id", sessionID); err != nil {
-				return ResolvedWorkspace{}, err
-			}
 			if err := validateEntityID("project_id", projectID); err != nil {
 				return ResolvedWorkspace{}, err
 			}
-			c := ctxOrBG(ctx)
-			var sessProjID string
-			var exists bool
-			err := m.store.WithReadTx(c, func(tx *sql.Tx) error {
-				var err error
-				sessProjID, exists, err = lookupSessionProjectIDTx(c, tx, sessionID)
-				return err
-			})
+		}
+
+		c := ctxOrBG(ctx)
+		var (
+			binding   Binding
+			found     bool
+			dedicated bool
+		)
+		err := m.store.WithReadTx(c, func(tx *sql.Tx) error {
+			sessProjID, exists, err := lookupSessionProjectIDTx(c, tx, sessionID)
 			if err != nil {
-				return ResolvedWorkspace{}, err
+				return err
 			}
 			if !exists {
-				return ResolvedWorkspace{}, fmt.Errorf("%w: session %s not found", ErrWorkspaceUnbound, sessionID)
+				return fmt.Errorf("%w: session %s", store.ErrNotFound, sessionID)
 			}
-			if sessProjID != projectID {
-				return ResolvedWorkspace{}, fmt.Errorf("%w: session %s does not belong to project %s", ErrInvalidInput, sessionID, projectID)
+			if projectID != "" && sessProjID != projectID {
+				return fmt.Errorf("%w: session %s does not belong to project %s", ErrInvalidInput, sessionID, projectID)
 			}
+
+			sessBinding, hasDedicated, err := queryBindingTx(c, tx, ScopeSession, sessionID)
+			if err != nil {
+				return err
+			}
+			if hasDedicated {
+				binding = sessBinding
+				found = true
+				dedicated = true
+				return nil
+			}
+			if sessProjID == "" {
+				return nil
+			}
+
+			projBinding, hasProject, err := queryBindingTx(c, tx, ScopeProject, sessProjID)
+			if err != nil {
+				return err
+			}
+			if hasProject {
+				binding = projBinding
+				found = true
+				dedicated = false
+			}
+			return nil
+		})
+		if err != nil {
+			return ResolvedWorkspace{}, err
 		}
-		return m.ResolveSessionWorkspace(ctx, sessionID)
+		if !found {
+			return ResolvedWorkspace{}, fmt.Errorf("%w: session %s has no bound workspace", ErrWorkspaceUnbound, sessionID)
+		}
+		return finalizeResolvedWorkspace(binding, dedicated)
 	}
 	if projectID != "" {
 		return m.ResolveProjectWorkspace(ctx, projectID)
@@ -379,18 +421,24 @@ func buildWorkspaceStatus(binding Binding, dedicated bool) Status {
 func ensureBoundDirReady(scope BindingScope, rootPath string) error {
 	info, err := os.Stat(rootPath)
 	if err != nil {
-		if scope == ScopeSession {
-			return fmt.Errorf("%w: %s: %w", ErrDedicatedWorkspaceMissing, rootPath, err)
-		}
-		return fmt.Errorf("%w: %s: %w", ErrWorkspaceMissing, rootPath, err)
+		return wrapWorkspaceMissing(scope, rootPath, err)
 	}
 	if !info.IsDir() {
-		if scope == ScopeSession {
-			return fmt.Errorf("%w: %s is not a directory", ErrDedicatedWorkspaceMissing, rootPath)
-		}
-		return fmt.Errorf("%w: %s is not a directory", ErrWorkspaceMissing, rootPath)
+		return wrapWorkspaceMissing(scope, rootPath, errors.New("not a directory"))
 	}
+	root, err := os.OpenRoot(rootPath)
+	if err != nil {
+		return wrapWorkspaceMissing(scope, rootPath, err)
+	}
+	_ = root.Close()
 	return nil
+}
+
+func wrapWorkspaceMissing(scope BindingScope, rootPath string, cause error) error {
+	if scope == ScopeSession {
+		return fmt.Errorf("%w: %s: %w", ErrDedicatedWorkspaceMissing, rootPath, cause)
+	}
+	return fmt.Errorf("%w: %s: %w", ErrWorkspaceMissing, rootPath, cause)
 }
 
 func lookupSessionProjectIDTx(ctx context.Context, tx *sql.Tx, sessionID string) (string, bool, error) {

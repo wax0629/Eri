@@ -254,6 +254,88 @@ func TestPathSafety_InWorkspaceSymlinksAndCycleProtection(t *testing.T) {
 	}
 }
 
+// TestPathEscape_MultiHopDanglingAndBounceBackSymlinksBlocked verifies RESOLVE_BENEATH semantics:
+// symlinks that temporarily step outside the workspace root (even if dangling or bouncing back
+// inside the root) and mutual symlink cycles are strictly blocked by PolicyHook and all FS ops.
+func TestPathEscape_MultiHopDanglingAndBounceBackSymlinksBlocked(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("symlink creation requires elevated privileges on Windows")
+	}
+	t.Parallel()
+	ctx := context.Background()
+	env := openTestEnv(t)
+	proj, sess := createProjectAndSession(t, env.store)
+
+	parentDir := t.TempDir()
+	wsDir := filepath.Join(parentDir, "workspace-root")
+	if err := os.MkdirAll(wsDir, 0o750); err != nil {
+		t.Fatalf("MkdirAll wsDir: %v", err)
+	}
+	writeDiskFile(t, wsDir, "safe.txt", "safe\n")
+
+	// 1. Multi-hop dangling trampoline: esc_missing -> ../outside_nonexistent, sneaky -> esc_missing/..
+	mustSymlink(t, "../outside_nonexistent", filepath.Join(wsDir, "esc_missing"))
+	mustSymlink(t, "esc_missing/..", filepath.Join(wsDir, "sneaky"))
+
+	// 2. Out-and-back bounce symlink: esc_parent -> .., bounce -> esc_parent/<wsName>
+	mustSymlink(t, "..", filepath.Join(wsDir, "esc_parent"))
+	mustSymlink(t, filepath.Join("esc_parent", filepath.Base(wsDir)), filepath.Join(wsDir, "bounce"))
+
+	// 3. Mutual symlink loop: cycle_a -> cycle_b, cycle_b -> cycle_a
+	mustSymlink(t, "cycle_b", filepath.Join(wsDir, "cycle_a"))
+	mustSymlink(t, "cycle_a", filepath.Join(wsDir, "cycle_b"))
+
+	if _, err := env.mgr.BindProjectDir(ctx, proj.ID, wsDir, workspace.WithTrusted(true)); err != nil {
+		t.Fatalf("BindProjectDir: %v", err)
+	}
+	hook := workspace.NewPolicyHook(env.mgr)
+
+	for _, target := range []string{"sneaky", "bounce", "bounce/safe.txt", "cycle_a"} {
+		t.Run(target, func(t *testing.T) {
+			dec, err := hook.Evaluate(ctx, core.PolicyRequest{
+				Call:           core.Call{SessionID: sess.ID, ToolName: "read"},
+				ResolvedTarget: workspace.TargetPrefix + target,
+			})
+			if err != nil {
+				t.Fatalf("PolicyHook(%q) error: %v", target, err)
+			}
+			if !dec.IsDenied() || dec.Metadata["reason_code"] != workspace.ReasonPathEscape {
+				t.Fatalf("PolicyHook(%q) = %+v, want deny/%s", target, dec, workspace.ReasonPathEscape)
+			}
+			if _, err := env.mgr.ListDir(ctx, workspace.ListDirRequest{SessionID: sess.ID, Path: target}); !errors.Is(err, workspace.ErrPathEscape) {
+				t.Fatalf("ListDir(%q) = %v, want ErrPathEscape", target, err)
+			}
+			if _, err := env.mgr.ReadFile(ctx, workspace.ReadFileRequest{SessionID: sess.ID, Path: target}); !errors.Is(err, workspace.ErrPathEscape) {
+				t.Fatalf("ReadFile(%q) = %v, want ErrPathEscape", target, err)
+			}
+			if _, err := env.mgr.WriteFile(ctx, workspace.WriteFileRequest{SessionID: sess.ID, Path: target, Content: "x"}); !errors.Is(err, workspace.ErrPathEscape) {
+				t.Fatalf("WriteFile(%q) = %v, want ErrPathEscape", target, err)
+			}
+			if _, err := env.mgr.EditFile(ctx, workspace.EditFileRequest{SessionID: sess.ID, Path: target, OldText: "a", NewText: "b"}); !errors.Is(err, workspace.ErrPathEscape) {
+				t.Fatalf("EditFile(%q) = %v, want ErrPathEscape", target, err)
+			}
+		})
+	}
+
+	// Recursive root listing must filter out all escaping/bouncing/cyclic symlinks while keeping safe.txt.
+	listRes, err := env.mgr.ListDir(ctx, workspace.ListDirRequest{SessionID: sess.ID, Path: ".", Recursive: true})
+	if err != nil {
+		t.Fatalf("ListDir root: %v", err)
+	}
+	foundSafe := false
+	for _, e := range listRes.Entries {
+		switch e.Name {
+		case "esc_missing", "sneaky", "esc_parent", "bounce", "cycle_a", "cycle_b":
+			t.Fatalf("ListDir leaked forbidden symlink entry: %+v", e)
+		case "safe.txt":
+			foundSafe = true
+		}
+	}
+	if !foundSafe {
+		t.Fatalf("ListDir missed safe.txt: %+v", listRes.Entries)
+	}
+}
+
 func mustSymlink(t *testing.T, target, linkPath string) {
 	t.Helper()
 	if err := os.Symlink(target, linkPath); err != nil {

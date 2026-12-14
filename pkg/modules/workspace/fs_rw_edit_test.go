@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -185,6 +186,15 @@ func TestReadFile_PagingBinaryAndLimits(t *testing.T) {
 	}
 	if rPast.Content != "" || rPast.TotalLines != 5 || rPast.EndLine != 0 || rPast.Truncated {
 		t.Fatalf("unexpected past-EOF result: %+v", rPast)
+	}
+
+	// Huge Limit (math.MaxInt) with Offset > 1 must not overflow startIdx+limit.
+	rMaxLimit, err := env.mgr.ReadFile(ctx, workspace.ReadFileRequest{SessionID: sess.ID, Path: "src/notes.txt", Offset: 4, Limit: math.MaxInt})
+	if err != nil {
+		t.Fatalf("ReadFile MaxInt limit: %v", err)
+	}
+	if rMaxLimit.Content != "line4\nline5\n" || rMaxLimit.StartLine != 4 || rMaxLimit.EndLine != 5 || rMaxLimit.Truncated {
+		t.Fatalf("ReadFile MaxInt limit = %+v, want lines 4-5 untruncated", rMaxLimit)
 	}
 
 	// Empty file.
@@ -447,6 +457,44 @@ func TestEditFile_ExactMatchAmbiguityVersionAndBinaryErrors(t *testing.T) {
 	if ed2.Replacements != 2 || readDiskFile(t, filePath) != "alpha\nUPDATED\nBETA_NEW\nUPDATED\ngamma\n" {
 		t.Fatalf("unexpected ReplaceAll result: %+v, disk=%q", ed2, readDiskFile(t, filePath))
 	}
+
+	// Overlapping single edit (e.g. "aa" in "aaa") must report ErrEditTargetAmbiguous;
+	// ReplaceAll retains non-overlapping replacement semantics.
+	overlapPath := writeDiskFile(t, wsDir, "overlap.txt", "aaa\n")
+	if _, err := env.mgr.EditFile(ctx, workspace.EditFileRequest{
+		SessionID: sess.ID, Path: "overlap.txt", OldText: "aa", NewText: "bb", ReplaceAll: false,
+	}); !errors.Is(err, workspace.ErrEditTargetAmbiguous) {
+		t.Fatalf("EditFile overlapping single = %v, want ErrEditTargetAmbiguous", err)
+	}
+	if got := readDiskFile(t, overlapPath); got != "aaa\n" {
+		t.Fatalf("overlap.txt changed on ambiguous single edit: %q", got)
+	}
+	edOverlap, err := env.mgr.EditFile(ctx, workspace.EditFileRequest{
+		SessionID: sess.ID, Path: "overlap.txt", OldText: "aa", NewText: "bb", ReplaceAll: true,
+	})
+	if err != nil || edOverlap.Replacements != 1 || readDiskFile(t, overlapPath) != "bba\n" {
+		t.Fatalf("EditFile overlapping ReplaceAll = (%+v, %v), disk=%q", edOverlap, err, readDiskFile(t, overlapPath))
+	}
+
+	// ReplaceAll exceeding maxWriteBytes must fail cleanly with ErrFileTooLarge before allocating.
+	smallWriteMgr, err := workspace.NewManager(env.store, workspace.WithMaxWriteBytes(2048))
+	if err != nil {
+		t.Fatalf("NewManager smallWriteMgr: %v", err)
+	}
+	amplifyContent := strings.Repeat("a", 1024)
+	amplifyPath := writeDiskFile(t, wsDir, "amplify.txt", amplifyContent)
+	if _, err := smallWriteMgr.EditFile(ctx, workspace.EditFileRequest{
+		SessionID:  sess.ID,
+		Path:       "amplify.txt",
+		OldText:    "a",
+		NewText:    strings.Repeat("B", 100),
+		ReplaceAll: true,
+	}); !errors.Is(err, workspace.ErrFileTooLarge) {
+		t.Fatalf("EditFile amplifying ReplaceAll = %v, want ErrFileTooLarge", err)
+	}
+	if got := readDiskFile(t, amplifyPath); got != amplifyContent {
+		t.Fatalf("amplify.txt was modified despite ErrFileTooLarge")
+	}
 }
 
 // TestInvariant8_ConcurrentWriteVersionConflictNeverSilentlyOverwrites is a named regression test
@@ -707,6 +755,11 @@ func TestConcurrentReadAndWrite_ConsistentSnapshots(t *testing.T) {
 		}
 	}()
 
+	validSnapshots := make(map[string]struct{}, 21)
+	for i := 0; i <= 20; i++ {
+		validSnapshots[fmt.Sprintf("gen-%03d\n", i)] = struct{}{}
+	}
+
 	for range 8 {
 		wg.Add(1)
 		go func() {
@@ -717,8 +770,8 @@ func TestConcurrentReadAndWrite_ConsistentSnapshots(t *testing.T) {
 					recordErr(err)
 					return
 				}
-				if !strings.HasPrefix(res.Content, "gen-") || !strings.HasSuffix(res.Content, "\n") {
-					recordErr(fmt.Errorf("observed torn read: %q", res.Content))
+				if _, ok := validSnapshots[res.Content]; !ok {
+					recordErr(fmt.Errorf("observed snapshot outside written set: %q", res.Content))
 					return
 				}
 				if res.Version != workspace.ContentVersion([]byte(res.Content)) {
@@ -732,5 +785,135 @@ func TestConcurrentReadAndWrite_ConsistentSnapshots(t *testing.T) {
 	wg.Wait()
 	if firstErr != nil {
 		t.Fatalf("concurrent read/write failed: %v", firstErr)
+	}
+}
+
+func TestWriteFile_DanglingInWorkspaceSymlinkBehavior(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("symlink creation requires elevated privileges on Windows")
+	}
+	t.Parallel()
+	ctx := context.Background()
+	env := openTestEnv(t)
+	proj, sess := createProjectAndSession(t, env.store)
+
+	wsDir := t.TempDir()
+	mustSymlink(t, "sub/not_yet.txt", filepath.Join(wsDir, "dangling.txt"))
+	mustSymlink(t, "missing_dir", filepath.Join(wsDir, "broken_dir"))
+	if _, err := env.mgr.BindProjectDir(ctx, proj.ID, wsDir, workspace.WithTrusted(true)); err != nil {
+		t.Fatalf("BindProjectDir: %v", err)
+	}
+
+	// ReadFile and EditFile continue reporting ErrFileNotFound for dangling in-workspace symlinks.
+	if _, err := env.mgr.ReadFile(ctx, workspace.ReadFileRequest{SessionID: sess.ID, Path: "dangling.txt"}); !errors.Is(err, workspace.ErrFileNotFound) {
+		t.Fatalf("ReadFile dangling = %v, want ErrFileNotFound", err)
+	}
+	if _, err := env.mgr.EditFile(ctx, workspace.EditFileRequest{SessionID: sess.ID, Path: "dangling.txt", OldText: "a", NewText: "b"}); !errors.Is(err, workspace.ErrFileNotFound) {
+		t.Fatalf("EditFile dangling = %v, want ErrFileNotFound", err)
+	}
+
+	// WriteFile with CreateOnly=true must honor the conflict contract for an occupied symlink entry.
+	if _, err := env.mgr.WriteFile(ctx, workspace.WriteFileRequest{
+		SessionID:  sess.ID,
+		Path:       "dangling.txt",
+		Content:    "hello\n",
+		CreateOnly: true,
+	}); !errors.Is(err, workspace.ErrVersionConflict) {
+		t.Fatalf("WriteFile CreateOnly on dangling symlink = %v, want ErrVersionConflict", err)
+	}
+
+	// Plain WriteFile on a dangling symlink must return ErrInvalidInput (never ErrFileNotFound)
+	// and must not create the missing target path.
+	if _, err := env.mgr.WriteFile(ctx, workspace.WriteFileRequest{
+		SessionID: sess.ID,
+		Path:      "dangling.txt",
+		Content:   "hello\n",
+	}); !errors.Is(err, workspace.ErrInvalidInput) || errors.Is(err, workspace.ErrFileNotFound) {
+		t.Fatalf("WriteFile on dangling symlink = %v, want ErrInvalidInput (not ErrFileNotFound)", err)
+	}
+	if _, err := os.Stat(filepath.Join(wsDir, "sub")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("WriteFile on dangling symlink unexpectedly created sub/ (err=%v)", err)
+	}
+
+	// Writing beneath a dangling directory symlink must also fail with ErrInvalidInput without creating missing_dir.
+	if _, err := env.mgr.WriteFile(ctx, workspace.WriteFileRequest{
+		SessionID: sess.ID,
+		Path:      "broken_dir/child.txt",
+		Content:   "hello\n",
+	}); !errors.Is(err, workspace.ErrInvalidInput) {
+		t.Fatalf("WriteFile under dangling dir symlink = %v, want ErrInvalidInput", err)
+	}
+	if _, err := os.Stat(filepath.Join(wsDir, "missing_dir")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("WriteFile under dangling dir symlink created missing_dir (err=%v)", err)
+	}
+}
+
+func TestInvariant8_MultipleManagersShareProcessWidePathLocks(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	env := openTestEnv(t)
+	proj, sess := createProjectAndSession(t, env.store)
+
+	mgr2, err := workspace.NewManager(env.store)
+	if err != nil {
+		t.Fatalf("NewManager second instance: %v", err)
+	}
+
+	wsDir := t.TempDir()
+	targetPath := writeDiskFile(t, wsDir, "multi_mgr.txt", "base\n")
+	if _, err := env.mgr.BindProjectDir(ctx, proj.ID, wsDir, workspace.WithTrusted(true)); err != nil {
+		t.Fatalf("BindProjectDir: %v", err)
+	}
+	r0, err := env.mgr.ReadFile(ctx, workspace.ReadFileRequest{SessionID: sess.ID, Path: "multi_mgr.txt"})
+	if err != nil {
+		t.Fatalf("ReadFile initial: %v", err)
+	}
+
+	const workers = 16
+	start := make(chan struct{})
+	var (
+		wg        sync.WaitGroup
+		succeeded atomic.Int32
+		conflicts atomic.Int32
+		winner    string
+		winnerMu  sync.Mutex
+	)
+	for i := range workers {
+		wg.Add(1)
+		go func(id int) {
+			defer wg.Done()
+			<-start
+			m := env.mgr
+			if id%2 == 1 {
+				m = mgr2
+			}
+			body := fmt.Sprintf("manager-winner-%02d\n", id)
+			_, werr := m.WriteFile(ctx, workspace.WriteFileRequest{
+				SessionID:       sess.ID,
+				Path:            "multi_mgr.txt",
+				Content:         body,
+				ExpectedVersion: r0.Version,
+			})
+			switch {
+			case werr == nil:
+				succeeded.Add(1)
+				winnerMu.Lock()
+				winner = body
+				winnerMu.Unlock()
+			case errors.Is(werr, workspace.ErrVersionConflict):
+				conflicts.Add(1)
+			default:
+				t.Errorf("worker %d unexpected error: %v", id, werr)
+			}
+		}(i)
+	}
+	close(start)
+	wg.Wait()
+
+	if succeeded.Load() != 1 || conflicts.Load() != workers-1 {
+		t.Fatalf("multi-manager race: succeeded=%d conflicts=%d, want 1 / %d", succeeded.Load(), conflicts.Load(), workers-1)
+	}
+	if got := readDiskFile(t, targetPath); got != winner {
+		t.Fatalf("disk content = %q, want single winner %q", got, winner)
 	}
 }

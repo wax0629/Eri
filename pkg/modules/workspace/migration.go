@@ -21,8 +21,8 @@ var workspaceMigrations = []string{
 		updated_at TEXT NOT NULL,
 		PRIMARY KEY (scope_type, scope_id),
 		CHECK (
-			(scope_type = 'project' AND project_id = scope_id AND session_id IS NULL) OR
-			(scope_type = 'session' AND session_id = scope_id AND project_id IS NULL)
+			(scope_type = 'project' AND project_id IS NOT NULL AND project_id = scope_id AND session_id IS NULL) OR
+			(scope_type = 'session' AND session_id IS NOT NULL AND session_id = scope_id AND project_id IS NULL)
 		),
 		CHECK (
 			(trusted = 1 AND trusted_at IS NOT NULL AND revoked_at IS NULL) OR

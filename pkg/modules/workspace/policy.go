@@ -9,6 +9,7 @@ import (
 	"strings"
 
 	"github.com/wax0629/eri/pkg/core"
+	"github.com/wax0629/eri/pkg/core/store"
 )
 
 const policyHookName = "workspace"
@@ -33,7 +34,7 @@ func NewPolicyHook(mgr *Manager) core.PolicyHook {
 		if mgr == nil || mgr.store == nil {
 			return core.PolicyDecision{}, fmt.Errorf("%w: workspace manager is nil", ErrInvalidConfig)
 		}
-		if strings.TrimSpace(rawRel) == "" {
+		if rawRel == "" {
 			return workspaceDeny("workspace target path is empty", ReasonInvalidPath), nil
 		}
 
@@ -83,7 +84,7 @@ func mapResolveErrorToPolicyDecision(err error) (core.PolicyDecision, error) {
 		return workspaceDeny("dedicated session workspace directory is missing or inaccessible; fallback is forbidden", ReasonDedicatedWorkspaceMissing), nil
 	case errors.Is(err, ErrWorkspaceUntrusted):
 		return workspaceDeny("workspace directory is not trusted or trust has been revoked", ReasonWorkspaceUntrusted), nil
-	case errors.Is(err, ErrWorkspaceUnbound):
+	case errors.Is(err, ErrWorkspaceUnbound), errors.Is(err, store.ErrNotFound):
 		return workspaceDeny("no local workspace directory is bound to this session or project", ReasonWorkspaceUnbound), nil
 	case errors.Is(err, ErrWorkspaceMissing):
 		return workspaceDeny("bound workspace directory is missing or inaccessible", ReasonWorkspaceMissing), nil
@@ -111,7 +112,16 @@ func verifyTargetWithinRoot(resolved ResolvedWorkspace, normRel string) error {
 		}
 		return fmt.Errorf("%w: resolve root: %w", ErrWorkspaceMissing, err)
 	}
-	return checkPathChainForEscape(root, filepath.Clean(realRoot), normRel)
+	_, err = resolveRelPathInRoot(root, filepath.Clean(realRoot), normRel, true)
+	if err != nil {
+		if errors.Is(err, ErrPathEscape) {
+			return err
+		}
+		// Non-escape errors (such as ErrNotDirectory on a non-existent child beneath a file)
+		// are left to the actual file operation rather than misclassified as workspace missing.
+		return nil
+	}
+	return nil
 }
 
 func workspaceDeny(reason, code string) core.PolicyDecision {

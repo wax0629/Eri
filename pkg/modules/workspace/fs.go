@@ -7,11 +7,13 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"os"
 	"path"
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync"
 	"time"
 	"unicode/utf8"
 )
@@ -20,8 +22,20 @@ const (
 	defaultDirPerm    os.FileMode = 0o750
 	defaultFilePerm   os.FileMode = 0o600
 	binarySniffBytes              = 8192
-	tempFilePattern               = ".eri-tmp-*"
 	maxRelockAttempts             = 3
+	maxSymlinkHops                = 40
+)
+
+type pathLockEntry struct {
+	mu   sync.RWMutex
+	refs int
+}
+
+// Process-wide canonical path lock table shared across all Manager instances in the same process.
+// Entries are reference-counted and evicted immediately when refs reaches zero.
+var (
+	sharedLocksMu sync.Mutex
+	sharedLocks   = make(map[string]*pathLockEntry)
 )
 
 // ListDirRequest configures a sandboxed directory listing inside a trusted workspace.
@@ -109,7 +123,7 @@ type EditFileRequest struct {
 	OldText         string
 	NewText         string
 	ExpectedVersion string // Optional optimistic concurrency guard; verified inside the path lock.
-	ReplaceAll      bool   // When false, requires OldText to match exactly once.
+	ReplaceAll      bool   // When false, requires OldText to match exactly once (including overlapping checks).
 }
 
 // EditFileResult returns the updated version, replacement count, and unified diff summary for EditFile.
@@ -197,18 +211,12 @@ func (m *Manager) openRoot(ctx context.Context, sessionID, projectID string) (*r
 	}
 	root, err := os.OpenRoot(resolved.RootPath)
 	if err != nil {
-		if resolved.Dedicated {
-			return nil, fmt.Errorf("%w: open dedicated root %s: %w", ErrDedicatedWorkspaceMissing, resolved.RootPath, err)
-		}
-		return nil, fmt.Errorf("%w: open root %s: %w", ErrWorkspaceMissing, resolved.RootPath, err)
+		return nil, wrapWorkspaceMissing(resolved.Source, resolved.RootPath, err)
 	}
 	realRoot, err := filepath.EvalSymlinks(resolved.RootPath)
 	if err != nil {
 		_ = root.Close()
-		if resolved.Dedicated {
-			return nil, fmt.Errorf("%w: resolve dedicated root %s: %w", ErrDedicatedWorkspaceMissing, resolved.RootPath, err)
-		}
-		return nil, fmt.Errorf("%w: resolve root %s: %w", ErrWorkspaceMissing, resolved.RootPath, err)
+		return nil, wrapWorkspaceMissing(resolved.Source, resolved.RootPath, err)
 	}
 	realRoot = filepath.Clean(realRoot)
 	return &rootHandle{resolved: resolved, root: root, realRoot: realRoot}, nil
@@ -230,14 +238,14 @@ func (m *Manager) ListDir(ctx context.Context, req ListDirRequest) (ListDirResul
 	}
 	defer h.close()
 
-	if err := checkPathChainForEscape(h.root, h.realRoot, relDir); err != nil {
+	resolvedDir, err := resolveRelPathInRoot(h.root, h.realRoot, relDir, true)
+	if err != nil {
 		return ListDirResult{}, err
 	}
-	dirInfo, err := statSafeInRoot(h.root, h.realRoot, relDir)
-	if err != nil {
-		return ListDirResult{}, classifyRootErr(h.root, h.realRoot, relDir, err)
+	if !resolvedDir.Exists {
+		return ListDirResult{}, fmt.Errorf("%w: %s", ErrFileNotFound, relDir)
 	}
-	if !dirInfo.IsDir() {
+	if !resolvedDir.IsDir {
 		return ListDirResult{}, fmt.Errorf("%w: %s", ErrNotDirectory, relDir)
 	}
 
@@ -250,7 +258,10 @@ func (m *Manager) ListDir(ctx context.Context, req ListDirRequest) (ListDirResul
 	c := ctxOrBG(ctx)
 	entries := make([]DirEntry, 0)
 	truncated := false
-	if err := walkWorkspaceDir(c, h.root, h.realRoot, relDir, 1, req.Recursive, req.MaxDepth, maxEntries, ignored, &entries, &truncated); err != nil {
+	if err := walkWorkspaceDir(
+		c, h.root, h.realRoot, resolvedDir.CanonicalRel, relDir,
+		1, req.Recursive, req.MaxDepth, maxEntries, ignored, &entries, &truncated,
+	); err != nil {
 		return ListDirResult{}, err
 	}
 
@@ -267,7 +278,8 @@ func walkWorkspaceDir(
 	ctx context.Context,
 	root *os.Root,
 	realRoot string,
-	relDir string,
+	canonDir string,
+	displayDir string,
 	depth int,
 	recursive bool,
 	maxDepth int,
@@ -279,21 +291,21 @@ func walkWorkspaceDir(
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	openDir := relDir
-	if isSymlinkToRoot(root, realRoot, relDir) {
-		openDir = "."
-	}
-	f, err := root.Open(openDir)
+	f, err := root.Open(canonDir)
 	if err != nil {
-		return classifyRootErr(root, realRoot, relDir, err)
+		return classifyRootErr(displayDir, err)
 	}
 	rawEntries, readErr := f.ReadDir(-1)
 	_ = f.Close()
 	if readErr != nil {
-		return fmt.Errorf("read directory %s: %w", relDir, readErr)
+		return fmt.Errorf("read directory %s: %w", displayDir, readErr)
 	}
 
-	resolvedLevel := make([]DirEntry, 0, len(rawEntries))
+	type levelItem struct {
+		entry    DirEntry
+		canonRel string
+	}
+	resolvedLevel := make([]levelItem, 0, len(rawEntries))
 	for _, de := range rawEntries {
 		if err := ctx.Err(); err != nil {
 			return err
@@ -302,23 +314,25 @@ func walkWorkspaceDir(
 		if _, skip := ignored[name]; skip {
 			continue
 		}
-		entryRel := name
-		if relDir != "." {
-			entryRel = path.Join(relDir, name)
+		entryDisplayRel := name
+		if displayDir != "." {
+			entryDisplayRel = path.Join(displayDir, name)
+		}
+		entryCanonRel := name
+		if canonDir != "." {
+			entryCanonRel = path.Join(canonDir, name)
 		}
 
 		isSymlink := de.Type()&os.ModeSymlink != 0
 		var info os.FileInfo
 		if isSymlink {
-			// Skip symlinks that escape the workspace root or are broken; never traverse out of root.
-			if checkPathChainForEscape(root, realRoot, entryRel) != nil {
+			// Skip symlinks that escape the workspace root (including multi-hop dangling/bouncing links)
+			// or are broken; never traverse out of root.
+			res, err := resolveRelPathInRoot(root, realRoot, entryCanonRel, true)
+			if err != nil || !res.Exists || res.Info == nil {
 				continue
 			}
-			sinfo, serr := statSafeInRoot(root, realRoot, entryRel)
-			if serr != nil {
-				continue
-			}
-			info = sinfo
+			info = res.Info
 		} else {
 			linfo, lerr := de.Info()
 			if lerr != nil {
@@ -331,29 +345,32 @@ func walkWorkspaceDir(
 		if info.IsDir() {
 			size = 0
 		}
-		resolvedLevel = append(resolvedLevel, DirEntry{
-			Name:           name,
-			RelPath:        entryRel,
-			ResolvedTarget: FormatResolvedTarget(entryRel),
-			IsDir:          info.IsDir(),
-			IsSymlink:      isSymlink,
-			SizeBytes:      size,
-			ModTime:        info.ModTime().UTC(),
+		resolvedLevel = append(resolvedLevel, levelItem{
+			entry: DirEntry{
+				Name:           name,
+				RelPath:        entryDisplayRel,
+				ResolvedTarget: FormatResolvedTarget(entryDisplayRel),
+				IsDir:          info.IsDir(),
+				IsSymlink:      isSymlink,
+				SizeBytes:      size,
+				ModTime:        info.ModTime().UTC(),
+			},
+			canonRel: entryCanonRel,
 		})
 	}
 
 	// Deterministic strict weak ordering per directory: directories first, then lexicographical Name.
-	slices.SortFunc(resolvedLevel, func(a, b DirEntry) int {
-		if a.IsDir != b.IsDir {
-			if a.IsDir {
+	slices.SortFunc(resolvedLevel, func(a, b levelItem) int {
+		if a.entry.IsDir != b.entry.IsDir {
+			if a.entry.IsDir {
 				return -1
 			}
 			return 1
 		}
-		return cmp.Compare(a.Name, b.Name)
+		return cmp.Compare(a.entry.Name, b.entry.Name)
 	})
 
-	for _, entry := range resolvedLevel {
+	for _, item := range resolvedLevel {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
@@ -361,11 +378,14 @@ func walkWorkspaceDir(
 			*truncated = true
 			return nil
 		}
-		*out = append(*out, entry)
+		*out = append(*out, item.entry)
 
 		// Recurse only into real subdirectories (never symlinked directories to prevent cycles/escapes).
-		if recursive && entry.IsDir && !entry.IsSymlink && (maxDepth <= 0 || depth < maxDepth) {
-			if err := walkWorkspaceDir(ctx, root, realRoot, entry.RelPath, depth+1, recursive, maxDepth, maxEntries, ignored, out, truncated); err != nil {
+		if recursive && item.entry.IsDir && !item.entry.IsSymlink && (maxDepth <= 0 || depth < maxDepth) {
+			if err := walkWorkspaceDir(
+				ctx, root, realRoot, item.canonRel, item.entry.RelPath,
+				depth+1, recursive, maxDepth, maxEntries, ignored, out, truncated,
+			); err != nil {
 				return err
 			}
 			if *truncated {
@@ -407,18 +427,34 @@ func (m *Manager) ReadFile(ctx context.Context, req ReadFileRequest) (ReadFileRe
 	}
 	defer h.close()
 
-	if err := checkPathChainForEscape(h.root, h.realRoot, relPath); err != nil {
-		return ReadFileResult{}, err
-	}
-
-	lockKey, err := resolveLockKey(h.realRoot, relPath)
+	resolved, err := resolveRelPathInRoot(h.root, h.realRoot, relPath, true)
 	if err != nil {
 		return ReadFileResult{}, err
 	}
-	unlock := m.lockRead(lockKey)
+	if !resolved.Exists {
+		return ReadFileResult{}, fmt.Errorf("%w: %s", ErrFileNotFound, relPath)
+	}
+	if resolved.IsDir || resolved.CanonicalRel == "." {
+		return ReadFileResult{}, fmt.Errorf("%w: %s", ErrIsDirectory, relPath)
+	}
+
+	lockKey := lockKeyForCanonical(h.realRoot, resolved.CanonicalRel)
+	unlock := lockRead(lockKey)
 	defer unlock()
 
-	data, info, err := readRegularFileBounded(h.root, h.realRoot, relPath, m.maxReadBytes)
+	// Re-resolve inside the read lock in case a symlink target changed concurrently.
+	actual, err := resolveRelPathInRoot(h.root, h.realRoot, relPath, true)
+	if err != nil {
+		return ReadFileResult{}, err
+	}
+	if !actual.Exists {
+		return ReadFileResult{}, fmt.Errorf("%w: %s", ErrFileNotFound, relPath)
+	}
+	if actual.IsDir || actual.CanonicalRel == "." {
+		return ReadFileResult{}, fmt.Errorf("%w: %s", ErrIsDirectory, relPath)
+	}
+
+	data, info, err := readRegularFileBounded(h.root, actual.CanonicalRel, relPath, m.maxReadBytes)
 	if err != nil {
 		return ReadFileResult{}, err
 	}
@@ -465,7 +501,7 @@ func (m *Manager) ReadFile(ctx context.Context, req ReadFileRequest) (ReadFileRe
 
 // WriteFile atomically creates or overwrites a file inside a trusted workspace under a path-level lock.
 //
-// Invariant #5 §3.2 #8: when CreateOnly is true on an existing file, or ExpectedVersion does not match
+// Invariant #5 §3.2 #8: when CreateOnly is true on an existing entry, or ExpectedVersion does not match
 // the current on-disk version (including when a previously existing file was deleted), WriteFile returns
 // ErrVersionConflict without modifying the file or creating parent directories.
 func (m *Manager) WriteFile(ctx context.Context, req WriteFileRequest) (WriteFileResult, error) {
@@ -483,37 +519,34 @@ func (m *Manager) WriteFile(ctx context.Context, req WriteFileRequest) (WriteFil
 	defer h.close()
 
 	var result WriteFileResult
-	err = m.withWriteLock(h.root, h.realRoot, relPath, func(realDest string) error {
-		if err := validateExistingParents(h.root, h.realRoot, relPath); err != nil {
-			return err
-		}
-
+	err = withWriteLock(h.root, h.realRoot, relPath, func(resolved resolvedRelPath) error {
 		var (
-			created     bool
-			oldContent  string
-			prevVersion string
-			perm        = defaultFilePerm
+			created       bool
+			oldContent    string
+			prevVersion   string
+			canonWriteRel string
+			perm          = defaultFilePerm
 		)
 
 		linfo, lerr := h.root.Lstat(relPath)
 		switch {
 		case lerr == nil:
-			if linfo.Mode()&os.ModeSymlink != 0 {
-				if err := validateWriteSymlinkTarget(h.root, h.realRoot, relPath); err != nil {
-					return err
-				}
-			} else {
-				if linfo.IsDir() {
-					return fmt.Errorf("%w: %s", ErrIsDirectory, relPath)
-				}
-				if !linfo.Mode().IsRegular() {
-					return fmt.Errorf("%w: %s is not a regular file", ErrInvalidInput, relPath)
-				}
+			if linfo.IsDir() || (resolved.Exists && resolved.IsDir) || resolved.CanonicalRel == "." {
+				return fmt.Errorf("%w: %s", ErrIsDirectory, relPath)
 			}
+			// Check CreateOnly before dangling-symlink / content checks so any occupied path
+			// consistently reports ErrVersionConflict.
 			if req.CreateOnly {
 				return fmt.Errorf("%w: file %q already exists", ErrVersionConflict, relPath)
 			}
-			oldBytes, statInfo, err := readRegularFileBounded(h.root, h.realRoot, relPath, m.maxReadBytes)
+			if linfo.Mode()&os.ModeSymlink != 0 && !resolved.Exists {
+				return fmt.Errorf("%w: %q is a dangling symlink; write the target path directly or remove the symlink", ErrInvalidInput, relPath)
+			}
+			if !resolved.Mode.IsRegular() {
+				return fmt.Errorf("%w: %s is not a regular file", ErrInvalidInput, relPath)
+			}
+
+			oldBytes, statInfo, err := readRegularFileBounded(h.root, resolved.CanonicalRel, relPath, m.maxReadBytes)
 			if err != nil {
 				return err
 			}
@@ -524,32 +557,37 @@ func (m *Manager) WriteFile(ctx context.Context, req WriteFileRequest) (WriteFil
 			created = false
 			oldContent = string(oldBytes)
 			prevVersion = currentVersion
+			canonWriteRel = resolved.CanonicalRel
 			if modePerm := statInfo.Mode().Perm(); modePerm != 0 {
 				perm = modePerm
 			}
 
 		case errors.Is(lerr, os.ErrNotExist):
+			if err := ensureParentDirs(h.root, h.realRoot, path.Dir(relPath), false); err != nil {
+				return err
+			}
 			if req.ExpectedVersion != "" {
 				return fmt.Errorf("%w: file %q does not exist (expected %s)", ErrVersionConflict, relPath, req.ExpectedVersion)
 			}
-			parentRel := path.Dir(relPath)
-			if err := mkdirAllInRoot(h.root, h.realRoot, parentRel); err != nil {
+			if err := ensureParentDirs(h.root, h.realRoot, path.Dir(relPath), true); err != nil {
 				return err
 			}
-			// Recompute realDest after creating parent directories to guarantee realParent is strictly inside realRoot.
-			var err error
-			realDest, err = resolveRealWriteDest(h.root, h.realRoot, relPath)
+			post, err := resolveRelPathInRoot(h.root, h.realRoot, relPath, true)
 			if err != nil {
 				return err
 			}
+			if post.CanonicalRel == "." {
+				return fmt.Errorf("%w: %s", ErrIsDirectory, relPath)
+			}
+			canonWriteRel = post.CanonicalRel
 			created = true
 
 		default:
-			return classifyRootErr(h.root, h.realRoot, relPath, lerr)
+			return classifyRootErr(relPath, lerr)
 		}
 
 		newBytes := []byte(req.Content)
-		if err := atomicWriteSynced(realDest, newBytes, perm); err != nil {
+		if err := atomicWriteSyncedInRoot(h.root, h.realRoot, canonWriteRel, newBytes, perm); err != nil {
 			return err
 		}
 
@@ -592,20 +630,18 @@ func (m *Manager) EditFile(ctx context.Context, req EditFileRequest) (EditFileRe
 	defer h.close()
 
 	var result EditFileResult
-	err = m.withWriteLock(h.root, h.realRoot, relPath, func(realDest string) error {
-		linfo, lerr := h.root.Lstat(relPath)
-		if lerr != nil {
-			return classifyRootErr(h.root, h.realRoot, relPath, lerr)
+	err = withWriteLock(h.root, h.realRoot, relPath, func(resolved resolvedRelPath) error {
+		if !resolved.Exists {
+			return fmt.Errorf("%w: %s", ErrFileNotFound, relPath)
 		}
-		if linfo.Mode()&os.ModeSymlink != 0 {
-			if err := validateWriteSymlinkTarget(h.root, h.realRoot, relPath); err != nil {
-				return err
-			}
-		} else if linfo.IsDir() {
+		if resolved.IsDir || resolved.CanonicalRel == "." {
 			return fmt.Errorf("%w: %s", ErrIsDirectory, relPath)
 		}
+		if !resolved.Mode.IsRegular() {
+			return fmt.Errorf("%w: %s is not a regular file", ErrInvalidInput, relPath)
+		}
 
-		oldBytes, statInfo, err := readRegularFileBounded(h.root, h.realRoot, relPath, m.maxReadBytes)
+		oldBytes, statInfo, err := readRegularFileBounded(h.root, resolved.CanonicalRel, relPath, m.maxReadBytes)
 		if err != nil {
 			return err
 		}
@@ -619,12 +655,9 @@ func (m *Manager) EditFile(ctx context.Context, req EditFileRequest) (EditFileRe
 		}
 
 		oldContent := string(oldBytes)
-		matchCount := strings.Count(oldContent, req.OldText)
-		if matchCount == 0 {
+		firstIdx := strings.Index(oldContent, req.OldText)
+		if firstIdx < 0 {
 			return fmt.Errorf("%w: %s", ErrEditTargetNotFound, relPath)
-		}
-		if matchCount > 1 && !req.ReplaceAll {
-			return fmt.Errorf("%w: %s (%d matches)", ErrEditTargetAmbiguous, relPath, matchCount)
 		}
 
 		var (
@@ -632,14 +665,22 @@ func (m *Manager) EditFile(ctx context.Context, req EditFileRequest) (EditFileRe
 			replacements int
 		)
 		if req.ReplaceAll {
+			matchCount := strings.Count(oldContent, req.OldText)
+			if err := checkReplacedSizeLimit(len(oldContent), len(req.OldText), len(req.NewText), matchCount, m.maxWriteBytes); err != nil {
+				return err
+			}
 			newContent = strings.ReplaceAll(oldContent, req.OldText, req.NewText)
 			replacements = matchCount
 		} else {
-			newContent = strings.Replace(oldContent, req.OldText, req.NewText, 1)
+			// Detect overlapping matches (e.g., OldText "aa" in "aaa") as ambiguous for single edits.
+			if strings.Contains(oldContent[firstIdx+1:], req.OldText) {
+				return fmt.Errorf("%w: %s (multiple matches)", ErrEditTargetAmbiguous, relPath)
+			}
+			if err := checkReplacedSizeLimit(len(oldContent), len(req.OldText), len(req.NewText), 1, m.maxWriteBytes); err != nil {
+				return err
+			}
+			newContent = oldContent[:firstIdx] + req.NewText + oldContent[firstIdx+len(req.OldText):]
 			replacements = 1
-		}
-		if int64(len(newContent)) > m.maxWriteBytes {
-			return fmt.Errorf("%w: edited content (%d bytes) exceeds limit (%d bytes)", ErrFileTooLarge, len(newContent), m.maxWriteBytes)
 		}
 
 		perm := defaultFilePerm
@@ -647,7 +688,7 @@ func (m *Manager) EditFile(ctx context.Context, req EditFileRequest) (EditFileRe
 			perm = modePerm
 		}
 		newBytes := []byte(newContent)
-		if err := atomicWriteSynced(realDest, newBytes, perm); err != nil {
+		if err := atomicWriteSyncedInRoot(h.root, h.realRoot, resolved.CanonicalRel, newBytes, perm); err != nil {
 			return err
 		}
 
@@ -669,186 +710,298 @@ func (m *Manager) EditFile(ctx context.Context, req EditFileRequest) (EditFileRe
 	return result, nil
 }
 
-// withWriteLock acquires the canonical path write lock, re-validating symlink resolution
-// inside the lock so concurrent operations through symlinks serialize on the same target.
-func (m *Manager) withWriteLock(root *os.Root, realRoot, relPath string, fn func(realDest string) error) error {
+// checkReplacedSizeLimit verifies that replacing count occurrences of oldLen with newLen
+// in a string of baseLen bytes does not exceed maxWriteBytes, without risking integer overflow.
+func checkReplacedSizeLimit(baseLen, oldLen, newLen, count int, maxWriteBytes int64) error {
+	base := int64(baseLen)
+	delta := int64(newLen) - int64(oldLen)
+	if delta > 0 {
+		avail := maxWriteBytes - base
+		if avail < 0 || int64(count) > avail/delta {
+			return fmt.Errorf("%w: edited content exceeds limit (%d bytes)", ErrFileTooLarge, maxWriteBytes)
+		}
+		return nil
+	}
+	finalLen := base + int64(count)*delta
+	if finalLen > maxWriteBytes {
+		return fmt.Errorf("%w: edited content (%d bytes) exceeds limit (%d bytes)", ErrFileTooLarge, finalLen, maxWriteBytes)
+	}
+	return nil
+}
+
+// withWriteLock acquires the process-wide canonical path write lock, re-validating symlink
+// resolution inside a deferred-unlock closure so concurrent symlink swaps retry safely and
+// panics in fn can never leak the lock.
+func withWriteLock(root *os.Root, realRoot, relPath string, fn func(resolved resolvedRelPath) error) error {
 	for attempt := 0; attempt < maxRelockAttempts; attempt++ {
-		if err := checkPathChainForEscape(root, realRoot, relPath); err != nil {
-			return err
-		}
-		key, err := resolveLockKey(realRoot, relPath)
+		initial, err := resolveRelPathInRoot(root, realRoot, relPath, true)
 		if err != nil {
 			return err
 		}
-		unlock := m.lockWrite(key)
+		key := lockKeyForCanonical(realRoot, initial.CanonicalRel)
 
-		if err := checkPathChainForEscape(root, realRoot, relPath); err != nil {
-			unlock()
-			return err
-		}
-		actualKey, err := resolveLockKey(realRoot, relPath)
-		if err != nil {
-			unlock()
-			return err
-		}
-		if actualKey != key {
-			unlock()
-			continue
-		}
+		retry, runErr := func() (bool, error) {
+			unlock := lockWrite(key)
+			defer unlock()
 
-		err = fn(actualKey)
-		unlock()
-		return err
+			actual, err := resolveRelPathInRoot(root, realRoot, relPath, true)
+			if err != nil {
+				return false, err
+			}
+			actualKey := lockKeyForCanonical(realRoot, actual.CanonicalRel)
+			if actualKey != key {
+				return true, nil
+			}
+			return false, fn(actual)
+		}()
+		if !retry {
+			return runErr
+		}
 	}
 	return fmt.Errorf("%w: target path %q changed concurrently while acquiring lock", ErrVersionConflict, relPath)
 }
 
-func (m *Manager) lockRead(key string) func() {
-	entry := m.acquirePathEntry(key)
+func lockKeyForCanonical(realRoot, canonRel string) string {
+	if canonRel == "." || canonRel == "" {
+		return realRoot
+	}
+	return filepath.Join(realRoot, filepath.FromSlash(canonRel))
+}
+
+func lockRead(key string) func() {
+	entry := acquirePathEntry(key)
 	entry.mu.RLock()
 	return func() {
 		entry.mu.RUnlock()
-		m.releasePathEntry(key, entry)
+		releasePathEntry(key, entry)
 	}
 }
 
-func (m *Manager) lockWrite(key string) func() {
-	entry := m.acquirePathEntry(key)
+func lockWrite(key string) func() {
+	entry := acquirePathEntry(key)
 	entry.mu.Lock()
 	return func() {
 		entry.mu.Unlock()
-		m.releasePathEntry(key, entry)
+		releasePathEntry(key, entry)
 	}
 }
 
-func (m *Manager) acquirePathEntry(key string) *pathLockEntry {
-	m.locksMu.Lock()
-	defer m.locksMu.Unlock()
-	if m.pathLocks == nil {
-		m.pathLocks = make(map[string]*pathLockEntry)
-	}
-	entry, ok := m.pathLocks[key]
+func acquirePathEntry(key string) *pathLockEntry {
+	sharedLocksMu.Lock()
+	defer sharedLocksMu.Unlock()
+	entry, ok := sharedLocks[key]
 	if !ok {
 		entry = &pathLockEntry{}
-		m.pathLocks[key] = entry
+		sharedLocks[key] = entry
 	}
 	entry.refs++
 	return entry
 }
 
-func (m *Manager) releasePathEntry(key string, entry *pathLockEntry) {
-	m.locksMu.Lock()
-	defer m.locksMu.Unlock()
+func releasePathEntry(key string, entry *pathLockEntry) {
+	sharedLocksMu.Lock()
+	defer sharedLocksMu.Unlock()
 	entry.refs--
-	if entry.refs == 0 && m.pathLocks[key] == entry {
-		delete(m.pathLocks, key)
+	if entry.refs == 0 && sharedLocks[key] == entry {
+		delete(sharedLocks, key)
 	}
 }
 
-func resolveLockKey(realRoot, relPath string) (string, error) {
-	candidate := filepath.Join(realRoot, filepath.FromSlash(relPath))
-	if resolved, err := filepath.EvalSymlinks(candidate); err == nil {
-		resolved = filepath.Clean(resolved)
-		if err := checkWithinRealRoot(realRoot, resolved); err != nil {
-			return "", err
-		}
-		return resolved, nil
-	}
+type resolvedRelPath struct {
+	CanonicalRel string
+	Exists       bool
+	IsDir        bool
+	Mode         os.FileMode
+	Info         os.FileInfo
+	HitSymlink   bool
+	FinalSymlink bool
+	Dangling     bool
+}
 
-	// Target does not exist yet: resolve the deepest existing ancestor inside realRoot
-	// and join the remaining non-existent suffix.
-	parts := strings.Split(relPath, "/")
-	existing := realRoot
-	idx := 0
-	for ; idx < len(parts); idx++ {
-		next := filepath.Join(existing, parts[idx])
-		resolved, err := filepath.EvalSymlinks(next)
+// resolveRelPathInRoot resolves relPath hop-by-hop inside root using a relative directory stack
+// enforcing RESOLVE_BENEATH semantics:
+//   - any absolute symlink target, control character, or Windows drive prefix is rejected;
+//   - any ".." when stack depth is 0 immediately returns ErrPathEscape (blocking multi-hop
+//     dangling trampolines and bounce-back symlinks that temporarily leave the workspace root);
+//   - symlink loops exceeding maxSymlinkHops return ErrPathEscape;
+//   - valid symlinks resolving to the workspace root itself normalize to CanonicalRel "." so
+//     callers never pass root-targeting symlinks directly to Go 1.24.0 os.Root.Stat/Open.
+func resolveRelPathInRoot(root *os.Root, realRoot, relPath string, followFinal bool) (resolvedRelPath, error) {
+	if relPath == "." || relPath == "" {
+		info, err := root.Stat(".")
 		if err != nil {
-			break
+			return resolvedRelPath{}, classifyRootErr(".", err)
 		}
-		resolved = filepath.Clean(resolved)
-		if err := checkWithinRealRoot(realRoot, resolved); err != nil {
-			return "", err
-		}
-		existing = resolved
+		return resolvedRelPath{
+			CanonicalRel: ".",
+			Exists:       true,
+			IsDir:        info.IsDir(),
+			Mode:         info.Mode(),
+			Info:         info,
+		}, nil
 	}
-	full := existing
-	for ; idx < len(parts); idx++ {
-		full = filepath.Join(full, parts[idx])
-	}
-	full = filepath.Clean(full)
-	if err := checkWithinRealRoot(realRoot, full); err != nil {
-		return "", err
-	}
-	return full, nil
-}
 
-func resolveRealWriteDest(root *os.Root, realRoot, relPath string) (string, error) {
-	if err := checkPathChainForEscape(root, realRoot, relPath); err != nil {
-		return "", err
-	}
-	parentRel := path.Dir(relPath)
-	baseName := path.Base(relPath)
-	parentOS := realRoot
-	if parentRel != "." {
-		parentOS = filepath.Join(realRoot, filepath.FromSlash(parentRel))
-	}
-	realParent, err := filepath.EvalSymlinks(parentOS)
-	if err != nil {
-		return "", fmt.Errorf("resolve parent directory %s: %w", parentRel, err)
-	}
-	realParent = filepath.Clean(realParent)
-	if err := checkWithinRealRoot(realRoot, realParent); err != nil {
-		return "", err
-	}
-	dest := filepath.Join(realParent, baseName)
-	if err := checkWithinRealRoot(realRoot, dest); err != nil {
-		return "", err
-	}
-	return dest, nil
-}
+	queue := strings.Split(relPath, "/")
+	stack := make([]string, 0, len(queue))
+	hops := 0
+	hitSymlink := false
+	finalSymlink := false
+	missing := false
+	var lastInfo os.FileInfo
 
-func validateExistingParents(root *os.Root, realRoot, relPath string) error {
-	parentRel := path.Dir(relPath)
-	if parentRel == "." || parentRel == "" {
-		return nil
-	}
-	parts := strings.Split(parentRel, "/")
-	cur := ""
-	for _, seg := range parts {
-		if cur == "" {
-			cur = seg
-		} else {
-			cur = path.Join(cur, seg)
-		}
-		linfo, lerr := root.Lstat(cur)
-		if lerr != nil {
-			if errors.Is(lerr, os.ErrNotExist) {
-				return nil
-			}
-			return classifyRootErr(root, realRoot, cur, lerr)
-		}
-		if linfo.Mode()&os.ModeSymlink != 0 {
-			if err := checkSymlinkWithinRoot(root, realRoot, cur); err != nil {
-				return err
-			}
-			sinfo, serr := statSafeInRoot(root, realRoot, cur)
-			if serr != nil {
-				return classifyRootErr(root, realRoot, cur, serr)
-			}
-			if !sinfo.IsDir() {
-				return fmt.Errorf("%w: parent %s is not a directory", ErrNotDirectory, cur)
-			}
+	for len(queue) > 0 {
+		seg := queue[0]
+		queue = queue[1:]
+		if seg == "" || seg == "." {
 			continue
 		}
-		if !linfo.IsDir() {
-			return fmt.Errorf("%w: parent %s is not a directory", ErrNotDirectory, cur)
+		if seg == ".." {
+			if len(stack) == 0 {
+				return resolvedRelPath{}, fmt.Errorf("%w: path %q traverses above workspace root", ErrPathEscape, relPath)
+			}
+			stack = stack[:len(stack)-1]
+			lastInfo = nil
+			continue
+		}
+		if missing {
+			stack = append(stack, seg)
+			continue
+		}
+
+		nextRel := joinStackSeg(stack, seg)
+		linfo, lerr := root.Lstat(nextRel)
+		if lerr != nil {
+			if isEscapeErr(lerr) {
+				return resolvedRelPath{}, fmt.Errorf("%w: %s: %w", ErrPathEscape, relPath, lerr)
+			}
+			if errors.Is(lerr, os.ErrNotExist) {
+				missing = true
+				lastInfo = nil
+				stack = append(stack, seg)
+				continue
+			}
+			return resolvedRelPath{}, classifyRootErr(nextRel, lerr)
+		}
+
+		if linfo.Mode()&os.ModeSymlink != 0 {
+			if len(queue) == 0 && !followFinal {
+				stack = append(stack, seg)
+				lastInfo = linfo
+				hitSymlink = true
+				finalSymlink = true
+				break
+			}
+			if len(queue) == 0 && !hitSymlink {
+				finalSymlink = true
+			}
+			hitSymlink = true
+			hops++
+			if hops > maxSymlinkHops {
+				return resolvedRelPath{}, fmt.Errorf("%w: symlink loop or depth limit exceeded for %q", ErrPathEscape, relPath)
+			}
+
+			linkOS := filepath.Join(realRoot, filepath.FromSlash(nextRel))
+			linkTarget, err := os.Readlink(linkOS)
+			if err != nil {
+				return resolvedRelPath{}, fmt.Errorf("%w: symlink %q cannot be inspected", ErrPathEscape, nextRel)
+			}
+			if linkTarget == "" || strings.ContainsAny(linkTarget, "\x00\r\n") {
+				return resolvedRelPath{}, fmt.Errorf("%w: invalid symlink target at %q", ErrPathEscape, nextRel)
+			}
+			if filepath.IsAbs(linkTarget) || strings.HasPrefix(linkTarget, "/") || strings.HasPrefix(linkTarget, "\\") || hasWindowsDrivePrefix(linkTarget) {
+				return resolvedRelPath{}, fmt.Errorf("%w: absolute symlink %q is forbidden", ErrPathEscape, nextRel)
+			}
+
+			linkParts := strings.Split(strings.ReplaceAll(linkTarget, "\\", "/"), "/")
+			nextQueue := make([]string, 0, len(linkParts)+len(queue))
+			nextQueue = append(nextQueue, linkParts...)
+			nextQueue = append(nextQueue, queue...)
+			queue = nextQueue
+			lastInfo = nil
+			continue
+		}
+
+		if !linfo.IsDir() && len(queue) > 0 {
+			if queueEscapesDepth(len(stack)+1, queue) {
+				return resolvedRelPath{}, fmt.Errorf("%w: path %q traverses above workspace root", ErrPathEscape, relPath)
+			}
+			return resolvedRelPath{}, fmt.Errorf("%w: %s is not a directory", ErrNotDirectory, nextRel)
+		}
+
+		stack = append(stack, seg)
+		lastInfo = linfo
+	}
+
+	canonRel := stackToRel(stack)
+	if missing {
+		return resolvedRelPath{
+			CanonicalRel: canonRel,
+			Exists:       false,
+			HitSymlink:   hitSymlink,
+			FinalSymlink: finalSymlink,
+			Dangling:     hitSymlink,
+		}, nil
+	}
+
+	if lastInfo == nil {
+		var err error
+		if canonRel == "." {
+			lastInfo, err = root.Stat(".")
+		} else {
+			lastInfo, err = root.Lstat(canonRel)
+		}
+		if err != nil {
+			return resolvedRelPath{}, classifyRootErr(canonRel, err)
 		}
 	}
-	return nil
+
+	return resolvedRelPath{
+		CanonicalRel: canonRel,
+		Exists:       true,
+		IsDir:        lastInfo.IsDir(),
+		Mode:         lastInfo.Mode(),
+		Info:         lastInfo,
+		HitSymlink:   hitSymlink,
+		FinalSymlink: finalSymlink,
+	}, nil
 }
 
-func mkdirAllInRoot(root *os.Root, realRoot, parentRel string) error {
+func queueEscapesDepth(depth int, queue []string) bool {
+	d := depth
+	for _, seg := range queue {
+		switch seg {
+		case "", ".":
+			continue
+		case "..":
+			if d == 0 {
+				return true
+			}
+			d--
+		default:
+			d++
+		}
+	}
+	return false
+}
+
+func joinStackSeg(stack []string, seg string) string {
+	if len(stack) == 0 {
+		return seg
+	}
+	return strings.Join(stack, "/") + "/" + seg
+}
+
+func stackToRel(stack []string) string {
+	if len(stack) == 0 {
+		return "."
+	}
+	return strings.Join(stack, "/")
+}
+
+// ensureParentDirs validates every existing parent directory component along parentRel
+// (rejecting escaping symlinks, dangling parent symlinks, and non-directory parents),
+// and optionally creates missing subdirectories inside root when create is true.
+func ensureParentDirs(root *os.Root, realRoot, parentRel string, create bool) error {
 	if parentRel == "." || parentRel == "" {
 		return nil
 	}
@@ -863,14 +1016,14 @@ func mkdirAllInRoot(root *os.Root, realRoot, parentRel string) error {
 		linfo, lerr := root.Lstat(cur)
 		if lerr == nil {
 			if linfo.Mode()&os.ModeSymlink != 0 {
-				if err := checkSymlinkWithinRoot(root, realRoot, cur); err != nil {
+				res, err := resolveRelPathInRoot(root, realRoot, cur, true)
+				if err != nil {
 					return err
 				}
-				sinfo, serr := statSafeInRoot(root, realRoot, cur)
-				if serr != nil {
-					return classifyRootErr(root, realRoot, cur, serr)
+				if !res.Exists {
+					return fmt.Errorf("%w: parent %q is a dangling symlink", ErrInvalidInput, cur)
 				}
-				if !sinfo.IsDir() {
+				if !res.IsDir {
 					return fmt.Errorf("%w: parent %s is not a directory", ErrNotDirectory, cur)
 				}
 				continue
@@ -881,172 +1034,38 @@ func mkdirAllInRoot(root *os.Root, realRoot, parentRel string) error {
 			continue
 		}
 		if !errors.Is(lerr, os.ErrNotExist) {
-			return classifyRootErr(root, realRoot, cur, lerr)
+			return classifyRootErr(cur, lerr)
+		}
+		if !create {
+			return nil
 		}
 		if err := root.Mkdir(cur, defaultDirPerm); err != nil && !errors.Is(err, os.ErrExist) {
-			return classifyRootErr(root, realRoot, cur, err)
+			return classifyRootErr(cur, err)
 		}
 	}
 	return nil
 }
 
-func validateWriteSymlinkTarget(root *os.Root, realRoot, relPath string) error {
-	if err := checkSymlinkWithinRoot(root, realRoot, relPath); err != nil {
-		return err
-	}
-	sinfo, serr := statSafeInRoot(root, realRoot, relPath)
-	if serr != nil {
-		if errors.Is(serr, os.ErrNotExist) {
-			return fmt.Errorf("%w: dangling symlink %s", ErrFileNotFound, relPath)
-		}
-		return classifyRootErr(root, realRoot, relPath, serr)
-	}
-	if sinfo.IsDir() {
-		return fmt.Errorf("%w: %s", ErrIsDirectory, relPath)
-	}
-	if !sinfo.Mode().IsRegular() {
-		return fmt.Errorf("%w: %s is not a regular file", ErrInvalidInput, relPath)
-	}
-	return nil
-}
-
-func checkPathChainForEscape(root *os.Root, realRoot, relPath string) error {
-	if relPath == "." || relPath == "" {
-		return nil
-	}
-	parts := strings.Split(relPath, "/")
-	cur := ""
-	for _, seg := range parts {
-		if cur == "" {
-			cur = seg
-		} else {
-			cur = path.Join(cur, seg)
-		}
-		linfo, lerr := root.Lstat(cur)
-		if lerr != nil {
-			if isEscapeErr(lerr) {
-				return fmt.Errorf("%w: %s: %w", ErrPathEscape, relPath, lerr)
-			}
-			if errors.Is(lerr, os.ErrNotExist) {
-				return nil
-			}
-			return nil
-		}
-		if linfo.Mode()&os.ModeSymlink != 0 {
-			if err := checkSymlinkWithinRoot(root, realRoot, cur); err != nil {
-				return err
-			}
-		}
-	}
-	return nil
-}
-
-func checkSymlinkWithinRoot(root *os.Root, realRoot, relPath string) error {
-	parentRel := path.Dir(relPath)
-	baseName := path.Base(relPath)
-	parentOS := realRoot
-	if parentRel != "." {
-		parentOS = filepath.Join(realRoot, filepath.FromSlash(parentRel))
-	}
-	realParent, err := filepath.EvalSymlinks(parentOS)
-	if err != nil {
-		return fmt.Errorf("%w: symlink %q parent cannot be verified", ErrPathEscape, relPath)
-	}
-	realParent = filepath.Clean(realParent)
-	if err := checkWithinRealRoot(realRoot, realParent); err != nil {
-		return err
-	}
-
-	linkOS := filepath.Join(realParent, baseName)
-	linkTarget, err := os.Readlink(linkOS)
-	if err != nil {
-		return fmt.Errorf("%w: symlink %q cannot be inspected", ErrPathEscape, relPath)
-	}
-	if filepath.IsAbs(linkTarget) || strings.HasPrefix(linkTarget, "/") || strings.HasPrefix(linkTarget, "\\") || hasWindowsDrivePrefix(linkTarget) {
-		return fmt.Errorf("%w: absolute symlink %q is forbidden", ErrPathEscape, relPath)
-	}
-	joined := filepath.Clean(filepath.Join(realParent, linkTarget))
-	if err := checkWithinRealRoot(realRoot, joined); err != nil {
-		return fmt.Errorf("%w: symlink %q targets outside workspace", ErrPathEscape, relPath)
-	}
-
-	resolved, evalErr := filepath.EvalSymlinks(linkOS)
-	if evalErr == nil {
-		resolved = filepath.Clean(resolved)
-		if err := checkWithinRealRoot(realRoot, resolved); err != nil {
-			return fmt.Errorf("%w: symlink %q resolves outside workspace", ErrPathEscape, relPath)
-		}
-		// Guard against Go 1.24.0 os.Root.Stat panic when a symlink resolves directly to the root directory itself.
-		if resolved == realRoot {
-			return nil
-		}
-		if _, serr := root.Stat(relPath); serr != nil && isEscapeErr(serr) {
-			return fmt.Errorf("%w: symlink %q escapes workspace root", ErrPathEscape, relPath)
-		}
-		return nil
-	}
-
-	// Dangling or chained symlink: verify with os.Root unless it points directly to root itself.
-	if joined == realRoot {
-		return nil
-	}
-	if _, serr := root.Stat(relPath); serr != nil && isEscapeErr(serr) {
-		return fmt.Errorf("%w: symlink %q escapes workspace root", ErrPathEscape, relPath)
-	}
-	return nil
-}
-
-// isSymlinkToRoot reports whether relPath is a symlink that resolves directly to realRoot.
-// Avoiding os.Root.Stat/Open directly on such paths prevents hitting Go 1.24.0's os/root_openat.go
-// index-out-of-range panic when symlink resolution yields an empty relative component slice.
-func isSymlinkToRoot(root *os.Root, realRoot, relPath string) bool {
-	if relPath == "." || relPath == "" {
-		return false
-	}
-	linfo, err := root.Lstat(relPath)
-	if err != nil || linfo.Mode()&os.ModeSymlink == 0 {
-		return false
-	}
-	resolved, err := filepath.EvalSymlinks(filepath.Join(realRoot, filepath.FromSlash(relPath)))
-	if err != nil {
-		return false
-	}
-	return filepath.Clean(resolved) == realRoot
-}
-
-func statSafeInRoot(root *os.Root, realRoot, relPath string) (os.FileInfo, error) {
-	if isSymlinkToRoot(root, realRoot, relPath) {
-		return root.Stat(".")
-	}
-	return root.Stat(relPath)
-}
-
-func checkWithinRealRoot(realRoot, candidate string) error {
-	rel, err := filepath.Rel(realRoot, candidate)
-	if err != nil {
-		return fmt.Errorf("%w: %w", ErrPathEscape, err)
-	}
-	if rel == "." {
-		return nil
-	}
-	if rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) || filepath.IsAbs(rel) {
-		return fmt.Errorf("%w: resolved path escapes workspace root", ErrPathEscape)
-	}
-	return nil
-}
-
-func classifyRootErr(root *os.Root, realRoot, relPath string, err error) error {
+func classifyRootErr(relPath string, err error) error {
 	if err == nil {
 		return nil
+	}
+	if errors.Is(err, ErrPathEscape) || errors.Is(err, ErrNotDirectory) || errors.Is(err, ErrIsDirectory) ||
+		errors.Is(err, ErrInvalidInput) || errors.Is(err, ErrFileNotFound) {
+		return err
 	}
 	if isEscapeErr(err) {
 		return fmt.Errorf("%w: %s: %w", ErrPathEscape, relPath, err)
 	}
-	if escErr := checkPathChainForEscape(root, realRoot, relPath); escErr != nil {
-		return escErr
-	}
 	if errors.Is(err, os.ErrNotExist) {
 		return fmt.Errorf("%w: %s", ErrFileNotFound, relPath)
+	}
+	msg := strings.ToLower(err.Error())
+	if strings.Contains(msg, "not a directory") {
+		return fmt.Errorf("%w: %s: %w", ErrNotDirectory, relPath, err)
+	}
+	if strings.Contains(msg, "is a directory") {
+		return fmt.Errorf("%w: %s: %w", ErrIsDirectory, relPath, err)
 	}
 	return err
 }
@@ -1059,80 +1078,42 @@ func isEscapeErr(err error) bool {
 	return strings.Contains(msg, "escapes from parent") || strings.Contains(msg, "escapes from")
 }
 
-func readRegularFileBounded(root *os.Root, realRoot, relPath string, maxBytes int64) ([]byte, os.FileInfo, error) {
-	if isSymlinkToRoot(root, realRoot, relPath) {
-		return nil, nil, fmt.Errorf("%w: %s", ErrIsDirectory, relPath)
+func readRegularFileBounded(root *os.Root, canonRel, displayRel string, maxBytes int64) ([]byte, os.FileInfo, error) {
+	if canonRel == "." || canonRel == "" {
+		return nil, nil, fmt.Errorf("%w: %s", ErrIsDirectory, displayRel)
 	}
-	f, err := root.Open(relPath)
+	f, err := openRegularFileNoBlock(root, canonRel)
 	if err != nil {
-		return nil, nil, classifyRootErr(root, realRoot, relPath, err)
+		return nil, nil, classifyRootErr(displayRel, err)
 	}
 	defer func() { _ = f.Close() }()
 
 	info, err := f.Stat()
 	if err != nil {
-		return nil, nil, fmt.Errorf("stat %s: %w", relPath, err)
+		return nil, nil, fmt.Errorf("stat %s: %w", displayRel, err)
 	}
 	if info.IsDir() {
-		return nil, nil, fmt.Errorf("%w: %s", ErrIsDirectory, relPath)
+		return nil, nil, fmt.Errorf("%w: %s", ErrIsDirectory, displayRel)
 	}
 	if !info.Mode().IsRegular() {
-		return nil, nil, fmt.Errorf("%w: %s is not a regular file", ErrInvalidInput, relPath)
+		return nil, nil, fmt.Errorf("%w: %s is not a regular file", ErrInvalidInput, displayRel)
 	}
 	if info.Size() > maxBytes {
-		return nil, nil, fmt.Errorf("%w: %s (%d bytes) exceeds read limit (%d bytes)", ErrFileTooLarge, relPath, info.Size(), maxBytes)
+		return nil, nil, fmt.Errorf("%w: %s (%d bytes) exceeds read limit (%d bytes)", ErrFileTooLarge, displayRel, info.Size(), maxBytes)
 	}
 
-	data, err := io.ReadAll(io.LimitReader(f, maxBytes+1))
+	readLimit := maxBytes
+	if readLimit < math.MaxInt64 {
+		readLimit++
+	}
+	data, err := io.ReadAll(io.LimitReader(f, readLimit))
 	if err != nil {
-		return nil, nil, fmt.Errorf("read %s: %w", relPath, err)
+		return nil, nil, fmt.Errorf("read %s: %w", displayRel, err)
 	}
 	if int64(len(data)) > maxBytes {
-		return nil, nil, fmt.Errorf("%w: %s exceeds read limit (%d bytes)", ErrFileTooLarge, relPath, maxBytes)
+		return nil, nil, fmt.Errorf("%w: %s exceeds read limit (%d bytes)", ErrFileTooLarge, displayRel, maxBytes)
 	}
 	return data, info, nil
-}
-
-func atomicWriteSynced(destPath string, data []byte, perm os.FileMode) (retErr error) {
-	dir := filepath.Dir(destPath)
-	tmp, err := os.CreateTemp(dir, tempFilePattern)
-	if err != nil {
-		return fmt.Errorf("create temp file in %s: %w", dir, err)
-	}
-	tmpPath := tmp.Name()
-	closed := false
-	renamed := false
-	defer func() {
-		if !closed {
-			_ = tmp.Close()
-		}
-		if !renamed {
-			_ = os.Remove(tmpPath)
-		}
-	}()
-
-	if err := tmp.Chmod(perm); err != nil {
-		return fmt.Errorf("chmod temp file: %w", err)
-	}
-	if len(data) > 0 {
-		if _, err := tmp.Write(data); err != nil {
-			return fmt.Errorf("write temp file: %w", err)
-		}
-	}
-	if err := tmp.Sync(); err != nil {
-		return fmt.Errorf("sync temp file: %w", err)
-	}
-	if err := tmp.Close(); err != nil {
-		closed = true
-		return fmt.Errorf("close temp file: %w", err)
-	}
-	closed = true
-
-	if err := os.Rename(tmpPath, destPath); err != nil {
-		return fmt.Errorf("atomic replace %s: %w", filepath.Base(destPath), err)
-	}
-	renamed = true
-	return nil
 }
 
 func isBinaryContent(data []byte) bool {
@@ -1168,7 +1149,7 @@ func sliceTextLines(text string, offset, limit, maxBytes int) (content string, t
 	}
 
 	startIdx := offset - 1
-	endIdx := min(startIdx+limit, totalLines)
+	endIdx := startIdx + min(limit, totalLines-startIdx)
 	if endIdx < totalLines {
 		truncated = true
 	}
