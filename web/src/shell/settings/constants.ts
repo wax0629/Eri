@@ -57,6 +57,22 @@ export const THINKING_LEVEL_OPTIONS: readonly { value: '' | ThinkingLevel; label
   { value: 'ultra', label: '极限 (ultra)' },
 ];
 
+export interface ThinkingTierMeta {
+  level: ThinkingLevel;
+  label: string;
+  placeholder: string;
+}
+
+export const THINKING_MAP_TIERS: readonly ThinkingTierMeta[] = [
+  { level: 'off', label: 'off · 关闭', placeholder: 'off / none' },
+  { level: 'low', label: 'low · 低', placeholder: 'low / 2048' },
+  { level: 'medium', label: 'medium · 中', placeholder: 'medium / 8192' },
+  { level: 'high', label: 'high · 高', placeholder: 'high / 16384' },
+  { level: 'xhigh', label: 'xhigh · 极高', placeholder: '留空不支持（如 xhigh）' },
+  { level: 'max', label: 'max · 最大', placeholder: '留空不支持（如 max）' },
+  { level: 'ultra', label: 'ultra · 极限', placeholder: '留空不支持（如 ultra）' },
+];
+
 const RESERVED_PROVIDER_IDS = new Set([
   '.',
   '..',

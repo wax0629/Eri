@@ -242,6 +242,41 @@ function createFakeRuntimeBackend() {
       });
     }
 
+    const thinkingMapMatch = path.match(/^\/api\/providers\/([^/]+)\/models\/([^/]+)\/thinking-map$/);
+    if (thinkingMapMatch && method === 'PUT') {
+      const providerId = decodeURIComponent(thinkingMapMatch[1]);
+      const modelId = decodeURIComponent(thinkingMapMatch[2]);
+      const p = providers.get(providerId);
+      if (!p) {
+        return jsonResponse({ error: { code: 'not_found', message: 'provider not found' } }, 404);
+      }
+      const existing = p.models.find((m) => m.id === modelId);
+      if (!existing) {
+        return jsonResponse({ error: { code: 'not_found', message: 'model not found' } }, 404);
+      }
+      const reqBody = body as { thinking_level_map?: ModelConfig['thinking_level_map'] };
+      const updated: ModelConfig = {
+        ...existing,
+        thinking_level_map: reqBody.thinking_level_map,
+        thinking_map_source: 'user',
+      };
+      providers.set(providerId, {
+        ...p,
+        models: p.models.map((m) => (m.id === modelId ? updated : m)),
+      });
+      return jsonResponse({
+        provider_id: providerId,
+        model: updated,
+        spec: {
+          ...updated,
+          provider: providerId,
+          model: modelId,
+          wire_api: updated.wire_api ?? p.wire_api,
+          base_url: p.base_url,
+        },
+      });
+    }
+
     const modelMatch = path.match(/^\/api\/providers\/([^/]+)\/models\/([^/]+)$/);
     if (modelMatch) {
       const providerId = decodeURIComponent(modelMatch[1]);
@@ -984,5 +1019,105 @@ describe('SettingsModal shell integration', () => {
     expect(html).not.toContain('h-5 w-5');
     // Readable captions and disabled model metadata avoid --text-faint text color (decorative status dots use background-color)
     expect(html).not.toMatch(/style="[^"]*(?<![a-z-])color:var\(--text-faint\)/);
+  });
+
+  it('edits thinking_level_map via PUT /thinking-map to lock user source while keeping untouched auto maps unlocked', async () => {
+    const backend = createFakeRuntimeBackend();
+    vi.stubGlobal('fetch', backend.fetchMock);
+
+    backend.providers.set('gemini', {
+      provider_id: 'gemini',
+      name: 'Google Gemini',
+      wire_api: 'google-gemini',
+      base_url: 'https://generativelanguage.googleapis.com/v1beta',
+      models: [
+        {
+          id: 'gemini-4-pro',
+          display_name: 'Gemini 4 Pro',
+          context_window: 1048576,
+          max_output: 65536,
+          supports_tools: true,
+          inputs: ['text', 'image'],
+          reasoning: true,
+          default_thinking: 'medium',
+          thinking_map_source: 'auto',
+          thinking_level_map: {
+            off: 'off',
+            low: 'low',
+            medium: 'medium',
+            high: 'high',
+            xhigh: null,
+            max: null,
+            ultra: null,
+          },
+        },
+      ],
+    });
+
+    const controller = createSettingsController();
+    await controller.load();
+
+    // 1. Editing only display_name keeps thinking_map_source='auto' and does NOT call /thinking-map
+    const baseDraft = createModelDraftFromConfig(controller.getState().providers[0].models[0]);
+    const okBase = await controller.saveModel('gemini', {
+      ...baseDraft,
+      display_name: 'Gemini 4 Pro Custom',
+    });
+    expect(okBase).toBe(true);
+    expect(
+      backend.requests.some((r) => r.method === 'PUT' && r.path.endsWith('/thinking-map')),
+    ).toBe(false);
+    expect(backend.providers.get('gemini')?.models[0].thinking_map_source).toBe('auto');
+
+    // 2. Editing xhigh mapping calls PUT /thinking-map, locks source='user', and sends null for blank tiers
+    const mapDraft = createModelDraftFromConfig(controller.getState().providers[0].models[0]);
+    const okMap = await controller.saveModel('gemini', {
+      ...mapDraft,
+      default_thinking: 'xhigh',
+      thinking_level_map: {
+        ...mapDraft.thinking_level_map,
+        xhigh: 'XHIGH',
+      },
+      thinking_map_dirty: true,
+    });
+    expect(okMap).toBe(true);
+
+    const thinkingReq = backend.requests.find(
+      (r) => r.method === 'PUT' && r.path === '/api/providers/gemini/models/gemini-4-pro/thinking-map',
+    );
+    expect(thinkingReq).toBeDefined();
+    expect(thinkingReq?.body).toEqual({
+      thinking_level_map: {
+        off: 'off',
+        low: 'low',
+        medium: 'medium',
+        high: 'high',
+        xhigh: 'XHIGH',
+        max: null,
+        ultra: null,
+      },
+    });
+    const updated = backend.providers.get('gemini')?.models[0];
+    expect(updated?.thinking_map_source).toBe('user');
+    expect(updated?.default_thinking).toBe('xhigh');
+    expect(updated?.thinking_level_map?.xhigh).toBe('XHIGH');
+
+    // 3. Expanded ModelInlineEditor renders disclosure summary and all 7 tier inputs cleanly
+    const editorHtml = renderToStaticMarkup(
+      <ModelInlineEditor
+        draft={createModelDraftFromConfig(updated!)}
+        saving={false}
+        defaultThinkingMapOpen
+        onChange={noop}
+        onSave={noop}
+        onCancel={noop}
+      />,
+    );
+    expect(editorHtml).toContain('思考档位映射（已启用 4 档 · 手动锁定）');
+    expect(editorHtml).toContain('aria-label="思考档位映射 off"');
+    expect(editorHtml).toContain('aria-label="思考档位映射 xhigh"');
+    expect(editorHtml).toContain('value="XHIGH"');
+    expect(editorHtml).toContain('最大 (max)（未映射）');
+    expect(editorHtml).not.toContain('color:var(--text-faint)');
   });
 });
