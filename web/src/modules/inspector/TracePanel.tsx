@@ -247,10 +247,8 @@ function TraceDetails({ runs, activeRunId }: { runs: RunTraceData[]; activeRunId
                 key={span.id}
                 type="button"
                 onClick={() => setSelectedSpanId(span.id)}
-                className="eri-pressable -mx-2 flex w-[calc(100%+16px)] items-center gap-2.5 rounded-md px-2 py-1.5 text-left hover:bg-[var(--bg-hover)]"
-                style={{
-                  backgroundColor: isSelected ? 'var(--bg-active)' : undefined,
-                }}
+                data-selected={isSelected ? 'true' : undefined}
+                className="eri-pressable eri-selectable-row -mx-2 flex w-[calc(100%+16px)] items-center gap-2.5 rounded-md px-2 py-1.5 text-left"
               >
                 <div className="w-[54%] min-w-0 flex items-center gap-1.5">
                   <span

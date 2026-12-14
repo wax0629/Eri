@@ -331,13 +331,13 @@ function SessionFiles() {
                   treeModel.setSearch(e.target.value);
                 }}
                 placeholder="搜索文件..."
-                className="eri-search-input h-6.5 w-full rounded-md pl-6.5 pr-6 text-[12px] outline-none"
+                className="eri-search-input h-6.5 w-full rounded-md pl-6.5 pr-7 text-[12px] outline-none"
               />
               {treeSearchValue && (
                 <button
                   type="button"
                   onClick={() => treeModel.closeSearch()}
-                  className="eri-pressable-icon absolute right-1 top-1/2 -translate-y-1/2 inline-flex h-5 w-5 items-center justify-center rounded-md hover:bg-[var(--bg-hover)]"
+                  className="eri-pressable-icon absolute right-0.5 top-1/2 -translate-y-1/2 inline-flex h-6 w-6 items-center justify-center rounded-md hover:bg-[var(--bg-hover)]"
                   style={{ color: 'var(--text-muted)' }}
                   aria-label="清空搜索"
                 >
@@ -440,10 +440,8 @@ function SessionFiles() {
                   key={change.filePath}
                   type="button"
                   onClick={() => setSelectedGitFilePath(change.filePath)}
-                  className="eri-pressable flex items-center justify-between gap-2 px-3 py-1.5 text-left hover:bg-[var(--bg-hover)]"
-                  style={{
-                    backgroundColor: selected ? 'var(--bg-active)' : undefined,
-                  }}
+                  data-selected={selected ? 'true' : undefined}
+                  className="eri-pressable eri-selectable-row flex items-center justify-between gap-2 px-3 py-1.5 text-left"
                 >
                   <span
                     className="font-mono text-[12px] truncate"
@@ -506,10 +504,8 @@ function SessionFiles() {
                   key={diffItem.actionId}
                   type="button"
                   onClick={() => setSelectedActionId(diffItem.actionId)}
-                  className="eri-pressable flex items-center justify-between gap-2 px-3 py-2 text-left hover:bg-[var(--bg-hover)]"
-                  style={{
-                    backgroundColor: selected ? 'var(--bg-active)' : undefined,
-                  }}
+                  data-selected={selected ? 'true' : undefined}
+                  className="eri-pressable eri-selectable-row flex items-center justify-between gap-2 px-3 py-2 text-left"
                 >
                   <div className="flex items-center gap-2 min-w-0">
                     <span

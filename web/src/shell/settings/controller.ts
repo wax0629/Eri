@@ -14,9 +14,15 @@ import {
   type RuntimeCapabilities,
   type RuntimeHealth,
   type ThinkingLevel,
+  type ThinkingMap,
   type WireAPI,
 } from '../../api/client';
-import { deriveProviderId, dispatchModelsChanged, getWireApiMeta } from './constants';
+import {
+  THINKING_MAP_TIERS,
+  deriveProviderId,
+  dispatchModelsChanged,
+  getWireApiMeta,
+} from './constants';
 import { formatSettingsErrorInfo, type SettingsErrorInfo } from './errors';
 
 export interface SettingsApi {
@@ -30,6 +36,7 @@ export interface SettingsApi {
   discoverModels: (id: string, merge?: boolean) => Promise<Discovery>;
   putModel: (id: string, name: string, body: ModelInput) => Promise<ProviderModel>;
   deleteModel: (id: string, name: string) => Promise<{ deleted: boolean; provider_id: string; model_id: string }>;
+  setThinkingMap?: (id: string, name: string, thinking_level_map: ThinkingMap) => Promise<ProviderModel>;
   setFavorites?: (favorites: string[]) => Promise<{ favorites: string[] }>;
 }
 
@@ -55,6 +62,9 @@ export interface ModelFormDraft {
   reasoning: boolean;
   supports_image: boolean;
   default_thinking: '' | ThinkingLevel;
+  thinking_level_map: Record<ThinkingLevel, string>;
+  thinking_map_source?: 'auto' | 'user';
+  thinking_map_dirty: boolean;
 }
 
 export interface ModelListEntry {
@@ -126,6 +136,42 @@ export function modelSupportsImage(model: ModelConfig): boolean {
   return Array.isArray(model.inputs) && model.inputs.includes('image');
 }
 
+export function createThinkingMapDraft(source?: ThinkingMap): Record<ThinkingLevel, string> {
+  const result = {} as Record<ThinkingLevel, string>;
+  for (const tier of THINKING_MAP_TIERS) {
+    const raw = source?.[tier.level];
+    result[tier.level] = typeof raw === 'string' ? raw : '';
+  }
+  return result;
+}
+
+export function createDefaultReasoningThinkingMapDraft(): Record<ThinkingLevel, string> {
+  return {
+    off: 'off',
+    low: 'low',
+    medium: 'medium',
+    high: 'high',
+    xhigh: '',
+    max: '',
+    ultra: '',
+  };
+}
+
+export function hasActiveThinkingTier(map: Record<ThinkingLevel, string>): boolean {
+  return THINKING_MAP_TIERS.some(
+    (tier) => tier.level !== 'off' && map[tier.level].trim().length > 0,
+  );
+}
+
+export function buildThinkingMapPayload(draftMap: Record<ThinkingLevel, string>): ThinkingMap {
+  const payload: ThinkingMap = {};
+  for (const tier of THINKING_MAP_TIERS) {
+    const trimmed = draftMap[tier.level].trim();
+    payload[tier.level] = trimmed.length > 0 ? trimmed : null;
+  }
+  return payload;
+}
+
 export function createModelDraftFromConfig(model: ModelConfig): ModelFormDraft {
   return {
     id: model.id,
@@ -136,6 +182,9 @@ export function createModelDraftFromConfig(model: ModelConfig): ModelFormDraft {
     reasoning: model.reasoning ?? false,
     supports_image: modelSupportsImage(model),
     default_thinking: model.default_thinking ?? '',
+    thinking_level_map: createThinkingMapDraft(model.thinking_level_map),
+    thinking_map_source: model.thinking_map_source,
+    thinking_map_dirty: false,
   };
 }
 
@@ -760,6 +809,14 @@ export function createSettingsController(options: SettingsControllerOptions = {}
     const provider = state.providers.find((p) => p.provider_id === providerId);
     const existing = provider?.models.find((m) => m.id === modelId);
     const payload = buildModelInput(draft, existing);
+    const shouldLockThinkingMap = draft.reasoning && draft.thinking_map_dirty;
+    const thinkingMapPayload = shouldLockThinkingMap
+      ? buildThinkingMapPayload(draft.thinking_level_map)
+      : null;
+    if (thinkingMapPayload && !client.setThinkingMap) {
+      payload.thinking_level_map = thinkingMapPayload;
+      payload.thinking_map_source = 'user';
+    }
 
     setState((prev) => ({
       ...prev,
@@ -768,10 +825,17 @@ export function createSettingsController(options: SettingsControllerOptions = {}
       error: null,
       notice: null,
     }));
+    let baseSaved = false;
     try {
       await client.putModel(providerId, modelId, payload);
+      baseSaved = true;
+      if (thinkingMapPayload && client.setThinkingMap) {
+        await client.setThinkingMap(providerId, modelId, thinkingMapPayload);
+      }
       await load(providerId);
-      const msg = `已保存「${draft.display_name.trim() || modelId}」的模型参数`;
+      const msg = thinkingMapPayload
+        ? `已保存「${draft.display_name.trim() || modelId}」的模型参数并锁定思考档位映射`
+        : `已保存「${draft.display_name.trim() || modelId}」的模型参数`;
       setState((prev) => ({
         ...prev,
         busyAction: null,
@@ -782,11 +846,21 @@ export function createSettingsController(options: SettingsControllerOptions = {}
       announceModelsChanged();
       return true;
     } catch (err) {
+      if (baseSaved) {
+        await load(providerId);
+        announceModelsChanged();
+      }
+      const info = formatSettingsErrorInfo(
+        err,
+        baseSaved ? '保存思考档位映射' : '保存模型参数',
+      );
       setState((prev) => ({
         ...prev,
         busyAction: null,
         busyModelId: null,
-        error: formatSettingsErrorInfo(err, '保存模型参数'),
+        error: baseSaved
+          ? { summary: `基础参数已保存，但${info.summary}`, detail: info.detail }
+          : info,
       }));
       return false;
     }
