@@ -20,6 +20,7 @@ export const EMPTY_DRAFT_SESSION: Session = {
   rawTitle: '',
   updatedAt: '',
   modelId: '',
+  thinkingLevel: '',
   status: 'idle',
   bindingMode: 'unbound_chat',
   localDir: null,

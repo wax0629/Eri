@@ -11,6 +11,7 @@ import {
 import * as DropdownMenu from '@radix-ui/react-dropdown-menu';
 import {
   ArrowUp,
+  Brain,
   Check,
   ChevronDown,
   CornerDownLeft,
@@ -22,6 +23,13 @@ import {
 } from 'lucide-react';
 import { useWorkbench, type QueuedSteer } from '../../types/eri';
 import { formatContextWindow, formatWireAPI } from '../workbench/adapters';
+import {
+  clampThinkingLevel,
+  findModelThinkingCapability,
+  getAvailableThinkingLevels,
+  getThinkingLevelLabel,
+  hasSelectableThinkingLevels,
+} from '../workbench/thinking';
 
 export function ComposerBar({ isDocked = false }: { isDocked?: boolean }) {
   const {
@@ -29,6 +37,7 @@ export function ComposerBar({ isDocked = false }: { isDocked?: boolean }) {
     groupedModels,
     activeSession,
     setSessionModel,
+    setSessionThinkingLevel,
     inboxPausedBySession,
     toggleSessionPause,
     isRunActive,
@@ -96,6 +105,30 @@ export function ComposerBar({ isDocked = false }: { isDocked?: boolean }) {
     if (currentModelId) return currentModelId;
     return '未配置模型';
   }, [models, currentModelId]);
+
+  const currentModelCapability = useMemo(
+    () => findModelThinkingCapability(currentModelId, groupedModels, models),
+    [currentModelId, groupedModels, models]
+  );
+  const availableThinkingLevels = useMemo(
+    () => getAvailableThinkingLevels(currentModelCapability),
+    [currentModelCapability]
+  );
+  const showThinkingSwitcher = hasSelectableThinkingLevels(currentModelCapability);
+  const explicitThinkingLevel = activeSession.thinkingLevel || '';
+  const defaultEffectiveThinking = useMemo(
+    () => clampThinkingLevel(currentModelCapability, ''),
+    [currentModelCapability]
+  );
+  const effectiveThinkingLevel = useMemo(
+    () => clampThinkingLevel(currentModelCapability, explicitThinkingLevel),
+    [currentModelCapability, explicitThinkingLevel]
+  );
+  const isDefaultThinkingSelected = explicitThinkingLevel === '';
+  const thinkingTriggerLabel = getThinkingLevelLabel(effectiveThinkingLevel);
+  const thinkingAriaLabel = isDefaultThinkingSelected
+    ? `思考强度：默认（${thinkingTriggerLabel}）`
+    : `思考强度：${thinkingTriggerLabel}`;
 
   const isInboxPaused = Boolean(activeSession.id && inboxPausedBySession[activeSession.id]);
 
@@ -520,6 +553,126 @@ export function ComposerBar({ isDocked = false }: { isDocked?: boolean }) {
                   </DropdownMenu.Content>
                 </DropdownMenu.Portal>
               </DropdownMenu.Root>
+
+              {showThinkingSwitcher && (
+                <DropdownMenu.Root>
+                  <DropdownMenu.Trigger asChild>
+                    <button
+                      type="button"
+                      data-testid="thinking-level-trigger"
+                      aria-label={thinkingAriaLabel}
+                      title={thinkingAriaLabel}
+                      className="eri-pressable inline-flex h-7 items-center gap-1 rounded-lg px-2 text-[12.5px] hover:bg-[var(--bg-hover)]"
+                      style={{
+                        color: isDefaultThinkingSelected
+                          ? 'var(--text-secondary)'
+                          : 'var(--text-primary)',
+                      }}
+                    >
+                      <Brain
+                        size={12}
+                        className="shrink-0"
+                        style={{ color: 'var(--text-muted)' }}
+                      />
+                      <span className="truncate">{thinkingTriggerLabel}</span>
+                      <ChevronDown
+                        size={12}
+                        className="eri-chevron eri-chevron-flip shrink-0"
+                        style={{ color: 'var(--text-muted)' }}
+                      />
+                    </button>
+                  </DropdownMenu.Trigger>
+
+                  <DropdownMenu.Portal>
+                    <DropdownMenu.Content
+                      align="start"
+                      side="top"
+                      sideOffset={6}
+                      className="eri-popover-surface w-[208px] p-1.5 focus:outline-none"
+                    >
+                      <div
+                        className="px-2.5 py-1 text-[11px] font-medium"
+                        style={{ color: 'var(--text-muted)' }}
+                      >
+                        思考强度
+                      </div>
+                      <div className="space-y-0.5">
+                        <DropdownMenu.Item
+                          onSelect={() =>
+                            void setSessionThinkingLevel?.(activeSession.id, '')
+                          }
+                          data-selected={isDefaultThinkingSelected ? 'true' : undefined}
+                          className="eri-selectable-row flex cursor-pointer items-center justify-between gap-2 rounded-md px-2.5 py-1.5 text-[13px] outline-none"
+                        >
+                          <div className="min-w-0">
+                            <div
+                              className="truncate font-medium"
+                              style={{ color: 'var(--text-primary)' }}
+                            >
+                              默认
+                            </div>
+                            <div
+                              className="truncate text-[11px]"
+                              style={{ color: 'var(--text-muted)' }}
+                            >
+                              跟随模型 · {getThinkingLevelLabel(defaultEffectiveThinking)}
+                            </div>
+                          </div>
+                          {isDefaultThinkingSelected && (
+                            <Check
+                              size={14}
+                              className="shrink-0"
+                              style={{ color: 'var(--accent-text)' }}
+                            />
+                          )}
+                        </DropdownMenu.Item>
+
+                        <div className="my-1 eri-hairline-b" />
+
+                        {availableThinkingLevels.map((level) => {
+                          const selected =
+                            !isDefaultThinkingSelected &&
+                            (explicitThinkingLevel === level ||
+                              (!availableThinkingLevels.includes(explicitThinkingLevel) &&
+                                effectiveThinkingLevel === level));
+                          return (
+                            <DropdownMenu.Item
+                              key={level}
+                              onSelect={() =>
+                                void setSessionThinkingLevel?.(activeSession.id, level)
+                              }
+                              data-selected={selected ? 'true' : undefined}
+                              className="eri-selectable-row flex cursor-pointer items-center justify-between gap-2 rounded-md px-2.5 py-1.5 text-[13px] outline-none"
+                            >
+                              <span
+                                className="truncate font-medium"
+                                style={{ color: 'var(--text-primary)' }}
+                              >
+                                {getThinkingLevelLabel(level)}
+                              </span>
+                              <div className="flex shrink-0 items-center gap-1.5">
+                                <span
+                                  className="font-mono text-[11px]"
+                                  style={{ color: 'var(--text-muted)' }}
+                                >
+                                  {level}
+                                </span>
+                                {selected && (
+                                  <Check
+                                    size={14}
+                                    className="shrink-0"
+                                    style={{ color: 'var(--accent-text)' }}
+                                  />
+                                )}
+                              </div>
+                            </DropdownMenu.Item>
+                          );
+                        })}
+                      </div>
+                    </DropdownMenu.Content>
+                  </DropdownMenu.Portal>
+                </DropdownMenu.Root>
+              )}
 
               {packComposerNodes.map((item) => (
                 <Fragment key={item.packId}>{item.node}</Fragment>

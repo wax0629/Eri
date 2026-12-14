@@ -32,6 +32,7 @@
   "forked_up_to_seq": 0,
   "title": "重构存储层",
   "active_model": "anthropic/claude-sonnet-4-5",
+  "thinking_level": "",
   "paused": false,
   "archived_at": null,
   "version": 1,
@@ -49,6 +50,7 @@
 | `forked_up_to_seq` | `integer` | 从父会话继承的包含式最大消息序号 `seq`；非分叉会话为 `0` |
 | `title` | `string` | 会话标题，可为空字符串 `""` |
 | `active_model` | `string` | 当前生效模型引用（规范格式 `<provider>/<model>`），未设置时为 `""` |
+| `thinking_level` | `string` | 会话级默认思考强度（`""` \| `"off"` \| `"low"` \| `"medium"` \| `"high"` \| `"xhigh"` \| `"max"` \| `"ultra"`）；`""` 表示未指定，执行时自动回退到当前模型的 `default_thinking` |
 | `paused` | `boolean` | 会话是否处于暂停调度状态（由运行控制面管理，`PATCH` 不修改该字段） |
 | `archived_at` | `string \| null` | 归档时间的 RFC 3339 UTC 字符串；未归档时固定为 `null` |
 | `version` | `integer` | 乐观并发版本号，创建时为 `1`，每次成功更新单调 `+1` |
@@ -99,7 +101,7 @@
 
 前端通过单连接 `GET /api/events` 接收 `type: "session.updated"` 事件以实时维护会话树与置顶排序：
 
-* **`action: "created" | "updated"`**（显式输出完整摘要字段，**不对可清空字段使用 `omitempty`**，保证取消归档 `archived_at: null`、解绑项目 `project_id: ""`、清空 `title` / `active_model` 时前端可直接浅合并或替换而不丢字段）：
+* **`action: "created" | "updated" | "paused" | "resumed"`**（显式输出完整摘要字段，**不对可清空字段使用 `omitempty`**，保证取消归档 `archived_at: null`、解绑项目 `project_id: ""`、清空 `title` / `active_model` / `thinking_level` 时前端可直接浅合并或替换而不丢字段）：
   ```json
   {
     "action": "updated",
@@ -109,6 +111,7 @@
     "forked_up_to_seq": 3,
     "title": "",
     "active_model": "",
+    "thinking_level": "",
     "paused": false,
     "archived_at": null,
     "version": 4,
@@ -116,7 +119,7 @@
   }
   ```
 * **`action: "deleted"`**：仅包含 `{"action": "deleted", "session_id": "ses_..."}`。
-* **`action: "forked"`**：由 `Runtime.ForkSession` 广播，包含 `action`、`session_id`、`parent_session_id`、`forked_up_to_seq`（以及非空时的 `project_id`、`title`、`active_model`、`source_run_id`、`source_step_no`）。
+* **`action: "forked"`**：由 `Runtime.ForkSession` 广播，包含 `action`、`session_id`、`parent_session_id`、`forked_up_to_seq`、`thinking_level`（以及非空时的 `project_id`、`title`、`active_model`、`source_run_id`、`source_step_no`）。
 
 ---
 
@@ -131,6 +134,7 @@
 | `project_id` | 否 | `string` | 所属项目 ID；不可传 `null` 或含空白字符；若指定了不存在的 `project_id`，SQLite 外键约束触发 `400 invalid_input` |
 | `title` | 否 | `string` | 会话标题，默认 `""`（不可传 `null`） |
 | `active_model` | 否 | `string` | 目标模型引用（`<provider>/<model>` 或唯一 `<model>`，不可传 `null`）；详见下方校验策略 |
+| `thinking_level` | 否 | `string` | 会话级默认思考强度（`""` \| `"off"` \| `"low"` \| `"medium"` \| `"high"` \| `"xhigh"` \| `"max"` \| `"ultra"`）；不可传 `null` 或未知枚举值（否则 `400 invalid_input`）。执行时按目标模型能力自动钳位（非推理模型降级为 `"off"`，未映射或超出档位向下钳位到最近可用档位） |
 | `metadata` | 否 | `object` | 必须为 JSON 对象（传 `null`、数组或标量返回 `400 invalid_input`），省略默认 `{}` |
 
 #### `active_model` 解析与校验策略
@@ -168,6 +172,7 @@ X-Eri-Snapshot-Seq: 1
   "forked_up_to_seq": 0,
   "title": "排查构建问题",
   "active_model": "openai/gpt-5",
+  "thinking_level": "",
   "paused": false,
   "archived_at": null,
   "version": 1,
@@ -206,6 +211,7 @@ X-Eri-Snapshot-Seq: 1
       "forked_up_to_seq": 0,
       "title": "排查构建问题",
       "active_model": "openai/gpt-5",
+      "thinking_level": "",
       "paused": false,
       "archived_at": null,
       "version": 1,
@@ -240,6 +246,7 @@ X-Eri-Snapshot-Seq: 1
 | `project_id` | 否 | `string \| null` | 更新关联项目 ID；传 `""` 或 `null` 解除项目关联；目标项目不存在返回 `400 invalid_input` |
 | `title` | 否 | `string` | 更新标题（传 `null` 返回 `400 invalid_input`） |
 | `active_model` | 否 | `string` | 切换活跃模型（沿用创建时的模型校验与 `<provider>/<model>` 归一化规则；传 `""` 清空绑定；传 `null` 返回 `400 invalid_input`） |
+| `thinking_level` | 否 | `string` | 更新会话级默认思考强度（支持 `""` 或标准 7 档枚举；传 `""` 重置为跟随模型 `default_thinking`；传 `null` 或非法值返回 `400 invalid_input`） |
 | `archived` | 否 | `boolean` | `true` 归档（首次归档写入当前 UTC 时间到 `archived_at`）；`false` 取消归档（将 `archived_at` 置为 `null`）；传 `null` 返回 `400 invalid_input` |
 | `metadata` | 否 | `object` | 全量替换 `metadata` JSON 对象（传 `null` 或非对象返回 `400 invalid_input`） |
 
@@ -306,6 +313,7 @@ X-Eri-Snapshot-Seq: 1
 | `up_to_seq` | 条件必填 | `integer` | 显式包含式截断序号（`>= 0`，传 `0` 表示仅继承元数据创建空历史子会话）；不可与 `run_id` 同时传入 |
 | `title` | 否 | `string` | 覆盖子会话标题；省略或 `""` 时继承源会话标题 |
 | `active_model` | 否 | `string` | 覆盖子会话模型；省略或 `""` 时继承源会话模型；非空时按第 3.1 节相同规则校验并归一化 |
+| `thinking_level` | 否 | `string` | 覆盖子会话思考强度；省略时继承源会话 `thinking_level`，显式传 `""` 重置为跟随模型默认，传 `null` 或非法值返回 `400 invalid_input` |
 
 > 请求体 `{}`（既未指定 `(run_id, step_no)` 也未指定 `up_to_seq`）或同时传入 `run_id` 与 `up_to_seq`（含 `up_to_seq: 0`）均返回 `400 invalid_input`。
 
@@ -324,6 +332,7 @@ X-Eri-Snapshot-Seq: 1
   "forked_up_to_seq": 3,
   "title": "从 Step 1 分叉尝试新方案",
   "active_model": "openai/gpt-5",
+  "thinking_level": "",
   "paused": false,
   "archived_at": null,
   "version": 1,
@@ -339,7 +348,7 @@ X-Eri-Snapshot-Seq: 1
 
 | HTTP 状态 | `error.code` | 典型触发原因 |
 | :---: | :--- | :--- |
-| `400` | `invalid_input` | 畸形 JSON、未知字段、非法路径/分页参数、缺失或非法 `version`、空更新体、非法 `metadata`、不存在的 `project_id`、`active_model` 语法非法、非法 `fork` 参数组合 |
+| `400` | `invalid_input` | 畸形 JSON、未知字段、非法路径/分页参数、缺失或非法 `version`、空更新体、非法 `metadata`、不存在的 `project_id`、`active_model` 语法非法、非法 `thinking_level`、非法 `fork` 参数组合 |
 | `404` | `not_found` | `session_id` 不存在、跨会话或不存在的 `run_id` / 该 Run 截至目标 `step_no` 没有消息、显式指定的 `active_model` 未在 `models.json` 配置 |
 | `405` | `method_not_allowed` | 路径匹配但 HTTP 方法不支持 |
 | `409` | `conflict` | `PATCH` 乐观锁 `version` 过期或并发写冲突；`POST /fork` 命中未收齐 `tool_result` 或切分 `tool_use`/`tool_result` 的半残步骤（`store.ErrIncompleteStep`）；裸模型名在多个 Provider 下歧义 |

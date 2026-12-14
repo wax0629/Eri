@@ -940,7 +940,9 @@ func TestSessionUpdatedEventPayloadClearsFieldsAndPreservesForkLink(t *testing.T
 	if err != nil {
 		t.Fatal(err)
 	}
-	parent, err := rt.Store().CreateSession(ctx, store.Session{ProjectID: proj.ID, Title: "Parent", ActiveModel: "openai/gpt-5"})
+	parent, err := rt.Store().CreateSession(ctx, store.Session{
+		ProjectID: proj.ID, Title: "Parent", ActiveModel: "openai/gpt-5", ThinkingLevel: model.ThinkingLevelHigh,
+	})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -966,7 +968,7 @@ func TestSessionUpdatedEventPayloadClearsFieldsAndPreservesForkLink(t *testing.T
 	_, _ = readSessionEvent(t, sub)
 
 	clearRec := doSessionRequest(handler, http.MethodPatch, "/api/sessions/"+child.ID,
-		`{"version":2,"archived":false,"project_id":null,"active_model":"","title":""}`)
+		`{"version":2,"archived":false,"project_id":null,"active_model":"","title":"","thinking_level":""}`)
 	if clearRec.Code != http.StatusOK {
 		t.Fatalf("PATCH clear status = %d (body=%s)", clearRec.Code, clearRec.Body.String())
 	}
@@ -979,7 +981,7 @@ func TestSessionUpdatedEventPayloadClearsFieldsAndPreservesForkLink(t *testing.T
 	if val, ok := raw["archived_at"]; !ok || val != nil {
 		t.Fatalf("expected explicit archived_at:null in event payload, got ok=%v val=%#v (raw=%s)", ok, val, string(ev.Data))
 	}
-	for _, key := range []string{"project_id", "active_model", "title"} {
+	for _, key := range []string{"project_id", "active_model", "title", "thinking_level"} {
 		if val, ok := raw[key]; !ok || val != "" {
 			t.Fatalf("expected explicit %s:\"\" in event payload, got ok=%v val=%#v (raw=%s)", key, ok, val, string(ev.Data))
 		}
@@ -1058,5 +1060,162 @@ func TestSessionEndpointsClosedRuntimeWithExternalStore(t *testing.T) {
 	all, err := extStore.ListSessions(ctx, store.ListSessionsFilter{IncludeArchived: true})
 	if err != nil || len(all) != 1 {
 		t.Fatalf("expected exactly 1 untouched session in external store, got len=%d err=%v", len(all), err)
+	}
+}
+
+func TestSessionAndRunThinkingLevelHTTPContract(t *testing.T) {
+	t.Parallel()
+
+	prov := &scriptedStreamProvider{
+		stepFn: func(_ context.Context, _ int, _ *model.GenerateRequest) ([]model.StreamEvent, error) {
+			return []model.StreamEvent{
+				{Type: model.StreamEventTextDelta, Delta: "ok"},
+				{Type: model.StreamEventDone, StopReason: model.StopReasonStop},
+			}, nil
+		},
+	}
+	_, rt, handler := newRunControlTestServer(t, prov)
+
+	// Override openai/gpt-5 with reasoning tiers (off/low/medium/high, default medium).
+	reasoningTrue := true
+	reasoningFalse := false
+	gpt5 := testkit.ModelCfg("gpt-5")
+	gpt5.Reasoning = &reasoningTrue
+	gpt5.DefaultThinking = model.ThinkingLevelMedium
+	gpt5.ThinkingLevelMap = testkit.ThinkingMap(map[model.ThinkingLevel]string{
+		model.ThinkingLevelOff:    "none",
+		model.ThinkingLevelLow:    "low",
+		model.ThinkingLevelMedium: "medium",
+		model.ThinkingLevelHigh:   "high",
+	})
+	plain := testkit.ModelCfg("plain-chat")
+	plain.Reasoning = &reasoningFalse
+	plain.DefaultThinking = model.ThinkingLevelOff
+	if err := rt.Models().UpsertProvider("openai", testkit.ProviderCfg(
+		"OpenAI", model.WireAPIOpenAIResponses, "https://api.openai.com/v1", gpt5, plain,
+	)); err != nil {
+		t.Fatalf("UpsertProvider: %v", err)
+	}
+	mustStartTestScheduler(t, rt)
+
+	// 1. POST /api/sessions validation & persistence.
+	for _, body := range []string{
+		`{"thinking_level":null}`,
+		`{"thinking_level":"turbo"}`,
+		`{"thinking_level":" high "}`,
+	} {
+		rec := doSessionRequest(handler, http.MethodPost, "/api/sessions", body)
+		assertAPIError(t, rec, http.StatusBadRequest, ErrCodeInvalidInput)
+	}
+
+	createRec := doSessionRequest(handler, http.MethodPost, "/api/sessions",
+		`{"title":"Think","active_model":"openai/gpt-5","thinking_level":"high"}`)
+	if createRec.Code != http.StatusCreated {
+		t.Fatalf("POST /api/sessions status = %d (body=%s)", createRec.Code, createRec.Body.String())
+	}
+	sess := decodeBodyJSON[sessionResponse](t, createRec)
+	if sess.ThinkingLevel != model.ThinkingLevelHigh {
+		t.Fatalf("created thinking_level = %q, want high", sess.ThinkingLevel)
+	}
+
+	// 2. PATCH /api/sessions/{id} supports updating only thinking_level, clearing it, and rejecting invalid values.
+	for _, body := range []string{
+		`{"version":1,"thinking_level":null}`,
+		`{"version":1,"thinking_level":"extreme"}`,
+	} {
+		rec := doSessionRequest(handler, http.MethodPatch, "/api/sessions/"+sess.ID, body)
+		assertAPIError(t, rec, http.StatusBadRequest, ErrCodeInvalidInput)
+	}
+	patchLowRec := doSessionRequest(handler, http.MethodPatch, "/api/sessions/"+sess.ID,
+		`{"version":1,"thinking_level":"low"}`)
+	if patchLowRec.Code != http.StatusOK {
+		t.Fatalf("PATCH thinking_level=low status = %d (body=%s)", patchLowRec.Code, patchLowRec.Body.String())
+	}
+	sess = decodeBodyJSON[sessionResponse](t, patchLowRec)
+	if sess.ThinkingLevel != model.ThinkingLevelLow || sess.Version != 2 {
+		t.Fatalf("patched session = %+v", sess)
+	}
+
+	// 3. POST /api/sessions/{id}/fork inherits, overrides, clears, and rejects invalid thinking_level.
+	forkBad := doSessionRequest(handler, http.MethodPost, "/api/sessions/"+sess.ID+"/fork",
+		`{"up_to_seq":0,"thinking_level":"bad"}`)
+	assertAPIError(t, forkBad, http.StatusBadRequest, ErrCodeInvalidInput)
+
+	forkInherit := decodeBodyJSON[sessionResponse](t, doSessionRequest(handler, http.MethodPost, "/api/sessions/"+sess.ID+"/fork", `{"up_to_seq":0}`))
+	if forkInherit.ThinkingLevel != model.ThinkingLevelLow {
+		t.Fatalf("fork inherit thinking_level = %q, want low", forkInherit.ThinkingLevel)
+	}
+	forkOverride := decodeBodyJSON[sessionResponse](t, doSessionRequest(handler, http.MethodPost, "/api/sessions/"+sess.ID+"/fork", `{"up_to_seq":0,"thinking_level":"max"}`))
+	if forkOverride.ThinkingLevel != model.ThinkingLevelMax {
+		t.Fatalf("fork override thinking_level = %q, want max", forkOverride.ThinkingLevel)
+	}
+	forkClear := decodeBodyJSON[sessionResponse](t, doSessionRequest(handler, http.MethodPost, "/api/sessions/"+sess.ID+"/fork", `{"up_to_seq":0,"thinking_level":""}`))
+	if forkClear.ThinkingLevel != "" {
+		t.Fatalf("fork clear thinking_level = %q, want empty", forkClear.ThinkingLevel)
+	}
+
+	// 4. POST /messages and /steer validate thinking_level and pass valid overrides through to provider.
+	for _, endpoint := range []string{"/messages", "/steer"} {
+		for _, body := range []string{
+			`{"text":"hi","thinking_level":null}`,
+			`{"text":"hi","thinking_level":"bad"}`,
+		} {
+			rec := doSessionRequest(handler, http.MethodPost, "/api/sessions/"+sess.ID+endpoint, body)
+			assertAPIError(t, rec, http.StatusBadRequest, ErrCodeInvalidInput)
+		}
+	}
+
+	// Run 1: no per-message override -> uses session low.
+	rec1 := doSessionRequest(handler, http.MethodPost, "/api/sessions/"+sess.ID+"/messages",
+		`{"idempotency_key":"http-think-1","text":"hello"}`)
+	if rec1.Code != http.StatusAccepted {
+		t.Fatalf("POST /messages status = %d (body=%s)", rec1.Code, rec1.Body.String())
+	}
+	waitForRunStatus(t, rt, sess.ID, 1, store.RunStatusCompleted)
+	if got := prov.CallAt(0).ThinkingLevel; got != model.ThinkingLevelLow {
+		t.Fatalf("run 1 provider thinking_level = %q, want low", got)
+	}
+
+	// Run 2: per-message override xhigh -> clamped to high (model ceiling).
+	rec2 := doSessionRequest(handler, http.MethodPost, "/api/sessions/"+sess.ID+"/messages",
+		`{"idempotency_key":"http-think-2","text":"hard task","thinking_level":"xhigh"}`)
+	if rec2.Code != http.StatusAccepted {
+		t.Fatalf("POST /messages(xhigh) status = %d (body=%s)", rec2.Code, rec2.Body.String())
+	}
+	waitForRunStatus(t, rt, sess.ID, 2, store.RunStatusCompleted)
+	if got := prov.CallAt(1).ThinkingLevel; got != model.ThinkingLevelHigh {
+		t.Fatalf("run 2 provider thinking_level = %q, want high (clamped from xhigh)", got)
+	}
+
+	// Run 3: clear session thinking_level -> falls back to model default (medium).
+	patchClear := doSessionRequest(handler, http.MethodPatch, "/api/sessions/"+sess.ID,
+		`{"version":2,"thinking_level":""}`)
+	if patchClear.Code != http.StatusOK {
+		t.Fatalf("PATCH clear thinking_level status = %d (body=%s)", patchClear.Code, patchClear.Body.String())
+	}
+	rec3 := doSessionRequest(handler, http.MethodPost, "/api/sessions/"+sess.ID+"/messages",
+		`{"idempotency_key":"http-think-3","text":"back to default"}`)
+	if rec3.Code != http.StatusAccepted {
+		t.Fatalf("POST /messages(default) status = %d", rec3.Code)
+	}
+	waitForRunStatus(t, rt, sess.ID, 3, store.RunStatusCompleted)
+	if got := prov.CallAt(2).ThinkingLevel; got != model.ThinkingLevelMedium {
+		t.Fatalf("run 3 provider thinking_level = %q, want medium (model default)", got)
+	}
+
+	// Run 4: non-reasoning model degrades explicit thinking_level to off cleanly.
+	patchPlain := doSessionRequest(handler, http.MethodPatch, "/api/sessions/"+sess.ID,
+		`{"version":3,"active_model":"openai/plain-chat","thinking_level":"high"}`)
+	if patchPlain.Code != http.StatusOK {
+		t.Fatalf("PATCH plain-chat status = %d (body=%s)", patchPlain.Code, patchPlain.Body.String())
+	}
+	rec4 := doSessionRequest(handler, http.MethodPost, "/api/sessions/"+sess.ID+"/messages",
+		`{"idempotency_key":"http-think-4","text":"plain"}`)
+	if rec4.Code != http.StatusAccepted {
+		t.Fatalf("POST /messages(plain) status = %d", rec4.Code)
+	}
+	waitForRunStatus(t, rt, sess.ID, 4, store.RunStatusCompleted)
+	if got := prov.CallAt(3).ThinkingLevel; got != model.ThinkingLevelOff {
+		t.Fatalf("run 4 provider thinking_level = %q, want off for non-reasoning model", got)
 	}
 }

@@ -37,6 +37,11 @@ import {
   type StepMeta,
 } from './adapters';
 import { EMPTY_DRAFT_SESSION, EMPTY_GROUPED_MODELS } from './defaults';
+import {
+  alignThinkingLevelForModel,
+  findModelThinkingCapability,
+  getThinkingLevelLabel,
+} from './thinking';
 
 const PAGE_LIMIT = 200;
 
@@ -109,6 +114,7 @@ interface PendingRetrySubmission {
   text: string;
   mode: 'send' | 'steer';
   idempotencyKey: string;
+  thinkingLevel?: DTO.ThinkingLevel | '';
 }
 
 interface SessionHydration {
@@ -177,6 +183,7 @@ export class WorkbenchController {
   private draftProjectId = '';
   private explicitDraft = false;
   private draftModelId = '';
+  private draftThinkingLevel: DTO.ThinkingLevel | '' = '';
   private hydrateToken = 0;
   private snapshotEpoch = 0;
   private selectionEpoch = 0;
@@ -376,6 +383,7 @@ export class WorkbenchController {
             forked_up_to_seq: sess.forked_up_to_seq ?? 0,
             title: sess.title ?? '',
             active_model: sess.active_model ?? '',
+            thinking_level: sess.thinking_level ?? '',
             paused: Boolean(sess.paused),
             archived_at: sess.archived_at ?? null,
             version: sess.version ?? 1,
@@ -455,6 +463,10 @@ export class WorkbenchController {
       const adaptedModels = adaptGroupedModels(this.groupedModels);
       this.draftModelId = adaptedModels[0]?.id ?? '';
     }
+    this.draftThinkingLevel = alignThinkingLevelForModel(
+      this.draftThinkingLevel,
+      findModelThinkingCapability(this.draftModelId, this.groupedModels)
+    );
 
     this.emit();
     if (sessionToHydrate) {
@@ -663,6 +675,7 @@ export class WorkbenchController {
           ...EMPTY_DRAFT_SESSION,
           projectId: resolvedDraftProjectId,
           modelId: this.draftModelId || models[0]?.id || '',
+          thinkingLevel: this.draftThinkingLevel,
         };
     const resolvedActiveId = foundActive ? foundActive.id : '';
 
@@ -720,6 +733,10 @@ export class WorkbenchController {
       if (!this.draftModelId || !adapted.some((m) => m.id === this.draftModelId)) {
         this.draftModelId = adapted[0]?.id ?? '';
       }
+      this.draftThinkingLevel = alignThinkingLevelForModel(
+        this.draftThinkingLevel,
+        findModelThinkingCapability(this.draftModelId, grouped, adapted)
+      );
       this.emit();
     } catch {
       // Keep previous model catalog on transient refresh error.
@@ -732,6 +749,14 @@ export class WorkbenchController {
     if (!this.draftModelId && this.cachedSnapshot.activeSession.modelId) {
       this.draftModelId = this.cachedSnapshot.activeSession.modelId;
     }
+    this.draftThinkingLevel = alignThinkingLevelForModel(
+      this.draftThinkingLevel,
+      findModelThinkingCapability(
+        this.draftModelId || this.cachedSnapshot.models[0]?.id,
+        this.groupedModels,
+        this.cachedSnapshot.models
+      )
+    );
     this.selectionEpoch += 1;
     this.explicitDraft = true;
     this.activeSessionId = '';
@@ -863,6 +888,7 @@ export class WorkbenchController {
             forked_up_to_seq: sess.forked_up_to_seq ?? 0,
             title: sess.title ?? '',
             active_model: sess.active_model ?? '',
+            thinking_level: sess.thinking_level ?? '',
             paused: Boolean(sess.paused),
             archived_at: sess.archived_at ?? null,
             version: sess.version ?? 1,
@@ -885,6 +911,7 @@ export class WorkbenchController {
     projectId?: string;
     title?: string;
     modelId?: string;
+    thinkingLevel?: DTO.ThinkingLevel | '';
   }): Promise<Session | null> => {
     const modelId =
       options?.modelId ??
@@ -894,6 +921,9 @@ export class WorkbenchController {
       if (options?.projectId) body.project_id = options.projectId;
       if (options?.title?.trim()) body.title = options.title.trim();
       if (modelId) body.active_model = modelId;
+      if (options?.thinkingLevel !== undefined) {
+        body.thinking_level = options.thinkingLevel;
+      }
 
       const created = await this.client.createSession(body);
       this.deletedSessionIds.delete(created.id);
@@ -903,6 +933,7 @@ export class WorkbenchController {
       this.selectionEpoch += 1;
       this.explicitDraft = false;
       this.draftProjectId = '';
+      this.draftThinkingLevel = '';
       this.activeSessionId = created.id;
       this.sessionLoading = false;
       this.emit();
@@ -1005,17 +1036,49 @@ export class WorkbenchController {
 
   setSessionModel = async (sessionId: string, modelId: string): Promise<void> => {
     const label = resolveModelLabel(modelId, this.cachedSnapshot.models) || modelId;
+    const targetCap = findModelThinkingCapability(
+      modelId,
+      this.groupedModels,
+      this.cachedSnapshot.models
+    );
     if (!sessionId) {
       this.draftModelId = modelId;
+      this.draftThinkingLevel = alignThinkingLevelForModel(this.draftThinkingLevel, targetCap);
       this.emit();
       this.notify(`已选择默认模型 ${label}`);
       return;
     }
+    const current = this.collectMergedSessions().get(sessionId);
+    const currentThinking = current?.thinking_level ?? '';
+    const alignedThinking = alignThinkingLevelForModel(currentThinking, targetCap);
+    const patch: Omit<DTO.SessionPatch, 'version'> = { active_model: modelId };
+    if (alignedThinking !== currentThinking) {
+      patch.thinking_level = alignedThinking;
+    }
     try {
-      await this.patchSessionWithRetry(sessionId, { active_model: modelId });
+      await this.patchSessionWithRetry(sessionId, patch);
       this.notify(`已切换至 ${label}`);
     } catch (error) {
       this.notify(formatApiError(error, '切换模型失败'));
+    }
+  };
+
+  setSessionThinkingLevel = async (
+    sessionId: string,
+    level: DTO.ThinkingLevel | ''
+  ): Promise<void> => {
+    const levelDesc = level ? getThinkingLevelLabel(level) : '默认（跟随模型）';
+    if (!sessionId) {
+      this.draftThinkingLevel = level;
+      this.emit();
+      this.notify(`思考强度已设为${levelDesc}`);
+      return;
+    }
+    try {
+      await this.patchSessionWithRetry(sessionId, { thinking_level: level });
+      this.notify(`思考强度已设为${levelDesc}`);
+    } catch (error) {
+      this.notify(formatApiError(error, '切换思考强度失败'));
     }
   };
 
@@ -1041,7 +1104,8 @@ export class WorkbenchController {
 
   sendUserMessage = async (
     content: string,
-    mode: 'send' | 'steer' = 'send'
+    mode: 'send' | 'steer' = 'send',
+    options?: { thinkingLevel?: DTO.ThinkingLevel | '' }
   ): Promise<boolean> => {
     const trimmed = content.trim();
     if (!trimmed) return false;
@@ -1052,6 +1116,7 @@ export class WorkbenchController {
         projectId: this.cachedSnapshot.draftProjectId || undefined,
         title: deriveInitialTitle(trimmed),
         modelId: this.draftModelId || this.cachedSnapshot.models[0]?.id || undefined,
+        thinkingLevel: this.draftThinkingLevel || undefined,
       });
       if (!created) return false;
       sid = created.id;
@@ -1074,21 +1139,30 @@ export class WorkbenchController {
     const savedRetry = this.pendingRetrySubmission.get(sid);
     let effectiveMode: 'send' | 'steer';
     let idempotencyKey: string;
-    if (savedRetry && savedRetry.text === trimmed) {
+    let effectiveThinkingLevel = options?.thinkingLevel;
+    if (
+      savedRetry &&
+      savedRetry.text === trimmed &&
+      savedRetry.thinkingLevel === options?.thinkingLevel
+    ) {
       effectiveMode = savedRetry.mode;
       idempotencyKey = savedRetry.idempotencyKey;
+      effectiveThinkingLevel = savedRetry.thinkingLevel;
     } else {
       this.pendingRetrySubmission.delete(sid);
       effectiveMode = mode === 'steer' || isRunning ? 'steer' : 'send';
       idempotencyKey = createIdempotencyKey(effectiveMode === 'steer' ? 'web-steer' : 'web-msg');
     }
 
+    const inputPayload: DTO.UserInput = {
+      text: trimmed,
+      idempotency_key: idempotencyKey,
+      ...(effectiveThinkingLevel !== undefined ? { thinking_level: effectiveThinkingLevel } : {}),
+    };
+
     if (effectiveMode === 'steer') {
       try {
-        const res = await this.client.steer(sid, {
-          text: trimmed,
-          idempotency_key: idempotencyKey,
-        });
+        const res = await this.client.steer(sid, inputPayload);
         this.pendingRetrySubmission.delete(sid);
         const liveInbox = this.eventState?.inbox.get(res.event_id);
         const alreadyFinalized =
@@ -1118,6 +1192,7 @@ export class WorkbenchController {
             text: trimmed,
             mode: effectiveMode,
             idempotencyKey,
+            thinkingLevel: effectiveThinkingLevel,
           });
         } else {
           this.pendingRetrySubmission.delete(sid);
@@ -1128,10 +1203,7 @@ export class WorkbenchController {
     }
 
     try {
-      await this.client.sendMessage(sid, {
-        text: trimmed,
-        idempotency_key: idempotencyKey,
-      });
+      await this.client.sendMessage(sid, inputPayload);
       this.pendingRetrySubmission.delete(sid);
       if (this.cachedSnapshot.inboxPausedBySession[sid]) {
         this.notify('消息已加入待执行队列，恢复会话队列后将自动处理');
@@ -1143,6 +1215,7 @@ export class WorkbenchController {
           text: trimmed,
           mode: effectiveMode,
           idempotencyKey,
+          thinkingLevel: effectiveThinkingLevel,
         });
       } else {
         this.pendingRetrySubmission.delete(sid);

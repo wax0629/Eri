@@ -30,7 +30,7 @@ type SessionData = { session_id: string } & (
   | { action: 'deleted' }
   | ({ action: 'forked'; source_run_id?: string; source_step_no?: number } &
     Pick<Session, 'parent_session_id' | 'forked_up_to_seq'> &
-    Partial<Pick<Session, 'project_id' | 'title' | 'active_model'>>)
+    Partial<Pick<Session, 'project_id' | 'title' | 'active_model' | 'thinking_level'>>)
   | ({ action: 'created' | 'updated' | 'paused' | 'resumed' } &
     Omit<Session, 'id' | 'metadata' | 'created_at'>)
 );
@@ -38,7 +38,7 @@ type RunData = { run_id: string } &
   Pick<Run, 'session_id' | 'status' | 'current_step' | 'epoch' | 'usage_total'> &
   Partial<Pick<Run, 'stop_reason' | 'error_message'>>;
 type MessageData = { message_id: string; usage?: Usage } &
-  Omit<Message, 'id' | 'created_at' | 'metadata' | 'usage' | 'thinking_level'>;
+  Omit<Message, 'id' | 'created_at' | 'metadata' | 'usage'>;
 type ActionData = { action_id: string } &
   Pick<Action, 'action_index' | 'tool_use_id' | 'tool_name' | 'side_effect' | 'state'> &
   Partial<Pick<Action, 'resolved_target' | 'result_summary' | 'error_message' | 'edit_diff_ref'>>;

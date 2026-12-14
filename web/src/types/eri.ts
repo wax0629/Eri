@@ -1,5 +1,10 @@
 import { createContext, useContext, type ReactNode } from 'react';
-import type { GroupedModels, RuntimeCapabilities } from '../api/client';
+import type {
+  GroupedModels,
+  RuntimeCapabilities,
+  ThinkingLevel,
+  ThinkingMap,
+} from '../api/client';
 
 /* ============================================================================
  * Eri 4-Layer Architecture Contracts
@@ -33,6 +38,9 @@ export interface ModelOption {
   wireProtocol: string;
   contextWindow: string;
   isFavorite?: boolean;
+  reasoning?: boolean;
+  defaultThinking?: ThinkingLevel;
+  thinkingLevelMap?: ThinkingMap;
 }
 
 /**
@@ -58,6 +66,7 @@ export interface Session {
   subtitle?: string;
   updatedAt: string;
   modelId: string;
+  thinkingLevel?: ThinkingLevel | '';
   status: 'idle' | 'running' | 'paused' | 'attention_unknown';
   bindingMode: WorkspaceBindingMode;
   /** Local machine bound directory when bindingMode === 'bound_repo' */
@@ -384,6 +393,7 @@ export interface WorkbenchStateContextValue {
     projectId?: string;
     title?: string;
     modelId?: string;
+    thinkingLevel?: ThinkingLevel | '';
   }) => Promise<Session | null>;
   renameSession?: (sessionId: string, title: string) => Promise<Session | null>;
   archiveSession?: (sessionId: string) => Promise<boolean>;
@@ -391,6 +401,10 @@ export interface WorkbenchStateContextValue {
   refreshModels?: () => Promise<void>;
   setSessionBindingMode: (sessionId: string, mode: WorkspaceBindingMode) => void;
   setSessionModel: (sessionId: string, modelId: string) => void | Promise<void>;
+  setSessionThinkingLevel?: (
+    sessionId: string,
+    level: ThinkingLevel | ''
+  ) => void | Promise<void>;
   inboxEvents?: InboxEvent[];
   inboxPausedBySession: Record<string, boolean>;
   toggleSessionPause: (sessionId: string) => void | Promise<void>;
@@ -409,7 +423,11 @@ export interface WorkbenchStateContextValue {
   flushQueuedSteerNow: (steerId: string) => void | Promise<void>;
   abortActiveRun: () => void | Promise<void>;
   resumeActiveRun: () => void;
-  sendUserMessage: (content: string, mode?: 'send' | 'steer') => void | Promise<boolean>;
+  sendUserMessage: (
+    content: string,
+    mode?: 'send' | 'steer',
+    options?: { thinkingLevel?: ThinkingLevel | '' }
+  ) => void | Promise<boolean>;
   resolveUnknownAction: (
     sessionId: string,
     actionId: string,

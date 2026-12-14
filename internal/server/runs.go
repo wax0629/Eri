@@ -18,12 +18,14 @@ type userInputRequest struct {
 	IdempotencyKey patchField[string]            `json:"idempotency_key"`
 	Text           patchField[string]            `json:"text"`
 	Blocks         patchField[[]json.RawMessage] `json:"blocks"`
+	ThinkingLevel  patchField[string]            `json:"thinking_level"`
 }
 
 type parsedUserInput struct {
 	idempotencyKey string
 	text           string
 	blocks         []model.ContentBlock
+	thinkingLevel  model.ThinkingLevel
 }
 
 type sendMessageResponse struct {
@@ -169,6 +171,7 @@ func (s *Server) handleSendSessionMessage(w http.ResponseWriter, r *http.Request
 		SessionID:      sessionID,
 		Text:           input.text,
 		Blocks:         input.blocks,
+		ThinkingLevel:  input.thinkingLevel,
 	})
 	if err != nil {
 		writeAPIError(w, err)
@@ -304,6 +307,7 @@ func (s *Server) handleSteerSession(w http.ResponseWriter, r *http.Request) {
 		SessionID:      sessionID,
 		Text:           input.text,
 		Blocks:         input.blocks,
+		ThinkingLevel:  input.thinkingLevel,
 	})
 	if err != nil {
 		writeAPIError(w, err)
@@ -499,6 +503,10 @@ func parseUserInputRequest(w http.ResponseWriter, r *http.Request) (parsedUserIn
 		idemKey = newIdempotencyKey()
 	}
 
+	thinkingLevel, err := validateOptionalThinkingLevel(req.ThinkingLevel)
+	if err != nil {
+		return parsedUserInput{}, err
+	}
 	if req.Text.set && req.Text.null {
 		return parsedUserInput{}, invalidFieldError("text", "text must not be null")
 	}
@@ -525,6 +533,7 @@ func parseUserInputRequest(w http.ResponseWriter, r *http.Request) (parsedUserIn
 		return parsedUserInput{
 			idempotencyKey: idemKey,
 			blocks:         blocks,
+			thinkingLevel:  thinkingLevel,
 		}, nil
 	case req.Text.set:
 		if strings.TrimSpace(req.Text.value) == "" {
@@ -533,6 +542,7 @@ func parseUserInputRequest(w http.ResponseWriter, r *http.Request) (parsedUserIn
 		return parsedUserInput{
 			idempotencyKey: idemKey,
 			text:           req.Text.value,
+			thinkingLevel:  thinkingLevel,
 		}, nil
 	default:
 		return parsedUserInput{}, newAPIError(http.StatusBadRequest, ErrCodeInvalidInput, "either text or blocks is required", nil)

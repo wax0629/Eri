@@ -92,18 +92,20 @@ type ForkRequest struct {
 	UpToSeq         int64
 	Title           string
 	ActiveModel     string
+	ThinkingLevel   *model.ThinkingLevel
 }
 
 type sessionForkEventData struct {
-	Action          string `json:"action"`
-	SessionID       string `json:"session_id"`
-	ParentSessionID string `json:"parent_session_id,omitempty"`
-	ProjectID       string `json:"project_id,omitempty"`
-	ForkedUpToSeq   int64  `json:"forked_up_to_seq"`
-	Title           string `json:"title,omitempty"`
-	ActiveModel     string `json:"active_model,omitempty"`
-	SourceRunID     string `json:"source_run_id,omitempty"`
-	SourceStepNo    *int   `json:"source_step_no,omitempty"`
+	Action          string              `json:"action"`
+	SessionID       string              `json:"session_id"`
+	ParentSessionID string              `json:"parent_session_id,omitempty"`
+	ProjectID       string              `json:"project_id,omitempty"`
+	ForkedUpToSeq   int64               `json:"forked_up_to_seq"`
+	Title           string              `json:"title,omitempty"`
+	ActiveModel     string              `json:"active_model,omitempty"`
+	ThinkingLevel   model.ThinkingLevel `json:"thinking_level"`
+	SourceRunID     string              `json:"source_run_id,omitempty"`
+	SourceStepNo    *int                `json:"source_step_no,omitempty"`
 }
 
 // ForkSession atomically creates a child session containing immutable history messages with
@@ -136,6 +138,7 @@ func (r *Runtime) ForkSession(ctx context.Context, req ForkRequest) (store.Sessi
 		UpToSeq:         req.UpToSeq,
 		Title:           req.Title,
 		ActiveModel:     req.ActiveModel,
+		ThinkingLevel:   req.ThinkingLevel,
 	})
 	if err != nil {
 		return store.Session{}, err
@@ -149,6 +152,7 @@ func (r *Runtime) ForkSession(ctx context.Context, req ForkRequest) (store.Sessi
 		ForkedUpToSeq:   forked.ForkedUpToSeq,
 		Title:           forked.Title,
 		ActiveModel:     forked.ActiveModel,
+		ThinkingLevel:   forked.ThinkingLevel,
 	}
 	if req.UpToSeq == 0 && req.RunID != "" {
 		stepNo := req.StepNo

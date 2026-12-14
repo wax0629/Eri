@@ -221,6 +221,7 @@
 | `idempotency_key` | 否 | `string` | 省略或 `""` 时服务端生成唯一键 `idem_<24hex>`；传入 `null`、纯空白或含控制字符返回 `400 invalid_input`。 |
 | `text` | 条件必填 | `string` | 纯文本用户输入（去首尾空白后必须非空；不可传 `null`）。**与 `blocks` 严格互斥**。 |
 | `blocks` | 条件必填 | `array` | 结构化用户输入块数组（必须非空；不可传 `null`）。**与 `text` 严格互斥**。 |
+| `thinking_level` | 否 | `string` | 可选单轮思考强度覆盖（`""` \| `"off"` \| `"low"` \| `"medium"` \| `"high"` \| `"xhigh"` \| `"max"` \| `"ultra"`；传 `null` 或非法值返回 `400 invalid_input`）。省略或 `""` 时回退到会话级 `thinking_level`，再回退到模型 `default_thinking`；多条消息合批认领时取最后一条非空值；执行时经 `ClampThinkingLevel` 按目标模型能力安全降级（非推理模型自动为 `"off"`，未映射档位向下钳位）。 |
 
 #### `text` 与 `blocks` 互斥规则与外部块安全白名单
 1. **`text` 与 `blocks` 二选一**：同一请求中同时出现 `text` 与 `blocks` 字段（即使其中一个为空串 `""` 或空数组 `[]`），或两者均未提供，一律返回 `400 invalid_input`。
@@ -368,7 +369,7 @@ Content-Type: application/json; charset=utf-8
 
 调用 `Runtime.Steer` 幂等提交 `type = "steer"` 事件并原子路由，保证在 Run `stop` / `BeforeRunEnd` 终结边界达到「恰好处理一次」（Issue `#5 §3.2 #7`）。
 
-* **请求体**：与 `POST /api/sessions/{session_id}/messages` 完全一致（支持 `idempotency_key`、`text` 或 `blocks`，同传互斥且仅允许 `"text"` / `"media"` 块；跨会话或与 `user_message` 跨类型复用键返回 `409 conflict`；会话不存在返回 `404 not_found`）。
+* **请求体**：与 `POST /api/sessions/{session_id}/messages` 完全一致（支持 `idempotency_key`、`text` 或 `blocks` 及可选 `thinking_level`，`text`/`blocks` 同传互斥且仅允许 `"text"` / `"media"` 块；并入活跃 Run 的 `steer` 若携带非空 `thinking_level`，会更新该 Run 后续推理步骤的目标思考强度；跨会话或与 `user_message` 跨类型复用键返回 `409 conflict`；会话不存在返回 `404 not_found`）。
 * **成功响应 (`202 Accepted`)**：返回 `SteerResponse`（见第 2.2 节），完整暴露三种 `disposition` 与 `event_status`：
   * **`merged_active_run`**：当前有活跃 Run 未进入终结提交，插话已并入该 Run 队列将在本步/下步入口消费（首次 `duplicate: false, event_status: "pending"`；已被消费后重试 `duplicate: true, event_status: "claimed"`）；
   * **`queued_next_run`**：当前无活跃可合并 Run，已落盘 `event_inbox` 等待或拉起下一次 Run（`event_status: "pending"`）；
@@ -440,7 +441,7 @@ Content-Type: application/json; charset=utf-8
 
 | HTTP 状态 | `error.code` | 典型触发原因 |
 | :---: | :--- | :--- |
-| `400` | `invalid_input` | 畸形 JSON、未知字段、尾随 token、空体/顶层 `null`、`text` 与 `blocks` 同传或均空、`blocks` 含非 `text`/`media` 块或夹带伪造内部字段、非法路径参数、非法 `limit` 或无效/跨会话 `marker` |
+| `400` | `invalid_input` | 畸形 JSON、未知字段、尾随 token、空体/顶层 `null`、`text` 与 `blocks` 同传或均空、`blocks` 含非 `text`/`media` 块或夹带伪造内部字段、非法 `thinking_level`、非法路径参数、非法 `limit` 或无效/跨会话 `marker` |
 | `403` | `forbidden` | 非安全写入请求未通过跨站来源校验 |
 | `404` | `not_found` | `session_id`、`event_id` 或 `run_id` 不存在（含 `POST /api/runs/{run_id}/abort` 与 `GET /api/runs/{run_id}/actions`） |
 | `405` | `method_not_allowed` | 路径存在但 HTTP Method 不受支持（附带 `Allow` 响应头） |

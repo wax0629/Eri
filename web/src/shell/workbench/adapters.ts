@@ -70,6 +70,9 @@ export function adaptCatalogEntry(entry: DTO.CatalogEntry, isFavorite = false): 
     wireProtocol: formatWireAPI(entry.spec.wire_api),
     contextWindow: formatContextWindow(entry.spec.context_window),
     isFavorite,
+    reasoning: entry.spec.reasoning,
+    defaultThinking: entry.spec.default_thinking,
+    thinkingLevelMap: entry.spec.thinking_level_map,
   };
 }
 
@@ -268,6 +271,7 @@ export function adaptSessionsAndRuntime(
       rawTitle,
       updatedAt: formatShortTimestamp(dto.updated_at ?? dto.created_at),
       modelId: dto.active_model ?? '',
+      thinkingLevel: dto.thinking_level ?? '',
       status,
       bindingMode: 'unbound_chat',
       localDir: null,

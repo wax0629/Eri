@@ -23,9 +23,10 @@ const (
 // Blocks takes precedence when non-empty; otherwise non-empty Text is wrapped as a text block.
 // If EventID is non-empty, CommitRunStep marks that event_inbox row claimed atomically with message persistence.
 type SteerInput struct {
-	EventID string               `json:"event_id,omitempty"`
-	Text    string               `json:"text,omitempty"`
-	Blocks  []model.ContentBlock `json:"blocks,omitempty"`
+	EventID       string               `json:"event_id,omitempty"`
+	Text          string               `json:"text,omitempty"`
+	Blocks        []model.ContentBlock `json:"blocks,omitempty"`
+	ThinkingLevel model.ThinkingLevel  `json:"thinking_level,omitempty"`
 }
 
 // RunExecOptions configures a single ExecuteRun invocation.
@@ -75,20 +76,21 @@ type RunStepEventData struct {
 
 // MessageEventData is the JSON payload emitted in EventMessageAppended events.
 type MessageEventData struct {
-	MessageID    string               `json:"message_id"`
-	SessionID    string               `json:"session_id"`
-	Seq          int64                `json:"seq"`
-	RunID        string               `json:"run_id,omitempty"`
-	StepNo       int                  `json:"step_no"`
-	Role         model.Role           `json:"role"`
-	Content      []model.ContentBlock `json:"content"`
-	Provider     string               `json:"provider,omitempty"`
-	WireAPI      model.WireAPI        `json:"wire_api,omitempty"`
-	Model        string               `json:"model,omitempty"`
-	StopReason   model.StopReason     `json:"stop_reason,omitempty"`
-	ErrorMessage string               `json:"error_message,omitempty"`
-	Usage        *model.Usage         `json:"usage,omitempty"`
-	Cost         model.Cost           `json:"cost"`
+	MessageID     string               `json:"message_id"`
+	SessionID     string               `json:"session_id"`
+	Seq           int64                `json:"seq"`
+	RunID         string               `json:"run_id,omitempty"`
+	StepNo        int                  `json:"step_no"`
+	Role          model.Role           `json:"role"`
+	Content       []model.ContentBlock `json:"content"`
+	Provider      string               `json:"provider,omitempty"`
+	WireAPI       model.WireAPI        `json:"wire_api,omitempty"`
+	Model         string               `json:"model,omitempty"`
+	ThinkingLevel model.ThinkingLevel  `json:"thinking_level,omitempty"`
+	StopReason    model.StopReason     `json:"stop_reason,omitempty"`
+	ErrorMessage  string               `json:"error_message,omitempty"`
+	Usage         *model.Usage         `json:"usage,omitempty"`
+	Cost          model.Cost           `json:"cost"`
 }
 
 // ExecuteRun drives a single Run through multi-step inference, tool execution, LoopHooks,
@@ -161,17 +163,18 @@ func (r *Runtime) executeRun(ctx context.Context, run store.Run, opts RunExecOpt
 	if maxSteps <= 0 {
 		maxSteps = DefaultMaxSteps
 	}
+	activeOpts := opts
 	for {
 		var cont bool
 		var err error
-		run, cont, err = r.executeStep(ctx, run, maxSteps, opts)
+		run, cont, err = r.executeStep(ctx, run, maxSteps, &activeOpts)
 		if err != nil || !cont {
 			return run, err
 		}
 	}
 }
 
-func (r *Runtime) executeStep(ctx context.Context, run store.Run, maxSteps int, opts RunExecOptions) (store.Run, bool, error) {
+func (r *Runtime) executeStep(ctx context.Context, run store.Run, maxSteps int, opts *RunExecOptions) (store.Run, bool, error) {
 	if ctx.Err() != nil {
 		out, err := r.abortRun(ctx, run, nil, nil, "")
 		return out, false, err
@@ -183,6 +186,7 @@ func (r *Runtime) executeStep(ctx context.Context, run store.Run, maxSteps int, 
 	}
 
 	if steers := drainSteers(opts.DrainSteers); len(steers) > 0 {
+		applySteerThinking(opts, steers)
 		var err error
 		if run, _, err = r.commitSteerMessages(ctx, run, stepNo, steers); err != nil {
 			out, cerr := r.abortOrFail(ctx, run, "", nil, nil, err)
@@ -210,7 +214,7 @@ func (r *Runtime) executeStep(ctx context.Context, run store.Run, maxSteps int, 
 
 	req, err := r.ctxBuilder.Build(ctx, BuildRequestInput{
 		Session: sess, Run: run, StepNo: stepNo, ModelSpec: spec,
-		DesiredThinking: opts.DesiredThinking, Layer4Prompts: layer4Prompts,
+		DesiredThinking: cmp.Or(opts.DesiredThinking, sess.ThinkingLevel), Layer4Prompts: layer4Prompts,
 	})
 	if err != nil {
 		out, ferr := r.abortOrFail(ctx, run, "", nil, nil, err)
@@ -324,7 +328,7 @@ func (r *Runtime) handleStopBranch(
 	stepNo, maxSteps int,
 	msg store.StoredMessage,
 	lastMsg model.Message,
-	opts RunExecOptions,
+	opts *RunExecOptions,
 ) (store.Run, bool, error) {
 	commitRes, err := r.commitRunStepAndPublish(ctx, store.CommitRunStepParams{
 		RunID: run.ID, ExpectedEpoch: run.Epoch, StepNo: &stepNo,
@@ -339,6 +343,7 @@ func (r *Runtime) handleStopBranch(
 
 	if nextStep <= maxSteps {
 		if steers := drainSteers(opts.DrainSteers); len(steers) > 0 {
+			applySteerThinking(opts, steers)
 			var appended bool
 			if run, appended, err = r.commitSteerMessages(ctx, run, nextStep, steers); err != nil {
 				out, cerr := r.abortOrFail(ctx, run, "", nil, nil, err)
@@ -370,6 +375,7 @@ func (r *Runtime) handleStopBranch(
 		} else {
 			steers, ok := opts.TryBeginFinalize()
 			if len(steers) > 0 {
+				applySteerThinking(opts, steers)
 				if run, _, err = r.commitSteerMessages(ctx, run, nextStep, steers); err != nil {
 					out, cerr := r.abortOrFail(ctx, run, "", nil, nil, err)
 					return out, false, cerr
@@ -887,8 +893,20 @@ func (r *Runtime) publishMessageAppended(m store.StoredMessage) {
 	r.publishJSON(EventMessageAppended, m.SessionID, m.RunID, m.StepNo, MessageEventData{
 		MessageID: m.ID, SessionID: m.SessionID, Seq: m.Seq, RunID: m.RunID, StepNo: m.StepNo,
 		Role: m.Role, Content: content, Provider: m.Provider, WireAPI: m.WireAPI, Model: m.Model,
-		StopReason: m.StopReason, ErrorMessage: m.ErrorMessage, Usage: m.Usage.Clone(), Cost: m.Cost.Clone(),
+		ThinkingLevel: m.ThinkingLevel, StopReason: m.StopReason, ErrorMessage: m.ErrorMessage,
+		Usage: m.Usage.Clone(), Cost: m.Cost.Clone(),
 	})
+}
+
+func applySteerThinking(opts *RunExecOptions, steers []SteerInput) {
+	if opts == nil {
+		return
+	}
+	for _, s := range steers {
+		if s.ThinkingLevel != "" && s.ThinkingLevel.IsValid() {
+			opts.DesiredThinking = s.ThinkingLevel
+		}
+	}
 }
 
 func (r *Runtime) publishJSON(evType EventType, sessionID, runID string, stepNo int, payload any) {

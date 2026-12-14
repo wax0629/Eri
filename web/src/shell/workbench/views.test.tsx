@@ -515,4 +515,122 @@ describe('Core Shell UI invariants', () => {
     expect(sessionButton).toContain('group-focus-within:pr-[32px]');
     expect(html).not.toContain('color:var(--text-faint)');
   });
+
+  it('shows borderless thinking-level switcher in ComposerBar only for reasoning models with mapped tiers', () => {
+    const reasoningGrouped = {
+      favorites: [],
+      providers: [
+        {
+          provider_id: 'openai',
+          provider_name: 'OpenAI',
+          models: [
+            {
+              ref: 'openai/gpt-5',
+              provider_id: 'openai',
+              spec: {
+                provider: 'openai',
+                model: 'gpt-5',
+                display_name: 'GPT-5',
+                wire_api: 'openai-responses' as const,
+                reasoning: true,
+                default_thinking: 'medium' as const,
+                thinking_level_map: {
+                  off: 'none',
+                  low: 'low',
+                  medium: 'medium',
+                  high: 'high',
+                },
+              },
+            },
+            {
+              ref: 'openai/gpt-4o-mini',
+              provider_id: 'openai',
+              spec: {
+                provider: 'openai',
+                model: 'gpt-4o-mini',
+                display_name: 'GPT-4o mini',
+                wire_api: 'openai-responses' as const,
+                reasoning: false,
+                default_thinking: 'off' as const,
+              },
+            },
+          ],
+        },
+      ],
+    };
+
+    const models = [
+      {
+        id: 'openai/gpt-5',
+        label: 'GPT-5',
+        provider: 'openai',
+        wireProtocol: 'OpenAI Responses',
+        contextWindow: '400K',
+        reasoning: true,
+        defaultThinking: 'medium' as const,
+        thinkingLevelMap: { off: 'none', low: 'low', medium: 'medium', high: 'high' },
+      },
+      {
+        id: 'openai/gpt-4o-mini',
+        label: 'GPT-4o mini',
+        provider: 'openai',
+        wireProtocol: 'OpenAI Responses',
+        contextWindow: '128K',
+        reasoning: false,
+        defaultThinking: 'off' as const,
+      },
+    ];
+
+    // 1. Reasoning model with default thinking_level="" shows effective default label ("中").
+    const defaultHtml = renderWithWorkbench(
+      {
+        models,
+        groupedModels: reasoningGrouped,
+        activeSession: {
+          ...EMPTY_DRAFT_SESSION,
+          id: 'ses_r1',
+          modelId: 'openai/gpt-5',
+          thinkingLevel: '',
+        },
+      },
+      <ComposerBar />
+    );
+    expect(defaultHtml).toContain('data-testid="thinking-level-trigger"');
+    expect(defaultHtml).toContain('aria-label="思考强度：默认（中）"');
+    expect(defaultHtml).not.toContain('active:scale');
+    expect(defaultHtml).not.toContain('background-color:transparent');
+
+    // 2. Explicit thinking_level="high" updates label and aria-label.
+    const highHtml = renderWithWorkbench(
+      {
+        models,
+        groupedModels: reasoningGrouped,
+        activeSession: {
+          ...EMPTY_DRAFT_SESSION,
+          id: 'ses_r2',
+          modelId: 'openai/gpt-5',
+          thinkingLevel: 'high',
+        },
+      },
+      <ComposerBar />
+    );
+    expect(highHtml).toContain('data-testid="thinking-level-trigger"');
+    expect(highHtml).toContain('aria-label="思考强度：高"');
+
+    // 3. Non-reasoning model hides the thinking switcher completely.
+    const plainHtml = renderWithWorkbench(
+      {
+        models,
+        groupedModels: reasoningGrouped,
+        activeSession: {
+          ...EMPTY_DRAFT_SESSION,
+          id: 'ses_plain',
+          modelId: 'openai/gpt-4o-mini',
+          thinkingLevel: '',
+        },
+      },
+      <ComposerBar />
+    );
+    expect(plainHtml).not.toContain('data-testid="thinking-level-trigger"');
+  });
 });

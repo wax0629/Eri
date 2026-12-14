@@ -34,11 +34,13 @@ type SendUserMessageRequest struct {
 	SessionID      string               `json:"session_id"`
 	Text           string               `json:"text,omitempty"`
 	Blocks         []model.ContentBlock `json:"blocks,omitempty"`
+	ThinkingLevel  model.ThinkingLevel  `json:"thinking_level,omitempty"`
 }
 
 type inboxUserPayload struct {
-	Text   string               `json:"text,omitempty"`
-	Blocks []model.ContentBlock `json:"blocks,omitempty"`
+	Text          string               `json:"text,omitempty"`
+	Blocks        []model.ContentBlock `json:"blocks,omitempty"`
+	ThinkingLevel model.ThinkingLevel  `json:"thinking_level,omitempty"`
 }
 
 type slotPhase uint8
@@ -62,17 +64,18 @@ type activeSessionSlot struct {
 }
 
 type sessionLifecycleEventData struct {
-	Action          string     `json:"action"`
-	SessionID       string     `json:"session_id"`
-	ProjectID       string     `json:"project_id"`
-	ParentSessionID string     `json:"parent_session_id"`
-	ForkedUpToSeq   int64      `json:"forked_up_to_seq"`
-	Title           string     `json:"title"`
-	ActiveModel     string     `json:"active_model"`
-	Paused          bool       `json:"paused"`
-	ArchivedAt      *time.Time `json:"archived_at"`
-	Version         int64      `json:"version"`
-	UpdatedAt       time.Time  `json:"updated_at"`
+	Action          string              `json:"action"`
+	SessionID       string              `json:"session_id"`
+	ProjectID       string              `json:"project_id"`
+	ParentSessionID string              `json:"parent_session_id"`
+	ForkedUpToSeq   int64               `json:"forked_up_to_seq"`
+	Title           string              `json:"title"`
+	ActiveModel     string              `json:"active_model"`
+	ThinkingLevel   model.ThinkingLevel `json:"thinking_level"`
+	Paused          bool                `json:"paused"`
+	ArchivedAt      *time.Time          `json:"archived_at"`
+	Version         int64               `json:"version"`
+	UpdatedAt       time.Time           `json:"updated_at"`
 }
 
 // Start idempotently starts the bounded event_inbox worker pool after ensuring
@@ -204,7 +207,7 @@ func (r *Runtime) SendUserMessage(ctx context.Context, req SendUserMessageReques
 		return store.InboxEvent{}, false, ErrRuntimeClosed
 	}
 
-	raw, _, err := marshalUserPayload(req.Text, req.Blocks, "user message")
+	raw, _, err := marshalUserPayload(req.Text, req.Blocks, req.ThinkingLevel, "user message")
 	if err != nil {
 		return store.InboxEvent{}, false, err
 	}
@@ -283,6 +286,7 @@ func (r *Runtime) publishSessionLifecycleEvent(action string, sess store.Session
 		ForkedUpToSeq:   sess.ForkedUpToSeq,
 		Title:           sess.Title,
 		ActiveModel:     sess.ActiveModel,
+		ThinkingLevel:   sess.ThinkingLevel,
 		Paused:          sess.Paused,
 		ArchivedAt:      archivedAt,
 		Version:         sess.Version,
@@ -420,6 +424,7 @@ func (r *Runtime) executeClaimedSessionBatch(
 	r.publishRunEvent(EventRunStarted, run)
 
 	execOpts := RunExecOptions{
+		DesiredThinking:  extractBatchDesiredThinking(claimed.Events),
 		DrainSteers:      slot.drainSteers,
 		TryBeginFinalize: slot.tryBeginFinalize,
 	}
@@ -671,8 +676,12 @@ func (r *Runtime) reconcileAndFinalizeRun(
 	return res.Run, nil
 }
 
-func marshalUserPayload(text string, blocks []model.ContentBlock, kind string) (json.RawMessage, []model.ContentBlock, error) {
+func marshalUserPayload(text string, blocks []model.ContentBlock, thinkingLevel model.ThinkingLevel, kind string) (json.RawMessage, []model.ContentBlock, error) {
+	if thinkingLevel != "" && !thinkingLevel.IsValid() {
+		return nil, nil, fmt.Errorf("%w: invalid thinking_level %q", store.ErrInvalidInput, thinkingLevel)
+	}
 	var payload inboxUserPayload
+	payload.ThinkingLevel = thinkingLevel
 	var cloned []model.ContentBlock
 	if len(blocks) > 0 {
 		if err := validateUserBlocks(blocks); err != nil {
@@ -696,6 +705,21 @@ func marshalUserPayload(text string, blocks []model.ContentBlock, kind string) (
 	return raw, cloned, nil
 }
 
+func extractBatchDesiredThinking(events []store.InboxEvent) model.ThinkingLevel {
+	var desired model.ThinkingLevel
+	for _, ev := range events {
+		trimmed := bytes.TrimSpace(ev.Payload)
+		if len(trimmed) == 0 {
+			continue
+		}
+		var p inboxUserPayload
+		if json.Unmarshal(trimmed, &p) == nil && p.ThinkingLevel != "" && p.ThinkingLevel.IsValid() {
+			desired = p.ThinkingLevel
+		}
+	}
+	return desired
+}
+
 func validateUserBlocks(blocks []model.ContentBlock) error {
 	for _, blk := range blocks {
 		if !blk.Type.IsValid() {
@@ -716,6 +740,9 @@ func validateInboxEventPayload(evType string, payload json.RawMessage) error {
 	var p inboxUserPayload
 	if err := json.Unmarshal(trimmed, &p); err != nil {
 		return fmt.Errorf("%w: decode %s payload: %w", store.ErrInvalidInput, evType, err)
+	}
+	if p.ThinkingLevel != "" && !p.ThinkingLevel.IsValid() {
+		return fmt.Errorf("%w: invalid thinking_level %q", store.ErrInvalidInput, p.ThinkingLevel)
 	}
 	if len(p.Blocks) > 0 {
 		return validateUserBlocks(p.Blocks)
