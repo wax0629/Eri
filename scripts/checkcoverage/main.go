@@ -217,9 +217,11 @@ func classifyTier(relPkg, filePath string) coverageTier {
 	if hasPrefixDir(relPkg, "pkg/core") {
 		return tierCore
 	}
+	if strings.HasPrefix(relPkg, "pkg/modules/") {
+		return tierStandard
+	}
 	for _, prefix := range []string{
 		"pkg/tools",
-		"pkg/modules",
 		"internal/cli",
 		"internal/server",
 		"internal/builtin",

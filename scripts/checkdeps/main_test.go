@@ -131,12 +131,34 @@ func TestValidatePackagesRejectsViolations(t *testing.T) {
 			wantSub: "pkg/modules/workspace -> internal/server",
 		},
 		{
-			name: "legacy pkg/ext package is not whitelisted",
+			name: "legacy pkg/ext package without internal imports is rejected",
 			pkg: goListPkg{
 				ImportPath: modulePath + "/pkg/ext/coding",
+				Imports:    []string{"os"},
+			},
+			wantSub: "pkg/ext/coding: package path is not whitelisted",
+		},
+		{
+			name: "removed pkg/core/tool package with zero imports is rejected",
+			pkg: goListPkg{
+				ImportPath: modulePath + "/pkg/core/tool",
+			},
+			wantSub: "pkg/core/tool: package path is not whitelisted",
+		},
+		{
+			name: "bare pkg/modules root package is rejected",
+			pkg: goListPkg{
+				ImportPath: modulePath + "/pkg/modules",
 				Imports:    []string{modulePath + "/pkg/core"},
 			},
-			wantSub: "pkg/ext/coding -> pkg/core",
+			wantSub: "pkg/modules: package path is not whitelisted",
+		},
+		{
+			name: "unwhitelisted internal package with zero imports is rejected",
+			pkg: goListPkg{
+				ImportPath: modulePath + "/internal/stray",
+			},
+			wantSub: "internal/stray: package path is not whitelisted",
 		},
 		{
 			name: "model leaf imports store",
@@ -231,5 +253,16 @@ func TestValidatePackagesRejectsViolations(t *testing.T) {
 				t.Fatalf("violations = %q, want substring %q", joined, tc.wantSub)
 			}
 		})
+	}
+}
+
+func TestIsAllowedEdgeRejectsBareModulesRoot(t *testing.T) {
+	t.Parallel()
+
+	if isAllowedEdge("pkg/modules", "pkg/core") {
+		t.Fatal("isAllowedEdge(pkg/modules -> pkg/core) = true, want false")
+	}
+	if isAllowedEdge("internal/server", "pkg/modules") {
+		t.Fatal("isAllowedEdge(internal/server -> pkg/modules) = true, want false")
 	}
 }

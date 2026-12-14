@@ -103,19 +103,87 @@ func TestEvaluateCoverageThresholds(t *testing.T) {
 		}
 	})
 
-	t.Run("fails closed on unclassified package so renamed packages cannot escape coverage", func(t *testing.T) {
+	t.Run("passes weighted tier aggregation when one package is below 70% regardless of profile order", func(t *testing.T) {
 		t.Parallel()
-		profile := strings.Join([]string{
-			"mode: atomic",
-			modulePath + "/pkg/core/runtime.go:1.1,10.2 9 1",
-			modulePath + "/pkg/core/runtime.go:11.1,15.2 1 0",
-			modulePath + "/pkg/ext/coding/fs.go:1.1,10.2 10 1",
-		}, "\n")
+		// internal/server: 3/10 (30.0% < 70%), pkg/modules/web: 25/25 (100.0%).
+		// Weighted total = 28/35 = 80.0% >= 70% (kills per-package >=70% check and unweighted average 65.0% < 70%).
+		orders := []struct {
+			name  string
+			lines []string
+		}{
+			{
+				name: "server_then_web",
+				lines: []string{
+					"mode: atomic",
+					modulePath + "/pkg/core/runtime.go:1.1,10.2 9 1",
+					modulePath + "/pkg/core/runtime.go:11.1,15.2 1 0",
+					modulePath + "/internal/server/server.go:1.1,10.2 3 1",
+					modulePath + "/internal/server/server.go:11.1,20.2 7 0",
+					modulePath + "/pkg/modules/web/fetch.go:1.1,30.2 25 1",
+				},
+			},
+			{
+				name: "web_then_server",
+				lines: []string{
+					"mode: atomic",
+					modulePath + "/pkg/core/runtime.go:1.1,10.2 9 1",
+					modulePath + "/pkg/core/runtime.go:11.1,15.2 1 0",
+					modulePath + "/pkg/modules/web/fetch.go:1.1,30.2 25 1",
+					modulePath + "/internal/server/server.go:1.1,10.2 3 1",
+					modulePath + "/internal/server/server.go:11.1,20.2 7 0",
+				},
+			},
+		}
 
-		var out bytes.Buffer
-		err := evaluate(strings.NewReader(profile), &out)
-		if err == nil || !strings.Contains(err.Error(), "unclassified packages") || !strings.Contains(err.Error(), "pkg/ext/coding") {
-			t.Fatalf("evaluate() err = %v, want unclassified package error for pkg/ext/coding", err)
+		for _, ord := range orders {
+			t.Run(ord.name, func(t *testing.T) {
+				t.Parallel()
+				var out bytes.Buffer
+				if err := evaluate(strings.NewReader(strings.Join(ord.lines, "\n")), &out); err != nil {
+					t.Fatalf("evaluate() unexpected error: %v\noutput:\n%s", err, out.String())
+				}
+				if !strings.Contains(out.String(), "80.0% (28/35)") || !strings.Contains(out.String(), "PASS") {
+					t.Fatalf("output missing weighted 80.0%% (28/35) PASS summary:\n%s", out.String())
+				}
+			})
+		}
+	})
+
+	t.Run("fails closed on unclassified package so renamed or bare root packages cannot escape coverage", func(t *testing.T) {
+		t.Parallel()
+		cases := []struct {
+			name    string
+			file    string
+			wantPkg string
+		}{
+			{
+				name:    "legacy_pkg_ext",
+				file:    modulePath + "/pkg/ext/coding/fs.go:1.1,10.2 10 1",
+				wantPkg: "pkg/ext/coding",
+			},
+			{
+				name:    "bare_pkg_modules_root",
+				file:    modulePath + "/pkg/modules/orphan.go:1.1,5.2 5 1",
+				wantPkg: "pkg/modules",
+			},
+		}
+
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				t.Parallel()
+				profile := strings.Join([]string{
+					"mode: atomic",
+					modulePath + "/pkg/core/runtime.go:1.1,10.2 9 1",
+					modulePath + "/pkg/core/runtime.go:11.1,15.2 1 0",
+					tc.file,
+				}, "\n")
+
+				var out bytes.Buffer
+				err := evaluate(strings.NewReader(profile), &out)
+				if err == nil || !strings.Contains(err.Error(), "unclassified packages") || !strings.Contains(err.Error(), tc.wantPkg) {
+					t.Fatalf("evaluate() err = %v, want unclassified package error for %s", err, tc.wantPkg)
+				}
+			})
 		}
 	})
 }

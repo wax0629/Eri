@@ -34,7 +34,7 @@ func main() {
 }
 
 func run(w io.Writer) error {
-	cmd := exec.Command("go", "list", "-json", "./...")
+	cmd := exec.Command("go", "list", "-json", "-tags=e2e", "./...")
 	var stdout, stderr bytes.Buffer
 	cmd.Stdout = &stdout
 	cmd.Stderr = &stderr
@@ -81,6 +81,10 @@ func validatePackages(mod string, pkgs []goListPkg) []string {
 		}
 		if !isAllowedTopLevel(relPkg) {
 			violations = append(violations, fmt.Sprintf("  - %s: public Go packages are only allowed under pkg/ (plus cmd/, internal/, scripts/)", relPkg))
+			continue
+		}
+		if !isAllowedPackage(relPkg) {
+			violations = append(violations, fmt.Sprintf("  - %s: package path is not whitelisted by the 5-layer topology", relPkg))
 			continue
 		}
 
@@ -139,6 +143,22 @@ func isAllowedTopLevel(rel string) bool {
 		hasPrefixDir(rel, "scripts")
 }
 
+func isAllowedPackage(rel string) bool {
+	return hasPrefixDir(rel, "pkg/core/model") ||
+		hasPrefixDir(rel, "pkg/core/store") ||
+		rel == "pkg/core" ||
+		hasPrefixDir(rel, "pkg/tools") ||
+		moduleRoot(rel) != "" ||
+		hasPrefixDir(rel, "internal/webui") ||
+		hasPrefixDir(rel, "internal/builtin") ||
+		hasPrefixDir(rel, "internal/server") ||
+		hasPrefixDir(rel, "internal/cli") ||
+		hasPrefixDir(rel, "internal/testkit") ||
+		hasPrefixDir(rel, "internal/e2e") ||
+		hasPrefixDir(rel, "cmd/eri") ||
+		hasPrefixDir(rel, "scripts")
+}
+
 func isAllowedEdge(src, dst string) bool {
 	switch {
 	case hasPrefixDir(src, "pkg/core/model"):
@@ -157,13 +177,12 @@ func isAllowedEdge(src, dst string) bool {
 		// Layer 4 standard tools: only pkg/core/... and own pkg/tools/... subtree (never pkg/modules/* or internal/*).
 		return hasPrefixDir(dst, "pkg/core") || hasPrefixDir(dst, "pkg/tools")
 
-	case hasPrefixDir(src, "pkg/modules"):
+	case moduleRoot(src) != "":
 		// Layer 4 native modules: only pkg/core/... and own module subtree (zero cross-module, pkg/tools, or internal/* imports).
 		if hasPrefixDir(dst, "pkg/core") {
 			return true
 		}
-		srcMod := moduleRoot(src)
-		return srcMod != "" && hasPrefixDir(dst, srcMod)
+		return hasPrefixDir(dst, moduleRoot(src))
 
 	case hasPrefixDir(src, "internal/webui"):
 		return hasPrefixDir(dst, "internal/webui")
@@ -174,7 +193,7 @@ func isAllowedEdge(src, dst string) bool {
 	case hasPrefixDir(src, "internal/server"):
 		return hasPrefixDir(dst, "pkg/core") ||
 			hasPrefixDir(dst, "pkg/tools") ||
-			hasPrefixDir(dst, "pkg/modules") ||
+			moduleRoot(dst) != "" ||
 			hasPrefixDir(dst, "internal/webui") ||
 			hasPrefixDir(dst, "internal/builtin") ||
 			hasPrefixDir(dst, "internal/server")
@@ -182,7 +201,7 @@ func isAllowedEdge(src, dst string) bool {
 	case hasPrefixDir(src, "internal/cli"):
 		return hasPrefixDir(dst, "pkg/core") ||
 			hasPrefixDir(dst, "pkg/tools") ||
-			hasPrefixDir(dst, "pkg/modules") ||
+			moduleRoot(dst) != "" ||
 			hasPrefixDir(dst, "internal/server") ||
 			hasPrefixDir(dst, "internal/cli")
 
@@ -202,7 +221,7 @@ func isAllowedEdge(src, dst string) bool {
 
 func moduleRoot(rel string) string {
 	parts := strings.Split(rel, "/")
-	if len(parts) < 3 || parts[0] != "pkg" || parts[1] != "modules" {
+	if len(parts) < 3 || parts[0] != "pkg" || parts[1] != "modules" || parts[2] == "" {
 		return ""
 	}
 	return strings.Join(parts[:3], "/")
