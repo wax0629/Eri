@@ -614,6 +614,7 @@ export class WorkbenchController {
       case 'action.updated': {
         if (
           event.data.state === 'ACCEPTED' &&
+          !event.data.error_message &&
           (event.data.tool_name === 'write' || event.data.tool_name === 'edit') &&
           !this.seenMutatedActionIds.has(event.data.action_id)
         ) {
@@ -996,7 +997,7 @@ export class WorkbenchController {
       this.rawProjects = this.rawProjects.map((p) => (p.id === projectId ? updated : p));
       this.emit();
       this.notify(`已重命名项目为「${updated.name}」`);
-      return adaptProject(updated);
+      return adaptProject(updated, this.projectWorkspaces.get(projectId));
     } catch (error) {
       this.notify(formatApiError(error, '重命名项目失败'));
       return null;
@@ -1620,17 +1621,16 @@ export class WorkbenchController {
     }
   };
 
-  refreshActiveWorkspace = async (): Promise<void> => {
-    if (!this.hasWorkspaceModule()) return;
+  refreshActiveWorkspace = async (): Promise<DTO.WorkspaceStatus | null> => {
+    if (!this.hasWorkspaceModule()) return null;
     const sid = this.activeSessionId;
     const active = sid ? this.collectMergedSessions().get(sid) : undefined;
     const pid = active?.project_id || this.draftProjectId;
-    const jobs: Promise<unknown>[] = [];
-    if (pid) jobs.push(this.refreshProjectWorkspace(pid));
-    if (sid) jobs.push(this.refreshSessionWorkspace(sid));
-    await Promise.all(jobs);
-    this.workspaceRevision += 1;
-    this.emit();
+    const [projectStatus, sessionStatus] = await Promise.all([
+      pid ? this.refreshProjectWorkspace(pid) : Promise.resolve(null),
+      sid ? this.refreshSessionWorkspace(sid) : Promise.resolve(null),
+    ]);
+    return sid ? sessionStatus : projectStatus;
   };
 
   private async refreshSessionsInProject(projectId: string): Promise<void> {

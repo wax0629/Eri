@@ -464,7 +464,25 @@ function extractThinkingAndText(content: DTO.ContentBlock[]): {
 
 export function stripWorkspaceTargetPrefix(raw?: string): string {
   if (!raw) return '';
-  return raw.startsWith('workspace:') ? raw.slice('workspace:'.length) : raw;
+  if (raw.startsWith('workspace:')) {
+    return raw.slice('workspace:'.length);
+  }
+  if (raw.startsWith('file:///')) {
+    const rest = raw.slice('file://'.length);
+    return /^\/[A-Za-z]:\//.test(rest) ? rest.slice(1) : rest;
+  }
+  if (raw.startsWith('file:')) {
+    const rest = raw.slice('file:'.length);
+    if (
+      rest.startsWith('/') ||
+      rest === '~' ||
+      rest.startsWith('~/') ||
+      /^[A-Za-z]:[\\/]/.test(rest)
+    ) {
+      return rest;
+    }
+  }
+  return raw;
 }
 
 function countTextLines(text: string): number {
@@ -821,10 +839,14 @@ function buildActionItem(
   const state: ActionState =
     action?.state ??
     (toolResult ? 'ACCEPTED' : toolUse?.ended ? 'pending' : 'running');
-  const isError = Boolean(action?.result_is_error || toolResult?.is_error);
+  const isError = Boolean(
+    action?.result_is_error ||
+      toolResult?.is_error ||
+      (state === 'ACCEPTED' && Boolean(action?.error_message))
+  );
   const rawOutput = action?.result_content || toolResult?.tool_output || '';
   const parsedOutput = parseToolOutputBlock(rawOutput);
-  const itemId = action?.id || toolUse?.tool_use_id || fallbackId;
+  const itemId = action?.id || fallbackId;
 
   const isReadTool = toolName === 'read' || toolName === 'read_file';
   const readMeta =

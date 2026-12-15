@@ -5,9 +5,11 @@ import {
   useRef,
   useState,
   useSyncExternalStore,
+  type ReactNode,
 } from 'react';
 import {
   WorkbenchStateContext,
+  type FilesInspectRequest,
   type PackId,
   type SidebarViewPref,
   type ThemeMode,
@@ -21,7 +23,7 @@ import { inspectorPack } from './modules/inspector';
 import { DEFAULT_SIDEBAR_PREFS } from './shell/workbench/defaults';
 import { WorkbenchController } from './shell/workbench/controller';
 
-export default function App() {
+export function WorkbenchProvider({ children }: { children: ReactNode }) {
   const [theme, setThemeState] = useState<ThemeMode>('light');
   const packs = useMemo(() => [codingPack, inspectorPack, automationPack], []);
 
@@ -38,12 +40,15 @@ export default function App() {
 
   const [focusedDiffActionId, setFocusedDiffActionId] = useState<string | null>(null);
   const [focusedFilePath, setFocusedFilePath] = useState<string | null>(null);
+  const [filesInspectRequest, setFilesInspectRequest] = useState<FilesInspectRequest | null>(null);
+  const filesInspectNonceRef = useRef(0);
   const [activeStageMode, setActiveStageMode] = useState<'dialogue' | string>('dialogue');
 
   const [settingsOpen, setSettingsOpen] = useState<boolean>(false);
   const [settingsInitialTab, setSettingsInitialTab] = useState<string>('models');
   const [workspaceDialogTarget, setWorkspaceDialogTarget] =
     useState<WorkspaceBindingDialogTarget | null>(null);
+  const workspaceDialogNonceRef = useRef(0);
   const [toastMessage, setToastMessage] = useState<string | null>(null);
   const toastTimerRef = useRef<number | null>(null);
 
@@ -120,23 +125,74 @@ export default function App() {
     setThemeState((prev) => (prev === 'dark' ? 'light' : 'dark'));
   }, []);
 
+  const prevActiveSessionIdRef = useRef(live.activeSessionId);
+  useEffect(() => {
+    if (prevActiveSessionIdRef.current === live.activeSessionId) return;
+    prevActiveSessionIdRef.current = live.activeSessionId;
+    setFocusedDiffActionId(null);
+    setFocusedFilePath(null);
+    setFilesInspectRequest(null);
+  }, [live.activeSessionId]);
+
+  const handleSetRightSidebarCollapsed = useCallback((collapsed: boolean) => {
+    setRightSidebarCollapsed(collapsed);
+    if (collapsed) {
+      setFocusedDiffActionId(null);
+      setFocusedFilePath(null);
+      setFilesInspectRequest(null);
+    }
+  }, []);
+
   const openWorkspaceBinding = useCallback(
     (target?: WorkspaceBindingDialogTarget) => {
-      const fallbackProjectId =
+      const hasExplicitTarget = Boolean(
+        target && (target.projectId !== undefined || target.sessionId !== undefined)
+      );
+      const resolvedProjectId =
         target?.projectId ||
-        (live.activeSessionId ? live.activeSession.projectId : live.draftProjectId) ||
-        undefined;
-      const fallbackSessionId = target?.sessionId ?? (live.activeSessionId || undefined);
+        (hasExplicitTarget
+          ? undefined
+          : (live.activeSessionId ? live.activeSession.projectId : live.draftProjectId) ||
+            undefined);
+
+      let resolvedSessionId = target?.sessionId;
+      if (!hasExplicitTarget) {
+        resolvedSessionId = live.activeSessionId || undefined;
+      } else if (
+        resolvedSessionId === undefined &&
+        target?.scope !== 'project' &&
+        live.activeSessionId &&
+        (!resolvedProjectId || live.activeSession.projectId === resolvedProjectId)
+      ) {
+        resolvedSessionId = live.activeSessionId;
+      }
+
+      if (resolvedSessionId && resolvedProjectId) {
+        const matchedSession =
+          live.sessions.find((s) => s.id === resolvedSessionId) ??
+          (live.activeSession.id === resolvedSessionId ? live.activeSession : undefined);
+        if (matchedSession && matchedSession.projectId !== resolvedProjectId) {
+          resolvedSessionId = undefined;
+        }
+      }
+
       const scope: 'project' | 'session' =
-        target?.scope ?? (fallbackSessionId ? 'session' : 'project');
-      if (!fallbackProjectId && !fallbackSessionId) return;
+        target?.scope ?? (resolvedSessionId ? 'session' : 'project');
+      if (!resolvedProjectId && !resolvedSessionId) return;
+      const openNonce = ++workspaceDialogNonceRef.current;
       setWorkspaceDialogTarget({
         scope,
-        projectId: fallbackProjectId,
-        sessionId: fallbackSessionId,
+        projectId: resolvedProjectId,
+        sessionId: resolvedSessionId,
+        openNonce,
       });
     },
-    [live.activeSessionId, live.activeSession.projectId, live.draftProjectId]
+    [
+      live.activeSessionId,
+      live.activeSession,
+      live.draftProjectId,
+      live.sessions,
+    ]
   );
 
   const closeWorkspaceBinding = useCallback(() => {
@@ -214,6 +270,7 @@ export default function App() {
 
   const inspectActionInFiles = useCallback(
     (actionId: string, filePath?: string) => {
+      const nonce = ++filesInspectNonceRef.current;
       setEnabledPacks((prev) => (prev.coding ? prev : { ...prev, coding: true }));
       setSidebarPrefs((prev) =>
         prev.map((p) => (p.viewId === 'files' ? { ...p, visible: true } : p))
@@ -222,13 +279,16 @@ export default function App() {
       setActiveStageMode('dialogue');
       setActiveSidebarTabId('files');
       setFocusedDiffActionId(actionId);
-      if (filePath) {
-        setFocusedFilePath(filePath);
-      }
+      setFocusedFilePath(filePath ?? null);
+      setFilesInspectRequest({ actionId, filePath, nonce });
       notify(`已在 Files 面板打开 ${actionId} 的 Action Diff`);
     },
     [notify]
   );
+
+  const consumeFilesInspectRequest = useCallback((nonce: number) => {
+    setFilesInspectRequest((prev) => (prev && prev.nonce === nonce ? null : prev));
+  }, []);
 
   const openSettings = useCallback((tabId = 'models') => {
     setSettingsInitialTab(tabId);
@@ -302,11 +362,14 @@ export default function App() {
       setSidebarViewVisible,
       moveSidebarView,
       rightSidebarCollapsed,
-      setRightSidebarCollapsed,
+      setRightSidebarCollapsed: handleSetRightSidebarCollapsed,
       activeSidebarTabId,
       setActiveSidebarTabId,
       focusedDiffActionId,
       focusedFilePath,
+      filesInspectRequest,
+      consumeFilesInspectRequest,
+      setFocusedDiffActionId,
       inspectActionInFiles,
       activeStageMode,
       setActiveStageMode,
@@ -338,9 +401,12 @@ export default function App() {
       setSidebarViewVisible,
       moveSidebarView,
       rightSidebarCollapsed,
+      handleSetRightSidebarCollapsed,
       activeSidebarTabId,
       focusedDiffActionId,
       focusedFilePath,
+      filesInspectRequest,
+      consumeFilesInspectRequest,
       inspectActionInFiles,
       activeStageMode,
       settingsOpen,
@@ -354,7 +420,15 @@ export default function App() {
 
   return (
     <WorkbenchStateContext.Provider value={contextValue}>
-      <AppShell />
+      {children}
     </WorkbenchStateContext.Provider>
+  );
+}
+
+export default function App() {
+  return (
+    <WorkbenchProvider>
+      <AppShell />
+    </WorkbenchProvider>
   );
 }

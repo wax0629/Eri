@@ -94,8 +94,9 @@ function SessionFiles({ workspaceApi }: { workspaceApi: FilesWorkspaceApi }) {
     refreshActiveWorkspace,
     openWorkspaceBinding,
     focusedDiffActionId,
-    focusedFilePath,
-    toastMessage,
+    filesInspectRequest,
+    consumeFilesInspectRequest,
+    setFocusedDiffActionId,
   } = useWorkbench();
 
   const browseTarget = useMemo(
@@ -120,8 +121,10 @@ function SessionFiles({ workspaceApi }: { workspaceApi: FilesWorkspaceApi }) {
   const [treeLoading, setTreeLoading] = useState(false);
   const [treeError, setTreeError] = useState<string | null>(null);
 
-  const [selectedFilePath, setSelectedFilePath] = useState<string | null>(
-    normalizeFileLookupPath(focusedFilePath) || null
+  const [selectedFilePath, setSelectedFilePath] = useState<string | null>(() =>
+    filesInspectRequest?.filePath
+      ? normalizeFileLookupPath(filesInspectRequest.filePath) || null
+      : null
   );
   const [fileContent, setFileContent] = useState<WorkspaceFileContent | null>(null);
   const [contentLoading, setContentLoading] = useState(false);
@@ -145,19 +148,18 @@ function SessionFiles({ workspaceApi }: { workspaceApi: FilesWorkspaceApi }) {
 
   const [selectedActionId, setSelectedActionId] = useState(focusedDiffActionId);
 
-  /* 跨槽位联动：点击对话中的「在 Files 中查看」自动切换至对应历史修改快照 */
-  const lastHandledNavRef = useRef<string | null>(null);
+  /* 跨槽位联动：消费一次性「在 Files 中查看」跳转指令，与全局 Toast 生命周期和侧栏重挂载彻底隔离 */
   useEffect(() => {
-    if (!focusedDiffActionId || !actionDiffs.some((d) => d.actionId === focusedDiffActionId)) return;
-    const navSignature = focusedDiffActionId + '::' + (toastMessage ?? '');
-    if (lastHandledNavRef.current === navSignature) return;
-    lastHandledNavRef.current = navSignature;
+    if (!filesInspectRequest) return;
+    const { actionId, filePath, nonce } = filesInspectRequest;
+    if (!actionDiffs.some((d) => d.actionId === actionId)) return;
 
     setSubMode('action-diffs');
-    setSelectedActionId(focusedDiffActionId);
-    const normalizedPath = normalizeFileLookupPath(focusedFilePath);
+    setSelectedActionId(actionId);
+    const normalizedPath = normalizeFileLookupPath(filePath);
     if (normalizedPath) setSelectedFilePath(normalizedPath);
-  }, [focusedDiffActionId, focusedFilePath, toastMessage, actionDiffs]);
+    consumeFilesInspectRequest?.(nonce);
+  }, [filesInspectRequest, actionDiffs, consumeFilesInspectRequest]);
 
   /* 1. 加载真实工作区目录树（覆盖项目目录、会话专用目录与 scratch 草稿目录） */
   const listReqSeqRef = useRef(0);
@@ -213,17 +215,26 @@ function SessionFiles({ workspaceApi }: { workspaceApi: FilesWorkspaceApi }) {
         setListingState({ fetchKey: listFetchKey, data: res });
         setTreeLoading(false);
       })
-      .catch((err) => {
+      .catch(async (err) => {
         if (!active || reqSeq !== listReqSeqRef.current) return;
-        setTreeLoading(false);
         if (
           err instanceof ApiError &&
           (err.code === 'workspace_missing' || err.code === 'dedicated_workspace_missing')
         ) {
           setListingState(null);
-          void refreshActiveWorkspace?.();
+          const refreshed = refreshActiveWorkspace ? await refreshActiveWorkspace() : null;
+          if (!active || reqSeq !== listReqSeqRef.current) return;
+          const transitioned =
+            refreshed?.blocking_reason === 'workspace_missing' ||
+            refreshed?.blocking_reason === 'dedicated_workspace_missing' ||
+            refreshed?.blocking_reason === 'workspace_unbound';
+          if (!transitioned) {
+            setTreeLoading(false);
+            setTreeError(formatApiError(err, '读取目录树失败'));
+          }
           return;
         }
+        setTreeLoading(false);
         setTreeError(formatApiError(err, '读取目录树失败'));
       });
 
@@ -270,11 +281,21 @@ function SessionFiles({ workspaceApi }: { workspaceApi: FilesWorkspaceApi }) {
     search: false,
   });
 
+  const activeFilePathRef = useRef<string | null>(activeFilePath);
+  activeFilePathRef.current = activeFilePath;
+
   const previousInputRef = useRef(preparedInput);
   useEffect(() => {
     if (previousInputRef.current === preparedInput) return;
     previousInputRef.current = preparedInput;
     treeModel.resetPaths({ preparedInput });
+    const targetPath = activeFilePathRef.current;
+    if (targetPath && treeModel.getSelectedPaths()[0] !== targetPath) {
+      const handle = treeModel.getItem(targetPath);
+      if (handle && !handle.isDirectory()) {
+        handle.select();
+      }
+    }
   }, [treeModel, preparedInput]);
 
   const treePrimarySelectedPath = useFileTreeSelector(treeModel, selectPrimaryPath);
@@ -291,13 +312,16 @@ function SessionFiles({ workspaceApi }: { workspaceApi: FilesWorkspaceApi }) {
   /* 2. 按需加载当前选中文件的只读内容（严格等待当前目录与刷新批次的 listing 就绪后再读，杜绝切目录竞态 404） */
   const contentReqSeqRef = useRef(0);
   useEffect(() => {
+    const reqSeq = ++contentReqSeqRef.current;
     if ((targetKind !== 'session' && targetKind !== 'project') || !activeFilePath) {
       setFileContent(null);
       setContentLoading(false);
+      setLoadingMore(false);
       setContentError(null);
       return;
     }
     if (!isListingCurrent) {
+      setLoadingMore(false);
       if (!isListingForCurrentScope) {
         setFileContent(null);
         setContentError(null);
@@ -305,7 +329,6 @@ function SessionFiles({ workspaceApi }: { workspaceApi: FilesWorkspaceApi }) {
       return;
     }
 
-    const reqSeq = ++contentReqSeqRef.current;
     let active = true;
     setContentLoading(true);
     setLoadingMore(false);
@@ -361,27 +384,40 @@ function SessionFiles({ workspaceApi }: { workspaceApi: FilesWorkspaceApi }) {
       return;
     }
     const reqSeq = contentReqSeqRef.current;
+    const expectedVersion = fileContent.version;
+    const expectedRelPath = fileContent.rel_path;
+    const readPage = (offset: number) =>
+      targetKind === 'session'
+        ? workspaceApi.readSessionWorkspaceFileContent(targetId, {
+            path: activeFilePath,
+            offset,
+            limit: READ_PAGE_LINES,
+          })
+        : workspaceApi.readProjectWorkspaceFileContent(targetId, {
+            path: activeFilePath,
+            offset,
+            limit: READ_PAGE_LINES,
+          });
+
     setLoadingMore(true);
     try {
-      const nextPage =
-        targetKind === 'session'
-          ? await workspaceApi.readSessionWorkspaceFileContent(targetId, {
-              path: activeFilePath,
-              offset: fileContent.next_offset,
-              limit: READ_PAGE_LINES,
-            })
-          : await workspaceApi.readProjectWorkspaceFileContent(targetId, {
-              path: activeFilePath,
-              offset: fileContent.next_offset,
-              limit: READ_PAGE_LINES,
-            });
+      const nextPage = await readPage(fileContent.next_offset);
       if (reqSeq !== contentReqSeqRef.current) return;
+      if (nextPage.version !== expectedVersion || nextPage.rel_path !== expectedRelPath) {
+        const freshFirstPage = await readPage(1);
+        if (reqSeq !== contentReqSeqRef.current) return;
+        setFileContent(freshFirstPage);
+        setContentError(null);
+        return;
+      }
       setFileContent((prev) => (prev ? mergeFileContentPages(prev, nextPage) : nextPage));
     } catch (err) {
       if (reqSeq !== contentReqSeqRef.current) return;
       setContentError(formatApiError(err, '续读文件内容失败'));
     } finally {
-      setLoadingMore(false);
+      if (reqSeq === contentReqSeqRef.current) {
+        setLoadingMore(false);
+      }
     }
   }, [targetKind, targetId, activeFilePath, fileContent, loadingMore, workspaceApi]);
 
@@ -480,8 +516,7 @@ function SessionFiles({ workspaceApi }: { workspaceApi: FilesWorkspaceApi }) {
       });
       return;
     }
-    const projectId =
-      browseTarget.kind === 'project' ? browseTarget.projectId : browseTarget.projectId;
+    const { projectId } = browseTarget;
     const sessionId = browseTarget.kind === 'session' ? browseTarget.sessionId : undefined;
     openWorkspaceBinding({
       scope: preferredScope ?? (projectId ? 'project' : 'session'),
@@ -515,7 +550,12 @@ function SessionFiles({ workspaceApi }: { workspaceApi: FilesWorkspaceApi }) {
                 type="button"
                 role="tab"
                 aria-selected={active}
-                onClick={() => setSubMode(tab.id)}
+                onClick={() => {
+                  setSubMode(tab.id);
+                  if (tab.id !== 'action-diffs') {
+                    setFocusedDiffActionId?.(null);
+                  }
+                }}
                 className="eri-pressable eri-tab-item relative inline-flex h-full items-center gap-1.5 text-[12.5px]"
               >
                 <span>{tab.label}</span>
@@ -907,7 +947,7 @@ function SessionFiles({ workspaceApi }: { workspaceApi: FilesWorkspaceApi }) {
       {subMode === 'action-diffs' && activeActionDiff && (
         <div className="flex flex-1 min-h-0 flex-col overflow-hidden">
           <div
-            className="flex flex-col shrink-0 eri-hairline-b"
+            className="flex max-h-[188px] flex-col shrink-0 overflow-y-auto eri-hairline-b"
             style={{ backgroundColor: 'var(--bg-panel)' }}
           >
             {actionDiffs.map((diffItem) => {
@@ -916,7 +956,10 @@ function SessionFiles({ workspaceApi }: { workspaceApi: FilesWorkspaceApi }) {
                 <button
                   key={diffItem.actionId}
                   type="button"
-                  onClick={() => setSelectedActionId(diffItem.actionId)}
+                  onClick={() => {
+                    setSelectedActionId(diffItem.actionId);
+                    setFocusedDiffActionId?.(diffItem.actionId);
+                  }}
                   data-selected={selected ? 'true' : undefined}
                   className="eri-pressable eri-selectable-row flex items-center justify-between gap-2 px-3 py-2 text-left"
                 >
@@ -980,6 +1023,7 @@ function SessionFiles({ workspaceApi }: { workspaceApi: FilesWorkspaceApi }) {
                 onClick={() => {
                   selectFileProgrammatically(activeActionDiff.filePath);
                   setSubMode('tree-editor');
+                  setFocusedDiffActionId?.(null);
                 }}
                 className="eri-text-action-accent shrink-0 font-medium"
               >

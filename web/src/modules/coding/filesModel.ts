@@ -181,6 +181,19 @@ export function normalizeFileLookupPath(raw?: string | null): string {
   let path = raw.trim().replace(/\\/g, '/');
   if (path.startsWith('workspace:')) {
     path = path.slice('workspace:'.length);
+  } else if (path.startsWith('file:///')) {
+    const rest = path.slice('file://'.length);
+    path = /^\/[A-Za-z]:\//.test(rest) ? rest.slice(1) : rest;
+  } else if (path.startsWith('file:')) {
+    const rest = path.slice('file:'.length);
+    if (
+      rest.startsWith('/') ||
+      rest === '~' ||
+      rest.startsWith('~/') ||
+      /^[A-Za-z]:\//.test(rest)
+    ) {
+      path = rest;
+    }
   }
   while (path.startsWith('./')) {
     path = path.slice(2);

@@ -495,13 +495,17 @@ export function WorkspaceBindingDialog() {
   const contentRef = useRef<HTMLDivElement | null>(null);
 
   const target: WorkspaceBindingDialogTarget | null = workspaceDialogTarget ?? null;
-  const session = target?.sessionId
+  const rawSession = target?.sessionId
     ? (sessions.find((s) => s.id === target.sessionId) ??
       (activeSession.id === target.sessionId ? activeSession : undefined))
     : undefined;
-  const projectId = target?.projectId || session?.projectId || '';
+  const projectId = target?.projectId || rawSession?.projectId || '';
   const project = projectId ? projects.find((p) => p.id === projectId) : undefined;
-  const canSwitchScope = Boolean(session && project);
+  const session =
+    rawSession && target?.projectId && rawSession.projectId !== target.projectId
+      ? undefined
+      : rawSession;
+  const canSwitchScope = Boolean(session && project && session.projectId === project.id);
 
   const [scope, setScope] = useState<'project' | 'session'>('project');
   const [pathDraft, setPathDraft] = useState('');
@@ -511,12 +515,39 @@ export function WorkspaceBindingDialog() {
   const projectStatus = project ? projectWorkspaces?.[project.id] ?? project.workspaceStatus : undefined;
   const sessionStatus = session ? sessionWorkspaces?.[session.id] ?? session.workspaceStatus : undefined;
 
+  const latestInitRef = useRef({
+    target,
+    project,
+    session,
+    projectStatus,
+    sessionStatus,
+  });
+  latestInitRef.current = {
+    target,
+    project,
+    session,
+    projectStatus,
+    sessionStatus,
+  };
+
+  const initKey = target
+    ? `${target.openNonce ?? 'open'}:${target.scope}:${target.projectId ?? ''}:${target.sessionId ?? ''}`
+    : null;
+
   useEffect(() => {
-    if (!target) return;
+    if (!initKey) return;
+    const {
+      target: latestTarget,
+      project: latestProject,
+      session: latestSession,
+      projectStatus: latestProjectStatus,
+      sessionStatus: latestSessionStatus,
+    } = latestInitRef.current;
+    if (!latestTarget) return;
     const initialScope: 'project' | 'session' =
-      target.scope === 'project' && project
+      latestTarget.scope === 'project' && latestProject
         ? 'project'
-        : session
+        : latestSession
           ? 'session'
           : 'project';
     setScope(initialScope);
@@ -524,10 +555,12 @@ export function WorkspaceBindingDialog() {
     setBusy(false);
     const seedPath =
       initialScope === 'project'
-        ? (projectStatus?.bound ? projectStatus.root_path : '')
-        : (sessionStatus?.dedicated && sessionStatus?.bound ? sessionStatus.root_path : '');
+        ? (latestProjectStatus?.bound ? latestProjectStatus.root_path : '')
+        : (latestSessionStatus?.dedicated && latestSessionStatus?.bound
+            ? latestSessionStatus.root_path
+            : '');
     setPathDraft(seedPath);
-  }, [target, project, session, projectStatus?.bound, projectStatus?.root_path, sessionStatus?.dedicated, sessionStatus?.bound, sessionStatus?.root_path]);
+  }, [initKey]);
 
   const handleScopeChange = (next: 'project' | 'session') => {
     setScope(next);

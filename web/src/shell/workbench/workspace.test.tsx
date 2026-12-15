@@ -27,7 +27,7 @@ import {
 } from '../WorkspaceControls';
 import { ActionSlotDispatcher, GenericActionCard, TurnActionsList } from '../dialogue/ActionBlocks';
 import { DialogueView } from '../dialogue/DialogueView';
-import { buildDialogueMessages } from './adapters';
+import { buildDialogueMessages, stripWorkspaceTargetPrefix } from './adapters';
 import { WorkbenchController } from './controller';
 import { DEFAULT_SIDEBAR_PREFS, EMPTY_DRAFT_SESSION, EMPTY_GROUPED_MODELS } from './defaults';
 
@@ -329,6 +329,20 @@ describe('Workspace binding controller flow (root_path-only contract)', () => {
         projectBoundDir = body.root_path;
         return jsonRes(projectStatus(), { seq: seq + 1 });
       }
+      if (method === 'PATCH' && url === '/api/projects/prj_1') {
+        const body = JSON.parse(String(init?.body ?? '{}'));
+        return jsonRes(
+          {
+            id: 'prj_1',
+            name: body.name,
+            repo_ref: '',
+            metadata: {},
+            created_at: '2026-12-15T09:00:00Z',
+            updated_at: '2026-12-15T10:05:00Z',
+          },
+          { seq: seq + 1 }
+        );
+      }
       if (method === 'DELETE' && url === '/api/projects/prj_1/workspace') {
         projectBoundDir = null;
         return jsonRes(undefined, { status: 204, seq: seq + 2 });
@@ -370,10 +384,13 @@ describe('Workspace binding controller flow (root_path-only contract)', () => {
     expect(controller.getSnapshot().activeSession.bindingMode).toBe('bound_repo');
     expect(controller.getSnapshot().activeSession.localDir).toBe('/Users/demo/repo-a');
 
-    // 3. Switch project directory to a new path
+    // 3. Switch project directory to a new path and verify renameProject keeps defaultLocalDir (P2-2)
     await controller.bindProjectWorkspace('prj_1', '/Users/demo/repo-b');
     expect(controller.getSnapshot().projects[0].defaultLocalDir).toBe('/Users/demo/repo-b');
     expect(controller.getSnapshot().activeSession.localDir).toBe('/Users/demo/repo-b');
+    const renamed = await controller.renameProject('prj_1', 'Demo Repo v2');
+    expect(renamed?.name).toBe('Demo Repo v2');
+    expect(renamed?.defaultLocalDir).toBe('/Users/demo/repo-b');
 
     // 4. Bind dedicated session directory (overrides project default)
     await controller.bindSessionWorkspace('ses_1', '/Users/demo/.worktrees/pr-42');
@@ -979,6 +996,107 @@ describe('Inline read / write / edit tool rendering (#7 §2.2 / U3 / U7)', () =>
       />
     );
     expect(groupedHtml).toContain('已读取 2 个文件');
+  });
+
+  it('keeps distinct ActionDiff IDs across forked multi-turn calls reusing tool_use_id=call_0 and strips canonical file: prefixes (P1-5, P2-2)', () => {
+    const msgs = buildDialogueMessages(
+      'ses_forked',
+      [
+        {
+          id: 'msg_fork_1',
+          session_id: 'ses_forked',
+          seq: 1,
+          step_no: 0,
+          role: 'assistant',
+          content: [
+            {
+              type: 'tool_use',
+              tool_use_id: 'call_0',
+              tool_name: 'write',
+              tool_input: { path: 'file:/tmp/demo/first.ts', content: 'export const a = 1;\n' },
+            },
+          ],
+          created_at: '2026-12-15T10:00:00Z',
+          usage: null,
+          cost: { status: 'unknown', cost_usd: null },
+        },
+        {
+          id: 'msg_fork_1_res',
+          session_id: 'ses_forked',
+          seq: 2,
+          step_no: 0,
+          role: 'tool_result',
+          content: [
+            {
+              type: 'tool_result',
+              tool_use_id: 'call_0',
+              tool_name: 'write',
+              tool_output: 'status: ok\ntarget: file:/tmp/demo/first.ts\ncreated: true\n',
+            },
+          ],
+          created_at: '2026-12-15T10:00:01Z',
+          usage: null,
+          cost: { status: 'unknown', cost_usd: null },
+        },
+        {
+          id: 'msg_fork_2',
+          session_id: 'ses_forked',
+          seq: 3,
+          step_no: 0,
+          role: 'assistant',
+          content: [
+            {
+              type: 'tool_use',
+              tool_use_id: 'call_0',
+              tool_name: 'write',
+              tool_input: { path: 'file:~/notes/second.md', content: '# second\n' },
+            },
+          ],
+          created_at: '2026-12-15T10:01:00Z',
+          usage: null,
+          cost: { status: 'unknown', cost_usd: null },
+        },
+        {
+          id: 'msg_fork_2_res',
+          session_id: 'ses_forked',
+          seq: 4,
+          step_no: 0,
+          role: 'tool_result',
+          content: [
+            {
+              type: 'tool_result',
+              tool_use_id: 'call_0',
+              tool_name: 'write',
+              tool_output: 'status: ok\ntarget: file:~/notes/second.md\ncreated: true\n',
+            },
+          ],
+          created_at: '2026-12-15T10:01:01Z',
+          usage: null,
+          cost: { status: 'unknown', cost_usd: null },
+        },
+      ],
+      [],
+      [],
+      {},
+      []
+    );
+
+    const diff1 = msgs[0]?.actions?.[0]?.diff;
+    const diff2 = msgs[1]?.actions?.[0]?.diff;
+    expect(diff1).toBeDefined();
+    expect(diff2).toBeDefined();
+    expect(diff1?.actionId).toBe('msg_fork_1:tool:0');
+    expect(diff2?.actionId).toBe('msg_fork_2:tool:0');
+    expect(diff1?.actionId).not.toBe(diff2?.actionId);
+    expect(diff1?.filePath).toBe('/tmp/demo/first.ts');
+    expect(diff2?.filePath).toBe('~/notes/second.md');
+
+    expect(stripWorkspaceTargetPrefix('workspace:src/main.go')).toBe('src/main.go');
+    expect(stripWorkspaceTargetPrefix('file:/etc/hosts')).toBe('/etc/hosts');
+    expect(stripWorkspaceTargetPrefix('file:///etc/hosts')).toBe('/etc/hosts');
+    expect(stripWorkspaceTargetPrefix('file:~/todo.md')).toBe('~/todo.md');
+    expect(stripWorkspaceTargetPrefix('dir/file:v1.txt')).toBe('dir/file:v1.txt');
+    expect(normalizeFileLookupPath('file:/etc/hosts')).toBe('/etc/hosts');
   });
 });
 

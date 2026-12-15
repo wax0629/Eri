@@ -39,6 +39,13 @@ export interface WorkspaceBindingDialogTarget {
   scope: 'project' | 'session';
   projectId?: string;
   sessionId?: string;
+  openNonce?: number;
+}
+
+export interface FilesInspectRequest {
+  actionId: string;
+  filePath?: string;
+  nonce: number;
 }
 
 export interface WorkspaceMutationResult {
@@ -450,7 +457,7 @@ export interface WorkbenchStateContextValue {
   unbindProjectWorkspace?: (projectId: string) => Promise<WorkspaceUnbindResult>;
   bindSessionWorkspace?: (sessionId: string, rootPath: string) => Promise<WorkspaceMutationResult>;
   unbindSessionWorkspace?: (sessionId: string) => Promise<WorkspaceUnbindResult>;
-  refreshActiveWorkspace?: () => Promise<void>;
+  refreshActiveWorkspace?: () => Promise<WorkspaceStatus | null>;
   workspaceDialogTarget?: WorkspaceBindingDialogTarget | null;
   openWorkspaceBinding?: (target?: WorkspaceBindingDialogTarget) => void;
   closeWorkspaceBinding?: () => void;
@@ -515,6 +522,9 @@ export interface WorkbenchStateContextValue {
   /* Cross-Slot Navigation (e.g. Chat inline diff -> Files panel Action History Diff) */
   focusedDiffActionId: string | null;
   focusedFilePath: string | null;
+  filesInspectRequest?: FilesInspectRequest | null;
+  consumeFilesInspectRequest?: (nonce: number) => void;
+  setFocusedDiffActionId?: (actionId: string | null) => void;
   inspectActionInFiles: (actionId: string, filePath?: string) => void;
 
   /* Main Stage Mode ('dialogue' vs Pack 'workspace' slot takeover) */
