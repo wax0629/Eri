@@ -95,9 +95,9 @@ func runServe(ctx context.Context, args []string, stdout, stderr io.Writer) (cod
 		_, _ = fmt.Fprintf(stderr, "acquire scheduler lock failed: %v\n", err)
 		return 1
 	}
-	var rt *core.Runtime
+	var host *HostRuntime
 	defer func() {
-		if err := shutdownServeRuntime(rt, schedLock, shutdownTimeout); err != nil {
+		if err := shutdownHostRuntime(host, schedLock, shutdownTimeout); err != nil {
 			_, _ = fmt.Fprintf(stderr, "runtime shutdown error: %v\n", err)
 			code = 1
 		}
@@ -112,13 +112,14 @@ func runServe(ctx context.Context, args []string, stdout, stderr io.Writer) (cod
 		}
 	}
 	ready := make(chan struct{})
-	rt, err = core.New(core.WithHome(homeDir), core.WithSchedulerLock(schedLock), core.WithSchedulerReady(ready))
+	host, err = NewHostRuntime(homeDir, core.WithSchedulerLock(schedLock), core.WithSchedulerReady(ready))
 	if err != nil {
 		_, _ = fmt.Fprintf(stderr, "init runtime failed: %v\n", err)
 		return 1
 	}
+	rt := host.Runtime
 
-	srv, err := server.New(rt)
+	srv, err := server.New(rt, server.WithWorkspace(host.Workspace))
 	if err != nil {
 		_, _ = fmt.Fprintf(stderr, "init server failed: %v\n", err)
 		return 1
@@ -188,22 +189,7 @@ func runServe(ctx context.Context, args []string, stdout, stderr io.Writer) (cod
 }
 
 func shutdownServeRuntime(rt *core.Runtime, lock *core.SchedulerLock, timeout time.Duration) error {
-	if rt == nil {
-		return lock.Release()
-	}
-	ctx, cancel := context.WithTimeout(context.Background(), timeout)
-	defer cancel()
-	err := rt.Shutdown(ctx)
-	if ctx.Err() != nil && errors.Is(err, ctx.Err()) {
-		// The caller can leave, but the lock must outlive all background writes.
-		// If the process exits first, the OS releases the lock.
-		go func() {
-			_ = rt.Shutdown(context.Background())
-			_ = lock.Release()
-		}()
-		return err
-	}
-	return errors.Join(err, lock.Release())
+	return shutdownRuntimeAndStore(rt, nil, lock, timeout)
 }
 
 func printUsage(w io.Writer) {

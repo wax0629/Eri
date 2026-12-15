@@ -19,8 +19,9 @@ import (
 )
 
 const (
-	maxProviderErrorTextBytes = 256
+	maxProviderErrorTextBytes = 1024
 	maxProviderErrorScanBytes = 4096
+	providerErrorEllipsis     = "..."
 	maxParsedRetryAfter       = 24 * time.Hour
 )
 
@@ -259,31 +260,58 @@ func truncateUTF8Bytes(s string, maxBytes int) string {
 	return s[:cut]
 }
 
+func appendUTF8Ellipsis(s string, maxBytes int) string {
+	if maxBytes <= len(providerErrorEllipsis) {
+		return truncateUTF8Bytes(s, maxBytes)
+	}
+	prefix := strings.TrimRight(truncateUTF8Bytes(s, maxBytes-len(providerErrorEllipsis)), " ")
+	if prefix == "" {
+		return truncateUTF8Bytes(s, maxBytes)
+	}
+	return prefix + providerErrorEllipsis
+}
+
+func summarizeProviderErrorText(raw string) string {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return ""
+	}
+	truncated := len(trimmed) > maxProviderErrorScanBytes
+	cleaned := redactErrorSecrets(truncateUTF8Bytes(trimmed, maxProviderErrorScanBytes))
+	if truncated || len(cleaned) > maxProviderErrorTextBytes {
+		return appendUTF8Ellipsis(cleaned, maxProviderErrorTextBytes)
+	}
+	return cleaned
+}
+
 func summarizeProviderErrorBody(statusCode int, body []byte) string {
 	raw := extractErrorMessage(body)
+	rawTruncated := false
 	if raw == "" {
 		trimmed := bytes.TrimSpace(body)
 		lower := bytes.ToLower(trimmed[:min(len(trimmed), 32)])
 		if len(trimmed) > 0 && !bytes.HasPrefix(lower, []byte("<!doctype")) && !bytes.HasPrefix(lower, []byte("<html")) {
+			if len(trimmed) > maxProviderErrorScanBytes {
+				rawTruncated = true
+			}
 			raw = string(trimmed[:min(len(trimmed), maxProviderErrorScanBytes)])
 		}
 	}
 	if raw != "" {
+		if len(raw) > maxProviderErrorScanBytes {
+			rawTruncated = true
+		}
 		raw = redactErrorSecrets(truncateUTF8Bytes(raw, maxProviderErrorScanBytes))
 	}
 	var b strings.Builder
 	b.Grow(min(len(raw), maxProviderErrorTextBytes))
-	prevSpace := true
+	pendingSpace := false
+	truncated := rawTruncated
 	for _, r := range raw {
 		if r == '\r' || r == '\n' || r == '\t' || unicode.IsSpace(r) {
-			if prevSpace {
-				continue
+			if b.Len() > 0 {
+				pendingSpace = true
 			}
-			if b.Len()+1 > maxProviderErrorTextBytes {
-				break
-			}
-			b.WriteByte(' ')
-			prevSpace = true
 			continue
 		}
 		if unicode.IsControl(r) {
@@ -294,14 +322,26 @@ func summarizeProviderErrorBody(statusCode int, body []byte) string {
 			r = utf8.RuneError
 			n = utf8.RuneLen(r)
 		}
-		if b.Len()+n > maxProviderErrorTextBytes {
+		need := n
+		if pendingSpace {
+			need++
+		}
+		if b.Len()+need > maxProviderErrorTextBytes {
+			truncated = true
 			break
 		}
+		if pendingSpace {
+			b.WriteByte(' ')
+			pendingSpace = false
+		}
 		b.WriteRune(r)
-		prevSpace = false
 	}
-	if cleaned := strings.TrimRight(b.String(), " "); cleaned != "" {
-		return cleaned
+	cleaned := b.String()
+	if cleaned == "" {
+		return http.StatusText(statusCode)
 	}
-	return http.StatusText(statusCode)
+	if truncated {
+		return appendUTF8Ellipsis(cleaned, maxProviderErrorTextBytes)
+	}
+	return cleaned
 }

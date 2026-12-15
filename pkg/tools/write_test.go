@@ -41,6 +41,10 @@ func TestWriteTool_ClassifyCallAndNonWorkspaceRejection(t *testing.T) {
 		{`{"path":"src/new.go","content":"package src"}`, "workspace:src/new.go"},
 		{`{"path":"file://./docs/readme.md","content":"hi"}`, "workspace:docs/readme.md"},
 		{`{"path":"workspace:src/new.go","content":"hi"}`, "workspace:src/new.go"},
+		// #148: pi-aligned unfenced local paths.
+		{`{"path":"../sibling/new.go","content":"hi"}`, "workspace:../sibling/new.go"},
+		{`{"path":"/tmp/eri/out.txt","content":"hi"}`, "file:/tmp/eri/out.txt"},
+		{`{"path":"~/notes.md","content":"hi"}`, "file:~/notes.md"},
 	} {
 		meta, err := core.ResolveCallMetadata(ctx, wt, core.Call{ToolName: tools.ToolNameWrite, Input: json.RawMessage(tc.input)})
 		if err != nil {
@@ -85,9 +89,8 @@ func TestWriteTool_ClassifyCallAndNonWorkspaceRejection(t *testing.T) {
 	for _, raw := range []string{
 		``,
 		`{}`,
-		`{"path":"../escape.go","content":"x"}`,
-		`{"path":"/etc/passwd","content":"x"}`,
-		`{"path":"file:/etc/passwd","content":"x"}`,
+		`{"path":"file:relative.go","content":"x"}`,
+		`{"path":"c:drive-relative.go","content":"x"}`,
 		`{"path":"data:text/plain,hi","content":"x"}`,
 		`{"path":"workspace:workspace:src/main.go","content":"x"}`,
 		`{"path":"src/main.go","content":"x","expectedVersion":"v1"}`,
@@ -199,6 +202,26 @@ func TestInvariant_WriteVersionConflictNeverSilentlyOverwrites(t *testing.T) {
 	}
 	if !strings.Contains(res.Output, "Call read") || !strings.Contains(res.Output, "sha256:v2") {
 		t.Fatalf("conflict output lacks actionable recovery hint:\n%s", res.Output)
+	}
+
+	// Missing-file version conflict distinguishes deletion from modification.
+	missingErr := &tools.VersionConflictError{
+		Path:            "deleted.go",
+		ExpectedVersion: "sha256:v1",
+		Missing:         true,
+	}
+	if !errors.Is(missingErr, tools.ErrVersionConflict) || !strings.Contains(missingErr.Error(), "no longer exists") {
+		t.Fatalf("VersionConflictError(Missing) = %v", missingErr)
+	}
+	wtMissing := tools.NewWriteTool(stubFileWriter{fn: func(_ context.Context, _ tools.WriteFileRequest) (tools.WriteFileResult, error) {
+		return tools.WriteFileResult{}, missingErr
+	}})
+	missRes, err := wtMissing.Execute(ctx, core.Call{
+		ToolName: tools.ToolNameWrite,
+		Input:    json.RawMessage(`{"path":"deleted.go","content":"x","expected_version":"sha256:v1"}`),
+	})
+	if err != nil || !missRes.IsError || missRes.Metadata["error_code"] != "version_conflict" || missRes.Metadata["file_missing"] != "true" || !strings.Contains(missRes.Output, "no longer exists") {
+		t.Fatalf("missing version conflict result = (%+v, %v)", missRes, err)
 	}
 }
 

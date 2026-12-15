@@ -226,7 +226,7 @@ func TestGeminiRequestEncodingAndThinkingMapping(t *testing.T) {
 			Tools: []model.ToolDefinition{{
 				Name:        "read",
 				Description: "Read file",
-				Parameters:  json.RawMessage(`{"type":"object","properties":{"path":{"type":"string"}}}`),
+				Parameters:  json.RawMessage(`{"type":"object","properties":{"path":{"type":"string"}},"additionalProperties":false}`),
 			}},
 			Messages: []model.Message{
 				testkit.UserMsg(testkit.TextBlock("turn 1"), testkit.MediaBlock("image/png", "", []byte{1, 2, 3})),
@@ -278,6 +278,118 @@ func TestGeminiRequestEncodingAndThinkingMapping(t *testing.T) {
 		}
 
 		assertGeminiStructuredRequest(t, gotRawBody)
+	})
+
+	t.Run("parameters_json_schema_preserves_standard_keywords_and_strips_meta_schema", func(t *testing.T) {
+		t.Parallel()
+
+		var gotBody []byte
+		srv := startGeminiSSE(t, func(w http.ResponseWriter, r *http.Request) {
+			var err error
+			gotBody, err = io.ReadAll(r.Body)
+			if err != nil {
+				t.Errorf("read body: %v", err)
+			}
+			writeGeminiSSEFrames(w, `{"candidates":[{"content":{"role":"model","parts":[{"text":"ok"}]},"finishReason":"STOP"}]}`)
+		})
+		spec := testkit.Spec("google", model.WireAPIGoogleGemini, "gemini-4-neon")
+		spec.BaseURL = srv.URL + "/v1beta"
+		req := newGeminiReq(spec, testkit.UserText("hi"))
+		req.Tools = []model.ToolDefinition{
+			{
+				Name:        "read",
+				Description: "Read file",
+				Parameters:  json.RawMessage(`{"type":"object","properties":{"path":{"type":"string"},"offset":{"type":"integer","minimum":1}},"required":["path"],"additionalProperties":false}`),
+			},
+			{
+				Name:        "mcp_tool",
+				Description: "Tool with $schema metadata and nested subschemas",
+				Parameters: json.RawMessage(`{
+					"$schema": "https://json-schema.org/draft/2020-12/schema",
+					"type": "object",
+					"properties": {
+						"$schema": {"type": "string", "description": "user property literally named $schema"},
+						"nested": {"$schema": "http://json-schema.org/draft-07/schema#", "type": "array", "items": {"$schema": "http://json-schema.org/draft-07/schema#", "type": "string"}}
+					},
+					"anyOf": [{"$schema": "http://json-schema.org/draft-07/schema#", "required": ["$schema"]}],
+					"$defs": {"node": {"$schema": "http://json-schema.org/draft-07/schema#", "type": "string"}},
+					"additionalProperties": false
+				}`),
+			},
+			{
+				Name:        "no_args_empty",
+				Description: "Empty params",
+			},
+			{
+				Name:        "no_args_null",
+				Description: "Null params",
+				Parameters:  json.RawMessage(`null`),
+			},
+		}
+
+		p := model.NewGeminiProvider(model.WithGeminiHTTPClient(srv.Client()))
+		if _, err := contract.CollectStream(context.Background(), p, req); err != nil {
+			t.Fatalf("CollectStream failed: %v", err)
+		}
+
+		var doc geminiDecodedRequest
+		if err := json.Unmarshal(gotBody, &doc); err != nil {
+			t.Fatalf("unmarshal body: %v\nraw: %s", err, string(gotBody))
+		}
+		if len(doc.Tools) != 1 || len(doc.Tools[0].FunctionDeclarations) != 4 {
+			t.Fatalf("functionDeclarations = %+v, want 4", doc.Tools)
+		}
+		decls := doc.Tools[0].FunctionDeclarations
+		for i, decl := range decls {
+			if decl.Parameters != nil {
+				t.Fatalf("decl[%d] (%s) unexpectedly populated legacy parameters: %+v", i, decl.Name, decl.Parameters)
+			}
+		}
+
+		// Tool 0: built-in style schema preserves additionalProperties: false and minimum: 1 verbatim.
+		if ap, ok := decls[0].ParametersJSONSchema["additionalProperties"].(bool); !ok || ap {
+			t.Fatalf("read additionalProperties = %#v, want false", decls[0].ParametersJSONSchema["additionalProperties"])
+		}
+		props0, _ := decls[0].ParametersJSONSchema["properties"].(map[string]any)
+		offset0, _ := props0["offset"].(map[string]any)
+		if offset0["minimum"] != float64(1) {
+			t.Fatalf("read offset.minimum = %#v, want 1", offset0["minimum"])
+		}
+
+		// Tool 1: meta "$schema" stripped at root & nested subschemas, but user property "$schema" preserved.
+		mcpSchema := decls[1].ParametersJSONSchema
+		if _, hasMeta := mcpSchema["$schema"]; hasMeta {
+			t.Fatalf("mcp_tool root $schema was not stripped: %+v", mcpSchema)
+		}
+		mcpProps, _ := mcpSchema["properties"].(map[string]any)
+		if _, hasUserProp := mcpProps["$schema"]; !hasUserProp {
+			t.Fatalf("mcp_tool user property literally named $schema must be preserved: %+v", mcpProps)
+		}
+		nestedProp, _ := mcpProps["nested"].(map[string]any)
+		if _, hasMeta := nestedProp["$schema"]; hasMeta {
+			t.Fatalf("mcp_tool nested property $schema was not stripped: %+v", nestedProp)
+		}
+		nestedItems, _ := nestedProp["items"].(map[string]any)
+		if _, hasMeta := nestedItems["$schema"]; hasMeta {
+			t.Fatalf("mcp_tool items $schema was not stripped: %+v", nestedItems)
+		}
+		anyOfList, _ := mcpSchema["anyOf"].([]any)
+		if len(anyOfList) != 1 {
+			t.Fatalf("mcp_tool anyOf = %#v, want 1 entry", anyOfList)
+		}
+		if _, hasMeta := anyOfList[0].(map[string]any)["$schema"]; hasMeta {
+			t.Fatalf("mcp_tool anyOf[0] $schema was not stripped: %+v", anyOfList[0])
+		}
+		defsMap, _ := mcpSchema["$defs"].(map[string]any)
+		nodeDef, _ := defsMap["node"].(map[string]any)
+		if _, hasMeta := nodeDef["$schema"]; hasMeta {
+			t.Fatalf("mcp_tool $defs.node $schema was not stripped: %+v", nodeDef)
+		}
+
+		// Tools 2 & 3: empty and null parameters omit parametersJsonSchema completely.
+		if decls[2].ParametersJSONSchema != nil || decls[3].ParametersJSONSchema != nil {
+			t.Fatalf("empty/null tools should omit parametersJsonSchema: %+v %+v", decls[2], decls[3])
+		}
 	})
 
 	t.Run("thinking_config_and_url_variants", func(t *testing.T) {
@@ -625,6 +737,12 @@ func TestGeminiSSEResponseParsingUsageAndFinishReasons(t *testing.T) {
 				wantErrSub: "SAFETY",
 			},
 			{
+				name:       "long_finish_message_truncates_with_ellipsis_and_redacts_secret",
+				chunk:      `{"candidates":[{"finishReason":"MALFORMED_FUNCTION_CALL","finishMessage":"sk-live1234567890 ` + strings.Repeat("reason ", 220) + `"}]}`,
+				wantStop:   model.StopReasonError,
+				wantErrSub: "...",
+			},
+			{
 				name:       "promptFeedback_blockReason_maps_to_StopReasonError",
 				chunk:      `{"promptFeedback":{"blockReason":"PROHIBITED_CONTENT"}}`,
 				wantStop:   model.StopReasonError,
@@ -869,9 +987,10 @@ type geminiDecodedRequest struct {
 	} `json:"contents"`
 	Tools []struct {
 		FunctionDeclarations []struct {
-			Name        string         `json:"name"`
-			Description string         `json:"description"`
-			Parameters  map[string]any `json:"parameters"`
+			Name                 string         `json:"name"`
+			Description          string         `json:"description"`
+			Parameters           map[string]any `json:"parameters"`
+			ParametersJSONSchema map[string]any `json:"parametersJsonSchema"`
 		} `json:"functionDeclarations"`
 	} `json:"tools"`
 	GenerationConfig *struct {
@@ -937,13 +1056,15 @@ func assertGeminiStructuredRequest(t *testing.T, raw []byte) {
 		t.Fatalf("generationConfig mismatch: %+v", doc.GenerationConfig)
 	}
 	wantParams := map[string]any{
-		"type":       "object",
-		"properties": map[string]any{"path": map[string]any{"type": "string"}},
+		"type":                 "object",
+		"properties":           map[string]any{"path": map[string]any{"type": "string"}},
+		"additionalProperties": false,
 	}
 	if len(doc.Tools) != 1 || len(doc.Tools[0].FunctionDeclarations) != 1 ||
 		doc.Tools[0].FunctionDeclarations[0].Name != "read" ||
 		doc.Tools[0].FunctionDeclarations[0].Description != "Read file" ||
-		!reflect.DeepEqual(doc.Tools[0].FunctionDeclarations[0].Parameters, wantParams) {
+		doc.Tools[0].FunctionDeclarations[0].Parameters != nil ||
+		!reflect.DeepEqual(doc.Tools[0].FunctionDeclarations[0].ParametersJSONSchema, wantParams) {
 		t.Fatalf("tools[0].functionDeclarations mismatch: %+v", doc.Tools)
 	}
 

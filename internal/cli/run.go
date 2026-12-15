@@ -848,26 +848,26 @@ func runStandalone(ctx context.Context, absHome string, opts runOptions, stdout,
 		targetSessionID = store.NewSessionID()
 	}
 
-	var rt *core.Runtime
+	var host *HostRuntime
 	defer func() {
-		if err := shutdownServeRuntime(rt, schedLock, shutdownTimeout); err != nil {
+		if err := shutdownHostRuntime(host, schedLock, shutdownTimeout); err != nil {
 			_, _ = fmt.Fprintf(stderr, "runtime shutdown error: %v\n", err)
 			code = 1
 		}
 	}()
 
 	rtOpts := []core.Option{
-		core.WithHome(absHome),
 		core.WithSchedulerLock(schedLock),
 		core.WithSchedulerSession(targetSessionID),
 		core.WithWorkerCount(1),
 	}
 	rtOpts = append(rtOpts, extraOpts...)
-	rt, err = core.New(rtOpts...)
+	host, err = NewHostRuntime(absHome, rtOpts...)
 	if err != nil {
 		_, _ = fmt.Fprintf(stderr, "init runtime failed: %v\n", err)
 		return 1
 	}
+	rt := host.Runtime
 
 	if err := resolveStandaloneSession(ctx, rt, targetSessionID, opts); err != nil {
 		_, _ = fmt.Fprintln(stderr, err)

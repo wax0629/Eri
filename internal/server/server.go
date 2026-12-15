@@ -11,6 +11,7 @@ import (
 
 	"github.com/wax0629/eri/internal/webui"
 	"github.com/wax0629/eri/pkg/core"
+	"github.com/wax0629/eri/pkg/modules/workspace"
 )
 
 // Capabilities describes the active runtime modules and packs exposed via GET /api/capabilities.
@@ -21,9 +22,25 @@ type Capabilities struct {
 	Packs      []string `json:"packs"`
 }
 
+// Option configures optional Server dependencies such as native runtime modules.
+type Option func(*Server) error
+
+// WithWorkspace injects a *workspace.Manager to mount local directory binding, trust,
+// and trusted read-only file browsing endpoints under /api/*.
+func WithWorkspace(mgr *workspace.Manager) Option {
+	return func(s *Server) error {
+		if mgr == nil {
+			return fmt.Errorf("%w: workspace manager is nil", core.ErrInvalidConfig)
+		}
+		s.workspace = mgr
+		return nil
+	}
+}
+
 // Server wraps the assembled HTTP handler for an Eri Runtime.
 type Server struct {
 	runtime      *core.Runtime
+	workspace    *workspace.Manager
 	webFS        fs.FS
 	webUIEmbed   bool
 	capabilities Capabilities
@@ -32,8 +49,8 @@ type Server struct {
 	closedCh  chan struct{}
 }
 
-// New constructs the HTTP server around a core Runtime.
-func New(rt *core.Runtime) (*Server, error) {
+// New constructs the HTTP server around a core Runtime and optional module options.
+func New(rt *core.Runtime, opts ...Option) (*Server, error) {
 	if rt == nil {
 		return nil, fmt.Errorf("%w: runtime is nil", core.ErrInvalidConfig)
 	}
@@ -47,7 +64,7 @@ func New(rt *core.Runtime) (*Server, error) {
 	if packs == nil {
 		packs = []string{}
 	}
-	return &Server{
+	srv := &Server{
 		runtime:    rt,
 		webFS:      webFS,
 		webUIEmbed: embedded,
@@ -58,7 +75,16 @@ func New(rt *core.Runtime) (*Server, error) {
 			Packs:      packs,
 		},
 		closedCh: make(chan struct{}),
-	}, nil
+	}
+	for _, opt := range opts {
+		if opt == nil {
+			continue
+		}
+		if err := opt(srv); err != nil {
+			return nil, err
+		}
+	}
+	return srv, nil
 }
 
 // Close signals active long-lived HTTP streams (such as SSE connections) to exit
@@ -124,6 +150,9 @@ func (s *Server) registerCoreRoutes(mux *http.ServeMux) {
 	s.registerEventRoutes(mux)
 	s.registerProjectRoutes(mux)
 	s.registerModelAndAuthRoutes(mux)
+	if s.workspace != nil {
+		s.registerWorkspaceRoutes(mux)
+	}
 }
 
 func (s *Server) handleHealthz(w http.ResponseWriter, _ *http.Request) {

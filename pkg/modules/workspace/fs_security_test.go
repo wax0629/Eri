@@ -8,10 +8,12 @@ import (
 	"runtime"
 	"testing"
 
-	"github.com/wax0629/eri/pkg/core"
 	"github.com/wax0629/eri/pkg/modules/workspace"
 )
 
+// The confined workspace API (ReadFile/WriteFile/EditFile/ListDir) backs the read-only Files HTTP API
+// and keeps RESOLVE_BENEATH semantics. Tool path operations are intentionally unfenced (#148) and are
+// covered by hostpath_test.go.
 func TestPathEscape_TraversalAndAbsolutePathsBlocked(t *testing.T) {
 	t.Parallel()
 	ctx := context.Background()
@@ -23,7 +25,6 @@ func TestPathEscape_TraversalAndAbsolutePathsBlocked(t *testing.T) {
 	if _, err := env.mgr.BindProjectDir(ctx, proj.ID, wsDir, workspace.WithTrusted(true)); err != nil {
 		t.Fatalf("BindProjectDir: %v", err)
 	}
-	hook := workspace.NewPolicyHook(env.mgr)
 
 	escapeCases := []struct {
 		name string
@@ -57,17 +58,6 @@ func TestPathEscape_TraversalAndAbsolutePathsBlocked(t *testing.T) {
 			}
 			if _, err := env.mgr.ListDir(ctx, workspace.ListDirRequest{SessionID: sess.ID, Path: tc.path}); !errors.Is(err, tc.want) {
 				t.Fatalf("ListDir(%q) = %v, want %v", tc.path, err, tc.want)
-			}
-
-			dec, err := hook.Evaluate(ctx, core.PolicyRequest{
-				Call:           core.Call{SessionID: sess.ID, ToolName: "read"},
-				ResolvedTarget: workspace.TargetPrefix + tc.path,
-			})
-			if err != nil {
-				t.Fatalf("PolicyHook(%q) unexpected err: %v", tc.path, err)
-			}
-			if !dec.IsDenied() {
-				t.Fatalf("PolicyHook(%q) = %+v, want deny", tc.path, dec)
 			}
 		})
 	}
@@ -108,9 +98,8 @@ func TestPathEscape_SymlinksToOutsideFileAndDirBlocked(t *testing.T) {
 	if _, err := env.mgr.BindProjectDir(ctx, proj.ID, wsDir, workspace.WithTrusted(true)); err != nil {
 		t.Fatalf("BindProjectDir: %v", err)
 	}
-	hook := workspace.NewPolicyHook(env.mgr)
 
-	// 1. Escaping file symlinks and paths through escaping dir symlinks must be blocked for read/write/edit/policy.
+	// 1. Escaping file symlinks and paths through escaping dir symlinks must be blocked for confined read/write/edit.
 	escapingFileTargets := []string{
 		"abs_file_link.txt",
 		"rel_file_link.txt",
@@ -134,16 +123,6 @@ func TestPathEscape_SymlinksToOutsideFileAndDirBlocked(t *testing.T) {
 			}
 			if _, err := env.mgr.EditFile(ctx, workspace.EditFileRequest{SessionID: sess.ID, Path: target, OldText: "TOP_SECRET_LINE", NewText: "PWNED"}); !errors.Is(err, workspace.ErrPathEscape) {
 				t.Fatalf("EditFile(%q) = %v, want ErrPathEscape", target, err)
-			}
-			dec, err := hook.Evaluate(ctx, core.PolicyRequest{
-				Call:           core.Call{SessionID: sess.ID, ToolName: "write"},
-				ResolvedTarget: workspace.TargetPrefix + target,
-			})
-			if err != nil {
-				t.Fatalf("PolicyHook(%q) error: %v", target, err)
-			}
-			if !dec.IsDenied() || dec.Metadata["reason_code"] != workspace.ReasonPathEscape {
-				t.Fatalf("PolicyHook(%q) = %+v, want deny/%s", target, dec, workspace.ReasonPathEscape)
 			}
 		})
 	}
@@ -256,7 +235,7 @@ func TestPathSafety_InWorkspaceSymlinksAndCycleProtection(t *testing.T) {
 
 // TestPathEscape_MultiHopDanglingAndBounceBackSymlinksBlocked verifies RESOLVE_BENEATH semantics:
 // symlinks that temporarily step outside the workspace root (even if dangling or bouncing back
-// inside the root) and mutual symlink cycles are strictly blocked by PolicyHook and all FS ops.
+// inside the root) and mutual symlink cycles are strictly blocked by all confined FS ops.
 func TestPathEscape_MultiHopDanglingAndBounceBackSymlinksBlocked(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		t.Skip("symlink creation requires elevated privileges on Windows")
@@ -288,20 +267,9 @@ func TestPathEscape_MultiHopDanglingAndBounceBackSymlinksBlocked(t *testing.T) {
 	if _, err := env.mgr.BindProjectDir(ctx, proj.ID, wsDir, workspace.WithTrusted(true)); err != nil {
 		t.Fatalf("BindProjectDir: %v", err)
 	}
-	hook := workspace.NewPolicyHook(env.mgr)
 
 	for _, target := range []string{"sneaky", "bounce", "bounce/safe.txt", "cycle_a"} {
 		t.Run(target, func(t *testing.T) {
-			dec, err := hook.Evaluate(ctx, core.PolicyRequest{
-				Call:           core.Call{SessionID: sess.ID, ToolName: "read"},
-				ResolvedTarget: workspace.TargetPrefix + target,
-			})
-			if err != nil {
-				t.Fatalf("PolicyHook(%q) error: %v", target, err)
-			}
-			if !dec.IsDenied() || dec.Metadata["reason_code"] != workspace.ReasonPathEscape {
-				t.Fatalf("PolicyHook(%q) = %+v, want deny/%s", target, dec, workspace.ReasonPathEscape)
-			}
 			if _, err := env.mgr.ListDir(ctx, workspace.ListDirRequest{SessionID: sess.ID, Path: target}); !errors.Is(err, workspace.ErrPathEscape) {
 				t.Fatalf("ListDir(%q) = %v, want ErrPathEscape", target, err)
 			}

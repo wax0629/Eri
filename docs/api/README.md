@@ -1,6 +1,6 @@
 # Eri HTTP / SSE API 通用契约
 
-本目录维护随代码版本同步演进的 Eri 对外 HTTP / SSE 接口契约（架构基线见 Issue `#5 §2.3 M5 / §3.2`，工程规范见 Issue `#6 §2.1`）。本文定义全站通用 HTTP 约定、错误信封、游标分页、快照水位线头、单连接 SSE 总纲以及基础探针与能力接口；各资源路由细则按模块展开于 [projects.md](./projects.md)、[sessions.md](./sessions.md)、[runs.md](./runs.md)、[models.md](./models.md) 与 [events.md](./events.md)。
+本目录维护随代码版本同步演进的 Eri 对外 HTTP / SSE 接口契约（架构基线见 Issue `#5 §2.3 M5 / §3.2`，工程规范见 Issue `#6 §2.1`）。本文定义全站通用 HTTP 约定、错误信封、游标分页、快照水位线头、单连接 SSE 总纲以及基础探针与能力接口；各资源路由细则按模块展开于 [projects.md](./projects.md)、[workspace.md](./workspace.md)、[sessions.md](./sessions.md)、[runs.md](./runs.md)、[models.md](./models.md) 与 [events.md](./events.md)。
 
 ---
 
@@ -37,23 +37,28 @@
 
 | 错误码 (`error.code`) | HTTP 状态 | 典型触发场景与域错误映射 |
 | :--- | :---: | :--- |
-| `invalid_input` | `400` | 查询/路径参数非法、空/畸形 JSON、未知字段、尾随 token、非法或过期分页 `marker`/`limit`；`store.ErrInvalidMarker`（`details.field = "marker"`）、`store.ErrInvalidInput`、`model.ErrInvalidModelConfig`、`model.ErrInvalidCredential`、`model.ErrInvalidEnvPlaceholder`、`model.ErrDiscoveryInvalidInput`、`core.ErrInvalidConfig`、`core.ErrModelRequired`、`core.ErrUnsupportedWireAPI`、`core.ErrInvalidEventType`、`core.ErrInvalidEventPayload` |
-| `forbidden` | `403` | 非安全请求未通过跨站来源校验（`Sec-Fetch-Site` 非 `same-origin`/`none`，或缺少 `Sec-Fetch-Site` 时 `Origin` 非法/与请求 `Host` 不一致） |
-| `not_found` | `404` | `/api/*` 路径不存在，或实体不存在：`store.ErrNotFound`、`model.ErrProviderNotFound`、`model.ErrModelNotFound`、`model.ErrAuthNotFound`、`model.ErrDiscoveryNotFound` |
+| `invalid_input` | `400` | 查询/路径参数非法、空/畸形 JSON、未知字段、尾随 token、非法或过期分页 `marker`/`limit`；`store.ErrInvalidMarker`（`details.field = "marker"`）、`store.ErrInvalidInput`、`model.ErrInvalidModelConfig`、`model.ErrInvalidCredential`、`model.ErrInvalidEnvPlaceholder`、`model.ErrDiscoveryInvalidInput`、`core.ErrInvalidConfig`、`core.ErrModelRequired`、`core.ErrUnsupportedWireAPI`、`core.ErrInvalidEventType`、`core.ErrInvalidEventPayload`、`workspace.ErrIsDirectory`、`workspace.ErrNotDirectory`、`workspace.ErrBinaryFile`、`workspace.ErrInvalidInput`、`workspace.ErrInvalidConfig` |
+| `forbidden` | `403` | 非安全请求未通过跨站来源校验（`Sec-Fetch-Site` 非 `same-origin`/`none`，或缺少 `Sec-Fetch-Site` 时 `Origin` 非法/与请求 `Host` 不一致）；或工作区路径逃逸：`workspace.ErrPathEscape`（`details.reason = "path_escape"`） |
+| `workspace_untrusted` | `403` | `workspace.ErrWorkspaceUntrusted`（兼容性保留映射；自 `#148` 起信任仅门控目录规则与 Skill 加载，不再阻断 `/files*` 或文件工具） |
+| `not_found` | `404` | `/api/*` 路径不存在（含未注入 `WithWorkspace` 时的工作区端点），或实体不存在：`workspace.ErrBindingNotFound`（**优先于 `store.ErrNotFound` 匹配**）、`workspace.ErrFileNotFound`、`store.ErrNotFound`、`model.ErrProviderNotFound`、`model.ErrModelNotFound`、`model.ErrAuthNotFound`、`model.ErrDiscoveryNotFound` |
 | `method_not_allowed` | `405` | 路径存在但 HTTP Method 不受支持（同时返回 `Allow` 响应头） |
-| `conflict` | `409` | 唯一约束/乐观锁版本冲突、未收齐步骤 Fork、歧义模型名或发现期间配置变更：`store.ErrConflict`、`store.ErrIncompleteStep`、`model.ErrAmbiguousModel`、`model.ErrProviderModified` |
+| `conflict` | `409` | 唯一约束/乐观锁版本冲突、未收齐步骤 Fork、歧义模型名、发现期间配置变更或工作区文件并发/编辑冲突：`store.ErrConflict`、`store.ErrIncompleteStep`、`model.ErrAmbiguousModel`、`model.ErrProviderModified`、`workspace.ErrVersionConflict`、`workspace.ErrEditTargetNotFound`、`workspace.ErrEditTargetAmbiguous` |
 | `stale_epoch` | `409` | Run/Step 写入被单调租约 `epoch` 围栏拒绝：`store.ErrStaleEpoch`（**优先于 `store.ErrConflict` 匹配**） |
 | `invalid_transition` | `409` | 非法 Run 或 Action 状态转移：`store.ErrInvalidTransition` |
 | `request_too_large` | `413` | 请求体超过 `1 MiB` 限制（`details.max_bytes` 标明上限字节数） |
 | `unsupported_media_type` | `415` | 非安全请求携带非空 `Content-Type` 且媒体类型不是 `application/json`（如 `text/plain`、`application/x-www-form-urlencoded`、`multipart/form-data`） |
 | `auth_not_configured` | `422` | 本地 Provider 凭据为空或引用的 `${ENV_VAR}` 未设置：`model.ErrAuthNotConfigured`、`model.ErrMissingEnvVar` |
+| `workspace_unbound` | `422` | 项目或会话尚未绑定本机工作区目录：`workspace.ErrWorkspaceUnbound` |
+| `dedicated_workspace_missing` | `422` | 会话专用目录/Worktree 在本机磁盘缺失或不可访问（严禁回退至项目目录、草稿目录或 CWD，`#5 §3.2 #3` / `#148`）：`workspace.ErrDedicatedWorkspaceMissing`（**优先于 `workspace.ErrWorkspaceMissing` 匹配**） |
+| `workspace_missing` | `422` | 已绑定的本机工作区目录在磁盘缺失或不可访问：`workspace.ErrWorkspaceMissing` |
+| `file_too_large` | `422` | 工作区目标文件超过读写字节上限：`workspace.ErrFileTooLarge`（**优先于 `workspace.ErrInvalidInput` 匹配**） |
 | `rate_limited` | `429` | 上游模型供应商限流（HTTP 429）：`model.ErrDiscoveryRateLimited` |
 | `upstream_error` | `502` | 上游供应商鉴权失败、非 2xx 错误、网络故障或响应畸形：`model.ErrDiscoveryAuth`（不与本地 `401` 混淆）、`model.ErrDiscoveryUpstream`、`model.ErrDiscoveryNetwork`、`model.ErrDiscoveryInvalidResponse` |
 | `runtime_closed` | `503` | Runtime、EventBus 或 SQLite Store 已关闭/正在停机：`core.ErrRuntimeClosed`、`core.ErrEventBusClosed`、`store.ErrClosed` |
 | `internal_error` | `500` | 未分类内部错误，固定返回安全消息 `"internal server error"` |
 
 ### 2.2 映射优先级与安全脱敏底线
-* **错误优先级**：`store.ErrStaleEpoch` 内部包装了 `store.ErrConflict`，服务端按 `stale_epoch` → `conflict` 顺序匹配；`store.ErrInvalidMarker` 内部包装了 `store.ErrInvalidInput`，优先补充 `details.field = "marker"` 后返回 `400 invalid_input`；本地凭据错误（`ErrAuthNotConfigured` / `ErrMissingEnvVar` / `ErrInvalidCredential`）优先于上游 `ErrDiscoveryAuth` 匹配，避免将本地未配置误报为上游 502。
+* **错误优先级**：`store.ErrStaleEpoch` 内部包装了 `store.ErrConflict`，服务端按 `stale_epoch` → `conflict` 顺序匹配；`store.ErrInvalidMarker` 内部包装了 `store.ErrInvalidInput`，优先补充 `details.field = "marker"` 后返回 `400 invalid_input`；本地凭据错误（`ErrAuthNotConfigured` / `ErrMissingEnvVar` / `ErrInvalidCredential`）优先于上游 `ErrDiscoveryAuth` 匹配，避免将本地未配置误报为上游 502；工作区错误按 `workspace.ErrDedicatedWorkspaceMissing` → `workspace.ErrWorkspaceMissing`、`workspace.ErrBindingNotFound` → `store.ErrNotFound`、`workspace.ErrFileTooLarge` → `workspace.ErrInvalidInput` 顺序匹配。
 * **零凭据与零内部细节泄露**：映射后的 `error.message` 均为受控安全文本，绝不回显明文 API Key / Token、原始 SQLite 约束文本、本机文件路径或堆栈帧。
 
 ---
@@ -182,5 +187,5 @@ Web 工作台每个页面仅维护 **1 条**全局 SSE 长连接（端点细节�
   ```
   * `version` (`string`)：运行时版本号。
   * `webui_embedded` (`boolean`)：是否以 `-tags embedweb` 打包内置 Web 工作台。
-  * `modules` (`string[]`)：当前已装配的后端模块名列表（至少包含 `"core"`）。
+  * `modules` (`string[]`)：当前已装配的后端模块名列表（按字典序排列，至少包含 `"core"`；标准 `eri serve` 默认包含 `"core"` 与 `"pkg/modules/workspace"`）。
   * `packs` (`string[]`)：当前已装配的扩展 Pack 列表（无扩展时为 `[]`，永不为 `null`）。

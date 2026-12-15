@@ -77,8 +77,8 @@ func TestEditTool_ClassifyCallAndNonWorkspaceRejection(t *testing.T) {
 	for _, raw := range []string{
 		``,
 		`{}`,
-		`{"path":"../escape.go","old_text":"a","new_text":"b"}`,
-		`{"path":"file:/etc/passwd","old_text":"a","new_text":"b"}`,
+		`{"path":"file:relative.go","old_text":"a","new_text":"b"}`,
+		`{"path":"c:drive-relative.go","old_text":"a","new_text":"b"}`,
 		`{"path":"workspace:workspace:a.go","old_text":"a","new_text":"b"}`,
 		`{"path":"a.go","old_text":"a","new_text":"b","replaceAll":true}`,
 		`{"path":"a.go","old_text":"a","new_text":"b","expectedVersion":"v1"}`,

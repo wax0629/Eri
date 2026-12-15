@@ -20,7 +20,7 @@ const (
 	ToolNameRead = "read"
 )
 
-var readToolSchema = []byte(`{"type":"object","properties":{"path":{"type":"string","description":"Resource path or URI to read: workspace relative path (e.g. src/main.go), blob://<action_id>, http(s)://<url>, memory://<path>, or skill://<path>."},"offset":{"type":"integer","minimum":1,"description":"Optional 1-based starting line number for paginated reads."},"limit":{"type":"integer","minimum":1,"description":"Optional maximum number of lines to return."}},"required":["path"],"additionalProperties":false}`)
+var readToolSchema = []byte(`{"type":"object","properties":{"path":{"type":"string","description":"Resource path or URI to read: local file path relative to the session working directory (e.g. src/main.go), absolute or ~/ local path, blob://<action_id>, http(s)://<url>, memory://<path>, or skill://<path>."},"offset":{"type":"integer","minimum":1,"description":"Optional 1-based starting line number for paginated reads."},"limit":{"type":"integer","minimum":1,"description":"Optional maximum number of lines to return."}},"required":["path"],"additionalProperties":false}`)
 
 // ReadDeps wires optional narrow resource readers into ReadTool.
 // Any nil reader returns a structured capability-unavailable error for its ResourceKind without panicking.
@@ -47,7 +47,7 @@ func (t *ReadTool) Name() string { return ToolNameRead }
 
 // Description returns the model-facing description of the read tool.
 func (t *ReadTool) Description() string {
-	return "Read a bounded slice of a workspace file, externalized action output blob (blob://<action_id>), web page (http(s)://), memory (memory://), or skill (skill://). Returns line bounds, truncation hints, and version fingerprints for safe follow-up edit/write calls."
+	return "Read a bounded slice of a local file (relative to the session working directory, absolute, or ~ path), externalized action output blob (blob://<action_id>), web page (http(s)://), memory (memory://), or skill (skill://). Returns line bounds, truncation hints, and version fingerprints for safe follow-up edit/write calls."
 }
 
 // Schema returns a cloned copy of the read tool's JSON Schema.
@@ -159,6 +159,9 @@ func (t *ReadTool) execWorkspaceRead(ctx context.Context, call core.Call, in rea
 	if res.Truncated && res.NextOffset > 0 {
 		meta["next_offset"] = strconv.Itoa(res.NextOffset)
 	}
+	if res.WrappedLongLines {
+		meta["wrapped_long_lines"] = "true"
+	}
 	if res.IsBinary {
 		meta["is_binary"] = "true"
 	}
@@ -172,7 +175,7 @@ func (t *ReadTool) execWorkspaceRead(ctx context.Context, call core.Call, in rea
 		fmt.Fprintf(&b, "binary: true (bytes=%d; binary file cannot be edited as text)", res.TotalBytes)
 		return core.Result{Output: b.String(), Metadata: meta}, nil
 	}
-	writeLineHeader(&b, in.Offset, res.StartLine, res.EndLine, res.TotalLines, res.Truncated, res.NextOffset, false)
+	writeLineHeader(&b, in.Offset, res.StartLine, res.EndLine, res.TotalLines, res.Truncated, res.NextOffset, res.WrappedLongLines)
 	if res.Content != "" || res.StartLine > 0 {
 		b.WriteString("\n---\n")
 		b.WriteString(res.Content)

@@ -19,7 +19,7 @@ const (
 	ToolNameEdit = "edit"
 )
 
-var editToolSchema = []byte(`{"type":"object","properties":{"path":{"type":"string","description":"Workspace-relative path of the existing file to edit."},"old_text":{"type":"string","description":"Exact existing text to find and replace (must be non-empty)."},"new_text":{"type":"string","description":"Replacement text (may be empty to delete old_text)."},"expected_version":{"type":"string","description":"Optional version fingerprint from a prior read; fails with a conflict error if the file changed."},"replace_all":{"type":"boolean","description":"When true, replace every occurrence of old_text; when false, old_text must match exactly once."}},"required":["path","old_text","new_text"],"additionalProperties":false}`)
+var editToolSchema = []byte(`{"type":"object","properties":{"path":{"type":"string","description":"Path of the existing file to edit: relative to the session working directory, absolute, or ~/ path."},"old_text":{"type":"string","description":"Exact existing text to find and replace (must be non-empty)."},"new_text":{"type":"string","description":"Replacement text (may be empty to delete old_text)."},"expected_version":{"type":"string","description":"Optional version fingerprint from a prior read; fails with a conflict error if the file changed."},"replace_all":{"type":"boolean","description":"When true, replace every occurrence of old_text; when false, old_text must match exactly once."}},"required":["path","old_text","new_text"],"additionalProperties":false}`)
 
 // EditTool implements the model-visible standard "edit" tool (core.Tool + core.CallClassifier).
 // It is stateless and safe for concurrent calls; path-level serialization is enforced by the backend FileEditor.
@@ -37,7 +37,7 @@ func (t *EditTool) Name() string { return ToolNameEdit }
 
 // Description returns the model-facing description of the edit tool.
 func (t *EditTool) Description() string {
-	return "Perform an exact text replacement on an existing workspace file. Pass expected_version from a prior read to guard against concurrent edits, and include enough context in old_text for a unique match unless replace_all=true."
+	return "Perform an exact text replacement on an existing local file (relative to the session working directory, absolute, or ~ path). Pass expected_version from a prior read to guard against concurrent edits, and include enough context in old_text for a unique match unless replace_all=true."
 }
 
 // Schema returns a cloned copy of the edit tool's JSON Schema.
