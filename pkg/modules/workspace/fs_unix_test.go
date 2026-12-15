@@ -27,7 +27,7 @@ func TestSpecialFile_FIFODoesNotBlockReadEditOrWrite(t *testing.T) {
 	if err := unix.Mkfifo(fifoPath, 0o600); err != nil {
 		t.Fatalf("unix.Mkfifo: %v", err)
 	}
-	if _, err := env.mgr.BindProjectDir(ctx, proj.ID, wsDir, workspace.WithTrusted(true)); err != nil {
+	if _, err := env.mgr.BindProjectDir(ctx, proj.ID, wsDir); err != nil {
 		t.Fatalf("BindProjectDir: %v", err)
 	}
 

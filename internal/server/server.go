@@ -25,8 +25,8 @@ type Capabilities struct {
 // Option configures optional Server dependencies such as native runtime modules.
 type Option func(*Server) error
 
-// WithWorkspace injects a *workspace.Manager to mount local directory binding, trust,
-// and trusted read-only file browsing endpoints under /api/*.
+// WithWorkspace injects a *workspace.Manager to mount local directory binding
+// and read-only file browsing endpoints under /api/*.
 func WithWorkspace(mgr *workspace.Manager) Option {
 	return func(s *Server) error {
 		if mgr == nil {

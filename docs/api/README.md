@@ -39,7 +39,6 @@
 | :--- | :---: | :--- |
 | `invalid_input` | `400` | 查询/路径参数非法、空/畸形 JSON、未知字段、尾随 token、非法或过期分页 `marker`/`limit`；`store.ErrInvalidMarker`（`details.field = "marker"`）、`store.ErrInvalidInput`、`model.ErrInvalidModelConfig`、`model.ErrInvalidCredential`、`model.ErrInvalidEnvPlaceholder`、`model.ErrDiscoveryInvalidInput`、`core.ErrInvalidConfig`、`core.ErrModelRequired`、`core.ErrUnsupportedWireAPI`、`core.ErrInvalidEventType`、`core.ErrInvalidEventPayload`、`workspace.ErrIsDirectory`、`workspace.ErrNotDirectory`、`workspace.ErrBinaryFile`、`workspace.ErrInvalidInput`、`workspace.ErrInvalidConfig` |
 | `forbidden` | `403` | 非安全请求未通过跨站来源校验（`Sec-Fetch-Site` 非 `same-origin`/`none`，或缺少 `Sec-Fetch-Site` 时 `Origin` 非法/与请求 `Host` 不一致）；或工作区路径逃逸：`workspace.ErrPathEscape`（`details.reason = "path_escape"`） |
-| `workspace_untrusted` | `403` | `workspace.ErrWorkspaceUntrusted`（兼容性保留映射；自 `#148` 起信任仅门控目录规则与 Skill 加载，不再阻断 `/files*` 或文件工具） |
 | `not_found` | `404` | `/api/*` 路径不存在（含未注入 `WithWorkspace` 时的工作区端点），或实体不存在：`workspace.ErrBindingNotFound`（**优先于 `store.ErrNotFound` 匹配**）、`workspace.ErrFileNotFound`、`store.ErrNotFound`、`model.ErrProviderNotFound`、`model.ErrModelNotFound`、`model.ErrAuthNotFound`、`model.ErrDiscoveryNotFound` |
 | `method_not_allowed` | `405` | 路径存在但 HTTP Method 不受支持（同时返回 `Allow` 响应头） |
 | `conflict` | `409` | 唯一约束/乐观锁版本冲突、未收齐步骤 Fork、歧义模型名、发现期间配置变更或工作区文件并发/编辑冲突：`store.ErrConflict`、`store.ErrIncompleteStep`、`model.ErrAmbiguousModel`、`model.ErrProviderModified`、`workspace.ErrVersionConflict`、`workspace.ErrEditTargetNotFound`、`workspace.ErrEditTargetAmbiguous` |

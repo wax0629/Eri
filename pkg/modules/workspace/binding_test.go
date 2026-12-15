@@ -8,7 +8,9 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"testing"
+	"time"
 
 	"github.com/wax0629/eri/pkg/core/store"
 	"github.com/wax0629/eri/pkg/modules/workspace"
@@ -31,10 +33,10 @@ func TestMigrations_IdempotentAndConfigValidation(t *testing.T) {
 		t.Fatalf("second RegisterMigrations failed: %v", err)
 	}
 
-	// Migrations() must return a defensive copy.
+	// Migrations() must return a defensive copy of v1 and v2.
 	m1 := workspace.Migrations()
-	if len(m1) == 0 {
-		t.Fatal("Migrations() returned empty slice")
+	if len(m1) != 2 {
+		t.Fatalf("len(Migrations()) = %d, want 2", len(m1))
 	}
 	m1[0] = "MUTATED"
 	m2 := workspace.Migrations()
@@ -61,7 +63,183 @@ func TestMigrations_IdempotentAndConfigValidation(t *testing.T) {
 	}
 }
 
-func TestBindings_ProjectAndSessionCRUDTrustAndCascade(t *testing.T) {
+// TestMigrationV1ToV2_PreservesBindingsAndForeignKeyCascade is a named regression test for #149:
+// upgrading an existing v1 database containing live project and session bindings applies v2 without
+// checksum conflict, removes legacy columns while preserving every binding row, recreates both
+// partial unique indexes, preserves ON DELETE CASCADE foreign keys, and stays idempotent.
+func TestMigrationV1ToV2_PreservesBindingsAndForeignKeyCascade(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+
+	dbPath := filepath.Join(t.TempDir(), "legacy-v1.db")
+	st, err := store.Open(dbPath)
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+
+	migs := workspace.Migrations()
+	if len(migs) != 2 {
+		t.Fatalf("len(workspace.Migrations()) = %d, want 2", len(migs))
+	}
+	// Apply only v1 to simulate a pre-#149 local state.db.
+	if err := st.RegisterMigration(workspace.MigrationNamespace, migs[:1]); err != nil {
+		t.Fatalf("RegisterMigration(v1): %v", err)
+	}
+
+	proj, sess := createProjectAndSession(t, st)
+	projDir := filepath.Clean(t.TempDir())
+	wtDir := filepath.Clean(t.TempDir())
+
+	const (
+		projCreated = "2026-12-14T09:00:00.000000000Z"
+		projUpdated = "2026-12-14T10:00:00.000000000Z"
+		sessCreated = "2026-12-14T09:30:00.000000000Z"
+		sessUpdated = "2026-12-14T11:00:00.000000000Z"
+	)
+	err = st.WithTx(ctx, func(tx *sql.Tx) error {
+		// Seed v1 rows across all 10 positional columns (including legacy state columns 6..8).
+		if _, err := tx.ExecContext(ctx,
+			`INSERT INTO local_dir_bindings VALUES ('project', ?, ?, NULL, ?, 1, ?, NULL, ?, ?)`,
+			proj.ID, proj.ID, projDir, projUpdated, projCreated, projUpdated,
+		); err != nil {
+			return err
+		}
+		if _, err := tx.ExecContext(ctx,
+			`INSERT INTO local_dir_bindings VALUES ('session', ?, NULL, ?, ?, 0, NULL, ?, ?, ?)`,
+			sess.ID, sess.ID, wtDir, sessUpdated, sessCreated, sessUpdated,
+		); err != nil {
+			return err
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("seed v1 bindings: %v", err)
+	}
+
+	// Upgrading via NewManager applies v2 while verifying v1's SHA-256 checksum unchanged.
+	mgr, err := workspace.NewManager(st)
+	if err != nil {
+		t.Fatalf("NewManager upgrade v1->v2: %v", err)
+	}
+	// Re-applying full migrations must be strictly idempotent.
+	if err := workspace.RegisterMigrations(st); err != nil {
+		t.Fatalf("idempotent RegisterMigrations after v2: %v", err)
+	}
+
+	// Verify exact v2 column set and recreated partial unique indexes.
+	var cols []string
+	rows, err := st.DB().QueryContext(ctx, `PRAGMA table_info(local_dir_bindings)`)
+	if err != nil {
+		t.Fatalf("PRAGMA table_info: %v", err)
+	}
+	defer func() { _ = rows.Close() }()
+	for rows.Next() {
+		var (
+			cid     int
+			name    string
+			colType string
+			notNull int
+			dflt    sql.NullString
+			pk      int
+		)
+		if err := rows.Scan(&cid, &name, &colType, &notNull, &dflt, &pk); err != nil {
+			t.Fatalf("scan table_info: %v", err)
+		}
+		cols = append(cols, name)
+	}
+	if err := rows.Err(); err != nil {
+		t.Fatalf("table_info rows.Err: %v", err)
+	}
+	wantCols := []string{"scope_type", "scope_id", "project_id", "session_id", "root_path", "created_at", "updated_at"}
+	if !slices.Equal(cols, wantCols) {
+		t.Fatalf("v2 columns = %v, want %v", cols, wantCols)
+	}
+
+	uniqueIndexes := make(map[string]bool)
+	idxRows, err := st.DB().QueryContext(ctx, `PRAGMA index_list(local_dir_bindings)`)
+	if err != nil {
+		t.Fatalf("PRAGMA index_list: %v", err)
+	}
+	defer func() { _ = idxRows.Close() }()
+	for idxRows.Next() {
+		var (
+			seq     int
+			name    string
+			unique  int
+			origin  string
+			partial int
+		)
+		if err := idxRows.Scan(&seq, &name, &unique, &origin, &partial); err != nil {
+			t.Fatalf("scan index_list: %v", err)
+		}
+		if unique == 1 {
+			uniqueIndexes[name] = true
+		}
+	}
+	if err := idxRows.Err(); err != nil {
+		t.Fatalf("index_list rows.Err: %v", err)
+	}
+	for _, wantIdx := range []string{"idx_local_dir_bindings_project", "idx_local_dir_bindings_session"} {
+		if !uniqueIndexes[wantIdx] {
+			t.Fatalf("missing unique index %q after v2 rebuild (found=%v)", wantIdx, uniqueIndexes)
+		}
+	}
+
+	fkRows, err := st.DB().QueryContext(ctx, `PRAGMA foreign_key_check`)
+	if err != nil {
+		t.Fatalf("PRAGMA foreign_key_check: %v", err)
+	}
+	defer func() { _ = fkRows.Close() }()
+	if fkRows.Next() {
+		t.Fatal("PRAGMA foreign_key_check reported foreign key violation after v2 rebuild")
+	}
+	if err := fkRows.Err(); err != nil {
+		t.Fatalf("foreign_key_check rows.Err: %v", err)
+	}
+
+	// Verify both migrated bindings were preserved losslessly.
+	wantProjCreated, _ := time.Parse(time.RFC3339Nano, projCreated)
+	wantProjUpdated, _ := time.Parse(time.RFC3339Nano, projUpdated)
+	gotProj, err := mgr.GetProjectBinding(ctx, proj.ID)
+	if err != nil {
+		t.Fatalf("GetProjectBinding after v2: %v", err)
+	}
+	if gotProj.Scope != workspace.ScopeProject || gotProj.ProjectID != proj.ID || gotProj.SessionID != "" ||
+		gotProj.RootPath != projDir || !gotProj.CreatedAt.Equal(wantProjCreated) || !gotProj.UpdatedAt.Equal(wantProjUpdated) {
+		t.Fatalf("migrated project binding = %+v", gotProj)
+	}
+
+	wantSessCreated, _ := time.Parse(time.RFC3339Nano, sessCreated)
+	wantSessUpdated, _ := time.Parse(time.RFC3339Nano, sessUpdated)
+	gotSess, err := mgr.GetSessionBinding(ctx, sess.ID)
+	if err != nil {
+		t.Fatalf("GetSessionBinding after v2: %v", err)
+	}
+	if gotSess.Scope != workspace.ScopeSession || gotSess.SessionID != sess.ID || gotSess.ProjectID != "" ||
+		gotSess.RootPath != wtDir || !gotSess.CreatedAt.Equal(wantSessCreated) || !gotSess.UpdatedAt.Equal(wantSessUpdated) {
+		t.Fatalf("migrated session binding = %+v", gotSess)
+	}
+
+	// Verify ON DELETE CASCADE still deletes migrated bindings when session/project are deleted.
+	if err := st.DeleteSession(ctx, sess.ID); err != nil {
+		t.Fatalf("DeleteSession: %v", err)
+	}
+	if _, err := mgr.GetSessionBinding(ctx, sess.ID); !errors.Is(err, workspace.ErrBindingNotFound) {
+		t.Fatalf("migrated session binding survived DeleteSession: %v", err)
+	}
+	if _, err := mgr.GetProjectBinding(ctx, proj.ID); err != nil {
+		t.Fatalf("project binding unexpectedly removed by DeleteSession: %v", err)
+	}
+	if err := st.DeleteProject(ctx, proj.ID); err != nil {
+		t.Fatalf("DeleteProject: %v", err)
+	}
+	if _, err := mgr.GetProjectBinding(ctx, proj.ID); !errors.Is(err, workspace.ErrBindingNotFound) {
+		t.Fatalf("migrated project binding survived DeleteProject: %v", err)
+	}
+}
+
+func TestBindings_ProjectAndSessionCRUDAndCascade(t *testing.T) {
 	t.Parallel()
 	ctx := context.Background()
 	env := openTestEnv(t)
@@ -94,7 +272,7 @@ func TestBindings_ProjectAndSessionCRUDTrustAndCascade(t *testing.T) {
 		t.Fatalf("BindProjectDir regular file = %v, want ErrNotDirectory", err)
 	}
 
-	// Bind project to dirA (defaults to untrusted).
+	// Bind project to dirA.
 	bA, err := env.mgr.BindProjectDir(ctx, proj.ID, dirA)
 	if err != nil {
 		t.Fatalf("BindProjectDir(dirA): %v", err)
@@ -102,72 +280,40 @@ func TestBindings_ProjectAndSessionCRUDTrustAndCascade(t *testing.T) {
 	if bA.Scope != workspace.ScopeProject || bA.ScopeID != proj.ID || bA.ProjectID != proj.ID || bA.SessionID != "" {
 		t.Fatalf("unexpected project binding identity: %+v", bA)
 	}
-	if bA.RootPath != filepath.Clean(dirA) || bA.Trusted || bA.TrustedAt != nil || bA.RevokedAt != nil {
+	if bA.RootPath != filepath.Clean(dirA) || bA.CreatedAt.IsZero() || bA.UpdatedAt.IsZero() {
 		t.Fatalf("unexpected initial project binding state: %+v", bA)
 	}
-
-	// Grant one-time trust.
-	trustedA, err := env.mgr.TrustBinding(ctx, workspace.ScopeProject, proj.ID)
-	if err != nil {
-		t.Fatalf("TrustBinding(project): %v", err)
-	}
-	if !trustedA.Trusted || trustedA.TrustedAt == nil || trustedA.RevokedAt != nil {
-		t.Fatalf("expected trusted binding, got %+v", trustedA)
+	if bA.Clone() != bA {
+		t.Fatalf("Binding.Clone() = %+v, want %+v", bA.Clone(), bA)
 	}
 
-	// Re-binding the SAME path without explicit option preserves trust.
+	// Re-binding preserves CreatedAt and updates RootPath/UpdatedAt.
 	reboundSame, err := env.mgr.BindProjectDir(ctx, proj.ID, dirA)
 	if err != nil {
 		t.Fatalf("rebind same dir: %v", err)
 	}
-	if !reboundSame.Trusted || reboundSame.TrustedAt == nil {
-		t.Fatalf("rebinding identical path should preserve trust, got %+v", reboundSame)
+	if !reboundSame.CreatedAt.Equal(bA.CreatedAt) || reboundSame.RootPath != filepath.Clean(dirA) {
+		t.Fatalf("rebind same dir = %+v, want CreatedAt=%v", reboundSame, bA.CreatedAt)
 	}
 
-	// Re-binding with WithTrusted(false) explicitly revokes trust on same path.
-	revokedViaBind, err := env.mgr.BindProjectDir(ctx, proj.ID, dirA, workspace.WithTrusted(false))
-	if err != nil {
-		t.Fatalf("rebind with WithTrusted(false): %v", err)
-	}
-	if revokedViaBind.Trusted || revokedViaBind.RevokedAt == nil {
-		t.Fatalf("expected revoked state, got %+v", revokedViaBind)
-	}
-	// Read back from SQLite before re-trusting to verify the upsert actually persisted revocation.
-	persistedRevoked, err := env.mgr.GetProjectBinding(ctx, proj.ID)
-	if err != nil {
-		t.Fatalf("GetProjectBinding after WithTrusted(false): %v", err)
-	}
-	if persistedRevoked.Trusted || persistedRevoked.RevokedAt == nil {
-		t.Fatalf("persisted revoked binding = %+v, want Trusted=false and non-nil RevokedAt", persistedRevoked)
-	}
-
-	// Re-trust, then re-bind to a DIFFERENT directory (dirB): MUST reset trust!
-	if _, err := env.mgr.TrustBinding(ctx, workspace.ScopeProject, proj.ID); err != nil {
-		t.Fatalf("re-trust dirA: %v", err)
-	}
 	reboundB, err := env.mgr.BindProjectDir(ctx, proj.ID, dirB)
 	if err != nil {
 		t.Fatalf("rebind to dirB: %v", err)
 	}
-	if reboundB.RootPath != filepath.Clean(dirB) || reboundB.Trusted || reboundB.TrustedAt != nil {
-		t.Fatalf("switching root_path MUST reset trust, got %+v", reboundB)
+	if reboundB.RootPath != filepath.Clean(dirB) || !reboundB.CreatedAt.Equal(bA.CreatedAt) {
+		t.Fatalf("rebind to dirB = %+v, want RootPath=%s CreatedAt=%v", reboundB, dirB, bA.CreatedAt)
 	}
-
-	// Re-bind with explicit WithTrusted(true) atomically trusts dirB.
-	trustedB, err := env.mgr.BindProjectDir(ctx, proj.ID, dirB, workspace.WithTrusted(true))
-	if err != nil {
-		t.Fatalf("bind dirB with WithTrusted(true): %v", err)
-	}
-	if !trustedB.Trusted || trustedB.TrustedAt == nil {
-		t.Fatalf("expected trusted dirB, got %+v", trustedB)
+	persistedB, err := env.mgr.GetProjectBinding(ctx, proj.ID)
+	if err != nil || persistedB.RootPath != filepath.Clean(dirB) {
+		t.Fatalf("GetProjectBinding after rebind = (%+v, %v), want %s", persistedB, err, dirB)
 	}
 
 	// Session dedicated binding CRUD.
-	bSess, err := env.mgr.BindSessionDir(ctx, sess.ID, dirWT, workspace.WithTrusted(true))
+	bSess, err := env.mgr.BindSessionDir(ctx, sess.ID, dirWT)
 	if err != nil {
 		t.Fatalf("BindSessionDir: %v", err)
 	}
-	if bSess.Scope != workspace.ScopeSession || bSess.SessionID != sess.ID || bSess.ProjectID != "" || !bSess.Trusted {
+	if bSess.Scope != workspace.ScopeSession || bSess.SessionID != sess.ID || bSess.ProjectID != "" {
 		t.Fatalf("unexpected session binding: %+v", bSess)
 	}
 	gotSess, err := env.mgr.GetSessionBinding(ctx, sess.ID)
@@ -188,8 +334,11 @@ func TestBindings_ProjectAndSessionCRUDTrustAndCascade(t *testing.T) {
 	if gotRO, err := roMgr.GetSessionBinding(ctx, sess.ID); err != nil || gotRO.RootPath != filepath.Clean(dirWT) {
 		t.Fatalf("roMgr.GetSessionBinding = (%+v, %v)", gotRO, err)
 	}
-	if _, err := roMgr.RevokeTrust(ctx, workspace.ScopeSession, sess.ID); !errors.Is(err, store.ErrReadOnly) {
-		t.Fatalf("roMgr.RevokeTrust = %v, want store.ErrReadOnly", err)
+	if err := roMgr.UnbindSessionDir(ctx, sess.ID); !errors.Is(err, store.ErrReadOnly) {
+		t.Fatalf("roMgr.UnbindSessionDir = %v, want store.ErrReadOnly", err)
+	}
+	if _, err := roMgr.BindProjectDir(ctx, proj.ID, dirA); !errors.Is(err, store.ErrReadOnly) {
+		t.Fatalf("roMgr.BindProjectDir = %v, want store.ErrReadOnly", err)
 	}
 
 	// Unbind session binding.
@@ -218,9 +367,9 @@ func TestBindings_ProjectAndSessionCRUDTrustAndCascade(t *testing.T) {
 	}
 }
 
-// TestTrust_DoesNotGateFileAccess verifies #148: trust records only gate loading of directory rules
-// and Skills, so bound-but-untrusted and revoked directories remain fully readable and writable.
-func TestTrust_DoesNotGateFileAccess(t *testing.T) {
+// TestBindings_BoundDirImmediatelyAccessible verifies #149: binding a local directory makes it
+// immediately usable for both confined Files APIs and unfenced tool path APIs without any extra step.
+func TestBindings_BoundDirImmediatelyAccessible(t *testing.T) {
 	t.Parallel()
 	ctx := context.Background()
 	env := openTestEnv(t)
@@ -234,49 +383,31 @@ func TestTrust_DoesNotGateFileAccess(t *testing.T) {
 		t.Fatalf("ReadFile unbound = %v, want ErrWorkspaceUnbound", err)
 	}
 
-	// Bind without trusting -> file operations succeed.
+	// Binding immediately enables read, write, edit, list, and tool path operations.
 	if _, err := env.mgr.BindProjectDir(ctx, proj.ID, wsDir); err != nil {
 		t.Fatalf("BindProjectDir: %v", err)
 	}
 	if res, err := env.mgr.ReadFile(ctx, workspace.ReadFileRequest{SessionID: sess.ID, Path: "hello.txt"}); err != nil || res.Content != "hello world\n" {
-		t.Fatalf("ReadFile untrusted = (%+v, %v), want hello world", res, err)
+		t.Fatalf("ReadFile bound = (%+v, %v), want hello world", res, err)
 	}
 	if _, err := env.mgr.WriteFile(ctx, workspace.WriteFileRequest{SessionID: sess.ID, Path: "new.txt", Content: "x"}); err != nil {
-		t.Fatalf("WriteFile untrusted: %v", err)
+		t.Fatalf("WriteFile bound: %v", err)
 	}
 	if _, err := env.mgr.ListDir(ctx, workspace.ListDirRequest{SessionID: sess.ID}); err != nil {
-		t.Fatalf("ListDir untrusted: %v", err)
-	}
-
-	// Trust and revoke only flip the persisted trust state.
-	trusted, err := env.mgr.TrustBinding(ctx, workspace.ScopeProject, proj.ID)
-	if err != nil || !trusted.Trusted || trusted.TrustedAt == nil {
-		t.Fatalf("TrustBinding = (%+v, %v)", trusted, err)
-	}
-	revoked, err := env.mgr.RevokeTrust(ctx, workspace.ScopeProject, proj.ID)
-	if err != nil {
-		t.Fatalf("RevokeTrust: %v", err)
-	}
-	if revoked.Trusted || revoked.RevokedAt == nil {
-		t.Fatalf("expected revoked binding, got %+v", revoked)
-	}
-
-	// After revocation, every operation still works (both confined and tool path APIs).
-	if _, err := env.mgr.ReadFile(ctx, workspace.ReadFileRequest{SessionID: sess.ID, Path: "hello.txt"}); err != nil {
-		t.Fatalf("ReadFile after revoke: %v", err)
+		t.Fatalf("ListDir bound: %v", err)
 	}
 	if _, err := env.mgr.EditFile(ctx, workspace.EditFileRequest{SessionID: sess.ID, Path: "hello.txt", OldText: "hello", NewText: "hi"}); err != nil {
-		t.Fatalf("EditFile after revoke: %v", err)
+		t.Fatalf("EditFile bound: %v", err)
 	}
 	if res, err := env.mgr.ReadPath(ctx, workspace.ReadFileRequest{SessionID: sess.ID, Path: "hello.txt"}); err != nil || res.Content != "hi world\n" {
-		t.Fatalf("ReadPath after revoke = (%+v, %v), want hi world", res, err)
+		t.Fatalf("ReadPath bound = (%+v, %v), want hi world", res, err)
 	}
-	if _, err := env.mgr.WritePath(ctx, workspace.WriteFileRequest{SessionID: sess.ID, Path: "revoked-write.txt", Content: "ok\n"}); err != nil {
-		t.Fatalf("WritePath after revoke: %v", err)
+	if _, err := env.mgr.WritePath(ctx, workspace.WriteFileRequest{SessionID: sess.ID, Path: "tool-write.txt", Content: "ok\n"}); err != nil {
+		t.Fatalf("WritePath bound: %v", err)
 	}
 	st, err := env.mgr.InspectProjectWorkspace(ctx, proj.ID)
-	if err != nil || st.Trusted || st.BlockingReason != "" {
-		t.Fatalf("InspectProjectWorkspace after revoke = (%+v, %v), want untrusted without blocking reason", st, err)
+	if err != nil || !st.Bound || !st.DirReady || st.BlockingReason != "" {
+		t.Fatalf("InspectProjectWorkspace bound = (%+v, %v), want ready without blocking reason", st, err)
 	}
 }
 
@@ -316,7 +447,7 @@ func TestInspectWorkspace_ProjectAndSessionStatuses(t *testing.T) {
 		t.Fatalf("unexpected unbound project status: %+v", stProj)
 	}
 
-	// Bind project untrusted -> session inherits project binding status.
+	// Bind project -> session inherits project binding status immediately.
 	projDir := t.TempDir()
 	if _, err := env.mgr.BindProjectDir(ctx, proj.ID, projDir); err != nil {
 		t.Fatalf("BindProjectDir: %v", err)
@@ -325,20 +456,16 @@ func TestInspectWorkspace_ProjectAndSessionStatuses(t *testing.T) {
 	if err != nil {
 		t.Fatalf("InspectSessionWorkspace inherited: %v", err)
 	}
-	if !stSess.Bound || stSess.Source != workspace.ScopeProject || stSess.Dedicated || stSess.Trusted || !stSess.DirReady || stSess.BlockingReason != "" {
-		t.Fatalf("unexpected inherited untrusted status (#148: untrusted is not blocking): %+v", stSess)
+	if !stSess.Bound || stSess.Source != workspace.ScopeProject || stSess.Dedicated || !stSess.DirReady || stSess.BlockingReason != "" {
+		t.Fatalf("unexpected inherited status: %+v", stSess)
 	}
 
-	// Trust project -> ready and unblocked.
-	if _, err := env.mgr.TrustBinding(ctx, workspace.ScopeProject, proj.ID); err != nil {
-		t.Fatalf("TrustBinding: %v", err)
-	}
 	stProj, err = env.mgr.InspectProjectWorkspace(ctx, proj.ID)
 	if err != nil {
-		t.Fatalf("InspectProjectWorkspace trusted: %v", err)
+		t.Fatalf("InspectProjectWorkspace bound: %v", err)
 	}
-	if !stProj.Bound || !stProj.Trusted || !stProj.DirReady || stProj.BlockingReason != "" {
-		t.Fatalf("unexpected trusted project status: %+v", stProj)
+	if !stProj.Bound || !stProj.DirReady || stProj.BlockingReason != "" {
+		t.Fatalf("unexpected bound project status: %+v", stProj)
 	}
 
 	// Delete project dir -> DirReady false, BlockingReason workspace_missing.
@@ -349,7 +476,7 @@ func TestInspectWorkspace_ProjectAndSessionStatuses(t *testing.T) {
 	if err != nil {
 		t.Fatalf("InspectProjectWorkspace missing dir: %v", err)
 	}
-	if !stProj.Bound || !stProj.Trusted || stProj.DirReady || stProj.BlockingReason != workspace.ReasonWorkspaceMissing {
+	if !stProj.Bound || stProj.DirReady || stProj.BlockingReason != workspace.ReasonWorkspaceMissing {
 		t.Fatalf("unexpected missing project status: %+v", stProj)
 	}
 }
@@ -366,10 +493,10 @@ func TestInvariant3_DedicatedWorkspaceMissingNeverFallsBack(t *testing.T) {
 	env := openTestEnv(t, workspace.WithScratchRoot(scratchRoot))
 	proj, sess := createProjectAndSession(t, env.store)
 
-	// Prepare a trusted project default directory containing a decoy file.
+	// Prepare a project default directory containing a decoy file.
 	projDir := t.TempDir()
 	projFile := writeDiskFile(t, projDir, "sentinel.txt", "PROJECT_DEFAULT_CONTENT\n")
-	if _, err := env.mgr.BindProjectDir(ctx, proj.ID, projDir, workspace.WithTrusted(true)); err != nil {
+	if _, err := env.mgr.BindProjectDir(ctx, proj.ID, projDir); err != nil {
 		t.Fatalf("BindProjectDir: %v", err)
 	}
 
@@ -378,13 +505,13 @@ func TestInvariant3_DedicatedWorkspaceMissingNeverFallsBack(t *testing.T) {
 	cwdFile := writeDiskFile(t, cwdDir, "sentinel.txt", "PROCESS_CWD_CONTENT\n")
 	t.Chdir(cwdDir)
 
-	// Bind and trust a dedicated worktree directory for the session.
+	// Bind a dedicated worktree directory for the session.
 	wtDir := filepath.Join(t.TempDir(), "session-worktree")
 	if err := os.MkdirAll(wtDir, 0o750); err != nil {
 		t.Fatalf("MkdirAll(wtDir): %v", err)
 	}
 	writeDiskFile(t, wtDir, "sentinel.txt", "DEDICATED_WT_CONTENT\n")
-	if _, err := env.mgr.BindSessionDir(ctx, sess.ID, wtDir, workspace.WithTrusted(true)); err != nil {
+	if _, err := env.mgr.BindSessionDir(ctx, sess.ID, wtDir); err != nil {
 		t.Fatalf("BindSessionDir: %v", err)
 	}
 
@@ -466,16 +593,7 @@ func TestInvariant3_DedicatedWorkspaceMissingNeverFallsBack(t *testing.T) {
 		t.Fatalf("unexpected InspectSessionWorkspace status: %+v", status)
 	}
 
-	// 8. Re-trusting a missing dedicated directory must fail with ErrDedicatedWorkspaceMissing,
-	// while revoking trust on it must still succeed.
-	if _, err := env.mgr.TrustBinding(ctx, workspace.ScopeSession, sess.ID); !errors.Is(err, workspace.ErrDedicatedWorkspaceMissing) {
-		t.Fatalf("TrustBinding on missing dedicated dir = %v, want ErrDedicatedWorkspaceMissing", err)
-	}
-	if _, err := env.mgr.RevokeTrust(ctx, workspace.ScopeSession, sess.ID); err != nil {
-		t.Fatalf("RevokeTrust on missing dedicated dir failed: %v", err)
-	}
-
-	// 9. Verify neither project default nor process CWD files were ever modified.
+	// 8. Verify neither project default nor process CWD files were ever modified.
 	if got := readDiskFile(t, projFile); got != "PROJECT_DEFAULT_CONTENT\n" {
 		t.Fatalf("project default file was modified: %q", got)
 	}
@@ -484,10 +602,9 @@ func TestInvariant3_DedicatedWorkspaceMissingNeverFallsBack(t *testing.T) {
 	}
 }
 
-// TestInvariant3_UntrustedDedicatedBindingStillTakesPrecedence verifies that an untrusted dedicated session
-// binding is still the session working directory (trust never affects resolution, #148) and never falls back
-// to the project default directory.
-func TestInvariant3_UntrustedDedicatedBindingStillTakesPrecedence(t *testing.T) {
+// TestInvariant3_DedicatedBindingTakesPrecedenceOverProject verifies that a dedicated session
+// binding takes precedence over the project default directory until explicitly unbound.
+func TestInvariant3_DedicatedBindingTakesPrecedenceOverProject(t *testing.T) {
 	t.Parallel()
 	ctx := context.Background()
 	env := openTestEnv(t)
@@ -495,22 +612,21 @@ func TestInvariant3_UntrustedDedicatedBindingStillTakesPrecedence(t *testing.T) 
 
 	projDir := t.TempDir()
 	writeDiskFile(t, projDir, "info.txt", "from-project\n")
-	if _, err := env.mgr.BindProjectDir(ctx, proj.ID, projDir, workspace.WithTrusted(true)); err != nil {
+	if _, err := env.mgr.BindProjectDir(ctx, proj.ID, projDir); err != nil {
 		t.Fatalf("BindProjectDir: %v", err)
 	}
 
 	wtDir := t.TempDir()
 	writeDiskFile(t, wtDir, "info.txt", "from-worktree\n")
-	// Bind session worktree WITHOUT trusting it.
 	if _, err := env.mgr.BindSessionDir(ctx, sess.ID, wtDir); err != nil {
 		t.Fatalf("BindSessionDir: %v", err)
 	}
 
 	if res, err := env.mgr.ReadFile(ctx, workspace.ReadFileRequest{SessionID: sess.ID, Path: "info.txt"}); err != nil || res.Content != "from-worktree\n" {
-		t.Fatalf("ReadFile with untrusted dedicated binding = (%+v, %v), want from-worktree", res, err)
+		t.Fatalf("ReadFile with dedicated binding = (%+v, %v), want from-worktree", res, err)
 	}
 	if res, err := env.mgr.ReadPath(ctx, workspace.ReadFileRequest{SessionID: sess.ID, Path: "info.txt"}); err != nil || res.Content != "from-worktree\n" {
-		t.Fatalf("ReadPath with untrusted dedicated binding = (%+v, %v), want from-worktree", res, err)
+		t.Fatalf("ReadPath with dedicated binding = (%+v, %v), want from-worktree", res, err)
 	}
 
 	// Once the dedicated binding is explicitly unbound, session uses the project default again.
@@ -557,8 +673,8 @@ func TestBindings_TrailingSpaceDirPreservedAndSchemaCheckRejectsNullFKs(t *testi
 	// Verify SQLite CHECK enforces non-null scope foreign keys (preventing NULL=scope_id bypass).
 	err := env.store.WithTx(ctx, func(tx *sql.Tx) error {
 		_, err := tx.ExecContext(ctx,
-			`INSERT INTO local_dir_bindings (scope_type, scope_id, project_id, session_id, root_path, trusted, created_at, updated_at)
-			 VALUES ('project', ?, NULL, NULL, '/tmp', 0, '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')`,
+			`INSERT INTO local_dir_bindings (scope_type, scope_id, project_id, session_id, root_path, created_at, updated_at)
+			 VALUES ('project', ?, NULL, NULL, '/tmp', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')`,
 			proj.ID,
 		)
 		return err
@@ -568,8 +684,8 @@ func TestBindings_TrailingSpaceDirPreservedAndSchemaCheckRejectsNullFKs(t *testi
 	}
 	err = env.store.WithTx(ctx, func(tx *sql.Tx) error {
 		_, err := tx.ExecContext(ctx,
-			`INSERT INTO local_dir_bindings (scope_type, scope_id, project_id, session_id, root_path, trusted, created_at, updated_at)
-			 VALUES ('session', ?, NULL, NULL, '/tmp', 0, '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')`,
+			`INSERT INTO local_dir_bindings (scope_type, scope_id, project_id, session_id, root_path, created_at, updated_at)
+			 VALUES ('session', ?, NULL, NULL, '/tmp', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')`,
 			sess.ID,
 		)
 		return err
@@ -595,7 +711,7 @@ func TestBindings_TrailingSpaceDirPreservedAndSchemaCheckRejectsNullFKs(t *testi
 	writeDiskFile(t, trimmedDir, "marker.txt", "TRIMMED_DIR\n")
 	writeDiskFile(t, spacedDir, "marker.txt", "SPACED_DIR\n")
 
-	b, err := env.mgr.BindProjectDir(ctx, proj.ID, spacedDir, workspace.WithTrusted(true))
+	b, err := env.mgr.BindProjectDir(ctx, proj.ID, spacedDir)
 	if err != nil {
 		t.Fatalf("BindProjectDir spacedDir: %v", err)
 	}
@@ -608,7 +724,7 @@ func TestBindings_TrailingSpaceDirPreservedAndSchemaCheckRejectsNullFKs(t *testi
 	}
 }
 
-func TestTrustAndInspect_Unopenable000DirectoryBlocked(t *testing.T) {
+func TestInspect_Unopenable000DirectoryBlocked(t *testing.T) {
 	if runtime.GOOS == "windows" || os.Geteuid() == 0 {
 		t.Skip("000 directory permission enforcement requires non-root Unix")
 	}
@@ -630,15 +746,15 @@ func TestTrustAndInspect_Unopenable000DirectoryBlocked(t *testing.T) {
 		t.Fatalf("Chmod 0000: %v", err)
 	}
 
-	if _, err := env.mgr.TrustBinding(ctx, workspace.ScopeProject, proj.ID); !errors.Is(err, workspace.ErrWorkspaceMissing) {
-		t.Fatalf("TrustBinding on 000 dir = %v, want ErrWorkspaceMissing", err)
+	if _, err := env.mgr.ResolveProjectWorkspace(ctx, proj.ID); !errors.Is(err, workspace.ErrWorkspaceMissing) {
+		t.Fatalf("ResolveProjectWorkspace on 000 dir = %v, want ErrWorkspaceMissing", err)
 	}
 	stProj, err := env.mgr.InspectProjectWorkspace(ctx, proj.ID)
 	if err != nil {
 		t.Fatalf("InspectProjectWorkspace: %v", err)
 	}
-	if stProj.DirReady {
-		t.Fatalf("expected DirReady=false for 000 dir, got %+v", stProj)
+	if stProj.DirReady || stProj.BlockingReason != workspace.ReasonWorkspaceMissing {
+		t.Fatalf("expected DirReady=false workspace_missing for 000 dir, got %+v", stProj)
 	}
 
 	// Same check for a dedicated session directory: must report ErrDedicatedWorkspaceMissing.
@@ -648,7 +764,7 @@ func TestTrustAndInspect_Unopenable000DirectoryBlocked(t *testing.T) {
 	}
 	t.Cleanup(func() { _ = os.Chmod(wtDir, 0o750) })
 
-	if _, err := env.mgr.BindSessionDir(ctx, sess.ID, wtDir, workspace.WithTrusted(true)); err != nil {
+	if _, err := env.mgr.BindSessionDir(ctx, sess.ID, wtDir); err != nil {
 		t.Fatalf("BindSessionDir: %v", err)
 	}
 	if err := os.Chmod(wtDir, 0o000); err != nil {

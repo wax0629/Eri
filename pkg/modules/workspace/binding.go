@@ -28,7 +28,7 @@ const (
 
 	fixedRFC3339NanoUTC = "2006-01-02T15:04:05.000000000Z"
 
-	bindingCols = `scope_type, scope_id, project_id, session_id, root_path, trusted, trusted_at, revoked_at, created_at, updated_at`
+	bindingCols = `scope_type, scope_id, project_id, session_id, root_path, created_at, updated_at`
 )
 
 // BindingScope identifies whether a local directory binding applies to a project default
@@ -58,40 +58,13 @@ type Binding struct {
 	ProjectID string       `json:"project_id,omitempty"`
 	SessionID string       `json:"session_id,omitempty"`
 	RootPath  string       `json:"root_path"`
-	Trusted   bool         `json:"trusted"`
-	TrustedAt *time.Time   `json:"trusted_at,omitempty"`
-	RevokedAt *time.Time   `json:"revoked_at,omitempty"`
 	CreatedAt time.Time    `json:"created_at"`
 	UpdatedAt time.Time    `json:"updated_at"`
 }
 
-// Clone returns a deep copy of b with independent timestamp pointers.
+// Clone returns a value copy of b.
 func (b Binding) Clone() Binding {
-	cp := b
-	if b.TrustedAt != nil {
-		t := *b.TrustedAt
-		cp.TrustedAt = &t
-	}
-	if b.RevokedAt != nil {
-		t := *b.RevokedAt
-		cp.RevokedAt = &t
-	}
-	return cp
-}
-
-type bindConfig struct {
-	trusted *bool
-}
-
-// BindOption customizes BindProjectDir and BindSessionDir behavior.
-type BindOption func(*bindConfig)
-
-// WithTrusted explicitly grants (true) or revokes/clears (false) trust atomically during binding.
-func WithTrusted(trusted bool) BindOption {
-	return func(cfg *bindConfig) {
-		v := trusted
-		cfg.trusted = &v
-	}
+	return b
 }
 
 type managerConfig struct {
@@ -204,14 +177,13 @@ func WithDefaultReadMaxBytes(n int) ManagerOption {
 }
 
 // Manager coordinates local directory bindings, session working-directory resolution
-// (dedicated session directory > project directory > scratch directory), trust records that gate
-// loading of directory rules and Skills, filesystem operations, and optimistic version-locked
-// writes/edits.
+// (dedicated session directory > project directory > scratch directory), filesystem operations,
+// and optimistic version-locked writes/edits.
 //
-// Following #148 (aligned with pi), trust never gates file access: tool file paths may be relative
-// to the session working directory, absolute, or "~"-prefixed, without a workspace fence.
-// Path-level write locks are shared process-wide by canonical target path so multiple Manager
-// instances within the same process serialize writes to the same file.
+// Following #148 and #149 (aligned with pi), binding a local directory makes it directly usable:
+// tool file paths may be relative to the session working directory, absolute, or "~"-prefixed,
+// without a workspace fence. Path-level write locks are shared process-wide by canonical target
+// path so multiple Manager instances within the same process serialize writes to the same file.
 type Manager struct {
 	store            *store.Store
 	ignoredNames     map[string]struct{}
@@ -266,9 +238,8 @@ func NewManager(st *store.Store, opts ...ManagerOption) (*Manager, error) {
 }
 
 // BindProjectDir binds (or re-binds) a project's default local directory.
-// Re-binding to a different path resets trust unless WithTrusted(true) is explicitly passed.
-func (m *Manager) BindProjectDir(ctx context.Context, projectID, rootPath string, opts ...BindOption) (Binding, error) {
-	return m.bindDir(ctx, ScopeProject, projectID, rootPath, opts...)
+func (m *Manager) BindProjectDir(ctx context.Context, projectID, rootPath string) (Binding, error) {
+	return m.bindDir(ctx, ScopeProject, projectID, rootPath)
 }
 
 // UnbindProjectDir removes a project's local directory binding, returning ErrBindingNotFound when absent.
@@ -282,9 +253,8 @@ func (m *Manager) GetProjectBinding(ctx context.Context, projectID string) (Bind
 }
 
 // BindSessionDir binds (or re-binds) a session's dedicated local directory or worktree.
-// Re-binding to a different path resets trust unless WithTrusted(true) is explicitly passed.
-func (m *Manager) BindSessionDir(ctx context.Context, sessionID, rootPath string, opts ...BindOption) (Binding, error) {
-	return m.bindDir(ctx, ScopeSession, sessionID, rootPath, opts...)
+func (m *Manager) BindSessionDir(ctx context.Context, sessionID, rootPath string) (Binding, error) {
+	return m.bindDir(ctx, ScopeSession, sessionID, rootPath)
 }
 
 // UnbindSessionDir removes a session's dedicated local directory binding, returning ErrBindingNotFound when absent.
@@ -297,7 +267,7 @@ func (m *Manager) GetSessionBinding(ctx context.Context, sessionID string) (Bind
 	return m.getBinding(ctx, ScopeSession, sessionID)
 }
 
-func (m *Manager) bindDir(ctx context.Context, scope BindingScope, scopeID, rootPath string, opts ...BindOption) (Binding, error) {
+func (m *Manager) bindDir(ctx context.Context, scope BindingScope, scopeID, rootPath string) (Binding, error) {
 	if err := m.requireReady(); err != nil {
 		return Binding{}, err
 	}
@@ -307,12 +277,6 @@ func (m *Manager) bindDir(ctx context.Context, scope BindingScope, scopeID, root
 	cleanRoot, err := validateRootDirPath(rootPath)
 	if err != nil {
 		return Binding{}, err
-	}
-	var cfg bindConfig
-	for _, opt := range opts {
-		if opt != nil {
-			opt(&cfg)
-		}
 	}
 
 	c := ctxOrBG(ctx)
@@ -331,7 +295,6 @@ func (m *Manager) bindDir(ctx context.Context, scope BindingScope, scopeID, root
 		if found {
 			createdAt = existing.CreatedAt
 		}
-		trusted, trustedAt, revokedAt := resolveBindTrustState(existing, found, cleanRoot, cfg.trusted, now)
 
 		var projID, sessID sql.NullString
 		if scope == ScopeProject {
@@ -342,18 +305,13 @@ func (m *Manager) bindDir(ctx context.Context, scope BindingScope, scopeID, root
 
 		const upsertSQL = `
 			INSERT INTO local_dir_bindings (
-				scope_type, scope_id, project_id, session_id, root_path,
-				trusted, trusted_at, revoked_at, created_at, updated_at
-			) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+				scope_type, scope_id, project_id, session_id, root_path, created_at, updated_at
+			) VALUES (?, ?, ?, ?, ?, ?, ?)
 			ON CONFLICT(scope_type, scope_id) DO UPDATE SET
 				root_path  = excluded.root_path,
-				trusted    = excluded.trusted,
-				trusted_at = excluded.trusted_at,
-				revoked_at = excluded.revoked_at,
 				updated_at = excluded.updated_at`
 		if _, err := tx.ExecContext(c, upsertSQL,
 			string(scope), scopeID, projID, sessID, cleanRoot,
-			boolToInt(trusted), formatNullTime(trustedAt), formatNullTime(revokedAt),
 			formatTime(createdAt), formatTime(now),
 		); err != nil {
 			return fmt.Errorf("upsert workspace binding (%s %s): %w", scope, scopeID, err)
@@ -365,9 +323,6 @@ func (m *Manager) bindDir(ctx context.Context, scope BindingScope, scopeID, root
 			ProjectID: projID.String,
 			SessionID: sessID.String,
 			RootPath:  cleanRoot,
-			Trusted:   trusted,
-			TrustedAt: trustedAt,
-			RevokedAt: revokedAt,
 			CreatedAt: createdAt,
 			UpdatedAt: now,
 		}
@@ -377,28 +332,6 @@ func (m *Manager) bindDir(ctx context.Context, scope BindingScope, scopeID, root
 		return Binding{}, err
 	}
 	return result.Clone(), nil
-}
-
-func resolveBindTrustState(existing Binding, found bool, newRoot string, explicitTrust *bool, now time.Time) (bool, *time.Time, *time.Time) {
-	if explicitTrust != nil {
-		if *explicitTrust {
-			t := now
-			return true, &t, nil
-		}
-		if found && existing.RootPath == newRoot && existing.Trusted {
-			r := now
-			return false, cloneTimePtr(existing.TrustedAt), &r
-		}
-		if found && existing.RootPath == newRoot {
-			return false, cloneTimePtr(existing.TrustedAt), cloneTimePtr(existing.RevokedAt)
-		}
-		return false, nil, nil
-	}
-	if found && existing.RootPath == newRoot {
-		return existing.Trusted, cloneTimePtr(existing.TrustedAt), cloneTimePtr(existing.RevokedAt)
-	}
-	// New binding or switched root_path always starts untrusted unless explicitly trusted.
-	return false, nil, nil
 }
 
 func (m *Manager) unbindDir(ctx context.Context, scope BindingScope, scopeID string) error {
@@ -533,27 +466,18 @@ func scanBinding(s rowScanner) (Binding, error) {
 		b                      Binding
 		scopeRaw               string
 		projID, sessID         sql.NullString
-		trustedInt             int
-		trustedRaw, revokedRaw sql.NullString
 		createdRaw, updatedRaw string
 		err                    error
 	)
 	if err := s.Scan(
 		&scopeRaw, &b.ScopeID, &projID, &sessID, &b.RootPath,
-		&trustedInt, &trustedRaw, &revokedRaw, &createdRaw, &updatedRaw,
+		&createdRaw, &updatedRaw,
 	); err != nil {
 		return Binding{}, err
 	}
 	b.Scope = BindingScope(scopeRaw)
 	b.ProjectID = projID.String
 	b.SessionID = sessID.String
-	b.Trusted = trustedInt == 1
-	if b.TrustedAt, err = parseNullTime(trustedRaw); err != nil {
-		return Binding{}, err
-	}
-	if b.RevokedAt, err = parseNullTime(revokedRaw); err != nil {
-		return Binding{}, err
-	}
 	if b.CreatedAt, err = parseTime(createdRaw); err != nil {
 		return Binding{}, err
 	}
@@ -570,22 +494,8 @@ func ctxOrBG(ctx context.Context) context.Context {
 	return ctx
 }
 
-func boolToInt(v bool) int {
-	if v {
-		return 1
-	}
-	return 0
-}
-
 func formatTime(t time.Time) string {
 	return t.UTC().Format(fixedRFC3339NanoUTC)
-}
-
-func formatNullTime(t *time.Time) sql.NullString {
-	if t == nil {
-		return sql.NullString{}
-	}
-	return sql.NullString{String: formatTime(*t), Valid: true}
 }
 
 func parseTime(raw string) (time.Time, error) {
@@ -594,23 +504,4 @@ func parseTime(raw string) (time.Time, error) {
 		return time.Time{}, fmt.Errorf("parse timestamp %q: %w", raw, err)
 	}
 	return t.UTC(), nil
-}
-
-func parseNullTime(ns sql.NullString) (*time.Time, error) {
-	if !ns.Valid || ns.String == "" {
-		return nil, nil
-	}
-	t, err := parseTime(ns.String)
-	if err != nil {
-		return nil, err
-	}
-	return &t, nil
-}
-
-func cloneTimePtr(t *time.Time) *time.Time {
-	if t == nil {
-		return nil
-	}
-	cp := *t
-	return &cp
 }

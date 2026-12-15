@@ -22,19 +22,6 @@ const (
 
 type bindWorkspaceRequest struct {
 	RootPath patchField[string] `json:"root_path"`
-	Trusted  patchField[bool]   `json:"trusted"`
-}
-
-type parsedBindWorkspace struct {
-	rootPath string
-	trusted  *bool
-}
-
-func (p parsedBindWorkspace) bindOpts() []workspace.BindOption {
-	if p.trusted == nil {
-		return nil
-	}
-	return []workspace.BindOption{workspace.WithTrusted(*p.trusted)}
 }
 
 type workspaceBindingDTO struct {
@@ -43,9 +30,6 @@ type workspaceBindingDTO struct {
 	ProjectID string                 `json:"project_id,omitempty"`
 	SessionID string                 `json:"session_id,omitempty"`
 	RootPath  string                 `json:"root_path"`
-	Trusted   bool                   `json:"trusted"`
-	TrustedAt *time.Time             `json:"trusted_at"`
-	RevokedAt *time.Time             `json:"revoked_at"`
 	CreatedAt time.Time              `json:"created_at"`
 	UpdatedAt time.Time              `json:"updated_at"`
 }
@@ -56,7 +40,6 @@ type workspaceStatusResponse struct {
 	Bound          bool                   `json:"bound"`
 	Source         workspace.BindingScope `json:"source"`
 	RootPath       string                 `json:"root_path"`
-	Trusted        bool                   `json:"trusted"`
 	DirReady       bool                   `json:"dir_ready"`
 	Dedicated      bool                   `json:"dedicated"`
 	BlockingReason string                 `json:"blocking_reason"`
@@ -119,8 +102,6 @@ func (s *Server) registerWorkspaceRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("GET /api/projects/{project_id}/workspace", s.handleGetProjectWorkspace)
 	mux.HandleFunc("PUT /api/projects/{project_id}/workspace", s.handlePutProjectWorkspace)
 	mux.HandleFunc("DELETE /api/projects/{project_id}/workspace", s.handleDeleteProjectWorkspace)
-	mux.HandleFunc("POST /api/projects/{project_id}/workspace/trust", s.handleTrustProjectWorkspace)
-	mux.HandleFunc("POST /api/projects/{project_id}/workspace/revoke-trust", s.handleRevokeProjectWorkspaceTrust)
 
 	mux.HandleFunc("GET /api/sessions/{session_id}/workspace", s.handleGetSessionWorkspace)
 	mux.HandleFunc("PUT /api/sessions/{session_id}/workspace", s.handlePutSessionWorkspace)
@@ -172,12 +153,12 @@ func (s *Server) handlePutProjectWorkspace(w http.ResponseWriter, r *http.Reques
 		writeAPIError(w, err)
 		return
 	}
-	parsed, err := parseBindWorkspaceRequest(w, r)
+	rootPath, err := parseBindWorkspaceRequest(w, r)
 	if err != nil {
 		writeAPIError(w, err)
 		return
 	}
-	if _, err := mgr.BindProjectDir(r.Context(), projectID, parsed.rootPath, parsed.bindOpts()...); err != nil {
+	if _, err := mgr.BindProjectDir(r.Context(), projectID, rootPath); err != nil {
 		writeAPIError(w, err)
 		return
 	}
@@ -205,46 +186,6 @@ func (s *Server) handleDeleteProjectWorkspace(w http.ResponseWriter, r *http.Req
 		return
 	}
 	w.WriteHeader(http.StatusNoContent)
-}
-
-func (s *Server) handleTrustProjectWorkspace(w http.ResponseWriter, r *http.Request) {
-	s.handleProjectTrustTransition(w, r, true)
-}
-
-func (s *Server) handleRevokeProjectWorkspaceTrust(w http.ResponseWriter, r *http.Request) {
-	s.handleProjectTrustTransition(w, r, false)
-}
-
-func (s *Server) handleProjectTrustTransition(w http.ResponseWriter, r *http.Request, trust bool) {
-	mgr, err := s.workspaceManager()
-	if err != nil {
-		writeAPIError(w, err)
-		return
-	}
-	projectID, err := pathIDParam(r, "project_id")
-	if err != nil {
-		writeAPIError(w, err)
-		return
-	}
-	if err := decodeEmptyActionBody(w, r); err != nil {
-		writeAPIError(w, err)
-		return
-	}
-	if trust {
-		_, err = mgr.TrustBinding(r.Context(), workspace.ScopeProject, projectID)
-	} else {
-		_, err = mgr.RevokeTrust(r.Context(), workspace.ScopeProject, projectID)
-	}
-	if err != nil {
-		writeAPIError(w, err)
-		return
-	}
-	status, err := mgr.InspectProjectWorkspace(r.Context(), projectID)
-	if err != nil {
-		writeAPIError(w, err)
-		return
-	}
-	writeJSON(w, http.StatusOK, toWorkspaceStatusResponse(projectID, "", status))
 }
 
 func (s *Server) handleGetSessionWorkspace(w http.ResponseWriter, r *http.Request) {
@@ -277,12 +218,12 @@ func (s *Server) handlePutSessionWorkspace(w http.ResponseWriter, r *http.Reques
 		writeAPIError(w, err)
 		return
 	}
-	parsed, err := parseBindWorkspaceRequest(w, r)
+	rootPath, err := parseBindWorkspaceRequest(w, r)
 	if err != nil {
 		writeAPIError(w, err)
 		return
 	}
-	if _, err := mgr.BindSessionDir(r.Context(), sessionID, parsed.rootPath, parsed.bindOpts()...); err != nil {
+	if _, err := mgr.BindSessionDir(r.Context(), sessionID, rootPath); err != nil {
 		writeAPIError(w, err)
 		return
 	}
@@ -432,23 +373,15 @@ func (s *Server) handleReadSessionWorkspaceFileContent(w http.ResponseWriter, r 
 	writeJSON(w, http.StatusOK, toWorkspaceFileContentResponse("", sessionID, res))
 }
 
-func parseBindWorkspaceRequest(w http.ResponseWriter, r *http.Request) (parsedBindWorkspace, error) {
+func parseBindWorkspaceRequest(w http.ResponseWriter, r *http.Request) (string, error) {
 	req, err := decodeJSONObject[bindWorkspaceRequest](w, r)
 	if err != nil {
-		return parsedBindWorkspace{}, err
+		return "", err
 	}
 	if !req.RootPath.set || req.RootPath.null || strings.TrimSpace(req.RootPath.value) == "" {
-		return parsedBindWorkspace{}, invalidFieldError("root_path", "root_path must be a non-empty string")
+		return "", invalidFieldError("root_path", "root_path must be a non-empty string")
 	}
-	if req.Trusted.set && req.Trusted.null {
-		return parsedBindWorkspace{}, invalidFieldError("trusted", "trusted must be a boolean")
-	}
-	out := parsedBindWorkspace{rootPath: req.RootPath.value}
-	if req.Trusted.set {
-		v := req.Trusted.value
-		out.trusted = &v
-	}
-	return out, nil
+	return req.RootPath.value, nil
 }
 
 func parseListWorkspaceFilesQuery(r *http.Request, allowSessionQuery bool) (listWorkspaceFilesQuery, error) {
@@ -600,7 +533,6 @@ func toWorkspaceStatusResponse(projectID, sessionID string, st workspace.Status)
 		Bound:          st.Bound,
 		Source:         st.Source,
 		RootPath:       st.RootPath,
-		Trusted:        st.Trusted,
 		DirReady:       st.DirReady,
 		Dedicated:      st.Dedicated,
 		BlockingReason: st.BlockingReason,
@@ -613,9 +545,6 @@ func toWorkspaceStatusResponse(projectID, sessionID string, st workspace.Status)
 			ProjectID: b.ProjectID,
 			SessionID: b.SessionID,
 			RootPath:  b.RootPath,
-			Trusted:   b.Trusted,
-			TrustedAt: utcTimePtr(b.TrustedAt),
-			RevokedAt: utcTimePtr(b.RevokedAt),
 			CreatedAt: b.CreatedAt.UTC(),
 			UpdatedAt: b.UpdatedAt.UTC(),
 		}

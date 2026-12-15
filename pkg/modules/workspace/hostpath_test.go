@@ -52,7 +52,7 @@ func TestHostPath_UnboundSessionUsesScratchDirectory(t *testing.T) {
 		// Inspect before first use reports the (not yet created) scratch directory without blocking.
 		st, err := env.mgr.InspectSessionWorkspace(ctx, sid)
 		wantDir := filepath.Join(scratchRoot, sid)
-		if err != nil || st.Bound || st.Source != workspace.ScopeScratch || st.RootPath != wantDir || st.DirReady || st.BlockingReason != "" || !st.Trusted {
+		if err != nil || st.Bound || st.Source != workspace.ScopeScratch || st.RootPath != wantDir || st.DirReady || st.BlockingReason != "" {
 			t.Fatalf("InspectSessionWorkspace(%s) before use = (%+v, %v)", sid, st, err)
 		}
 
@@ -111,7 +111,6 @@ func TestHostPath_AbsoluteRelativeEscapeAndHomePathsAreUnfenced(t *testing.T) {
 	}
 	env := openTestEnv(t, workspace.WithUserHomeDir(homeDir))
 	proj, sess := createProjectAndSession(t, env.store)
-	// Untrusted binding: trust must not matter for file access.
 	if _, err := env.mgr.BindProjectDir(ctx, proj.ID, projDir); err != nil {
 		t.Fatalf("BindProjectDir: %v", err)
 	}

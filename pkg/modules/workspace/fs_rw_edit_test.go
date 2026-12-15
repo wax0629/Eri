@@ -36,7 +36,7 @@ func TestListDir_IgnoresOrderingAndLimits(t *testing.T) {
 	writeDiskFile(t, wsDir, "adir/file.txt", "file\n")
 	writeDiskFile(t, wsDir, "node_modules/pkg/index.js", "module.exports = {}\n")
 
-	if _, err := env.mgr.BindProjectDir(ctx, proj.ID, wsDir, workspace.WithTrusted(true)); err != nil {
+	if _, err := env.mgr.BindProjectDir(ctx, proj.ID, wsDir); err != nil {
 		t.Fatalf("BindProjectDir: %v", err)
 	}
 
@@ -151,7 +151,7 @@ func TestReadFile_PagingBinaryAndLimits(t *testing.T) {
 	writeDiskFile(t, wsDir, "bin.dat", string([]byte{0x89, 'P', 'N', 'G', 0x00, 0x0d, 0x0a}))
 	writeDiskFile(t, wsDir, "oversize.txt", strings.Repeat("x", 2048))
 
-	if _, err := env.mgr.BindProjectDir(ctx, proj.ID, wsDir, workspace.WithTrusted(true)); err != nil {
+	if _, err := env.mgr.BindProjectDir(ctx, proj.ID, wsDir); err != nil {
 		t.Fatalf("BindProjectDir: %v", err)
 	}
 
@@ -341,7 +341,7 @@ func TestWriteFile_CreateOverwriteVersionLockAndAtomicTempCleanup(t *testing.T) 
 	proj, sess := createProjectAndSession(t, env.store)
 
 	wsDir := t.TempDir()
-	if _, err := env.mgr.BindProjectDir(ctx, proj.ID, wsDir, workspace.WithTrusted(true)); err != nil {
+	if _, err := env.mgr.BindProjectDir(ctx, proj.ID, wsDir); err != nil {
 		t.Fatalf("BindProjectDir: %v", err)
 	}
 
@@ -459,7 +459,7 @@ func TestEditFile_ExactMatchAmbiguityVersionAndBinaryErrors(t *testing.T) {
 	orig := "alpha\ntarget\nbeta\ntarget\ngamma\n"
 	filePath := writeDiskFile(t, wsDir, "doc.txt", orig)
 	writeDiskFile(t, wsDir, "bin.dat", string([]byte{0x00, 0x01, 0x02}))
-	if _, err := env.mgr.BindProjectDir(ctx, proj.ID, wsDir, workspace.WithTrusted(true)); err != nil {
+	if _, err := env.mgr.BindProjectDir(ctx, proj.ID, wsDir); err != nil {
 		t.Fatalf("BindProjectDir: %v", err)
 	}
 
@@ -594,7 +594,7 @@ func TestInvariant8_ConcurrentWriteVersionConflictNeverSilentlyOverwrites(t *tes
 
 	wsDir := t.TempDir()
 	targetPath := writeDiskFile(t, wsDir, "shared.txt", "initial-v0\n")
-	if _, err := env.mgr.BindProjectDir(ctx, proj.ID, wsDir, workspace.WithTrusted(true)); err != nil {
+	if _, err := env.mgr.BindProjectDir(ctx, proj.ID, wsDir); err != nil {
 		t.Fatalf("BindProjectDir: %v", err)
 	}
 
@@ -666,7 +666,7 @@ func TestInvariant8_ConcurrentCreateOnlyNeverSilentlyOverwrites(t *testing.T) {
 	proj, sess := createProjectAndSession(t, env.store)
 
 	wsDir := t.TempDir()
-	if _, err := env.mgr.BindProjectDir(ctx, proj.ID, wsDir, workspace.WithTrusted(true)); err != nil {
+	if _, err := env.mgr.BindProjectDir(ctx, proj.ID, wsDir); err != nil {
 		t.Fatalf("BindProjectDir: %v", err)
 	}
 
@@ -735,7 +735,7 @@ func TestInvariant8_ConcurrentEditVersionConflictNeverSilentlyOverwrites(t *test
 
 	wsDir := t.TempDir()
 	diskPath := writeDiskFile(t, wsDir, "counter.txt", "count=0\n")
-	if _, err := env.mgr.BindProjectDir(ctx, proj.ID, wsDir, workspace.WithTrusted(true)); err != nil {
+	if _, err := env.mgr.BindProjectDir(ctx, proj.ID, wsDir); err != nil {
 		t.Fatalf("BindProjectDir: %v", err)
 	}
 
@@ -807,7 +807,7 @@ func TestConcurrentReadAndWrite_ConsistentSnapshots(t *testing.T) {
 
 	wsDir := t.TempDir()
 	writeDiskFile(t, wsDir, "live.txt", "gen-000\n")
-	if _, err := env.mgr.BindProjectDir(ctx, proj.ID, wsDir, workspace.WithTrusted(true)); err != nil {
+	if _, err := env.mgr.BindProjectDir(ctx, proj.ID, wsDir); err != nil {
 		t.Fatalf("BindProjectDir: %v", err)
 	}
 
@@ -886,7 +886,7 @@ func TestWriteFile_DanglingInWorkspaceSymlinkBehavior(t *testing.T) {
 	wsDir := t.TempDir()
 	mustSymlink(t, "sub/not_yet.txt", filepath.Join(wsDir, "dangling.txt"))
 	mustSymlink(t, "missing_dir", filepath.Join(wsDir, "broken_dir"))
-	if _, err := env.mgr.BindProjectDir(ctx, proj.ID, wsDir, workspace.WithTrusted(true)); err != nil {
+	if _, err := env.mgr.BindProjectDir(ctx, proj.ID, wsDir); err != nil {
 		t.Fatalf("BindProjectDir: %v", err)
 	}
 
@@ -947,7 +947,7 @@ func TestInvariant8_MultipleManagersShareProcessWidePathLocks(t *testing.T) {
 
 	wsDir := t.TempDir()
 	targetPath := writeDiskFile(t, wsDir, "multi_mgr.txt", "base\n")
-	if _, err := env.mgr.BindProjectDir(ctx, proj.ID, wsDir, workspace.WithTrusted(true)); err != nil {
+	if _, err := env.mgr.BindProjectDir(ctx, proj.ID, wsDir); err != nil {
 		t.Fatalf("BindProjectDir: %v", err)
 	}
 	r0, err := env.mgr.ReadFile(ctx, workspace.ReadFileRequest{SessionID: sess.ID, Path: "multi_mgr.txt"})

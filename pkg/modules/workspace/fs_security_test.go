@@ -22,7 +22,7 @@ func TestPathEscape_TraversalAndAbsolutePathsBlocked(t *testing.T) {
 
 	wsDir := t.TempDir()
 	writeDiskFile(t, wsDir, "inside.txt", "safe\n")
-	if _, err := env.mgr.BindProjectDir(ctx, proj.ID, wsDir, workspace.WithTrusted(true)); err != nil {
+	if _, err := env.mgr.BindProjectDir(ctx, proj.ID, wsDir); err != nil {
 		t.Fatalf("BindProjectDir: %v", err)
 	}
 
@@ -95,7 +95,7 @@ func TestPathEscape_SymlinksToOutsideFileAndDirBlocked(t *testing.T) {
 	mustSymlink(t, "../outside", filepath.Join(wsDir, "rel_dir_link"))
 	mustSymlink(t, "../abs_dir_link", filepath.Join(wsDir, "sub", "chain_dir_link"))
 
-	if _, err := env.mgr.BindProjectDir(ctx, proj.ID, wsDir, workspace.WithTrusted(true)); err != nil {
+	if _, err := env.mgr.BindProjectDir(ctx, proj.ID, wsDir); err != nil {
 		t.Fatalf("BindProjectDir: %v", err)
 	}
 
@@ -178,7 +178,7 @@ func TestPathSafety_InWorkspaceSymlinksAndCycleProtection(t *testing.T) {
 	mustSymlink(t, "..", filepath.Join(wsDir, "real", "parent_loop"))
 	mustSymlink(t, ".", filepath.Join(wsDir, "self_loop"))
 
-	if _, err := env.mgr.BindProjectDir(ctx, proj.ID, wsDir, workspace.WithTrusted(true)); err != nil {
+	if _, err := env.mgr.BindProjectDir(ctx, proj.ID, wsDir); err != nil {
 		t.Fatalf("BindProjectDir: %v", err)
 	}
 
@@ -264,7 +264,7 @@ func TestPathEscape_MultiHopDanglingAndBounceBackSymlinksBlocked(t *testing.T) {
 	mustSymlink(t, "cycle_b", filepath.Join(wsDir, "cycle_a"))
 	mustSymlink(t, "cycle_a", filepath.Join(wsDir, "cycle_b"))
 
-	if _, err := env.mgr.BindProjectDir(ctx, proj.ID, wsDir, workspace.WithTrusted(true)); err != nil {
+	if _, err := env.mgr.BindProjectDir(ctx, proj.ID, wsDir); err != nil {
 		t.Fatalf("BindProjectDir: %v", err)
 	}
 

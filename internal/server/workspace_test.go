@@ -164,9 +164,6 @@ type wsBindingDTO struct {
 	ProjectID string                 `json:"project_id"`
 	SessionID string                 `json:"session_id"`
 	RootPath  string                 `json:"root_path"`
-	Trusted   bool                   `json:"trusted"`
-	TrustedAt *time.Time             `json:"trusted_at"`
-	RevokedAt *time.Time             `json:"revoked_at"`
 	CreatedAt time.Time              `json:"created_at"`
 	UpdatedAt time.Time              `json:"updated_at"`
 }
@@ -177,7 +174,6 @@ type wsStatusDTO struct {
 	Bound          bool                   `json:"bound"`
 	Source         workspace.BindingScope `json:"source"`
 	RootPath       string                 `json:"root_path"`
-	Trusted        bool                   `json:"trusted"`
 	DirReady       bool                   `json:"dir_ready"`
 	Dedicated      bool                   `json:"dedicated"`
 	BlockingReason string                 `json:"blocking_reason"`
@@ -245,7 +241,6 @@ func TestServerWithoutWorkspaceOptionBackwardCompatible(t *testing.T) {
 	}{
 		{http.MethodGet, "/api/projects/prj_1/workspace"},
 		{http.MethodPut, "/api/projects/prj_1/workspace"},
-		{http.MethodPost, "/api/projects/prj_1/workspace/trust"},
 		{http.MethodGet, "/api/sessions/sess_1/workspace"},
 		{http.MethodGet, "/api/projects/prj_1/files"},
 		{http.MethodGet, "/api/projects/prj_1/files/content?path=README.md"},
@@ -255,7 +250,7 @@ func TestServerWithoutWorkspaceOptionBackwardCompatible(t *testing.T) {
 	}
 }
 
-func TestWorkspaceProjectBindingTrustLifecycle(t *testing.T) {
+func TestWorkspaceProjectBindingLifecycle(t *testing.T) {
 	t.Parallel()
 
 	env := newWorkspaceTestEnv(t)
@@ -271,81 +266,71 @@ func TestWorkspaceProjectBindingTrustLifecycle(t *testing.T) {
 
 	// 1. Unbound project returns 200 with bound=false & workspace_unbound.
 	st := decodeBody[wsStatusDTO](t, doWorkspaceReq(t, env.handler, http.MethodGet, "/api/projects/"+proj.ID+"/workspace", nil), http.StatusOK)
-	if st.ProjectID != proj.ID || st.Bound || st.Trusted || st.DirReady || st.BlockingReason != workspace.ReasonWorkspaceUnbound || st.Binding != nil {
+	if st.ProjectID != proj.ID || st.Bound || st.DirReady || st.BlockingReason != workspace.ReasonWorkspaceUnbound || st.Binding != nil {
 		t.Fatalf("initial unbound status = %+v", st)
 	}
 
-	// 2. Bind without trusted -> defaults to untrusted.
+	// 2. Bind project directory -> immediately bound & ready, with no legacy fields in JSON.
+	bindRec := doWorkspaceReq(t, env.handler, http.MethodPut, "/api/projects/"+proj.ID+"/workspace", map[string]any{
+		"root_path": dir1,
+	})
+	st = decodeBody[wsStatusDTO](t, bindRec, http.StatusOK)
+	if !st.Bound || !st.DirReady || st.Source != workspace.ScopeProject || st.RootPath != filepath.Clean(dir1) || st.BlockingReason != "" {
+		t.Fatalf("bound status = %+v", st)
+	}
+	if st.Binding == nil || st.Binding.Scope != workspace.ScopeProject || st.Binding.ScopeID != proj.ID || st.Binding.RootPath != filepath.Clean(dir1) || st.Binding.CreatedAt.IsZero() || st.Binding.UpdatedAt.IsZero() {
+		t.Fatalf("binding payload = %+v", st.Binding)
+	}
+	var rawStatus map[string]any
+	if err := json.Unmarshal(bindRec.Body.Bytes(), &rawStatus); err != nil {
+		t.Fatalf("unmarshal raw status: %v", err)
+	}
+	if _, ok := rawStatus["trusted"]; ok {
+		t.Fatalf("status JSON must not contain removed trusted field: %s", bindRec.Body.String())
+	}
+	rawBinding, _ := rawStatus["binding"].(map[string]any)
+	for _, removedKey := range []string{"trusted", "trusted_at", "revoked_at"} {
+		if _, ok := rawBinding[removedKey]; ok {
+			t.Fatalf("binding JSON must not contain removed field %q: %s", removedKey, bindRec.Body.String())
+		}
+	}
+
+	// 3. Re-binding to same path preserves CreatedAt; re-binding to dir2 updates RootPath.
+	origCreated := st.Binding.CreatedAt
 	st = decodeBody[wsStatusDTO](t, doWorkspaceReq(t, env.handler, http.MethodPut, "/api/projects/"+proj.ID+"/workspace", map[string]any{
 		"root_path": dir1,
 	}), http.StatusOK)
-	if !st.Bound || st.Trusted || !st.DirReady || st.Source != workspace.ScopeProject || st.RootPath != filepath.Clean(dir1) || st.BlockingReason != "" {
-		t.Fatalf("bound untrusted status (#148: untrusted is not blocking) = %+v", st)
-	}
-	if st.Binding == nil || st.Binding.TrustedAt != nil || st.Binding.RevokedAt != nil {
-		t.Fatalf("binding timestamps = %+v", st.Binding)
+	if st.Binding == nil || !st.Binding.CreatedAt.Equal(origCreated) || st.RootPath != filepath.Clean(dir1) {
+		t.Fatalf("re-bind same path = %+v", st)
 	}
 
-	// 3. Explicit POST /trust grants one-time trust (accepts empty body or {}).
-	st = decodeBody[wsStatusDTO](t, doWorkspaceReq(t, env.handler, http.MethodPost, "/api/projects/"+proj.ID+"/workspace/trust", nil), http.StatusOK)
-	if !st.Trusted || !st.DirReady || st.BlockingReason != "" || st.Binding == nil || st.Binding.TrustedAt == nil || st.Binding.RevokedAt != nil {
-		t.Fatalf("after trust status = %+v", st)
-	}
-
-	// 4. Re-binding to same path without trusted field preserves existing trust.
-	st = decodeBody[wsStatusDTO](t, doWorkspaceReq(t, env.handler, http.MethodPut, "/api/projects/"+proj.ID+"/workspace", map[string]any{
-		"root_path": dir1,
-	}), http.StatusOK)
-	if !st.Trusted || st.BlockingReason != "" {
-		t.Fatalf("re-bind same path should preserve trust: %+v", st)
-	}
-
-	// 5. Re-binding to a different path without trusted resets trust to false.
 	st = decodeBody[wsStatusDTO](t, doWorkspaceReq(t, env.handler, http.MethodPut, "/api/projects/"+proj.ID+"/workspace", map[string]any{
 		"root_path": dir2,
 	}), http.StatusOK)
-	if st.Trusted || st.RootPath != filepath.Clean(dir2) || st.BlockingReason != "" {
-		t.Fatalf("re-bind new path should reset trust: %+v", st)
+	if !st.Bound || !st.DirReady || st.RootPath != filepath.Clean(dir2) || st.BlockingReason != "" || st.Binding == nil || !st.Binding.CreatedAt.Equal(origCreated) {
+		t.Fatalf("re-bind new path = %+v", st)
 	}
 
-	// 6. Atomic bind + one-time trust via PUT with trusted: true.
-	st = decodeBody[wsStatusDTO](t, doWorkspaceReq(t, env.handler, http.MethodPut, "/api/projects/"+proj.ID+"/workspace", map[string]any{
+	// 4. Removed legacy trust endpoints return 404 not_found even while bound; unknown trusted field returns 400 invalid_input.
+	assertWorkspaceError(t, doWorkspaceReq(t, env.handler, http.MethodPost, "/api/projects/"+proj.ID+"/workspace/trust", map[string]any{}), http.StatusNotFound, server.ErrCodeNotFound)
+	assertWorkspaceError(t, doWorkspaceReq(t, env.handler, http.MethodPost, "/api/projects/"+proj.ID+"/workspace/revoke-trust", map[string]any{}), http.StatusNotFound, server.ErrCodeNotFound)
+	assertWorkspaceError(t, doWorkspaceReq(t, env.handler, http.MethodPut, "/api/projects/"+proj.ID+"/workspace", map[string]any{
 		"root_path": dir1,
 		"trusted":   true,
-	}), http.StatusOK)
-	if !st.Trusted || st.RootPath != filepath.Clean(dir1) || st.BlockingReason != "" {
-		t.Fatalf("atomic bind+trust status = %+v", st)
-	}
+	}), http.StatusBadRequest, server.ErrCodeInvalidInput)
 
-	// 7. POST /revoke-trust immediately revokes trust.
-	st = decodeBody[wsStatusDTO](t, doWorkspaceReq(t, env.handler, http.MethodPost, "/api/projects/"+proj.ID+"/workspace/revoke-trust", map[string]any{}), http.StatusOK)
-	if st.Trusted || st.BlockingReason != "" || st.Binding == nil || st.Binding.RevokedAt == nil {
-		t.Fatalf("after revoke-trust status = %+v", st)
-	}
-
-	// 8. Re-trust via PUT with trusted=false keeps untrusted, then DELETE unbinds.
-	st = decodeBody[wsStatusDTO](t, doWorkspaceReq(t, env.handler, http.MethodPut, "/api/projects/"+proj.ID+"/workspace", map[string]any{
-		"root_path": dir1,
-		"trusted":   false,
-	}), http.StatusOK)
-	if st.Trusted {
-		t.Fatalf("PUT trusted=false should stay untrusted: %+v", st)
-	}
-
+	// 5. DELETE unbinds; second DELETE returns 404 not_found (ErrBindingNotFound).
 	delRec := doWorkspaceReq(t, env.handler, http.MethodDelete, "/api/projects/"+proj.ID+"/workspace", nil)
 	if delRec.Code != http.StatusNoContent {
 		t.Fatalf("DELETE workspace status = %d, want 204", delRec.Code)
 	}
-	// Second DELETE returns 404 not_found (ErrBindingNotFound).
 	assertWorkspaceError(t, doWorkspaceReq(t, env.handler, http.MethodDelete, "/api/projects/"+proj.ID+"/workspace", nil), http.StatusNotFound, server.ErrCodeNotFound)
-	assertWorkspaceError(t, doWorkspaceReq(t, env.handler, http.MethodPost, "/api/projects/"+proj.ID+"/workspace/trust", nil), http.StatusNotFound, server.ErrCodeNotFound)
-	assertWorkspaceError(t, doWorkspaceReq(t, env.handler, http.MethodPost, "/api/projects/"+proj.ID+"/workspace/revoke-trust", nil), http.StatusNotFound, server.ErrCodeNotFound)
 }
 
 // TestInvariant3_SessionWorkspaceDedicatedNoFallback verifies Issue #5 §3.2 Invariant #3
 // across HTTP workspace status and read-only file browsing endpoints: when a session has a
 // dedicated directory binding that goes missing on disk, HTTP queries MUST report
-// dedicated_workspace_missing and NEVER fall back to the project's trusted default directory.
+// dedicated_workspace_missing and NEVER fall back to the project's default directory.
 func TestInvariant3_SessionWorkspaceDedicatedNoFallback(t *testing.T) {
 	t.Parallel()
 
@@ -368,23 +353,21 @@ func TestInvariant3_SessionWorkspaceDedicatedNoFallback(t *testing.T) {
 		t.Fatalf("projectless session workspace = %+v", stOrphan)
 	}
 
-	// Bind & trust project default dir -> session without dedicated binding inherits project binding.
+	// Bind project default dir -> session without dedicated binding inherits project binding.
 	decodeBody[wsStatusDTO](t, doWorkspaceReq(t, env.handler, http.MethodPut, "/api/projects/"+proj.ID+"/workspace", map[string]any{
 		"root_path": projDir,
-		"trusted":   true,
 	}), http.StatusOK)
 
 	stInherited := decodeBody[wsStatusDTO](t, doWorkspaceReq(t, env.handler, http.MethodGet, "/api/sessions/"+sess.ID+"/workspace", nil), http.StatusOK)
-	if !stInherited.Bound || stInherited.Source != workspace.ScopeProject || stInherited.Dedicated || !stInherited.Trusted || stInherited.RootPath != filepath.Clean(projDir) {
+	if !stInherited.Bound || stInherited.Source != workspace.ScopeProject || stInherited.Dedicated || !stInherited.DirReady || stInherited.RootPath != filepath.Clean(projDir) {
 		t.Fatalf("inherited session workspace = %+v", stInherited)
 	}
 
-	// Bind & trust dedicated directory for sess.
+	// Bind dedicated directory for sess.
 	stDed := decodeBody[wsStatusDTO](t, doWorkspaceReq(t, env.handler, http.MethodPut, "/api/sessions/"+sess.ID+"/workspace", map[string]any{
 		"root_path": dedDir,
-		"trusted":   true,
 	}), http.StatusOK)
-	if !stDed.Bound || stDed.Source != workspace.ScopeSession || !stDed.Dedicated || !stDed.Trusted || stDed.RootPath != filepath.Clean(dedDir) {
+	if !stDed.Bound || stDed.Source != workspace.ScopeSession || !stDed.Dedicated || !stDed.DirReady || stDed.RootPath != filepath.Clean(dedDir) {
 		t.Fatalf("dedicated session workspace = %+v", stDed)
 	}
 
@@ -457,12 +440,12 @@ func TestWorkspaceFilesReadOnlyBrowseAndSecurity(t *testing.T) {
 	assertWorkspaceError(t, doWorkspaceReq(t, env.handler, http.MethodGet, "/api/projects/"+proj.ID+"/files", nil), http.StatusUnprocessableEntity, server.ErrCodeWorkspaceUnbound)
 	assertWorkspaceError(t, doWorkspaceReq(t, env.handler, http.MethodGet, "/api/projects/"+proj.ID+"/files/content?path=z.txt", nil), http.StatusUnprocessableEntity, server.ErrCodeWorkspaceUnbound)
 
-	// Bound but untrusted -> browsing works (#148: trust only gates rule/Skill loading).
+	// Bind project -> browsing works immediately.
 	decodeBody[wsStatusDTO](t, doWorkspaceReq(t, env.handler, http.MethodPut, "/api/projects/"+proj.ID+"/workspace", map[string]any{
 		"root_path": wsDir,
 	}), http.StatusOK)
-	if untrusted := decodeBody[wsFileContentDTO](t, doWorkspaceReq(t, env.handler, http.MethodGet, "/api/projects/"+proj.ID+"/files/content?path=z.txt", nil), http.StatusOK); untrusted.TotalLines != 5 {
-		t.Fatalf("untrusted content = %+v", untrusted)
+	if boundFC := decodeBody[wsFileContentDTO](t, doWorkspaceReq(t, env.handler, http.MethodGet, "/api/projects/"+proj.ID+"/files/content?path=z.txt", nil), http.StatusOK); boundFC.TotalLines != 5 {
+		t.Fatalf("bound content = %+v", boundFC)
 	}
 
 	// Flat root listing: dirs first lexicographically, then files lexicographically; .git & escaping symlink excluded.
@@ -553,11 +536,6 @@ func TestWorkspaceFilesReadOnlyBrowseAndSecurity(t *testing.T) {
 			t.Fatalf("symlink escape details = %+v, want reason=%q", symEnv.Error.Details, workspace.ReasonPathEscape)
 		}
 	}
-
-	// Revoking trust does not block browsing (#148): trust only gates rule/Skill loading.
-	decodeBody[wsStatusDTO](t, doWorkspaceReq(t, env.handler, http.MethodPost, "/api/projects/"+proj.ID+"/workspace/revoke-trust", nil), http.StatusOK)
-	decodeBody[wsFilesDTO](t, doWorkspaceReq(t, env.handler, http.MethodGet, "/api/projects/"+proj.ID+"/files", nil), http.StatusOK)
-	decodeBody[wsFileContentDTO](t, doWorkspaceReq(t, env.handler, http.MethodGet, "/api/projects/"+proj.ID+"/files/content?path=z.txt", nil), http.StatusOK)
 }
 
 // TestWorkspaceScratchSessionStatusAndBrowse verifies #148 scratch working directories over HTTP: an unbound
@@ -718,9 +696,11 @@ func TestWorkspaceHTTPValidationSecurityAndRedaction(t *testing.T) {
 	}{
 		{"relative root_path", http.MethodPut, "/api/projects/" + proj.ID + "/workspace", `{"root_path":"relative/dir"}`, http.StatusBadRequest, server.ErrCodeInvalidInput},
 		{"empty root_path", http.MethodPut, "/api/projects/" + proj.ID + "/workspace", `{"root_path":"   "}`, http.StatusBadRequest, server.ErrCodeInvalidInput},
-		{"null trusted", http.MethodPut, "/api/projects/" + proj.ID + "/workspace", fmt.Sprintf(`{"root_path":%q,"trusted":null}`, wsDir), http.StatusBadRequest, server.ErrCodeInvalidInput},
+		{"unknown trusted field on project bind", http.MethodPut, "/api/projects/" + proj.ID + "/workspace", fmt.Sprintf(`{"root_path":%q,"trusted":true}`, wsDir), http.StatusBadRequest, server.ErrCodeInvalidInput},
+		{"unknown trusted field on session bind", http.MethodPut, "/api/sessions/" + sess.ID + "/workspace", fmt.Sprintf(`{"root_path":%q,"trusted":false}`, wsDir), http.StatusBadRequest, server.ErrCodeInvalidInput},
 		{"unknown field", http.MethodPut, "/api/projects/" + proj.ID + "/workspace", fmt.Sprintf(`{"root_path":%q,"extra":1}`, wsDir), http.StatusBadRequest, server.ErrCodeInvalidInput},
-		{"trust unknown field", http.MethodPost, "/api/projects/" + proj.ID + "/workspace/trust", `{"force":true}`, http.StatusBadRequest, server.ErrCodeInvalidInput},
+		{"removed trust route returns 404", http.MethodPost, "/api/projects/" + proj.ID + "/workspace/trust", `{}`, http.StatusNotFound, server.ErrCodeNotFound},
+		{"removed revoke-trust route returns 404", http.MethodPost, "/api/projects/" + proj.ID + "/workspace/revoke-trust", `{}`, http.StatusNotFound, server.ErrCodeNotFound},
 		{"unknown project get", http.MethodGet, "/api/projects/prj_missing/workspace", "", http.StatusNotFound, server.ErrCodeNotFound},
 		{"unknown project bind", http.MethodPut, "/api/projects/prj_missing/workspace", fmt.Sprintf(`{"root_path":%q}`, wsDir), http.StatusNotFound, server.ErrCodeNotFound},
 		{"unknown session get", http.MethodGet, "/api/sessions/sess_missing/workspace", "", http.StatusNotFound, server.ErrCodeNotFound},
@@ -750,7 +730,7 @@ func TestWorkspaceHTTPValidationSecurityAndRedaction(t *testing.T) {
 	}
 
 	// Cross-site write protection & Content-Type enforcement inherited from withAPIEnvelope.
-	csrfReq := httptest.NewRequest(http.MethodPost, "/api/projects/"+proj.ID+"/workspace/trust", strings.NewReader(`{}`))
+	csrfReq := httptest.NewRequest(http.MethodPut, "/api/projects/"+proj.ID+"/workspace", strings.NewReader(fmt.Sprintf(`{"root_path":%q}`, wsDir)))
 	csrfReq.Header.Set("Content-Type", "application/json")
 	csrfReq.Header.Set("Sec-Fetch-Site", "cross-site")
 	csrfRec := httptest.NewRecorder()
@@ -763,7 +743,7 @@ func TestWorkspaceHTTPValidationSecurityAndRedaction(t *testing.T) {
 	env.handler.ServeHTTP(ctRec, ctReq)
 	assertWorkspaceError(t, ctRec, http.StatusUnsupportedMediaType, server.ErrCodeUnsupportedMediaType)
 
-	// Bound directory deleted on disk causes trust -> 422 workspace_missing.
+	// Bound directory deleted on disk causes status blocking_reason=workspace_missing and /files -> 422 workspace_missing.
 	ephemeralDir := filepath.Join(t.TempDir(), "ephemeral")
 	if err := os.MkdirAll(ephemeralDir, 0o750); err != nil {
 		t.Fatal(err)
@@ -774,7 +754,11 @@ func TestWorkspaceHTTPValidationSecurityAndRedaction(t *testing.T) {
 	if err := os.RemoveAll(ephemeralDir); err != nil {
 		t.Fatal(err)
 	}
-	assertWorkspaceError(t, doWorkspaceReq(t, env.handler, http.MethodPost, "/api/projects/"+proj.ID+"/workspace/trust", nil), http.StatusUnprocessableEntity, server.ErrCodeWorkspaceMissing)
+	ephemeralSt := decodeBody[wsStatusDTO](t, doWorkspaceReq(t, env.handler, http.MethodGet, "/api/projects/"+proj.ID+"/workspace", nil), http.StatusOK)
+	if !ephemeralSt.Bound || ephemeralSt.DirReady || ephemeralSt.BlockingReason != workspace.ReasonWorkspaceMissing {
+		t.Fatalf("deleted bound dir status = %+v, want dir_ready=false blocking_reason=workspace_missing", ephemeralSt)
+	}
+	assertWorkspaceError(t, doWorkspaceReq(t, env.handler, http.MethodGet, "/api/projects/"+proj.ID+"/files", nil), http.StatusUnprocessableEntity, server.ErrCodeWorkspaceMissing)
 
 	// Closed runtime returns 503 runtime_closed on workspace routes.
 	if err := env.rt.Close(); err != nil {
