@@ -103,7 +103,6 @@ func TestWriteAPIErrorDomainMapping(t *testing.T) {
 		{"workspace.ErrDedicatedWorkspaceMissing precedes ErrWorkspaceMissing", wrap(workspace.ErrDedicatedWorkspaceMissing), http.StatusUnprocessableEntity, ErrCodeDedicatedWorkspaceMissing},
 		{"workspace.ErrWorkspaceMissing", wrap(workspace.ErrWorkspaceMissing), http.StatusUnprocessableEntity, ErrCodeWorkspaceMissing},
 		{"workspace.ErrWorkspaceUnbound", wrap(workspace.ErrWorkspaceUnbound), http.StatusUnprocessableEntity, ErrCodeWorkspaceUnbound},
-		{"workspace.ErrWorkspaceUntrusted", wrap(workspace.ErrWorkspaceUntrusted), http.StatusForbidden, ErrCodeWorkspaceUntrusted},
 		{"workspace.ErrPathEscape", wrap(workspace.ErrPathEscape), http.StatusForbidden, ErrCodeForbidden},
 		{"workspace.ErrFileTooLarge precedes ErrInvalidInput", wrap(workspace.ErrFileTooLarge), http.StatusUnprocessableEntity, ErrCodeFileTooLarge},
 		{"workspace.ErrBindingNotFound precedes store.ErrNotFound", wrap(workspace.ErrBindingNotFound), http.StatusNotFound, ErrCodeNotFound},

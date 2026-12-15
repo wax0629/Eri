@@ -113,19 +113,20 @@ type wsE2ERunActionsDTO struct {
 	} `json:"actions"`
 }
 
-// TestE2EWorkspaceLifecycleToolsConflictAndRevoke exercises the complete offline $0 Slice 2A
+// TestE2EWorkspaceLifecycleToolsAndConflict exercises the complete offline $0 Slice 2A
 // closed loop through production host assembly (cli.NewHostRuntime + server.WithWorkspace)
-// aligned with #148 (pi-style unfenced file tools, automatic scratch dir, narrowed trust):
+// aligned with #148 and #149 (pi-style unfenced file tools, automatic scratch dir, pure local
+// directory binding without directory trust):
 //  1. Unbound session gets an automatic scratch working directory for relative tool paths and can
 //     read/write absolute host paths outside the scratch directory;
-//  2. Binding a project directory WITHOUT trusting unlocks project-relative read/write/edit and
-//     HTTP GET /files & /files/content immediately, persisting ACCEPTED + edit_diff_ref;
+//  2. Binding a project directory immediately unlocks project-relative read/write/edit and
+//     HTTP GET /files & /files/content, persisting ACCEPTED + edit_diff_ref;
 //  3. External concurrent disk modification triggers optimistic version conflict on edit/write
 //     without overwriting the external content (Issue #5 §3.2 #8);
-//  4. Granting and revoking trust updates persisted trust state (for rule/Skill loading) without
-//     blocking HTTP /files* or subsequent model tool calls;
+//  4. Removed legacy /trust & /revoke-trust endpoints return 404 not_found and passing unknown
+//     trusted field to PUT /workspace returns 400 invalid_input;
 //  5. Layer 1 base system prompt and sorted tool declarations remain byte-stable across all turns (#5 §3.2 #5).
-func TestE2EWorkspaceLifecycleToolsConflictAndRevoke(t *testing.T) {
+func TestE2EWorkspaceLifecycleToolsAndConflict(t *testing.T) {
 	t.Parallel()
 
 	home := filepath.Join(t.TempDir(), "ws-e2e-home")
@@ -136,7 +137,6 @@ func TestE2EWorkspaceLifecycleToolsConflictAndRevoke(t *testing.T) {
 		seedAppGo      = "package app\n\nconst Greeting = \"hello\"\n"
 		editedAppGo    = "package app\n\nconst Greeting = \"hello eri\"\n"
 		externalAppGo  = "package app\n\nconst Greeting = \"external-concurrent-edit\"\n"
-		postRevokeApp  = "package app\n\nconst Greeting = \"edited-after-revoke\"\n"
 		createdDocMD   = "# Notes\nCreated by Eri write tool.\n"
 		scratchDraftMD = "# Scratch Draft\nAuto-provisioned per session.\n"
 		outsideSeed    = "external host content\n"
@@ -151,11 +151,10 @@ func TestE2EWorkspaceLifecycleToolsConflictAndRevoke(t *testing.T) {
 	vAfterEdit := workspace.ContentVersion([]byte(editedAppGo))
 	vExternal := workspace.ContentVersion([]byte(externalAppGo))
 
-	// Script all ReplayProvider turns across the 4 E2E runs:
+	// Script all ReplayProvider turns across the 3 E2E runs:
 	// - Run 1 (unbound session): turn 1 writes relative scratch draft + reads absolute outside file, turn 2 summarizes.
-	// - Run 2 (bound untrusted project): turn 1 reads app.go, turn 2 writes docs/notes.md + edits app.go (vSeed), turn 3 summarizes.
+	// - Run 2 (bound project): turn 1 reads app.go, turn 2 writes docs/notes.md + edits app.go (vSeed), turn 3 summarizes.
 	// - Run 3 (concurrent external modification): turn 1 edits + writes with stale vAfterEdit (both version_conflict), turn 2 reports conflict.
-	// - Run 4 (trust revoked): turn 1 reads + edits app.go (both ACCEPTED since trust only gates rules/Skills), turn 2 summarizes.
 	replay := &capturingReplayProvider{
 		inner: model.NewReplayProvider([]model.ReplayTurn{
 			// Run 1 Step 1: unbound session -> relative write lands in scratch dir; absolute read reaches outsideFile.
@@ -180,7 +179,7 @@ func TestE2EWorkspaceLifecycleToolsConflictAndRevoke(t *testing.T) {
 					{Type: model.StreamEventDone, StopReason: model.StopReasonStop},
 				},
 			},
-			// Run 2 Step 1: bound (untrusted) project read of app.go.
+			// Run 2 Step 1: bound project read of app.go.
 			{
 				Events: []model.StreamEvent{
 					{Type: model.StreamEventToolUseStart, ToolUseID: "tu_read_1", ToolName: "read"},
@@ -239,30 +238,6 @@ func TestE2EWorkspaceLifecycleToolsConflictAndRevoke(t *testing.T) {
 			{
 				Events: []model.StreamEvent{
 					{Type: model.StreamEventTextDelta, Delta: "version-conflict-reported"},
-					{Type: model.StreamEventDone, StopReason: model.StopReasonStop},
-				},
-			},
-			// Run 4 Step 1: after revoke-trust -> both read & edit still succeed (#148).
-			{
-				Events: []model.StreamEvent{
-					{Type: model.StreamEventToolUseStart, ToolUseID: "tu_revoked_read", ToolName: "read"},
-					{Type: model.StreamEventToolUseEnd, ToolUseID: "tu_revoked_read", ToolName: "read", ToolInput: e2eJSONRaw(t, map[string]any{
-						"path": "app.go",
-					})},
-					{Type: model.StreamEventToolUseStart, ToolUseID: "tu_revoked_edit", ToolName: "edit"},
-					{Type: model.StreamEventToolUseEnd, ToolUseID: "tu_revoked_edit", ToolName: "edit", ToolInput: e2eJSONRaw(t, map[string]any{
-						"path":             "app.go",
-						"old_text":         "external-concurrent-edit",
-						"new_text":         "edited-after-revoke",
-						"expected_version": vExternal,
-					})},
-					{Type: model.StreamEventDone, StopReason: model.StopReasonToolUse},
-				},
-			},
-			// Run 4 Step 2: report completion.
-			{
-				Events: []model.StreamEvent{
-					{Type: model.StreamEventTextDelta, Delta: "post-revoke-edit-ok"},
 					{Type: model.StreamEventDone, StopReason: model.StopReasonStop},
 				},
 			},
@@ -376,17 +351,17 @@ func TestE2EWorkspaceLifecycleToolsConflictAndRevoke(t *testing.T) {
 		t.Fatalf("GET /files/content (scratch) = %+v, want %q", scratchFC, scratchDraftMD)
 	}
 
-	// --- Phase 2: Bind project WITHOUT trust -> read/write/edit modify project disk + GET /files works ---
+	// --- Phase 2: Bind project -> read/write/edit modify project disk + GET /files works immediately ---
 	rawBound, _ := api.doJSON(t, http.MethodPut, "/api/projects/"+proj.ID+"/workspace", map[string]any{
 		"root_path": projDir,
 	}, http.StatusOK)
 	boundSt := mustDecodeJSON[struct {
 		Bound          bool   `json:"bound"`
-		Trusted        bool   `json:"trusted"`
+		DirReady       bool   `json:"dir_ready"`
 		BlockingReason string `json:"blocking_reason"`
 	}](t, rawBound)
-	if !boundSt.Bound || boundSt.Trusted || boundSt.BlockingReason != "" {
-		t.Fatalf("Phase 2 bound untrusted status = %+v, want bound=true trusted=false blocking_reason=\"\"", boundSt)
+	if !boundSt.Bound || !boundSt.DirReady || boundSt.BlockingReason != "" {
+		t.Fatalf("Phase 2 bound status = %+v, want bound=true dir_ready=true blocking_reason=\"\"", boundSt)
 	}
 
 	run2ID, run2Status := sendTurn("e2e-ws-2-project", "read app.go, create docs/notes.md, edit app.go")
@@ -404,7 +379,7 @@ func TestE2EWorkspaceLifecycleToolsConflictAndRevoke(t *testing.T) {
 		t.Fatalf("disk docs/notes.md = (%q, %v), want %q", string(gotDocDisk), err, createdDocMD)
 	}
 
-	// Verify GET /api/projects/{id}/files and /files/content work without trust and reflect updates.
+	// Verify GET /api/projects/{id}/files and /files/content reflect updates.
 	rawTree, _ := api.doJSON(t, http.MethodGet, "/api/projects/"+proj.ID+"/files?recursive=true", nil, http.StatusOK)
 	tree := mustDecodeJSON[struct {
 		Entries []struct {
@@ -480,39 +455,27 @@ func TestE2EWorkspaceLifecycleToolsConflictAndRevoke(t *testing.T) {
 		t.Fatalf("HTTP /files/content after conflict = %+v, want external content & version", fcConflict)
 	}
 
-	// --- Phase 4: Trust & revoke-trust update rule-loading trust state without blocking file access (#148) ---
-	api.doJSON(t, http.MethodPost, "/api/projects/"+proj.ID+"/workspace/trust", map[string]any{}, http.StatusOK)
-	rawRevoked, _ := api.doJSON(t, http.MethodPost, "/api/projects/"+proj.ID+"/workspace/revoke-trust", map[string]any{}, http.StatusOK)
-	revokedSt := mustDecodeJSON[struct {
-		Trusted        bool   `json:"trusted"`
-		BlockingReason string `json:"blocking_reason"`
-	}](t, rawRevoked)
-	if revokedSt.Trusted || revokedSt.BlockingReason != "" {
-		t.Fatalf("Phase 4 revoked status = %+v, want trusted=false blocking_reason=\"\"", revokedSt)
+	// --- Phase 4: Verify removed legacy trust routes return 404 and unknown trusted field returns 400 (#149) ---
+	rawTrust404, _ := api.doJSON(t, http.MethodPost, "/api/projects/"+proj.ID+"/workspace/trust", map[string]any{}, http.StatusNotFound)
+	if env := mustDecodeJSON[server.ErrorEnvelope](t, rawTrust404); env.Error.Code != server.ErrCodeNotFound {
+		t.Fatalf("POST /workspace/trust error = %+v, want not_found", env.Error)
 	}
-
-	api.doJSON(t, http.MethodGet, "/api/projects/"+proj.ID+"/files/content?path=app.go", nil, http.StatusOK)
-
-	run4ID, run4Status := sendTurn("e2e-ws-4-revoked", "read and edit after revoke-trust")
-	if run4Status != store.RunStatusCompleted {
-		t.Fatalf("Phase 4 revoked run status = %q, want completed", run4Status)
+	rawRevoke404, _ := api.doJSON(t, http.MethodPost, "/api/projects/"+proj.ID+"/workspace/revoke-trust", map[string]any{}, http.StatusNotFound)
+	if env := mustDecodeJSON[server.ErrorEnvelope](t, rawRevoke404); env.Error.Code != server.ErrCodeNotFound {
+		t.Fatalf("POST /workspace/revoke-trust error = %+v, want not_found", env.Error)
 	}
-	rawActs4, _ := api.doJSON(t, http.MethodGet, "/api/runs/"+run4ID+"/actions", nil, http.StatusOK)
-	acts4 := mustDecodeJSON[wsE2ERunActionsDTO](t, rawActs4)
-	if len(acts4.Actions) != 2 ||
-		acts4.Actions[0].State != store.ActionStateAccepted || acts4.Actions[0].ResultIsError ||
-		acts4.Actions[1].State != store.ActionStateAccepted || acts4.Actions[1].ResultIsError {
-		t.Fatalf("Phase 4 revoked actions = %+v, want 2 successful ACCEPTED actions", acts4.Actions)
-	}
-	afterRevokeDisk, err := os.ReadFile(filepath.Join(projDir, "app.go"))
-	if err != nil || string(afterRevokeDisk) != postRevokeApp {
-		t.Fatalf("disk app.go after post-revoke edit = (%q, %v), want %q", string(afterRevokeDisk), err, postRevokeApp)
+	rawUnknown400, _ := api.doJSON(t, http.MethodPut, "/api/projects/"+proj.ID+"/workspace", map[string]any{
+		"root_path": projDir,
+		"trusted":   true,
+	}, http.StatusBadRequest)
+	if env := mustDecodeJSON[server.ErrorEnvelope](t, rawUnknown400); env.Error.Code != server.ErrCodeInvalidInput {
+		t.Fatalf("PUT /workspace with unknown trusted error = %+v, want invalid_input", env.Error)
 	}
 
 	// --- Phase 5: Assert Layer 1 prefix byte-stability across EVERY single LLM call (#5 §3.2 #5) ---
 	reqs := replay.Requests()
-	if len(reqs) != 9 {
-		t.Fatalf("observed %d LLM requests, want 9", len(reqs))
+	if len(reqs) != 7 {
+		t.Fatalf("observed %d LLM requests, want 7", len(reqs))
 	}
 	var baselineToolsJSON []byte
 	for i, req := range reqs {
@@ -643,8 +606,8 @@ func TestE2ERealServeWorkspaceAndDedicatedSessionNoFallback(t *testing.T) {
 	}](t, rawSess)
 
 	// Bind both project default dir and session dedicated dir.
-	api.doJSON(t, http.MethodPut, "/api/projects/"+proj.ID+"/workspace", map[string]any{"root_path": projDir, "trusted": true}, http.StatusOK)
-	api.doJSON(t, http.MethodPut, "/api/sessions/"+sess.ID+"/workspace", map[string]any{"root_path": dedDir, "trusted": true}, http.StatusOK)
+	api.doJSON(t, http.MethodPut, "/api/projects/"+proj.ID+"/workspace", map[string]any{"root_path": projDir}, http.StatusOK)
+	api.doJSON(t, http.MethodPut, "/api/sessions/"+sess.ID+"/workspace", map[string]any{"root_path": dedDir}, http.StatusOK)
 
 	// Remove dedicated directory on disk -> HTTP /files and relative tool calls fail without falling back;
 	// absolute paths still succeed and no scratch directory is created.

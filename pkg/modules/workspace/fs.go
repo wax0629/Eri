@@ -38,7 +38,7 @@ var (
 	sharedLocks   = make(map[string]*pathLockEntry)
 )
 
-// ListDirRequest configures a sandboxed directory listing inside a trusted workspace.
+// ListDirRequest configures a workspace-confined directory listing.
 type ListDirRequest struct {
 	SessionID             string
 	ProjectID             string
@@ -50,7 +50,7 @@ type ListDirRequest struct {
 	DisableDefaultIgnores bool     // When true, ignores Manager default ignored names (only IgnoredNames apply).
 }
 
-// DirEntry describes one file or directory inside a trusted workspace.
+// DirEntry describes one file or directory inside a workspace.
 type DirEntry struct {
 	Name           string    `json:"name"`
 	RelPath        string    `json:"rel_path"`
@@ -70,7 +70,7 @@ type ListDirResult struct {
 	Truncated      bool       `json:"truncated"`
 }
 
-// ReadFileRequest configures a sandboxed line-ranged file read inside a trusted workspace.
+// ReadFileRequest configures a line-ranged file read.
 type ReadFileRequest struct {
 	SessionID string
 	ProjectID string
@@ -96,7 +96,7 @@ type ReadFileResult struct {
 	WrappedLongLines bool   `json:"wrapped_long_lines,omitempty"`
 }
 
-// WriteFileRequest configures a sandboxed atomic file create or overwrite inside a trusted workspace.
+// WriteFileRequest configures an atomic file create or overwrite.
 type WriteFileRequest struct {
 	SessionID       string
 	ProjectID       string
@@ -224,7 +224,7 @@ func (m *Manager) openRoot(ctx context.Context, sessionID, projectID string) (*r
 	return &rootHandle{resolved: resolved, root: root, realRoot: realRoot}, nil
 }
 
-// ListDir lists entries in a trusted workspace directory with configurable ignores,
+// ListDir lists entries in a workspace directory with configurable ignores,
 // deterministic ordering (directories first, then lexicographical path), and symlink escape filtering.
 func (m *Manager) ListDir(ctx context.Context, req ListDirRequest) (ListDirResult, error) {
 	if req.MaxEntries < 0 || req.MaxDepth < 0 {

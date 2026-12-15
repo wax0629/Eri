@@ -30,10 +30,6 @@ var (
 	ErrBindingNotFound = fmt.Errorf("%w: workspace binding not found", store.ErrNotFound)
 	// ErrWorkspaceUnbound indicates neither the session nor its project has a bound local directory.
 	ErrWorkspaceUnbound = errors.New("workspace: no local directory bound")
-	// ErrWorkspaceUntrusted indicates the bound directory has not been trusted or its trust was revoked.
-	// Since #148 file operations never return it (trust only gates loading of directory rules and Skills);
-	// it is retained for API error-mapping compatibility.
-	ErrWorkspaceUntrusted = errors.New("workspace: directory is not trusted")
 	// ErrWorkspaceMissing indicates the bound directory does not exist or is not accessible on disk.
 	ErrWorkspaceMissing = errors.New("workspace: bound directory is missing or inaccessible")
 	// ErrDedicatedWorkspaceMissing indicates a session's dedicated directory or worktree is missing

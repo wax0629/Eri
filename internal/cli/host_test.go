@@ -152,7 +152,7 @@ func TestWorkspaceToolsAdapterReadWriteEditAndErrors(t *testing.T) {
 		t.Fatal(err)
 	}
 	wsDir := t.TempDir()
-	if _, err := host.Workspace.BindProjectDir(ctx, proj.ID, wsDir, workspace.WithTrusted(true)); err != nil {
+	if _, err := host.Workspace.BindProjectDir(ctx, proj.ID, wsDir); err != nil {
 		t.Fatal(err)
 	}
 
@@ -480,7 +480,7 @@ func TestServeAndStandaloneRunShareHostWiring(t *testing.T) {
 			t.Fatalf("GET /api/capabilities modules = %v, want %s", caps.Modules, workspace.CapabilityModule)
 		}
 
-		// 2. Create project, bind & trust workspace dir, read file over HTTP.
+		// 2. Create project, bind workspace dir, read file over HTTP.
 		wsDir := t.TempDir()
 		if err := os.WriteFile(filepath.Join(wsDir, "hello.txt"), []byte("hi-eri\n"), 0o600); err != nil {
 			t.Fatal(err)
@@ -508,7 +508,7 @@ func TestServeAndStandaloneRunShareHostWiring(t *testing.T) {
 			ID string `json:"id"`
 		}
 		_ = json.Unmarshal(postJSON(http.MethodPost, baseURL+"/api/projects", map[string]any{"name": "ServeWS"}), &proj)
-		postJSON(http.MethodPut, baseURL+"/api/projects/"+proj.ID+"/workspace", map[string]any{"root_path": wsDir, "trusted": true})
+		postJSON(http.MethodPut, baseURL+"/api/projects/"+proj.ID+"/workspace", map[string]any{"root_path": wsDir})
 
 		fcResp, err := httpClient.Get(baseURL + "/api/projects/" + proj.ID + "/files/content?path=hello.txt")
 		if err != nil {

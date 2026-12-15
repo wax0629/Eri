@@ -47,7 +47,6 @@ const (
 	ErrCodeUnsupportedMediaType      = "unsupported_media_type"
 	ErrCodeAuthNotConfigured         = "auth_not_configured"
 	ErrCodeWorkspaceUnbound          = "workspace_unbound"
-	ErrCodeWorkspaceUntrusted        = "workspace_untrusted"
 	ErrCodeWorkspaceMissing          = "workspace_missing"
 	ErrCodeDedicatedWorkspaceMissing = "dedicated_workspace_missing"
 	ErrCodeFileTooLarge              = "file_too_large"
@@ -127,7 +126,6 @@ var domainErrorRules = []domainErrorRule{
 	{workspace.ErrDedicatedWorkspaceMissing, http.StatusUnprocessableEntity, ErrCodeDedicatedWorkspaceMissing, "dedicated session workspace directory is missing or inaccessible"},
 	{workspace.ErrWorkspaceMissing, http.StatusUnprocessableEntity, ErrCodeWorkspaceMissing, "bound workspace directory is missing or inaccessible"},
 	{workspace.ErrWorkspaceUnbound, http.StatusUnprocessableEntity, ErrCodeWorkspaceUnbound, "no local workspace directory is bound"},
-	{workspace.ErrWorkspaceUntrusted, http.StatusForbidden, ErrCodeWorkspaceUntrusted, "workspace directory is not trusted"},
 	{workspace.ErrFileTooLarge, http.StatusUnprocessableEntity, ErrCodeFileTooLarge, "workspace file exceeds size limit"},
 
 	{model.ErrInvalidCredential, http.StatusBadRequest, ErrCodeInvalidInput, "invalid authentication credential"},

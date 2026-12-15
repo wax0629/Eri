@@ -130,36 +130,24 @@ func TestModuleOption_CapabilityWithoutDefaultPathFence(t *testing.T) {
 		return got[0]
 	}
 
-	// #148: ModuleOption installs no default path-fencing PolicyHook, so workspace-targeted tool calls
-	// execute regardless of binding or trust state.
-	// Step 1: untrusted bound workspace -> ACCEPTED.
+	// #148/#149: ModuleOption installs no default path-fencing PolicyHook, so workspace-targeted
+	// tool calls execute regardless of binding state.
+	// Step 1: bound workspace -> ACCEPTED.
 	a1 := runOneToolStep(1, "tu_1")
 	if a1.State != store.ActionStateAccepted || execCount.Load() != 1 {
-		t.Fatalf("untrusted step action = %+v execCount=%d, want ACCEPTED / 1", a1, execCount.Load())
+		t.Fatalf("bound step action = %+v execCount=%d, want ACCEPTED / 1", a1, execCount.Load())
 	}
 
-	// Step 2: revoke trust -> still ACCEPTED (trust only gates rule/Skill loading).
-	if _, err := mgr.TrustBinding(ctx, workspace.ScopeProject, proj.ID); err != nil {
-		t.Fatalf("TrustBinding: %v", err)
-	}
-	if _, err := mgr.RevokeTrust(ctx, workspace.ScopeProject, proj.ID); err != nil {
-		t.Fatalf("RevokeTrust: %v", err)
-	}
-	a2 := runOneToolStep(2, "tu_2")
-	if a2.State != store.ActionStateAccepted || execCount.Load() != 2 {
-		t.Fatalf("revoked step action = %+v execCount=%d, want ACCEPTED / 2", a2, execCount.Load())
-	}
-
-	// Step 3: unbound project -> still ACCEPTED.
+	// Step 2: unbound project -> still ACCEPTED.
 	if err := mgr.UnbindProjectDir(ctx, proj.ID); err != nil {
 		t.Fatalf("UnbindProjectDir: %v", err)
 	}
-	a3 := runOneToolStep(3, "tu_3")
-	if a3.State != store.ActionStateAccepted || execCount.Load() != 3 {
-		t.Fatalf("unbound step action = %+v execCount=%d, want ACCEPTED / 3", a3, execCount.Load())
+	a2 := runOneToolStep(2, "tu_2")
+	if a2.State != store.ActionStateAccepted || execCount.Load() != 2 {
+		t.Fatalf("unbound step action = %+v execCount=%d, want ACCEPTED / 2", a2, execCount.Load())
 	}
 
-	// Step 4: ModuleOption supports read-only stores without attempting migrations.
+	// Step 3: ModuleOption supports read-only stores without attempting migrations.
 	roStore, err := store.OpenReadOnly(homeDir + "/state.db")
 	if err != nil {
 		t.Fatalf("store.OpenReadOnly: %v", err)

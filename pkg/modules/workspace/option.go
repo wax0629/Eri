@@ -9,9 +9,10 @@ import (
 // ModuleOption returns a core.Option that registers workspace SQLite migrations (for writable
 // stores) and declares the pkg/modules/workspace capability.
 //
-// Following #148 (aligned with pi), it intentionally installs no path-fencing PolicyHook: file
-// tools may access any local path, trust only gates loading of directory rules and Skills, and
-// hosts may still add their own core.PolicyHook (for example, sensitive-path protection).
+// Following #148 and #149 (aligned with pi), it intentionally installs no path-fencing
+// PolicyHook: bound local directories are ready to use immediately, file tools may access any
+// local path, and hosts may still add their own core.PolicyHook (for example, sensitive-path
+// protection).
 //
 // Host wiring MUST pass the exact same *store.Store instance to both core.WithStore and
 // workspace.NewManager so runtime sessions and workspace bindings share one database view.
