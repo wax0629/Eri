@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"slices"
+	"strings"
 	"testing"
 	"time"
 
@@ -63,10 +64,42 @@ func TestMigrations_IdempotentAndConfigValidation(t *testing.T) {
 	}
 }
 
+// legacyWorkspaceV1SQL is the frozen pre-#149 v1 schema (verbatim from main@4f00277).
+// Keeping this constant independent from workspace.Migrations()[0] ensures that any accidental
+// whitespace or text mutation of workspaceMigrations[0] trips Store.RegisterMigration's real
+// cross-version SHA-256 check instead of passing identically.
+const legacyWorkspaceV1SQL = `CREATE TABLE IF NOT EXISTS local_dir_bindings (
+		scope_type TEXT NOT NULL CHECK (scope_type IN ('project', 'session')),
+		scope_id   TEXT NOT NULL,
+		project_id TEXT REFERENCES projects(id) ON DELETE CASCADE,
+		session_id TEXT REFERENCES sessions(id) ON DELETE CASCADE,
+		root_path  TEXT NOT NULL CHECK (length(trim(root_path)) > 0),
+		trusted    INTEGER NOT NULL DEFAULT 0 CHECK (trusted IN (0, 1)),
+		trusted_at TEXT,
+		revoked_at TEXT,
+		created_at TEXT NOT NULL,
+		updated_at TEXT NOT NULL,
+		PRIMARY KEY (scope_type, scope_id),
+		CHECK (
+			(scope_type = 'project' AND project_id IS NOT NULL AND project_id = scope_id AND session_id IS NULL) OR
+			(scope_type = 'session' AND session_id IS NOT NULL AND session_id = scope_id AND project_id IS NULL)
+		),
+		CHECK (
+			(trusted = 1 AND trusted_at IS NOT NULL AND revoked_at IS NULL) OR
+			(trusted = 0)
+		)
+	);
+	CREATE UNIQUE INDEX IF NOT EXISTS idx_local_dir_bindings_project
+		ON local_dir_bindings(project_id) WHERE project_id IS NOT NULL;
+	CREATE UNIQUE INDEX IF NOT EXISTS idx_local_dir_bindings_session
+		ON local_dir_bindings(session_id) WHERE session_id IS NOT NULL;`
+
 // TestMigrationV1ToV2_PreservesBindingsAndForeignKeyCascade is a named regression test for #149:
-// upgrading an existing v1 database containing live project and session bindings applies v2 without
-// checksum conflict, removes legacy columns while preserving every binding row, recreates both
-// partial unique indexes, preserves ON DELETE CASCADE foreign keys, and stays idempotent.
+// upgrading an existing frozen v1 database containing live project and session bindings stays
+// readable via OpenReadOnly before upgrade, applies v2 without checksum conflict, detects mutated
+// v1 SQL via ErrMigrationConflict, removes legacy columns while preserving every binding row,
+// recreates both partial unique indexes, preserves ON DELETE CASCADE foreign keys, and stays
+// idempotent.
 func TestMigrationV1ToV2_PreservesBindingsAndForeignKeyCascade(t *testing.T) {
 	t.Parallel()
 	ctx := context.Background()
@@ -78,13 +111,9 @@ func TestMigrationV1ToV2_PreservesBindingsAndForeignKeyCascade(t *testing.T) {
 	}
 	t.Cleanup(func() { _ = st.Close() })
 
-	migs := workspace.Migrations()
-	if len(migs) != 2 {
-		t.Fatalf("len(workspace.Migrations()) = %d, want 2", len(migs))
-	}
-	// Apply only v1 to simulate a pre-#149 local state.db.
-	if err := st.RegisterMigration(workspace.MigrationNamespace, migs[:1]); err != nil {
-		t.Fatalf("RegisterMigration(v1): %v", err)
+	// Seed the database with the frozen legacy v1 SQL rather than workspace.Migrations()[:1].
+	if err := st.RegisterMigration(workspace.MigrationNamespace, []string{legacyWorkspaceV1SQL}); err != nil {
+		t.Fatalf("RegisterMigration(frozen v1): %v", err)
 	}
 
 	proj, sess := createProjectAndSession(t, st)
@@ -117,7 +146,32 @@ func TestMigrationV1ToV2_PreservesBindingsAndForeignKeyCascade(t *testing.T) {
 		t.Fatalf("seed v1 bindings: %v", err)
 	}
 
-	// Upgrading via NewManager applies v2 while verifying v1's SHA-256 checksum unchanged.
+	// Before v2 runs, a read-only manager must still query the un-upgraded 10-column v1 table.
+	roStore, err := store.OpenReadOnly(dbPath)
+	if err != nil {
+		t.Fatalf("store.OpenReadOnly(v1): %v", err)
+	}
+	roMgr, err := workspace.NewManager(roStore)
+	if err != nil {
+		_ = roStore.Close()
+		t.Fatalf("NewManager(read-only v1): %v", err)
+	}
+	roProj, err := roMgr.GetProjectBinding(ctx, proj.ID)
+	if err != nil || roProj.RootPath != projDir {
+		_ = roStore.Close()
+		t.Fatalf("read-only GetProjectBinding on v1 = (%+v, %v), want root=%q", roProj, err, projDir)
+	}
+	roSessSt, err := roMgr.InspectSessionWorkspace(ctx, sess.ID)
+	if err != nil || !roSessSt.Bound || !roSessSt.Dedicated || !roSessSt.DirReady || roSessSt.RootPath != wtDir || roSessSt.BlockingReason != "" {
+		_ = roStore.Close()
+		t.Fatalf("read-only InspectSessionWorkspace on v1 = (%+v, %v)", roSessSt, err)
+	}
+	if err := roStore.Close(); err != nil {
+		t.Fatalf("roStore.Close: %v", err)
+	}
+
+	// Upgrading via NewManager verifies live workspaceMigrations[0] matches the frozen v1 SHA-256
+	// checksum in schema_migrations and applies v2.
 	mgr, err := workspace.NewManager(st)
 	if err != nil {
 		t.Fatalf("NewManager upgrade v1->v2: %v", err)
@@ -125,6 +179,12 @@ func TestMigrationV1ToV2_PreservesBindingsAndForeignKeyCascade(t *testing.T) {
 	// Re-applying full migrations must be strictly idempotent.
 	if err := workspace.RegisterMigrations(st); err != nil {
 		t.Fatalf("idempotent RegisterMigrations after v2: %v", err)
+	}
+	// Mutating even a single space in v1 SQL must trip store.ErrMigrationConflict.
+	mutated := workspace.Migrations()
+	mutated[0] = strings.Replace(mutated[0], "scope_type TEXT", "scope_type  TEXT", 1)
+	if err := st.RegisterMigration(workspace.MigrationNamespace, mutated); !errors.Is(err, store.ErrMigrationConflict) {
+		t.Fatalf("RegisterMigration(mutated v1) = %v, want store.ErrMigrationConflict", err)
 	}
 
 	// Verify exact v2 column set and recreated partial unique indexes.

@@ -46,6 +46,12 @@ type Status struct {
 	BlockingReason string       `json:"blocking_reason,omitempty"`
 }
 
+type effectiveSessionBinding struct {
+	binding   Binding
+	found     bool
+	dedicated bool
+}
+
 // ResolveSessionWorkspace resolves the effective, ready-on-disk working directory for sessionID:
 // dedicated session directory, then project directory, then (when WithScratchRoot is configured)
 // an automatically created scratch directory.
@@ -58,58 +64,14 @@ func (m *Manager) ResolveSessionWorkspace(ctx context.Context, sessionID string)
 	if err := m.requireReady(); err != nil {
 		return ResolvedWorkspace{}, err
 	}
-	if err := validateEntityID("session_id", sessionID); err != nil {
-		return ResolvedWorkspace{}, err
-	}
-
-	c := ctxOrBG(ctx)
-	var (
-		binding   Binding
-		found     bool
-		dedicated bool
-	)
-	err := m.store.WithReadTx(c, func(tx *sql.Tx) error {
-		projectID, sessExists, err := lookupSessionProjectIDTx(c, tx, sessionID)
-		if err != nil {
-			return err
-		}
-		if !sessExists {
-			return fmt.Errorf("%w: session %s", store.ErrNotFound, sessionID)
-		}
-
-		sessBinding, hasDedicated, err := queryBindingTx(c, tx, ScopeSession, sessionID)
-		if err != nil {
-			return err
-		}
-		if hasDedicated {
-			binding = sessBinding
-			found = true
-			dedicated = true
-			return nil
-		}
-
-		if projectID == "" {
-			return nil
-		}
-
-		projBinding, hasProject, err := queryBindingTx(c, tx, ScopeProject, projectID)
-		if err != nil {
-			return err
-		}
-		if hasProject {
-			binding = projBinding
-			found = true
-			dedicated = false
-		}
-		return nil
-	})
+	eff, err := m.lookupEffectiveSessionBinding(ctx, sessionID, "")
 	if err != nil {
 		return ResolvedWorkspace{}, err
 	}
-	if !found {
+	if !eff.found {
 		return m.resolveScratchOrUnbound(sessionID)
 	}
-	return finalizeResolvedWorkspace(binding, dedicated)
+	return finalizeResolvedWorkspace(eff.binding, eff.dedicated)
 }
 
 // ResolveProjectWorkspace resolves the ready-on-disk default directory bound to projectID.
@@ -183,51 +145,11 @@ func (m *Manager) InspectSessionWorkspace(ctx context.Context, sessionID string)
 	if err := m.requireReady(); err != nil {
 		return Status{}, err
 	}
-	if err := validateEntityID("session_id", sessionID); err != nil {
-		return Status{}, err
-	}
-	c := ctxOrBG(ctx)
-	var (
-		binding   Binding
-		found     bool
-		dedicated bool
-	)
-	err := m.store.WithReadTx(c, func(tx *sql.Tx) error {
-		projectID, sessExists, err := lookupSessionProjectIDTx(c, tx, sessionID)
-		if err != nil {
-			return err
-		}
-		if !sessExists {
-			return fmt.Errorf("%w: session %s", store.ErrNotFound, sessionID)
-		}
-		sessBinding, hasDedicated, err := queryBindingTx(c, tx, ScopeSession, sessionID)
-		if err != nil {
-			return err
-		}
-		if hasDedicated {
-			binding = sessBinding
-			found = true
-			dedicated = true
-			return nil
-		}
-		if projectID == "" {
-			return nil
-		}
-		projBinding, hasProject, err := queryBindingTx(c, tx, ScopeProject, projectID)
-		if err != nil {
-			return err
-		}
-		if hasProject {
-			binding = projBinding
-			found = true
-			dedicated = false
-		}
-		return nil
-	})
+	eff, err := m.lookupEffectiveSessionBinding(ctx, sessionID, "")
 	if err != nil {
 		return Status{}, err
 	}
-	if !found {
+	if !eff.found {
 		if dir, ok := m.scratchDir(sessionID); ok {
 			info, statErr := os.Stat(dir)
 			return Status{
@@ -239,80 +161,88 @@ func (m *Manager) InspectSessionWorkspace(ctx context.Context, sessionID string)
 		}
 		return Status{Bound: false, BlockingReason: ReasonWorkspaceUnbound}, nil
 	}
-	return buildWorkspaceStatus(binding, dedicated), nil
+	return buildWorkspaceStatus(eff.binding, eff.dedicated), nil
 }
 
 func (m *Manager) resolveTargetWorkspace(ctx context.Context, sessionID, projectID string) (ResolvedWorkspace, error) {
 	if sessionID != "" {
-		if err := validateEntityID("session_id", sessionID); err != nil {
-			return ResolvedWorkspace{}, err
-		}
-		if projectID != "" {
-			if err := validateEntityID("project_id", projectID); err != nil {
-				return ResolvedWorkspace{}, err
-			}
-		}
-
-		c := ctxOrBG(ctx)
-		var (
-			binding   Binding
-			found     bool
-			dedicated bool
-		)
-		err := m.store.WithReadTx(c, func(tx *sql.Tx) error {
-			if projectID != "" {
-				if err := ensureScopeEntityExistsTx(c, tx, ScopeProject, projectID); err != nil {
-					return err
-				}
-			}
-			sessProjID, exists, err := lookupSessionProjectIDTx(c, tx, sessionID)
-			if err != nil {
-				return err
-			}
-			if !exists {
-				return fmt.Errorf("%w: session %s", store.ErrNotFound, sessionID)
-			}
-			if projectID != "" && sessProjID != projectID {
-				return fmt.Errorf("%w: session %s does not belong to project %s", ErrInvalidInput, sessionID, projectID)
-			}
-
-			sessBinding, hasDedicated, err := queryBindingTx(c, tx, ScopeSession, sessionID)
-			if err != nil {
-				return err
-			}
-			if hasDedicated {
-				binding = sessBinding
-				found = true
-				dedicated = true
-				return nil
-			}
-			if sessProjID == "" {
-				return nil
-			}
-
-			projBinding, hasProject, err := queryBindingTx(c, tx, ScopeProject, sessProjID)
-			if err != nil {
-				return err
-			}
-			if hasProject {
-				binding = projBinding
-				found = true
-				dedicated = false
-			}
-			return nil
-		})
+		eff, err := m.lookupEffectiveSessionBinding(ctx, sessionID, projectID)
 		if err != nil {
 			return ResolvedWorkspace{}, err
 		}
-		if !found {
+		if !eff.found {
 			return m.resolveScratchOrUnbound(sessionID)
 		}
-		return finalizeResolvedWorkspace(binding, dedicated)
+		return finalizeResolvedWorkspace(eff.binding, eff.dedicated)
 	}
 	if projectID != "" {
 		return m.ResolveProjectWorkspace(ctx, projectID)
 	}
 	return ResolvedWorkspace{}, fmt.Errorf("%w: session_id or project_id is required", ErrInvalidInput)
+}
+
+func (m *Manager) lookupEffectiveSessionBinding(ctx context.Context, sessionID, expectedProjectID string) (effectiveSessionBinding, error) {
+	if err := validateEntityID("session_id", sessionID); err != nil {
+		return effectiveSessionBinding{}, err
+	}
+	if expectedProjectID != "" {
+		if err := validateEntityID("project_id", expectedProjectID); err != nil {
+			return effectiveSessionBinding{}, err
+		}
+	}
+
+	c := ctxOrBG(ctx)
+	var out effectiveSessionBinding
+	err := m.store.WithReadTx(c, func(tx *sql.Tx) error {
+		if expectedProjectID != "" {
+			if err := ensureScopeEntityExistsTx(c, tx, ScopeProject, expectedProjectID); err != nil {
+				return err
+			}
+		}
+		projectID, sessExists, err := lookupSessionProjectIDTx(c, tx, sessionID)
+		if err != nil {
+			return err
+		}
+		if !sessExists {
+			return fmt.Errorf("%w: session %s", store.ErrNotFound, sessionID)
+		}
+		if expectedProjectID != "" && projectID != expectedProjectID {
+			return fmt.Errorf("%w: session %s does not belong to project %s", ErrInvalidInput, sessionID, expectedProjectID)
+		}
+
+		sessBinding, hasDedicated, err := queryBindingTx(c, tx, ScopeSession, sessionID)
+		if err != nil {
+			return err
+		}
+		if hasDedicated {
+			out = effectiveSessionBinding{
+				binding:   sessBinding,
+				found:     true,
+				dedicated: true,
+			}
+			return nil
+		}
+		if projectID == "" {
+			return nil
+		}
+
+		projBinding, hasProject, err := queryBindingTx(c, tx, ScopeProject, projectID)
+		if err != nil {
+			return err
+		}
+		if hasProject {
+			out = effectiveSessionBinding{
+				binding:   projBinding,
+				found:     true,
+				dedicated: false,
+			}
+		}
+		return nil
+	})
+	if err != nil {
+		return effectiveSessionBinding{}, err
+	}
+	return out, nil
 }
 
 // scratchDir returns the scratch working directory path for sessionID when scratch support is

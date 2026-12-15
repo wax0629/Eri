@@ -147,6 +147,24 @@ func decodeBody[T any](t *testing.T, rec *httptest.ResponseRecorder, wantStatus 
 	return out
 }
 
+func assertNoLegacyTrustFields(t *testing.T, rec *httptest.ResponseRecorder) {
+	t.Helper()
+	var rawStatus map[string]any
+	if err := json.Unmarshal(rec.Body.Bytes(), &rawStatus); err != nil {
+		t.Fatalf("unmarshal raw status: %v", err)
+	}
+	if _, ok := rawStatus["trusted"]; ok {
+		t.Fatalf("status JSON must not contain removed trusted field: %s", rec.Body.String())
+	}
+	if rawBinding, ok := rawStatus["binding"].(map[string]any); ok {
+		for _, removedKey := range []string{"trusted", "trusted_at", "revoked_at"} {
+			if _, exists := rawBinding[removedKey]; exists {
+				t.Fatalf("binding JSON must not contain removed field %q: %s", removedKey, rec.Body.String())
+			}
+		}
+	}
+}
+
 func writeWorkspaceFile(t *testing.T, root, rel, content string) {
 	t.Helper()
 	full := filepath.Join(root, filepath.FromSlash(rel))
@@ -281,19 +299,7 @@ func TestWorkspaceProjectBindingLifecycle(t *testing.T) {
 	if st.Binding == nil || st.Binding.Scope != workspace.ScopeProject || st.Binding.ScopeID != proj.ID || st.Binding.RootPath != filepath.Clean(dir1) || st.Binding.CreatedAt.IsZero() || st.Binding.UpdatedAt.IsZero() {
 		t.Fatalf("binding payload = %+v", st.Binding)
 	}
-	var rawStatus map[string]any
-	if err := json.Unmarshal(bindRec.Body.Bytes(), &rawStatus); err != nil {
-		t.Fatalf("unmarshal raw status: %v", err)
-	}
-	if _, ok := rawStatus["trusted"]; ok {
-		t.Fatalf("status JSON must not contain removed trusted field: %s", bindRec.Body.String())
-	}
-	rawBinding, _ := rawStatus["binding"].(map[string]any)
-	for _, removedKey := range []string{"trusted", "trusted_at", "revoked_at"} {
-		if _, ok := rawBinding[removedKey]; ok {
-			t.Fatalf("binding JSON must not contain removed field %q: %s", removedKey, bindRec.Body.String())
-		}
-	}
+	assertNoLegacyTrustFields(t, bindRec)
 
 	// 3. Re-binding to same path preserves CreatedAt; re-binding to dir2 updates RootPath.
 	origCreated := st.Binding.CreatedAt
@@ -406,6 +412,69 @@ func TestInvariant3_SessionWorkspaceDedicatedNoFallback(t *testing.T) {
 		"/api/projects/"+proj.ID+"/files/content?path=origin.txt&session_id="+url.QueryEscape(sess.ID), nil), http.StatusOK)
 	if fcAfterUnbind.Content != "from-project-default\n" {
 		t.Fatalf("after unbind content = %q, want project default", fcAfterUnbind.Content)
+	}
+}
+
+// TestInvariant3_ProjectWorkspaceMissingNeverFallsBackToScratch verifies the project-binding branch
+// of Issue #5 §3.2 Invariant #3 with scratch directories enabled: when a project's bound directory
+// disappears on disk, a session inheriting that project binding MUST fail with workspace_missing
+// without falling back to or creating its scratch directory, while absolute host paths keep working.
+func TestInvariant3_ProjectWorkspaceMissingNeverFallsBackToScratch(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+
+	scratchRoot := filepath.Join(t.TempDir(), "scratch")
+	env := newWorkspaceTestEnv(t, workspace.WithScratchRoot(scratchRoot))
+	proj := env.createProject(t, "MissingProjWithScratch")
+	sess := env.createSession(t, proj.ID, "InheritingSession")
+
+	projDir := filepath.Join(t.TempDir(), "ephemeral-proj")
+	if err := os.MkdirAll(projDir, 0o750); err != nil {
+		t.Fatal(err)
+	}
+	outsideDir := t.TempDir()
+	outsideFile := filepath.Join(outsideDir, "outside.txt")
+	writeWorkspaceFile(t, outsideDir, "outside.txt", "outside-still-readable\n")
+
+	decodeBody[wsStatusDTO](t, doWorkspaceReq(t, env.handler, http.MethodPut, "/api/projects/"+proj.ID+"/workspace", map[string]any{
+		"root_path": projDir,
+	}), http.StatusOK)
+	if err := os.RemoveAll(projDir); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Session status must report the missing project binding, never source=scratch.
+	stRec := doWorkspaceReq(t, env.handler, http.MethodGet, "/api/sessions/"+sess.ID+"/workspace", nil)
+	st := decodeBody[wsStatusDTO](t, stRec, http.StatusOK)
+	assertNoLegacyTrustFields(t, stRec)
+	if !st.Bound || st.Source != workspace.ScopeProject || st.Dedicated || st.DirReady || st.BlockingReason != workspace.ReasonWorkspaceMissing {
+		t.Fatalf("missing project session status = %+v, want bound project workspace_missing", st)
+	}
+
+	// 2. HTTP /files and relative tool writes must fail with workspace_missing without creating scratch.
+	assertWorkspaceError(t,
+		doWorkspaceReq(t, env.handler, http.MethodGet, "/api/sessions/"+sess.ID+"/files", nil),
+		http.StatusUnprocessableEntity, server.ErrCodeWorkspaceMissing,
+	)
+	assertWorkspaceError(t,
+		doWorkspaceReq(t, env.handler, http.MethodGet, "/api/projects/"+proj.ID+"/files?session_id="+url.QueryEscape(sess.ID), nil),
+		http.StatusUnprocessableEntity, server.ErrCodeWorkspaceMissing,
+	)
+	if _, err := env.mgr.WritePath(ctx, workspace.WriteFileRequest{
+		SessionID: sess.ID,
+		Path:      "draft.txt",
+		Content:   "x\n",
+	}); !errors.Is(err, workspace.ErrWorkspaceMissing) || errors.Is(err, workspace.ErrDedicatedWorkspaceMissing) {
+		t.Fatalf("WritePath relative with missing project dir = %v, want ErrWorkspaceMissing (not dedicated)", err)
+	}
+	if _, err := os.Stat(filepath.Join(scratchRoot, sess.ID)); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("scratch directory must not be created as fallback for missing project dir (err=%v)", err)
+	}
+
+	// 3. Absolute paths outside the missing project workspace continue to work (#148).
+	readRes, err := env.mgr.ReadPath(ctx, workspace.ReadFileRequest{SessionID: sess.ID, Path: outsideFile})
+	if err != nil || readRes.Content != "outside-still-readable\n" {
+		t.Fatalf("ReadPath absolute with missing project dir = (%+v, %v)", readRes, err)
 	}
 }
 
@@ -538,8 +607,9 @@ func TestWorkspaceFilesReadOnlyBrowseAndSecurity(t *testing.T) {
 	}
 }
 
-// TestWorkspaceScratchSessionStatusAndBrowse verifies #148 scratch working directories over HTTP: an unbound
-// session reports source=scratch without a blocking reason, and the Files API browses it with session_id.
+// TestWorkspaceScratchSessionStatusAndBrowse verifies #148/#149 session working directory transitions
+// over HTTP: scratch -> project -> dedicated session -> unbind back to project, with clean JSON
+// contracts omitting all removed legacy trust fields across every state.
 func TestWorkspaceScratchSessionStatusAndBrowse(t *testing.T) {
 	t.Parallel()
 
@@ -548,7 +618,10 @@ func TestWorkspaceScratchSessionStatusAndBrowse(t *testing.T) {
 	proj := env.createProject(t, "ScratchProj")
 	sess := env.createSession(t, proj.ID, "ScratchSess")
 
-	st := decodeBody[wsStatusDTO](t, doWorkspaceReq(t, env.handler, http.MethodGet, "/api/sessions/"+sess.ID+"/workspace", nil), http.StatusOK)
+	// Stage 1: unbound session reports source=scratch with no blocking reason and no legacy fields.
+	scratchRec := doWorkspaceReq(t, env.handler, http.MethodGet, "/api/sessions/"+sess.ID+"/workspace", nil)
+	st := decodeBody[wsStatusDTO](t, scratchRec, http.StatusOK)
+	assertNoLegacyTrustFields(t, scratchRec)
 	wantDir := filepath.Join(scratchRoot, sess.ID)
 	if st.Bound || st.Source != workspace.ScopeScratch || st.RootPath != wantDir || st.BlockingReason != "" || st.Binding != nil {
 		t.Fatalf("scratch session status = %+v", st)
@@ -565,6 +638,40 @@ func TestWorkspaceScratchSessionStatusAndBrowse(t *testing.T) {
 	}
 	// Project-level browsing without session_id still requires a bound project directory.
 	assertWorkspaceError(t, doWorkspaceReq(t, env.handler, http.MethodGet, "/api/projects/"+proj.ID+"/files", nil), http.StatusUnprocessableEntity, server.ErrCodeWorkspaceUnbound)
+
+	// Stage 2: bind project directory -> session switches to source=project with clean JSON.
+	projDir := t.TempDir()
+	decodeBody[wsStatusDTO](t, doWorkspaceReq(t, env.handler, http.MethodPut, "/api/projects/"+proj.ID+"/workspace", map[string]any{
+		"root_path": projDir,
+	}), http.StatusOK)
+	projRec := doWorkspaceReq(t, env.handler, http.MethodGet, "/api/sessions/"+sess.ID+"/workspace", nil)
+	stProj := decodeBody[wsStatusDTO](t, projRec, http.StatusOK)
+	assertNoLegacyTrustFields(t, projRec)
+	if !stProj.Bound || stProj.Source != workspace.ScopeProject || stProj.Dedicated || !stProj.DirReady || stProj.RootPath != filepath.Clean(projDir) || stProj.Binding == nil {
+		t.Fatalf("project-inherited session status = %+v", stProj)
+	}
+
+	// Stage 3: bind dedicated session directory -> session switches to source=session with clean JSON.
+	dedDir := t.TempDir()
+	dedPutRec := doWorkspaceReq(t, env.handler, http.MethodPut, "/api/sessions/"+sess.ID+"/workspace", map[string]any{
+		"root_path": dedDir,
+	})
+	stDed := decodeBody[wsStatusDTO](t, dedPutRec, http.StatusOK)
+	assertNoLegacyTrustFields(t, dedPutRec)
+	if !stDed.Bound || stDed.Source != workspace.ScopeSession || !stDed.Dedicated || !stDed.DirReady || stDed.RootPath != filepath.Clean(dedDir) || stDed.Binding == nil {
+		t.Fatalf("dedicated session status = %+v", stDed)
+	}
+
+	// Stage 4: unbind dedicated session directory -> session cleanly restores source=project.
+	if rec := doWorkspaceReq(t, env.handler, http.MethodDelete, "/api/sessions/"+sess.ID+"/workspace", nil); rec.Code != http.StatusNoContent {
+		t.Fatalf("DELETE dedicated session workspace = %d, want 204", rec.Code)
+	}
+	restoredRec := doWorkspaceReq(t, env.handler, http.MethodGet, "/api/sessions/"+sess.ID+"/workspace", nil)
+	stRestored := decodeBody[wsStatusDTO](t, restoredRec, http.StatusOK)
+	assertNoLegacyTrustFields(t, restoredRec)
+	if !stRestored.Bound || stRestored.Source != workspace.ScopeProject || stRestored.Dedicated || !stRestored.DirReady || stRestored.RootPath != filepath.Clean(projDir) || stRestored.Binding == nil {
+		t.Fatalf("restored project session status = %+v", stRestored)
+	}
 }
 
 // TestWorkspaceSessionScopedFilesAPIAndMissingProject404 guards P1-3 and HTTP P1-1 pagination:
