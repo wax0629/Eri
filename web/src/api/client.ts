@@ -19,10 +19,11 @@ function segment(id: string) {
 
 const provider = (id: string) => `/api/providers/${segment(id)}`;
 const model = (id: string, name: string) => `${provider(id)}/models/${segment(name)}`;
+const project = (id: string) => `/api/projects/${segment(id)}`;
 const session = (id: string) => `/api/sessions/${segment(id)}`;
 const inbox = (id: string) => `/api/inbox/${segment(id)}`;
 
-function query(params: DTO.SessionQuery = {}) {
+function query(params: object = {}) {
   const search = new URLSearchParams();
   for (const [key, value] of Object.entries(params)) {
     if (value !== undefined) search.set(key, String(value));
@@ -68,17 +69,69 @@ function client(signal?: AbortSignal, observe?: (cursor: DTO.Cursor) => void) {
       send<{ deleted: boolean; provider: string }>('DELETE', '/api/auth/' + segment(id)),
 
     listProjects: (params?: DTO.PageQuery) => get<DTO.Page<DTO.Project>>('/api/projects' + query(params)),
-    getProject: (id: string) => get<DTO.Project>('/api/projects/' + segment(id)),
+    getProject: (id: string) => get<DTO.Project>(project(id)),
     createProject: (body: DTO.CreateProject) => send<DTO.Project>('POST', '/api/projects', body),
     patchProject: (id: string, body: DTO.ProjectPatch) =>
-      send<DTO.Project>('PATCH', '/api/projects/' + segment(id), body),
-    deleteProject: (id: string) => send<void>('DELETE', '/api/projects/' + segment(id)),
+      send<DTO.Project>('PATCH', project(id), body),
+    deleteProject: (id: string) => send<void>('DELETE', project(id)),
+    getProjectWorkspace: (id: string) => get<DTO.WorkspaceStatus>(project(id) + '/workspace'),
+    bindProjectWorkspace: (id: string, body: DTO.BindWorkspaceInput) =>
+      send<DTO.WorkspaceStatus>('PUT', project(id) + '/workspace', { root_path: body.root_path }),
+    unbindProjectWorkspace: (id: string) => send<void>('DELETE', project(id) + '/workspace'),
+    listProjectWorkspaceFiles: (id: string, params?: DTO.ProjectWorkspaceFilesQuery) =>
+      get<DTO.WorkspaceFiles>(
+        project(id) +
+          '/files' +
+          query({
+            session_id: params?.session_id,
+            path: params?.path,
+            recursive: params?.recursive,
+            max_depth: params?.max_depth,
+            max_entries: params?.max_entries,
+          }),
+      ),
+    readProjectWorkspaceFileContent: (id: string, params: DTO.ProjectWorkspaceFileContentQuery) =>
+      get<DTO.WorkspaceFileContent>(
+        project(id) +
+          '/files/content' +
+          query({
+            session_id: params.session_id,
+            path: params.path,
+            offset: params.offset,
+            limit: params.limit,
+          }),
+      ),
 
     listSessions: (params?: DTO.SessionQuery) => get<DTO.Page<DTO.Session>>('/api/sessions' + query(params)),
     getSession: (id: string) => get<DTO.Session>(session(id)),
     createSession: (body: DTO.CreateSession = {}) => send<DTO.Session>('POST', '/api/sessions', body),
     patchSession: (id: string, body: DTO.SessionPatch) => send<DTO.Session>('PATCH', session(id), body),
     deleteSession: (id: string) => send<void>('DELETE', session(id)),
+    getSessionWorkspace: (id: string) => get<DTO.WorkspaceStatus>(session(id) + '/workspace'),
+    bindSessionWorkspace: (id: string, body: DTO.BindWorkspaceInput) =>
+      send<DTO.WorkspaceStatus>('PUT', session(id) + '/workspace', { root_path: body.root_path }),
+    unbindSessionWorkspace: (id: string) => send<void>('DELETE', session(id) + '/workspace'),
+    listSessionWorkspaceFiles: (id: string, params?: DTO.WorkspaceFilesQuery) =>
+      get<DTO.WorkspaceFiles>(
+        session(id) +
+          '/files' +
+          query({
+            path: params?.path,
+            recursive: params?.recursive,
+            max_depth: params?.max_depth,
+            max_entries: params?.max_entries,
+          }),
+      ),
+    readSessionWorkspaceFileContent: (id: string, params: DTO.WorkspaceFileContentQuery) =>
+      get<DTO.WorkspaceFileContent>(
+        session(id) +
+          '/files/content' +
+          query({
+            path: params.path,
+            offset: params.offset,
+            limit: params.limit,
+          }),
+      ),
     forkSession: (id: string, body: DTO.ForkSession) => send<DTO.Session>('POST', session(id) + '/fork', body),
     listMessages: (id: string, params?: DTO.PageQuery) =>
       get<DTO.Page<DTO.Message>>(session(id) + '/messages' + query(params)),
@@ -106,7 +159,7 @@ function client(signal?: AbortSignal, observe?: (cursor: DTO.Cursor) => void) {
 export const api = client();
 export type ApiClient = typeof api;
 export type SnapshotClient = Pick<ApiClient,
-  Extract<keyof ApiClient, 'capabilities' | `get${string}` | `list${string}`>>;
+  Extract<keyof ApiClient, 'capabilities' | `get${string}` | `list${string}` | `read${string}`>>;
 
 /** Only this load's responses participate. The earliest pre-handler sample covers all resources. */
 export async function captureSnapshot<T>(load: (api: SnapshotClient) => Promise<T>, signal?: AbortSignal) {

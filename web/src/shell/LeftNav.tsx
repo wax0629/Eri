@@ -8,8 +8,10 @@ import {
 } from 'react';
 import * as DropdownMenu from '@radix-ui/react-dropdown-menu';
 import {
+  AlertTriangle,
   Archive,
   ChevronRight,
+  FolderOpen,
   MoreHorizontal,
   Pencil,
   Plus,
@@ -51,8 +53,15 @@ export function LeftNav({
     deleteSession,
     runStateBySession,
     inboxPausedBySession,
+    runtimeCapabilities,
+    projectWorkspaces,
+    openWorkspaceBinding,
     openSettings,
   } = useWorkbench();
+
+  const hasWorkspaceModule = Boolean(
+    runtimeCapabilities?.modules?.includes('pkg/modules/workspace')
+  );
 
   const [localCollapsed, setLocalCollapsed] = useState<Record<string, boolean>>({});
   const [localAnimated, setLocalAnimated] = useState<Record<string, boolean>>({});
@@ -385,6 +394,8 @@ export function LeftNav({
                 const isCollapsed = !!collapsedProjects[project.id];
                 const projectSessions = sessions.filter((s) => s.projectId === project.id);
                 const isRenaming = !isOverlay && renamingProjectId === project.id;
+                const projectWs = projectWorkspaces?.[project.id] ?? project.workspaceStatus;
+                const isProjectDirMissing = projectWs?.blocking_reason === 'workspace_missing';
 
                 return (
                   <div key={project.id} className="space-y-0.5">
@@ -426,12 +437,24 @@ export function LeftNav({
                             }}
                           />
                           <span
-                            className="truncate text-[12.5px] font-medium tracking-[0.005em]"
+                            className="truncate text-[12.5px] font-medium tracking-[0.005em] flex-1"
                             style={{ color: 'var(--text-muted)' }}
-                            title={project.name}
+                            title={
+                              projectWs?.bound && projectWs.root_path
+                                ? `${project.name} · ${projectWs.root_path}`
+                                : project.name
+                            }
                           >
                             {project.name}
                           </span>
+                          {isProjectDirMissing && (
+                            <AlertTriangle
+                              size={12}
+                              className="shrink-0 group-hover:opacity-0 group-focus-within:opacity-0"
+                              style={{ color: 'var(--status-warning-text)' }}
+                              aria-label="项目目录在磁盘缺失"
+                            />
+                          )}
                         </button>
 
                         {!isOverlay && (
@@ -473,6 +496,24 @@ export function LeftNav({
                                     <Plus size={14} style={{ color: 'var(--text-muted)' }} />
                                     <span>新建会话</span>
                                   </DropdownMenu.Item>
+
+                                  {hasWorkspaceModule && openWorkspaceBinding && (
+                                    <DropdownMenu.Item
+                                      onSelect={() =>
+                                        openWorkspaceBinding({
+                                          scope: 'project',
+                                          projectId: project.id,
+                                        })
+                                      }
+                                      className="flex cursor-pointer items-center gap-2 rounded-md px-2.5 py-1.5 text-[12.5px] outline-none hover:bg-[var(--bg-hover)] focus:bg-[var(--bg-hover)]"
+                                    >
+                                      <FolderOpen
+                                        size={14}
+                                        style={{ color: 'var(--text-muted)' }}
+                                      />
+                                      <span>工作目录</span>
+                                    </DropdownMenu.Item>
+                                  )}
 
                                   {renameProject && (
                                     <DropdownMenu.Item

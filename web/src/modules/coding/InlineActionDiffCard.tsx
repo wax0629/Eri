@@ -98,18 +98,22 @@ export function InlineActionDiffCard({ action }: InlineActionDiffCardProps) {
   const bodyRef = useRef<HTMLDivElement>(null);
 
   const diff = action.diff;
-  /* 全新创建的文件（无旧内容）：用 <File /> 语法高亮呈现，而不是整片铺满新增色 */
-  const isNewFile = Boolean(diff) && diff!.oldContent.trim().length === 0;
+  /* 无旧内容（write 新建或全量覆写）采用静默 <File /> 语法高亮，避免整片刺眼绿底 */
+  const useSilentFilePreview = Boolean(diff) && diff!.oldContent.length === 0;
 
   const oldFile = useMemo<FileContents | null>(() => {
-    if (!diff || isNewFile) return null;
+    if (!diff || useSilentFilePreview) return null;
     return { name: diff.filePath, contents: diff.oldContent };
-  }, [diff, isNewFile]);
+  }, [diff, useSilentFilePreview]);
 
   const newFile = useMemo<FileContents | null>(() => {
     if (!diff) return null;
-    return { name: diff.filePath, contents: diff.newContent };
-  }, [diff]);
+    const contents =
+      useSilentFilePreview && diff.newContent.endsWith('\n')
+        ? diff.newContent.slice(0, -1)
+        : diff.newContent;
+    return { name: diff.filePath, contents };
+  }, [diff, useSilentFilePreview]);
 
   const diffOptions = useMemo(
     () =>
@@ -135,30 +139,42 @@ export function InlineActionDiffCard({ action }: InlineActionDiffCardProps) {
   /* 观测 Shadow DOM 宿主真实渲染高度，决定是否需要折叠 */
   useEffect(() => {
     const el = bodyRef.current;
-    if (!el) return;
+    if (!el || typeof ResizeObserver === 'undefined') return;
     const observer = new ResizeObserver((entries) => {
       const next = Math.round(entries[0]?.contentRect.height ?? 0);
       setContentHeight((prev) => (prev === next ? prev : next));
     });
     observer.observe(el);
     return () => observer.disconnect();
-  }, [isNewFile, diffStyle]);
+  }, [useSilentFilePreview, diffStyle]);
 
   if (action.state === 'BLOCKED' || !diff || !newFile) {
     return <BlockedWriteRow action={action} />;
   }
 
   const isFocusedInSidebar = focusedDiffActionId === diff.actionId;
-  const verbLabel = isNewFile ? '已创建' : '已修改';
+  const verbLabel =
+    diff.operation === 'write'
+      ? diff.isNewFile === false
+        ? '已覆写'
+        : '已创建'
+      : '已修改';
   const baseName = getBasename(diff.filePath);
   const totalLines = countLines(diff.newContent);
-  const isCollapsible = contentHeight > COLLAPSED_HEIGHT_PX + PIERRE_COMPACT_LINE_HEIGHT_PX;
+  const estimatedOverLimit = useSilentFilePreview && totalLines > COLLAPSED_VISIBLE_LINES;
+  const isCollapsible =
+    contentHeight > 0
+      ? contentHeight > COLLAPSED_HEIGHT_PX + PIERRE_COMPACT_LINE_HEIGHT_PX
+      : estimatedOverLimit;
   const isClamped = isCollapsible && !expanded;
-  const expandLabel = isNewFile ? `展开全部 ${totalLines} 行` : '展开完整 Diff';
+  const expandLabel = useSilentFilePreview ? `展开全部 ${totalLines} 行` : '展开完整 Diff';
 
   return (
     <div
-      className="overflow-hidden rounded-lg transition-colors"
+      data-testid="inline-file-action-card"
+      data-render-mode={useSilentFilePreview ? 'file' : 'diff'}
+      data-diff-style={useSilentFilePreview ? undefined : diffStyle}
+      className="w-full min-w-0 overflow-hidden rounded-lg transition-colors"
       style={{
         backgroundColor: 'var(--bg-code)',
         border: `1px solid ${
@@ -193,7 +209,7 @@ export function InlineActionDiffCard({ action }: InlineActionDiffCardProps) {
         </div>
 
         <div className="flex shrink-0 items-center gap-3 text-[12px]">
-          {!isNewFile && (
+          {!useSilentFilePreview && (
             <button
               type="button"
               onClick={() => setDiffStyle((prev) => (prev === 'unified' ? 'split' : 'unified'))}
@@ -205,8 +221,7 @@ export function InlineActionDiffCard({ action }: InlineActionDiffCardProps) {
           <button
             type="button"
             onClick={() => inspectActionInFiles(diff.actionId, diff.filePath)}
-            className="inline-flex items-center gap-0.5 whitespace-nowrap font-medium transition-opacity hover:opacity-75"
-            style={{ color: 'var(--accent-text)' }}
+            className="eri-text-action-accent inline-flex items-center gap-0.5 whitespace-nowrap font-medium"
           >
             <span>在 Files 中查看</span>
             <ArrowUpRight size={12} />
@@ -220,7 +235,7 @@ export function InlineActionDiffCard({ action }: InlineActionDiffCardProps) {
         style={{ maxHeight: isClamped ? COLLAPSED_HEIGHT_PX : undefined }}
       >
         <div ref={bodyRef}>
-          {isNewFile ? (
+          {useSilentFilePreview ? (
             <PierreFile file={newFile} options={fileOptions} style={hostStyle} />
           ) : (
             <MultiFileDiff

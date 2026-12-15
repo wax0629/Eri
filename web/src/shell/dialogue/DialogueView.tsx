@@ -227,6 +227,9 @@ export function DialogueView() {
     resyncing,
     isRunActive,
     activeStageMode,
+    sessionWorkspaces,
+    projectWorkspaces,
+    openWorkspaceBinding,
   } = useWorkbench();
 
   const isDocked = activeStageMode !== 'dialogue';
@@ -366,13 +369,33 @@ export function DialogueView() {
     return <span>Fork 自历史会话 · {boundary}</span>;
   };
 
+  const activeWorkspaceStatus = activeSession.id
+    ? (sessionWorkspaces?.[activeSession.id] ?? activeSession.workspaceStatus)
+    : targetProjectId
+      ? (projectWorkspaces?.[targetProjectId] ?? activeSession.workspaceStatus)
+      : undefined;
+
+  const isDedicatedMissing =
+    activeWorkspaceStatus?.blocking_reason === 'dedicated_workspace_missing' ||
+    activeSession.bindingMode === 'worktree_missing';
+  const isProjectDirMissing =
+    !isDedicatedMissing &&
+    (activeWorkspaceStatus?.blocking_reason === 'workspace_missing' ||
+      activeSession.bindingMode === 'workspace_missing');
+  const missingWorkspacePath =
+    activeWorkspaceStatus?.root_path ||
+    activeWorkspaceStatus?.binding?.root_path ||
+    activeSession.worktreePath ||
+    activeSession.localDir ||
+    '';
+
   return (
     <div
       className="flex h-full w-full flex-col overflow-hidden"
       style={{ backgroundColor: 'var(--bg-canvas)' }}
     >
-      {/* 分叉来源或独立 Worktree 缺失提示（同步 scrollbarGutter: 'stable' 保持水平中轴锁定） */}
-      {(hasForkOrigin || activeSession.bindingMode === 'worktree_missing') && (
+      {/* 分叉来源或已绑定目录磁盘缺失提示（1px 细线分隔，零粗左边框，同步 scrollbarGutter: 'stable' 保持中轴锁定） */}
+      {(hasForkOrigin || isDedicatedMissing || isProjectDirMissing) && (
         <div
           className={`shrink-0 overflow-y-auto eri-hairline-b ${
             isDocked ? 'px-4 py-2' : 'px-6 py-2'
@@ -392,24 +415,56 @@ export function DialogueView() {
                 className="flex items-center gap-1.5"
                 style={{ color: 'var(--text-secondary)' }}
               >
-                <GitFork size={13} style={{ color: 'var(--accent-text)' }} />
+                <GitFork size={12} style={{ color: 'var(--accent-text)' }} />
                 {renderForkOriginText()}
               </div>
             )}
 
-            {activeSession.bindingMode === 'worktree_missing' && (
+            {(isDedicatedMissing || isProjectDirMissing) && (
               <div
-                className="flex items-center gap-1.5"
-                style={{ color: 'var(--status-danger-text)' }}
+                data-testid="workspace-missing-notice"
+                className="flex flex-wrap items-center justify-between gap-x-3 gap-y-1 flex-1 min-w-0"
               >
-                <AlertCircle size={13} className="shrink-0" />
-                <span>
-                  独立 Worktree{' '}
-                  <code className="font-mono text-[12px]">
-                    {activeSession.worktreePath}
-                  </code>{' '}
-                  未就绪，已拒绝静默回退至默认目录
-                </span>
+                <div
+                  className="flex items-center gap-1.5 min-w-0"
+                  style={{ color: 'var(--status-warning-text)' }}
+                >
+                  <AlertCircle size={14} className="shrink-0" />
+                  <span className="min-w-0 break-words">
+                    {isDedicatedMissing ? (
+                      <>
+                        会话专用目录{' '}
+                        {missingWorkspacePath && (
+                          <code className="font-mono text-[12px]">{missingWorkspacePath}</code>
+                        )}{' '}
+                        在磁盘缺失，已拒绝静默回退至默认目录
+                      </>
+                    ) : (
+                      <>
+                        项目默认目录{' '}
+                        {missingWorkspacePath && (
+                          <code className="font-mono text-[12px]">{missingWorkspacePath}</code>
+                        )}{' '}
+                        在磁盘缺失或不可访问
+                      </>
+                    )}
+                  </span>
+                </div>
+                {openWorkspaceBinding && (
+                  <button
+                    type="button"
+                    onClick={() =>
+                      openWorkspaceBinding({
+                        scope: isDedicatedMissing ? 'session' : 'project',
+                        projectId: targetProjectId || undefined,
+                        sessionId: activeSession.id || undefined,
+                      })
+                    }
+                    className="eri-text-action-accent shrink-0 text-[12px] font-medium"
+                  >
+                    {isDedicatedMissing ? '重绑或解绑目录' : '重新绑定目录'}
+                  </button>
+                )}
               </div>
             )}
           </div>

@@ -4,6 +4,7 @@ import type {
   RuntimeCapabilities,
   ThinkingLevel,
   ThinkingMap,
+  WorkspaceStatus,
 } from '../api/client';
 
 /* ============================================================================
@@ -27,7 +28,35 @@ export type EriSlotName =
 
 export type PackId = 'coding' | 'inspector' | 'automation';
 
-export type WorkspaceBindingMode = 'bound_repo' | 'worktree_missing' | 'unbound_chat';
+export type WorkspaceBindingMode =
+  | 'bound_repo'
+  | 'scratch'
+  | 'workspace_missing'
+  | 'worktree_missing'
+  | 'unbound_chat';
+
+export interface WorkspaceBindingDialogTarget {
+  scope: 'project' | 'session';
+  projectId?: string;
+  sessionId?: string;
+  openNonce?: number;
+}
+
+export interface FilesInspectRequest {
+  actionId: string;
+  filePath?: string;
+  nonce: number;
+}
+
+export interface WorkspaceMutationResult {
+  status: WorkspaceStatus | null;
+  error?: string;
+}
+
+export interface WorkspaceUnbindResult {
+  ok: boolean;
+  error?: string;
+}
 
 export type ActionState = 'pending' | 'running' | 'ACCEPTED' | 'BLOCKED' | 'UNKNOWN';
 
@@ -56,6 +85,8 @@ export interface Project {
   originDevice: string;
   /** Machine-local directory binding hint (never synced across devices) */
   defaultLocalDir: string | null;
+  /** Machine-local workspace inspection status (populated when workspace module is enabled) */
+  workspaceStatus?: WorkspaceStatus;
 }
 
 export interface Session {
@@ -69,12 +100,13 @@ export interface Session {
   thinkingLevel?: ThinkingLevel | '';
   status: 'idle' | 'running' | 'paused' | 'attention_unknown';
   bindingMode: WorkspaceBindingMode;
-  /** Local machine bound directory when bindingMode === 'bound_repo' */
+  /** Local machine effective directory path (project, dedicated session, or scratch) */
   localDir: string | null;
-  /** Dedicated git worktree path when isolated worktree binding is configured */
+  /** Dedicated session directory / git worktree path when session-level override is configured */
   worktreePath?: string | null;
   gitBranch?: string;
-  workspaceTrusted: boolean;
+  /** Live session workspace status returned by GET /api/sessions/{id}/workspace */
+  workspaceStatus?: WorkspaceStatus;
   activeRunId: string;
   version?: number;
   paused?: boolean;
@@ -93,6 +125,8 @@ export interface ActionDiff {
   filePath: string;
   language: string;
   operation: 'edit' | 'write';
+  /** True when write created a brand-new file; false when overwriting or editing an existing file */
+  isNewFile?: boolean;
   addedLines: number;
   removedLines: number;
   oldContent: string;
@@ -103,11 +137,26 @@ export interface ActionDiff {
   summary: string;
 }
 
+export interface ReadActionMeta {
+  path: string;
+  startLine?: number;
+  endLine?: number;
+  totalLines?: number;
+  truncated?: boolean;
+  nextOffset?: number;
+  wrappedLongLines?: boolean;
+  isBinary?: boolean;
+  totalBytes?: number;
+  version?: string;
+  contentPreview?: string;
+}
+
 export interface ActionItem {
   id: string;
   toolName: string;
   category: 'read_only' | 'side_effect';
   state: ActionState;
+  isError?: boolean;
   title: string;
   targetPath?: string;
   argsSummary: string;
@@ -118,6 +167,8 @@ export interface ActionItem {
   policyReason?: string;
   /** Populated when state === 'UNKNOWN' after process crash during side-effect execution */
   recoveryHint?: string;
+  /** Structured read summary populated for read / read_file actions */
+  readMeta?: ReadActionMeta;
   /** Populated for edit / write file mutations */
   diff?: ActionDiff;
   /** Optional Layer-3 observation-masked blob reference */
@@ -399,7 +450,17 @@ export interface WorkbenchStateContextValue {
   archiveSession?: (sessionId: string) => Promise<boolean>;
   deleteSession?: (sessionId: string) => Promise<boolean>;
   refreshModels?: () => Promise<void>;
-  setSessionBindingMode: (sessionId: string, mode: WorkspaceBindingMode) => void;
+  projectWorkspaces?: Record<string, WorkspaceStatus>;
+  sessionWorkspaces?: Record<string, WorkspaceStatus>;
+  workspaceRevision?: number;
+  bindProjectWorkspace?: (projectId: string, rootPath: string) => Promise<WorkspaceMutationResult>;
+  unbindProjectWorkspace?: (projectId: string) => Promise<WorkspaceUnbindResult>;
+  bindSessionWorkspace?: (sessionId: string, rootPath: string) => Promise<WorkspaceMutationResult>;
+  unbindSessionWorkspace?: (sessionId: string) => Promise<WorkspaceUnbindResult>;
+  refreshActiveWorkspace?: () => Promise<WorkspaceStatus | null>;
+  workspaceDialogTarget?: WorkspaceBindingDialogTarget | null;
+  openWorkspaceBinding?: (target?: WorkspaceBindingDialogTarget) => void;
+  closeWorkspaceBinding?: () => void;
   setSessionModel: (sessionId: string, modelId: string) => void | Promise<void>;
   setSessionThinkingLevel?: (
     sessionId: string,
@@ -461,6 +522,9 @@ export interface WorkbenchStateContextValue {
   /* Cross-Slot Navigation (e.g. Chat inline diff -> Files panel Action History Diff) */
   focusedDiffActionId: string | null;
   focusedFilePath: string | null;
+  filesInspectRequest?: FilesInspectRequest | null;
+  consumeFilesInspectRequest?: (nonce: number) => void;
+  setFocusedDiffActionId?: (actionId: string | null) => void;
   inspectActionInFiles: (actionId: string, filePath?: string) => void;
 
   /* Main Stage Mode ('dialogue' vs Pack 'workspace' slot takeover) */

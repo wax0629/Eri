@@ -24,7 +24,6 @@ export const EMPTY_DRAFT_SESSION: Session = {
   status: 'idle',
   bindingMode: 'unbound_chat',
   localDir: null,
-  workspaceTrusted: false,
   activeRunId: '',
   version: 0,
   paused: false,

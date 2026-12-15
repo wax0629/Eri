@@ -1,19 +1,37 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import {
-  prepareFileTreeInput,
-  type GitStatus,
-  type GitStatusEntry,
-} from '@pierre/trees';
-import {
-  FileTree,
-  useFileTree,
-  useFileTreeSelector,
-} from '@pierre/trees/react';
+import { prepareFileTreeInput } from '@pierre/trees';
+import { FileTree, useFileTree, useFileTreeSelector } from '@pierre/trees/react';
 import { File as PierreFile, MultiFileDiff } from '@pierre/diffs/react';
 import type { FileContents } from '@pierre/diffs';
-import { ChevronUp, GitBranch, Search, X } from 'lucide-react';
+import {
+  AlertTriangle,
+  ChevronUp,
+  Folder,
+  FolderGit2,
+  FolderOpen,
+  RefreshCw,
+  Search,
+  X,
+} from 'lucide-react';
+import {
+  api,
+  ApiError,
+  type ApiClient,
+  type WorkspaceFileContent,
+  type WorkspaceFiles,
+} from '../../api/client';
 import { PanelEmpty } from '../PanelState';
-import { useWorkbench, type ActionDiff, type FileNode } from '../../types/eri';
+import { useWorkbench, type ActionDiff } from '../../types/eri';
+import { formatCompactPath } from '../../shell/WorkspaceControls';
+import { formatApiError } from '../../shell/workbench/adapters';
+import {
+  buildFileTreeIndex,
+  formatByteSize,
+  getTreeRootLabel,
+  mergeFileContentPages,
+  normalizeFileLookupPath,
+  resolveFilesBrowseTarget,
+} from './filesModel';
 import {
   createPierreDiffOptions,
   createPierreFileOptions,
@@ -23,68 +41,99 @@ import {
 
 type FilesSubMode = 'tree-editor' | 'git-changes' | 'action-diffs';
 
-function mapGitStatus(status: FileNode['gitStatus']): GitStatus | null {
-  switch (status) {
-    case 'M':
-      return 'modified';
-    case 'A':
-      return 'added';
-    case 'D':
-      return 'deleted';
-    case 'U':
-      return 'untracked';
-    default:
-      return null;
-  }
-}
+const LIST_MAX_ENTRIES = 2000;
+const READ_PAGE_LINES = 500;
+
+export type FilesWorkspaceApi = Pick<
+  ApiClient,
+  | 'listProjectWorkspaceFiles'
+  | 'readProjectWorkspaceFileContent'
+  | 'listSessionWorkspaceFiles'
+  | 'readSessionWorkspaceFileContent'
+>;
 
 function getBasename(path: string): string {
   const parts = path.split('/');
   return parts[parts.length - 1] || path;
 }
 
+function trimSingleTrailingNewline(text: string): string {
+  return text.endsWith('\n') ? text.slice(0, -1) : text;
+}
+
 type FileTreeModel = ReturnType<typeof useFileTree>['model'];
 
+/* 模块级稳定原始值 selector：严禁内联闭包或返回新数组，避免 React 19 useSyncExternalStore 死循环 */
 const selectPrimaryPath = (m: FileTreeModel): string | null =>
   m.getSelectedPaths()[0] ?? null;
 const selectFocusedPath = (m: FileTreeModel): string | null =>
   m.getFocusedPath();
 const selectSearchValue = (m: FileTreeModel): string => m.getSearchValue();
 
-export function FilesPanel() {
-  const { activeSession } = useWorkbench();
-  return <SessionFiles key={activeSession.id} />;
+export interface FilesPanelProps {
+  workspaceApi?: FilesWorkspaceApi;
 }
 
-function SessionFiles() {
+export function FilesPanel({ workspaceApi = api }: FilesPanelProps = {}) {
+  const { activeSession, draftProjectId } = useWorkbench();
+  const scopeKey = activeSession.id
+    ? `session:${activeSession.id}`
+    : `draft:${draftProjectId || activeSession.projectId || 'none'}`;
+  return <SessionFiles key={scopeKey} workspaceApi={workspaceApi} />;
+}
+
+function SessionFiles({ workspaceApi }: { workspaceApi: FilesWorkspaceApi }) {
   const {
     theme,
     activeSession,
+    draftProjectId,
     activeMessages,
+    projectWorkspaces,
+    sessionWorkspaces,
+    workspaceRevision = 0,
+    refreshActiveWorkspace,
+    openWorkspaceBinding,
     focusedDiffActionId,
-    focusedFilePath,
-    toastMessage,
+    filesInspectRequest,
+    consumeFilesInspectRequest,
+    setFocusedDiffActionId,
   } = useWorkbench();
-  const bound = activeSession.bindingMode === 'bound_repo';
-  const files = useMemo(() => {
-    const byPath = new Map<string, FileNode>();
-    function collect(nodes: FileNode[]) {
-      for (const node of nodes) {
-        if (node.kind === 'file') byPath.set(node.path, node);
-        else if (node.children) collect(node.children);
-      }
-    }
-    if (bound && activeSession.files) collect(activeSession.files);
-    return byPath;
-  }, [activeSession.files, bound]);
-  const gitChanges = bound ? activeSession.gitChanges ?? [] : [];
+
+  const browseTarget = useMemo(
+    () =>
+      resolveFilesBrowseTarget({
+        activeSession,
+        draftProjectId,
+        projectWorkspaces,
+        sessionWorkspaces,
+      }),
+    [activeSession, draftProjectId, projectWorkspaces, sessionWorkspaces]
+  );
+
   const [subMode, setSubMode] = useState<FilesSubMode>('tree-editor');
   const [treeCollapsed, setTreeCollapsed] = useState<boolean>(false);
+  const [manualRefreshNonce, setManualRefreshNonce] = useState(0);
 
-  const [selectedFilePath, setSelectedFilePath] = useState(focusedFilePath);
-  const [selectedGitFilePath, setSelectedGitFilePath] = useState<string>();
+  const [listingState, setListingState] = useState<{
+    fetchKey: string;
+    data: WorkspaceFiles;
+  } | null>(null);
+  const [treeLoading, setTreeLoading] = useState(false);
+  const [treeError, setTreeError] = useState<string | null>(null);
+
+  const [selectedFilePath, setSelectedFilePath] = useState<string | null>(() =>
+    filesInspectRequest?.filePath
+      ? normalizeFileLookupPath(filesInspectRequest.filePath) || null
+      : null
+  );
+  const [fileContent, setFileContent] = useState<WorkspaceFileContent | null>(null);
+  const [contentLoading, setContentLoading] = useState(false);
+  const [loadingMore, setLoadingMore] = useState(false);
+  const [contentError, setContentError] = useState<string | null>(null);
+
   const [diffStyle, setDiffStyle] = useState<'unified' | 'split'>('unified');
   const [wrapLines, setWrapLines] = useState<boolean>(false);
+
   const actionDiffs = useMemo<ActionDiff[]>(() => {
     const byId = new Map<string, ActionDiff>();
     for (const msg of activeMessages) {
@@ -98,50 +147,156 @@ function SessionFiles() {
   }, [activeMessages]);
 
   const [selectedActionId, setSelectedActionId] = useState(focusedDiffActionId);
-  /* 跨槽位联动：点击对话中的「在文件中查看」自动切换至对应历史修改快照 */
-  const lastHandledNavRef = useRef<string | null>(null);
+
+  /* 跨槽位联动：消费一次性「在 Files 中查看」跳转指令，与全局 Toast 生命周期和侧栏重挂载彻底隔离 */
   useEffect(() => {
-    if (!focusedDiffActionId || !actionDiffs.some((d) => d.actionId === focusedDiffActionId)) return;
-    const navSignature = focusedDiffActionId + '::' + (toastMessage ?? '');
-    if (lastHandledNavRef.current === navSignature) return;
-    lastHandledNavRef.current = navSignature;
+    if (!filesInspectRequest) return;
+    const { actionId, filePath, nonce } = filesInspectRequest;
+    if (!actionDiffs.some((d) => d.actionId === actionId)) return;
 
     setSubMode('action-diffs');
-    setSelectedActionId(focusedDiffActionId);
-    setSelectedFilePath(focusedFilePath);
-  }, [focusedDiffActionId, focusedFilePath, toastMessage, actionDiffs]);
+    setSelectedActionId(actionId);
+    const normalizedPath = normalizeFileLookupPath(filePath);
+    if (normalizedPath) setSelectedFilePath(normalizedPath);
+    consumeFilesInspectRequest?.(nonce);
+  }, [filesInspectRequest, actionDiffs, consumeFilesInspectRequest]);
 
-  const preparedInput = useMemo(() => prepareFileTreeInput([...files.keys()]), [files]);
-  const gitStatus = useMemo<GitStatusEntry[]>(
-    () => Array.from(files.values()).flatMap((node) => {
-      const status = mapGitStatus(node.gitStatus);
-      return status ? [{ path: node.path, status }] : [];
-    }),
-    [files]
+  /* 1. 加载真实工作区目录树（覆盖项目目录、会话专用目录与 scratch 草稿目录） */
+  const listReqSeqRef = useRef(0);
+  const targetKind = browseTarget.kind;
+  const targetId =
+    browseTarget.kind === 'session'
+      ? browseTarget.sessionId
+      : browseTarget.kind === 'project'
+        ? browseTarget.projectId
+        : '';
+  const targetRootPath =
+    browseTarget.kind === 'session' || browseTarget.kind === 'project'
+      ? browseTarget.rootPath
+      : '';
+  const targetSource =
+    browseTarget.kind === 'session' || browseTarget.kind === 'project'
+      ? browseTarget.source
+      : '';
+  const listScopeKey = `${targetKind}:${targetId}:${targetRootPath}:${targetSource}`;
+  const listFetchKey = `${listScopeKey}:${workspaceRevision}:${manualRefreshNonce}`;
+  const isListingForCurrentScope =
+    listingState !== null && listingState.fetchKey.startsWith(`${listScopeKey}:`);
+  const isListingCurrent = listingState?.fetchKey === listFetchKey;
+  const listing = isListingForCurrentScope ? listingState.data : null;
+
+  useEffect(() => {
+    if (targetKind !== 'session' && targetKind !== 'project') {
+      setListingState(null);
+      setTreeLoading(false);
+      setTreeError(null);
+      return;
+    }
+
+    const reqSeq = ++listReqSeqRef.current;
+    let active = true;
+    setTreeLoading(true);
+    setTreeError(null);
+
+    const requestPromise =
+      targetKind === 'session'
+        ? workspaceApi.listSessionWorkspaceFiles(targetId, {
+            recursive: true,
+            max_entries: LIST_MAX_ENTRIES,
+          })
+        : workspaceApi.listProjectWorkspaceFiles(targetId, {
+            recursive: true,
+            max_entries: LIST_MAX_ENTRIES,
+          });
+
+    void requestPromise
+      .then((res) => {
+        if (!active || reqSeq !== listReqSeqRef.current) return;
+        setListingState({ fetchKey: listFetchKey, data: res });
+        setTreeLoading(false);
+      })
+      .catch(async (err) => {
+        if (!active || reqSeq !== listReqSeqRef.current) return;
+        if (
+          err instanceof ApiError &&
+          (err.code === 'workspace_missing' || err.code === 'dedicated_workspace_missing')
+        ) {
+          setListingState(null);
+          const refreshed = refreshActiveWorkspace ? await refreshActiveWorkspace() : null;
+          if (!active || reqSeq !== listReqSeqRef.current) return;
+          const transitioned =
+            refreshed?.blocking_reason === 'workspace_missing' ||
+            refreshed?.blocking_reason === 'dedicated_workspace_missing' ||
+            refreshed?.blocking_reason === 'workspace_unbound';
+          if (!transitioned) {
+            setTreeLoading(false);
+            setTreeError(formatApiError(err, '读取目录树失败'));
+          }
+          return;
+        }
+        setTreeLoading(false);
+        setTreeError(formatApiError(err, '读取目录树失败'));
+      });
+
+    return () => {
+      active = false;
+    };
+  }, [
+    targetKind,
+    targetId,
+    listFetchKey,
+    workspaceApi,
+    refreshActiveWorkspace,
+  ]);
+
+  const treeIndex = useMemo(
+    () => buildFileTreeIndex(listing?.entries ?? []),
+    [listing?.entries]
   );
-  const activeFileNode = files.get(selectedFilePath ?? '') ?? files.values().next().value;
 
-  /* 真实 @pierre/trees 实例 */
+  const preparedInput = useMemo(
+    () => prepareFileTreeInput(treeIndex.paths),
+    [treeIndex.paths]
+  );
+
+  const activeFilePath = useMemo(() => {
+    if (selectedFilePath && treeIndex.filesByPath.has(selectedFilePath)) {
+      return selectedFilePath;
+    }
+    const firstFile = treeIndex.filesByPath.keys().next().value;
+    return firstFile ?? null;
+  }, [selectedFilePath, treeIndex.filesByPath]);
+
+  const activeFileEntry = activeFilePath ? treeIndex.filesByPath.get(activeFilePath) : undefined;
+
+  /* 真实 @pierre/trees 实例（常驻子视图切换之间，避免反复挂载销毁） */
   const { model: treeModel } = useFileTree({
     preparedInput,
-    gitStatus,
     icons: 'standard',
     density: 'compact',
     flattenEmptyDirectories: true,
     initialExpansion: 'open',
-    initialSelectedPaths: activeFileNode ? [activeFileNode.path] : [],
+    initialSelectedPaths: activeFilePath ? [activeFilePath] : [],
     fileTreeSearchMode: 'hide-non-matches',
     search: false,
   });
 
-  // useFileTree only reads its initial options. Refresh a later snapshot in this session.
-  const previousInput = useRef(preparedInput);
+  const activeFilePathRef = useRef<string | null>(activeFilePath);
+  activeFilePathRef.current = activeFilePath;
+
+  const previousInputRef = useRef(preparedInput);
   useEffect(() => {
-    if (previousInput.current === preparedInput) return;
-    previousInput.current = preparedInput;
+    if (previousInputRef.current === preparedInput) return;
+    previousInputRef.current = preparedInput;
     treeModel.resetPaths({ preparedInput });
-    treeModel.setGitStatus(gitStatus);
-  }, [treeModel, preparedInput, gitStatus]);
+    const targetPath = activeFilePathRef.current;
+    if (targetPath && treeModel.getSelectedPaths()[0] !== targetPath) {
+      const handle = treeModel.getItem(targetPath);
+      if (handle && !handle.isDirectory()) {
+        handle.select();
+      }
+    }
+  }, [treeModel, preparedInput]);
 
   const treePrimarySelectedPath = useFileTreeSelector(treeModel, selectPrimaryPath);
   const treeFocusedPath = useFileTreeSelector(treeModel, selectFocusedPath);
@@ -149,12 +304,127 @@ function SessionFiles() {
 
   useEffect(() => {
     const candidate = treePrimarySelectedPath ?? treeFocusedPath;
-    if (candidate && files.has(candidate)) setSelectedFilePath(candidate);
-  }, [treePrimarySelectedPath, treeFocusedPath, files]);
+    if (candidate && treeIndex.filesByPath.has(candidate)) {
+      setSelectedFilePath(candidate);
+    }
+  }, [treePrimarySelectedPath, treeFocusedPath, treeIndex.filesByPath]);
+
+  /* 2. 按需加载当前选中文件的只读内容（严格等待当前目录与刷新批次的 listing 就绪后再读，杜绝切目录竞态 404） */
+  const contentReqSeqRef = useRef(0);
+  useEffect(() => {
+    const reqSeq = ++contentReqSeqRef.current;
+    if ((targetKind !== 'session' && targetKind !== 'project') || !activeFilePath) {
+      setFileContent(null);
+      setContentLoading(false);
+      setLoadingMore(false);
+      setContentError(null);
+      return;
+    }
+    if (!isListingCurrent) {
+      setLoadingMore(false);
+      if (!isListingForCurrentScope) {
+        setFileContent(null);
+        setContentError(null);
+      }
+      return;
+    }
+
+    let active = true;
+    setContentLoading(true);
+    setLoadingMore(false);
+    setContentError(null);
+
+    const requestPromise =
+      targetKind === 'session'
+        ? workspaceApi.readSessionWorkspaceFileContent(targetId, {
+            path: activeFilePath,
+            offset: 1,
+            limit: READ_PAGE_LINES,
+          })
+        : workspaceApi.readProjectWorkspaceFileContent(targetId, {
+            path: activeFilePath,
+            offset: 1,
+            limit: READ_PAGE_LINES,
+          });
+
+    void requestPromise
+      .then((res) => {
+        if (!active || reqSeq !== contentReqSeqRef.current) return;
+        setFileContent(res);
+        setContentLoading(false);
+      })
+      .catch((err) => {
+        if (!active || reqSeq !== contentReqSeqRef.current) return;
+        setContentLoading(false);
+        setFileContent(null);
+        setContentError(formatApiError(err, '读取文件内容失败'));
+      });
+
+    return () => {
+      active = false;
+    };
+  }, [
+    targetKind,
+    targetId,
+    activeFilePath,
+    isListingCurrent,
+    isListingForCurrentScope,
+    listFetchKey,
+    workspaceApi,
+  ]);
+
+  const handleLoadMoreLines = useCallback(async () => {
+    if (
+      (targetKind !== 'session' && targetKind !== 'project') ||
+      !activeFilePath ||
+      !fileContent?.truncated ||
+      !fileContent.next_offset ||
+      loadingMore
+    ) {
+      return;
+    }
+    const reqSeq = contentReqSeqRef.current;
+    const expectedVersion = fileContent.version;
+    const expectedRelPath = fileContent.rel_path;
+    const readPage = (offset: number) =>
+      targetKind === 'session'
+        ? workspaceApi.readSessionWorkspaceFileContent(targetId, {
+            path: activeFilePath,
+            offset,
+            limit: READ_PAGE_LINES,
+          })
+        : workspaceApi.readProjectWorkspaceFileContent(targetId, {
+            path: activeFilePath,
+            offset,
+            limit: READ_PAGE_LINES,
+          });
+
+    setLoadingMore(true);
+    try {
+      const nextPage = await readPage(fileContent.next_offset);
+      if (reqSeq !== contentReqSeqRef.current) return;
+      if (nextPage.version !== expectedVersion || nextPage.rel_path !== expectedRelPath) {
+        const freshFirstPage = await readPage(1);
+        if (reqSeq !== contentReqSeqRef.current) return;
+        setFileContent(freshFirstPage);
+        setContentError(null);
+        return;
+      }
+      setFileContent((prev) => (prev ? mergeFileContentPages(prev, nextPage) : nextPage));
+    } catch (err) {
+      if (reqSeq !== contentReqSeqRef.current) return;
+      setContentError(formatApiError(err, '续读文件内容失败'));
+    } finally {
+      if (reqSeq === contentReqSeqRef.current) {
+        setLoadingMore(false);
+      }
+    }
+  }, [targetKind, targetId, activeFilePath, fileContent, loadingMore, workspaceApi]);
 
   const selectFileProgrammatically = useCallback(
-    (path: string) => {
-      if (!files.has(path)) return;
+    (rawPath: string) => {
+      const path = normalizeFileLookupPath(rawPath);
+      if (!treeIndex.filesByPath.has(path)) return;
       setSelectedFilePath(path);
       const handle = treeModel.getItem(path);
       if (handle && !handle.isDirectory()) {
@@ -162,7 +432,7 @@ function SessionFiles() {
         treeModel.scrollToPath(path, { offset: 'nearest', focus: false });
       }
     },
-    [treeModel, files]
+    [treeModel, treeIndex.filesByPath]
   );
 
   const treeHostStyle = useMemo(() => getPierreTreeHostStyle(theme), [theme]);
@@ -192,56 +462,74 @@ function SessionFiles() {
     [theme, diffStyle, wrapLines]
   );
 
-  const activeGitChange =
-    gitChanges.find((c) => c.filePath === selectedGitFilePath) ??
-    gitChanges[0];
-
-  const gitOldFile = useMemo<FileContents | null>(() => {
-    if (!activeGitChange) return null;
-    if (activeGitChange.operation === 'write' && activeGitChange.oldContent === '') {
-      return null;
-    }
-    return {
-      name: activeGitChange.filePath,
-      contents: activeGitChange.oldContent,
-    };
-  }, [activeGitChange]);
-
-  const gitNewFile = useMemo<FileContents | null>(() => {
-    if (!activeGitChange) return null;
-    return {
-      name: activeGitChange.filePath,
-      contents: activeGitChange.newContent,
-    };
-  }, [activeGitChange]);
-
   const activeActionDiff =
     actionDiffs.find((d) => d.actionId === selectedActionId) ?? actionDiffs[0];
+  const actionDiffUsesSilentFile = Boolean(activeActionDiff) && activeActionDiff!.oldContent.length === 0;
+
+  const pierrePreviewFile = useMemo<FileContents | null>(() => {
+    if (!fileContent) return null;
+    return {
+      name: fileContent.rel_path,
+      contents: trimSingleTrailingNewline(fileContent.content),
+    };
+  }, [fileContent]);
 
   const actionOldFile = useMemo<FileContents | null>(() => {
-    if (!activeActionDiff) return null;
-    if (activeActionDiff.operation === 'write' && activeActionDiff.oldContent === '') {
-      return null;
-    }
+    if (!activeActionDiff || actionDiffUsesSilentFile) return null;
     return {
       name: activeActionDiff.filePath,
       contents: activeActionDiff.oldContent,
     };
-  }, [activeActionDiff]);
+  }, [activeActionDiff, actionDiffUsesSilentFile]);
 
   const actionNewFile = useMemo<FileContents | null>(() => {
     if (!activeActionDiff) return null;
     return {
       name: activeActionDiff.filePath,
-      contents: activeActionDiff.newContent,
+      contents: actionDiffUsesSilentFile
+        ? trimSingleTrailingNewline(activeActionDiff.newContent)
+        : activeActionDiff.newContent,
     };
-  }, [activeActionDiff]);
+  }, [activeActionDiff, actionDiffUsesSilentFile]);
 
-  const totalGitAdded = gitChanges.reduce((acc, c) => acc + c.addedLines, 0);
-  const totalGitRemoved = gitChanges.reduce((acc, c) => acc + c.removedLines, 0);
+  const rootMeta =
+    browseTarget.kind === 'session' || browseTarget.kind === 'project'
+      ? getTreeRootLabel(browseTarget, listing)
+      : null;
+
+  const handleOpenBindDialog = (preferredScope?: 'project' | 'session') => {
+    if (!openWorkspaceBinding) return;
+    if (browseTarget.kind === 'missing') {
+      openWorkspaceBinding({
+        scope:
+          browseTarget.reason === 'dedicated_workspace_missing' ? 'session' : 'project',
+        projectId: browseTarget.projectId || undefined,
+        sessionId: browseTarget.sessionId || undefined,
+      });
+      return;
+    }
+    if (browseTarget.kind === 'unbound') {
+      openWorkspaceBinding({
+        scope: browseTarget.projectId ? 'project' : 'session',
+        projectId: browseTarget.projectId || undefined,
+        sessionId: browseTarget.sessionId || undefined,
+      });
+      return;
+    }
+    const { projectId } = browseTarget;
+    const sessionId = browseTarget.kind === 'session' ? browseTarget.sessionId : undefined;
+    openWorkspaceBinding({
+      scope: preferredScope ?? (projectId ? 'project' : 'session'),
+      projectId: projectId || undefined,
+      sessionId,
+    });
+  };
 
   return (
-    <div className="flex h-full w-full flex-col overflow-hidden">
+    <div
+      className="flex h-full w-full flex-col overflow-hidden"
+      data-testid="files-panel"
+    >
       {/* 二级无框切换栏（文件树 | Git 变更 | Action Diff） */}
       <div
         className="flex h-9 items-center justify-between px-3 shrink-0 eri-hairline-b"
@@ -262,7 +550,12 @@ function SessionFiles() {
                 type="button"
                 role="tab"
                 aria-selected={active}
-                onClick={() => setSubMode(tab.id)}
+                onClick={() => {
+                  setSubMode(tab.id);
+                  if (tab.id !== 'action-diffs') {
+                    setFocusedDiffActionId?.(null);
+                  }
+                }}
                 className="eri-pressable eri-tab-item relative inline-flex h-full items-center gap-1.5 text-[12.5px]"
               >
                 <span>{tab.label}</span>
@@ -277,224 +570,384 @@ function SessionFiles() {
           })}
         </div>
 
-        {subMode !== 'tree-editor' && (
-          <div className="flex items-center gap-2.5 font-mono text-[11.5px]">
+        <div className="flex items-center gap-2.5 font-mono text-[11.5px]">
+          {subMode === 'action-diffs' && activeActionDiff && !actionDiffUsesSilentFile && (
             <button
               type="button"
               onClick={() =>
                 setDiffStyle((prev) => (prev === 'unified' ? 'split' : 'unified'))
               }
-              className="transition-colors hover:opacity-80"
-              style={{ color: 'var(--text-secondary)' }}
+              className="eri-text-action"
             >
               {diffStyle === 'unified' ? 'Split' : 'Unified'}
             </button>
+          )}
+          {(subMode === 'tree-editor' || subMode === 'action-diffs') && (
             <button
               type="button"
               onClick={() => setWrapLines((v) => !v)}
-              className="transition-colors hover:opacity-80"
-              style={{
-                color: wrapLines ? 'var(--accent-text)' : 'var(--text-muted)',
-              }}
+              className="eri-text-action"
+              style={wrapLines ? { color: 'var(--accent-text)' } : undefined}
             >
               Wrap
             </button>
-          </div>
-        )}
+          )}
+        </div>
       </div>
-      {/* 文件树与只读预览 */}
-      {subMode === 'tree-editor' && !activeFileNode && (
-        <PanelEmpty>
-          {activeSession.bindingMode === 'worktree_missing'
-            ? '专用 Worktree 未就绪'
-            : bound ? '当前会话暂无文件数据' : '当前会话未绑定本地目录'}
-        </PanelEmpty>
-      )}
-      {subMode === 'tree-editor' && activeFileNode && (
-        <div className="flex flex-1 min-h-0 flex-col overflow-hidden">
-          {/* 文件搜索与目录折叠条 */}
-          <div
-            className="flex items-center justify-between gap-2 px-3 py-1.5 shrink-0 eri-hairline-b"
-            style={{ backgroundColor: 'var(--bg-panel)' }}
-          >
-            <div className="relative flex-1 min-w-0">
-              <Search
-                size={12}
-                className="pointer-events-none absolute left-2 top-1/2 -translate-y-1/2"
-                style={{ color: 'var(--text-muted)' }}
-              />
-              <input
-                type="text"
-                value={treeSearchValue}
-                onChange={(e) => {
-                  if (treeCollapsed) setTreeCollapsed(false);
-                  treeModel.setSearch(e.target.value);
-                }}
-                placeholder="搜索文件..."
-                className="eri-search-input h-6.5 w-full rounded-md pl-6.5 pr-7 text-[12px] outline-none"
-              />
-              {treeSearchValue && (
-                <button
-                  type="button"
-                  onClick={() => treeModel.closeSearch()}
-                  className="eri-pressable-icon absolute right-0.5 top-1/2 -translate-y-1/2 inline-flex h-6 w-6 items-center justify-center rounded-md hover:bg-[var(--bg-hover)]"
-                  style={{ color: 'var(--text-muted)' }}
-                  aria-label="清空搜索"
-                >
-                  <X size={12} />
-                </button>
-              )}
-            </div>
 
+      {/* ====================================================================
+       * 子视图 1：真实工作区文件树与只读预览
+       * ==================================================================== */}
+      {subMode === 'tree-editor' && browseTarget.kind === 'missing' && (
+        <div
+          data-testid="files-missing-workspace"
+          className="flex flex-1 flex-col items-center justify-center gap-3 px-6 text-center"
+        >
+          <AlertTriangle size={16} style={{ color: 'var(--status-warning-text)' }} />
+          <div className="space-y-1 max-w-[300px]">
+            <div className="text-[13px] font-medium" style={{ color: 'var(--text-primary)' }}>
+              {browseTarget.reason === 'dedicated_workspace_missing'
+                ? '会话专用目录在磁盘缺失'
+                : '项目默认目录在磁盘缺失'}
+            </div>
+            {browseTarget.rootPath && (
+              <div
+                className="font-mono text-[11.5px] break-all"
+                style={{ color: 'var(--text-muted)' }}
+              >
+                {browseTarget.rootPath}
+              </div>
+            )}
+            <p className="text-[12px] leading-relaxed" style={{ color: 'var(--text-muted)' }}>
+              {browseTarget.reason === 'dedicated_workspace_missing'
+                ? '已拒绝静默回退至默认目录，请重新绑定或解绑会话专用目录。'
+                : '请重新绑定有效的本机目录，或解绑后改用会话草稿目录。'}
+            </p>
+          </div>
+          {openWorkspaceBinding && (
             <button
               type="button"
-              onClick={() => setTreeCollapsed((v) => !v)}
-              aria-expanded={!treeCollapsed}
-              className="eri-pressable inline-flex items-center gap-0.5 rounded px-1.5 py-0.5 text-[11.5px] hover:bg-[var(--bg-hover)] shrink-0"
-              style={{ color: 'var(--text-muted)' }}
+              onClick={() => handleOpenBindDialog()}
+              className="eri-btn-primary inline-flex h-8 items-center rounded-lg px-3 text-[12.5px] font-medium"
             >
-              <ChevronUp
-                size={12}
-                className="eri-chevron"
-                style={{
-                  transform: treeCollapsed ? 'rotate(180deg)' : 'rotate(0deg)',
-                }}
-              />
-              <span>{treeCollapsed ? '展开目录' : '收起目录'}</span>
+              <span className="leading-none">
+                {browseTarget.reason === 'dedicated_workspace_missing'
+                  ? '重绑或解绑目录'
+                  : '重新绑定目录'}
+              </span>
             </button>
-          </div>
+          )}
+        </div>
+      )}
 
-          {/* 真实 @pierre/trees 渲染区 */}
-          {!treeCollapsed && (
+      {subMode === 'tree-editor' && browseTarget.kind === 'unbound' && (
+        <div
+          data-testid="files-unbound-workspace"
+          className="flex flex-1 flex-col items-center justify-center gap-3 px-6 text-center"
+        >
+          <Folder size={16} style={{ color: 'var(--text-muted)' }} />
+          <div className="space-y-1 max-w-[300px]">
+            <div className="text-[13px] font-medium" style={{ color: 'var(--text-primary)' }}>
+              {browseTarget.projectId ? '当前项目尚未绑定默认目录' : '当前会话尚未创建'}
+            </div>
+            <p className="text-[12px] leading-relaxed" style={{ color: 'var(--text-muted)' }}>
+              {browseTarget.projectId
+                ? '发起对话后将自动启用本机草稿目录（scratch），也可以直接绑定项目目录。'
+                : '发送首条消息后将自动启用会话草稿目录（scratch），随时可在顶栏切换本地目录。'}
+            </p>
+          </div>
+          {browseTarget.projectId && openWorkspaceBinding && (
+            <button
+              type="button"
+              onClick={() => handleOpenBindDialog('project')}
+              className="eri-btn-primary inline-flex h-8 items-center rounded-lg px-3 text-[12.5px] font-medium"
+            >
+              <span className="leading-none">绑定项目目录</span>
+            </button>
+          )}
+        </div>
+      )}
+
+      {subMode === 'tree-editor' &&
+        (browseTarget.kind === 'session' || browseTarget.kind === 'project') &&
+        rootMeta && (
+          <div className="flex flex-1 min-h-0 flex-col overflow-hidden">
+            {/* 当前目录来源条（清晰标注 scratch 草稿目录并提供快捷绑定项目目录入口） */}
             <div
-              className="h-[172px] shrink-0 overflow-hidden eri-hairline-b py-1"
+              data-testid="files-workspace-bar"
+              data-workspace-source={browseTarget.source}
+              className="flex items-center justify-between gap-2 px-3 py-1.5 shrink-0 eri-hairline-b"
               style={{ backgroundColor: 'var(--bg-panel)' }}
             >
-              <FileTree
-                model={treeModel}
-                className="h-full w-full"
-                style={treeHostStyle}
-              />
-            </div>
-          )}
-
-          {/* 当前文件状态与操作条 */}
-          <div
-            className="flex flex-wrap items-center justify-between gap-2 px-3 py-1.5 shrink-0 eri-hairline-b"
-            style={{ backgroundColor: 'var(--bg-panel)' }}
-          >
-            <div className="flex items-center gap-2 min-w-0">
-              <span
-                className="font-mono text-[12px] truncate"
-                style={{ color: 'var(--text-primary)' }}
-                title={activeFileNode.path}
+              <div
+                className="flex items-center gap-1.5 min-w-0 text-[12px]"
+                title={rootMeta.fullPath || rootMeta.scopeLabel}
               >
-                {activeFileNode.path}
-              </span>
-            </div>
-          </div>
-          {activeFileNode.content === undefined ? (
-            <PanelEmpty>暂无文件内容</PanelEmpty>
-          ) : (
-            <div className="flex-1 min-h-0 overflow-auto">
-              <PierreFile
-                file={{ name: activeFileNode.path, contents: activeFileNode.content }}
-                options={pierreFileOptions}
-                style={diffHostStyle}
-              />
-            </div>
-          )}
-        </div>
-      )}
-
-      {subMode === 'git-changes' && !activeGitChange && (
-        <PanelEmpty>当前会话暂无 Git 变更数据</PanelEmpty>
-      )}
-      {subMode === 'git-changes' && activeGitChange && (
-        <div className="flex flex-1 min-h-0 flex-col overflow-hidden">
-          <div
-            className="flex items-center justify-between gap-2 px-3 py-1.5 text-[12px] shrink-0 eri-hairline-b"
-            style={{
-              backgroundColor: 'var(--bg-panel)',
-              color: 'var(--text-secondary)',
-            }}
-          >
-            <span className="inline-flex items-center gap-1.5 font-mono truncate">
-              <GitBranch size={12} />
-              <span className="truncate">{activeSession.gitBranch ?? 'Git'}</span>
-            </span>
-            <span className="font-mono tabular-nums shrink-0">
-              <span style={{ color: 'var(--diff-add-text)' }}>+{totalGitAdded}</span>{' '}
-              <span style={{ color: 'var(--diff-del-text)' }}>-{totalGitRemoved}</span>
-            </span>
-          </div>
-
-          <div
-            className="flex flex-col shrink-0 eri-hairline-b"
-            style={{ backgroundColor: 'var(--bg-panel)' }}
-          >
-            {gitChanges.map((change) => {
-              const selected = change.filePath === activeGitChange?.filePath;
-              return (
-                <button
-                  key={change.filePath}
-                  type="button"
-                  onClick={() => setSelectedGitFilePath(change.filePath)}
-                  data-selected={selected ? 'true' : undefined}
-                  className="eri-pressable eri-selectable-row flex items-center justify-between gap-2 px-3 py-1.5 text-left"
+                {rootMeta.isScratch ? (
+                  <Folder size={12} className="shrink-0" style={{ color: 'var(--text-muted)' }} />
+                ) : browseTarget.source === 'session' ? (
+                  <FolderGit2
+                    size={12}
+                    className="shrink-0"
+                    style={{ color: 'var(--text-secondary)' }}
+                  />
+                ) : (
+                  <FolderOpen
+                    size={12}
+                    className="shrink-0"
+                    style={{ color: 'var(--text-secondary)' }}
+                  />
+                )}
+                <span
+                  className="truncate"
+                  style={{
+                    color: rootMeta.isScratch ? 'var(--text-secondary)' : 'var(--text-primary)',
+                  }}
                 >
-                  <span
-                    className="font-mono text-[12px] truncate"
-                    style={{
-                      color: selected ? 'var(--text-primary)' : 'var(--text-secondary)',
-                      fontWeight: selected ? 500 : 400,
-                    }}
-                    title={change.filePath}
-                  >
-                    {change.filePath}
-                  </span>
+                  {rootMeta.isScratch
+                    ? rootMeta.scopeLabel
+                    : `${rootMeta.scopeLabel} · ${formatCompactPath(rootMeta.fullPath)}`}
+                </span>
+              </div>
 
-                  <span className="font-mono text-[11.5px] tabular-nums shrink-0">
-                    <span style={{ color: 'var(--diff-add-text)' }}>
-                      +{change.addedLines}
-                    </span>
-                    {change.removedLines > 0 && (
-                      <span className="ml-1" style={{ color: 'var(--diff-del-text)' }}>
-                        -{change.removedLines}
-                      </span>
-                    )}
-                  </span>
+              <div className="flex items-center gap-1.5 shrink-0">
+                <button
+                  type="button"
+                  onClick={() => setManualRefreshNonce((n) => n + 1)}
+                  className="eri-pressable-icon inline-flex h-6 w-6 items-center justify-center rounded-md hover:bg-[var(--bg-hover)]"
+                  style={{ color: 'var(--text-muted)' }}
+                  title="刷新目录树"
+                  aria-label="刷新目录树"
+                >
+                  <RefreshCw size={12} className={treeLoading ? 'animate-spin' : undefined} />
                 </button>
-              );
-            })}
-          </div>
+                {openWorkspaceBinding && (
+                  <button
+                    type="button"
+                    onClick={() =>
+                      handleOpenBindDialog(
+                        rootMeta.isScratch
+                          ? browseTarget.projectId
+                            ? 'project'
+                            : 'session'
+                          : browseTarget.source === 'session'
+                            ? 'session'
+                            : 'project'
+                      )
+                    }
+                    className="eri-text-action-accent text-[12px] font-medium whitespace-nowrap"
+                  >
+                    {rootMeta.isScratch
+                      ? browseTarget.projectId
+                        ? '绑定项目目录'
+                        : '绑定本地目录'
+                      : '管理目录'}
+                  </button>
+                )}
+              </div>
+            </div>
 
-          <div
-            className="flex-1 min-h-0 overflow-auto"
-            style={{ backgroundColor: 'var(--bg-code)' }}
-          >
-            {activeGitChange && gitNewFile && (
-              <MultiFileDiff
-                oldFile={gitOldFile}
-                newFile={gitNewFile}
-                options={pierreDiffOptions}
-                style={diffHostStyle}
-              />
+            {treeError ? (
+              <PanelEmpty>{treeError}</PanelEmpty>
+            ) : treeLoading && !listing ? (
+              <PanelEmpty>正在加载目录树...</PanelEmpty>
+            ) : treeIndex.paths.length === 0 ? (
+              <PanelEmpty>
+                {rootMeta.isScratch
+                  ? '草稿目录当前为空；在对话中新建文件后将显示在此处'
+                  : '当前工作区目录为空'}
+              </PanelEmpty>
+            ) : (
+              <>
+                {/* 文件搜索与目录折叠条 */}
+                <div
+                  className="flex items-center justify-between gap-2 px-3 py-1.5 shrink-0 eri-hairline-b"
+                  style={{ backgroundColor: 'var(--bg-panel)' }}
+                >
+                  <div className="relative flex-1 min-w-0">
+                    <Search
+                      size={12}
+                      className="pointer-events-none absolute left-2 top-1/2 -translate-y-1/2"
+                      style={{ color: 'var(--text-muted)' }}
+                    />
+                    <input
+                      type="text"
+                      value={treeSearchValue}
+                      onChange={(e) => {
+                        if (treeCollapsed) setTreeCollapsed(false);
+                        treeModel.setSearch(e.target.value);
+                      }}
+                      placeholder="搜索文件..."
+                      className="eri-search-input h-6.5 w-full rounded-md pl-6.5 pr-7 text-[12px] outline-none"
+                    />
+                    {treeSearchValue && (
+                      <button
+                        type="button"
+                        onClick={() => treeModel.closeSearch()}
+                        className="eri-pressable-icon absolute right-0.5 top-1/2 -translate-y-1/2 inline-flex h-6 w-6 items-center justify-center rounded-md hover:bg-[var(--bg-hover)]"
+                        style={{ color: 'var(--text-muted)' }}
+                        aria-label="清空搜索"
+                      >
+                        <X size={12} />
+                      </button>
+                    )}
+                  </div>
+
+                  <button
+                    type="button"
+                    onClick={() => setTreeCollapsed((v) => !v)}
+                    aria-expanded={!treeCollapsed}
+                    className="eri-pressable inline-flex items-center gap-0.5 rounded px-1.5 py-0.5 text-[11.5px] hover:bg-[var(--bg-hover)] shrink-0"
+                    style={{ color: 'var(--text-muted)' }}
+                  >
+                    <ChevronUp
+                      size={12}
+                      className="eri-chevron"
+                      style={{
+                        transform: treeCollapsed ? 'rotate(180deg)' : 'rotate(0deg)',
+                      }}
+                    />
+                    <span>{treeCollapsed ? '展开目录' : '收起目录'}</span>
+                  </button>
+                </div>
+
+                {listing?.truncated && (
+                  <div
+                    className="px-3 py-1 text-[11.5px] shrink-0 eri-hairline-b"
+                    style={{ backgroundColor: 'var(--bg-panel)', color: 'var(--text-muted)' }}
+                  >
+                    目录条目较多，已展示前 {listing.entries.length} 项
+                  </div>
+                )}
+
+                {/* 真实 @pierre/trees 渲染区 */}
+                {!treeCollapsed && (
+                  <div
+                    className="h-[188px] shrink-0 overflow-hidden eri-hairline-b py-1"
+                    style={{ backgroundColor: 'var(--bg-panel)' }}
+                  >
+                    <FileTree
+                      model={treeModel}
+                      className="h-full w-full"
+                      style={treeHostStyle}
+                    />
+                  </div>
+                )}
+
+                {/* 当前文件状态与只读预览 */}
+                {!activeFilePath ? (
+                  <PanelEmpty>当前目录仅包含空子目录</PanelEmpty>
+                ) : (
+                  <>
+                    <div
+                      className="flex flex-wrap items-center justify-between gap-2 px-3 py-1.5 shrink-0 eri-hairline-b"
+                      style={{ backgroundColor: 'var(--bg-panel)' }}
+                    >
+                      <span
+                        className="font-mono text-[12px] truncate min-w-0"
+                        style={{ color: 'var(--text-primary)' }}
+                        title={activeFilePath}
+                      >
+                        {activeFilePath}
+                      </span>
+                      <div
+                        className="flex items-center gap-2 font-mono text-[11.5px] tabular-nums shrink-0"
+                        style={{ color: 'var(--text-muted)' }}
+                      >
+                        {fileContent && !fileContent.is_binary && fileContent.total_lines > 0 && (
+                          <span>
+                            L{fileContent.start_line}–{fileContent.end_line} /{' '}
+                            {fileContent.total_lines}
+                          </span>
+                        )}
+                        {(fileContent?.size_bytes ?? activeFileEntry?.size_bytes) !== undefined && (
+                          <span>
+                            {formatByteSize(
+                              fileContent?.size_bytes ?? activeFileEntry?.size_bytes ?? 0
+                            )}
+                          </span>
+                        )}
+                      </div>
+                    </div>
+
+                    {fileContent?.wrapped_long_lines && (
+                      <div
+                        className="px-3 py-1 text-[11.5px] shrink-0 eri-hairline-b"
+                        style={{ backgroundColor: 'var(--bg-panel)', color: 'var(--text-muted)' }}
+                      >
+                        文件包含超长单行，服务端已按字节边界软折行分段
+                      </div>
+                    )}
+
+                    {contentLoading && !fileContent ? (
+                      <PanelEmpty>正在读取文件内容...</PanelEmpty>
+                    ) : contentError ? (
+                      <PanelEmpty>{contentError}</PanelEmpty>
+                    ) : !fileContent ? (
+                      <PanelEmpty>暂无文件内容</PanelEmpty>
+                    ) : fileContent.is_binary ? (
+                      <PanelEmpty>
+                        {`二进制文件（${formatByteSize(fileContent.size_bytes)}），暂不支持文本只读预览`}
+                      </PanelEmpty>
+                    ) : fileContent.size_bytes === 0 && fileContent.total_lines === 0 ? (
+                      <PanelEmpty>空文件（0 字节）</PanelEmpty>
+                    ) : (
+                      <div className="flex flex-1 min-h-0 flex-col overflow-hidden">
+                        <div className="flex-1 min-h-0 overflow-auto">
+                          {pierrePreviewFile && (
+                            <PierreFile
+                              file={pierrePreviewFile}
+                              options={pierreFileOptions}
+                              style={diffHostStyle}
+                            />
+                          )}
+                        </div>
+                        {fileContent.truncated && fileContent.next_offset > 0 && (
+                          <div
+                            className="flex items-center justify-between gap-2 px-3 py-1.5 shrink-0 eri-hairline-t text-[12px]"
+                            style={{ backgroundColor: 'var(--bg-panel)' }}
+                          >
+                            <span style={{ color: 'var(--text-muted)' }}>
+                              已显示至第 {fileContent.end_line} 行（共 {fileContent.total_lines} 行）
+                            </span>
+                            <button
+                              type="button"
+                              disabled={loadingMore}
+                              onClick={() => void handleLoadMoreLines()}
+                              className="eri-text-action-accent font-medium"
+                            >
+                              {loadingMore ? '加载中...' : '加载更多'}
+                            </button>
+                          </div>
+                        )}
+                      </div>
+                    )}
+                  </>
+                )}
+              </>
             )}
           </div>
-        </div>
+        )}
+
+      {/* ====================================================================
+       * 子视图 2：Git 变更（留待 Slice 2B 接入，诚实空态，绝不回填假数据）
+       * ==================================================================== */}
+      {subMode === 'git-changes' && (
+        <PanelEmpty>
+          Git 状态与工作区 Diff 面板将在 Slice 2B 接入，当前保持只读空态
+        </PanelEmpty>
       )}
 
       {/* ====================================================================
-       * 子视图 3：历史修改（不可变历史步骤修改对照 · @pierre/diffs）
+       * 子视图 3：Action Diff（对话内真实 write / edit 历史变更对照）
        * ==================================================================== */}
       {subMode === 'action-diffs' && !activeActionDiff && (
-        <PanelEmpty>当前会话暂无操作差异</PanelEmpty>
+        <PanelEmpty>当前会话暂无文件修改记录</PanelEmpty>
       )}
       {subMode === 'action-diffs' && activeActionDiff && (
         <div className="flex flex-1 min-h-0 flex-col overflow-hidden">
           <div
-            className="flex flex-col shrink-0 eri-hairline-b"
+            className="flex max-h-[188px] flex-col shrink-0 overflow-y-auto eri-hairline-b"
             style={{ backgroundColor: 'var(--bg-panel)' }}
           >
             {actionDiffs.map((diffItem) => {
@@ -503,7 +956,10 @@ function SessionFiles() {
                 <button
                   key={diffItem.actionId}
                   type="button"
-                  onClick={() => setSelectedActionId(diffItem.actionId)}
+                  onClick={() => {
+                    setSelectedActionId(diffItem.actionId);
+                    setFocusedDiffActionId?.(diffItem.actionId);
+                  }}
                   data-selected={selected ? 'true' : undefined}
                   className="eri-pressable eri-selectable-row flex items-center justify-between gap-2 px-3 py-2 text-left"
                 >
@@ -527,9 +983,11 @@ function SessionFiles() {
                   </div>
 
                   <div className="flex items-center gap-2.5 shrink-0 font-mono text-[11.5px] tabular-nums">
-                    <span style={{ color: 'var(--text-muted)' }}>
-                      Step #{diffItem.stepNumber}
-                    </span>
+                    {diffItem.stepNumber > 0 && (
+                      <span style={{ color: 'var(--text-muted)' }}>
+                        Step #{diffItem.stepNumber}
+                      </span>
+                    )}
                     <span className="font-mono">
                       <span style={{ color: 'var(--diff-add-text)' }}>
                         +{diffItem.addedLines}
@@ -559,13 +1017,15 @@ function SessionFiles() {
               </span>
               <button
                 type="button"
-                disabled={!files.has(activeActionDiff.filePath)}
+                disabled={
+                  !treeIndex.filesByPath.has(normalizeFileLookupPath(activeActionDiff.filePath))
+                }
                 onClick={() => {
                   selectFileProgrammatically(activeActionDiff.filePath);
                   setSubMode('tree-editor');
+                  setFocusedDiffActionId?.(null);
                 }}
-                className="shrink-0 font-medium transition-colors hover:opacity-80"
-                style={{ color: 'var(--accent-text)' }}
+                className="eri-text-action-accent shrink-0 font-medium"
               >
                 打开当前文件
               </button>
@@ -577,12 +1037,20 @@ function SessionFiles() {
             style={{ backgroundColor: 'var(--bg-code)' }}
           >
             {activeActionDiff && actionNewFile && (
-              <MultiFileDiff
-                oldFile={actionOldFile}
-                newFile={actionNewFile}
-                options={pierreDiffOptions}
-                style={diffHostStyle}
-              />
+              actionDiffUsesSilentFile ? (
+                <PierreFile
+                  file={actionNewFile}
+                  options={pierreFileOptions}
+                  style={diffHostStyle}
+                />
+              ) : (
+                <MultiFileDiff
+                  oldFile={actionOldFile}
+                  newFile={actionNewFile}
+                  options={pierreDiffOptions}
+                  style={diffHostStyle}
+                />
+              )
             )}
           </div>
         </div>

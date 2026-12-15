@@ -12,20 +12,14 @@ const LazyInlineActionDiffCard = lazy(() =>
   }))
 );
 
-const LazySessionWorkspaceCapsule = lazy(() =>
-  import('./SessionWorkspaceCapsule').then((m) => ({
-    default: m.SessionWorkspaceCapsule,
-  }))
-);
-
 export const codingPack: PackDefinition = {
   id: 'coding',
   name: 'Coding Pack',
-  tagline: 'Worktree 绑定、源码树与代码 Diff 对照',
-  description: '提供本地文件树浏览与对话内代码 Diff 对照。',
+  tagline: '源码树浏览与对话内联文件变更对照',
+  description: '提供本地工作区只读文件树与对话内联代码变更渲染。',
   category: 'builtin',
   backendModules: ['pkg/modules/workspace'],
-  contributedSlots: ['sidebar', 'session-header', 'message-renderer'],
+  contributedSlots: ['sidebar', 'message-renderer'],
   sidebarViews: [
     {
       id: 'files',
@@ -37,11 +31,6 @@ export const codingPack: PackDefinition = {
       ),
     },
   ],
-  renderSessionHeader: () => (
-    <Suspense fallback={null}>
-      <LazySessionWorkspaceCapsule />
-    </Suspense>
-  ),
   messageRenderers: {
     edit: ({ action, session }) => (
       <Suspense fallback={<PanelSkeleton inline />}>
