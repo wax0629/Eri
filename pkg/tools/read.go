@@ -20,7 +20,7 @@ const (
 	ToolNameRead = "read"
 )
 
-var readToolSchema = []byte(`{"type":"object","properties":{"path":{"type":"string","description":"Resource path or URI to read: workspace relative path (e.g. src/main.go), blob://<action_id>, http(s)://<url>, memory://<path>, or skill://<path>."},"offset":{"type":"integer","minimum":1,"description":"Optional 1-based starting line number for paginated reads."},"limit":{"type":"integer","minimum":1,"description":"Optional maximum number of lines to return."}},"required":["path"],"additionalProperties":false}`)
+var readToolSchema = []byte(`{"type":"object","properties":{"path":{"type":"string","description":"Resource path or URI to read: local file path relative to the session working directory (e.g. src/main.go), absolute or ~/ local path, blob://<action_id>, http(s)://<url>, memory://<path>, or skill://<path>."},"offset":{"type":"integer","minimum":1,"description":"Optional 1-based starting line number for paginated reads."},"limit":{"type":"integer","minimum":1,"description":"Optional maximum number of lines to return."}},"required":["path"],"additionalProperties":false}`)
 
 // ReadDeps wires optional narrow resource readers into ReadTool.
 // Any nil reader returns a structured capability-unavailable error for its ResourceKind without panicking.
@@ -47,7 +47,7 @@ func (t *ReadTool) Name() string { return ToolNameRead }
 
 // Description returns the model-facing description of the read tool.
 func (t *ReadTool) Description() string {
-	return "Read a bounded slice of a workspace file, externalized action output blob (blob://<action_id>), web page (http(s)://), memory (memory://), or skill (skill://). Returns line bounds, truncation hints, and version fingerprints for safe follow-up edit/write calls."
+	return "Read a bounded slice of a local file (relative to the session working directory, absolute, or ~ path), externalized action output blob (blob://<action_id>), web page (http(s)://), memory (memory://), or skill (skill://). Returns line bounds, truncation hints, and version fingerprints for safe follow-up edit/write calls."
 }
 
 // Schema returns a cloned copy of the read tool's JSON Schema.

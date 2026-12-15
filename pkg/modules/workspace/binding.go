@@ -40,9 +40,13 @@ const (
 	ScopeProject BindingScope = "project"
 	// ScopeSession represents a session's dedicated local directory or worktree binding.
 	ScopeSession BindingScope = "session"
+	// ScopeScratch identifies an automatic per-session scratch working directory used when neither
+	// the session nor its project has a bound directory (#148). It is only reported as a resolution
+	// Source and is never persisted in local_dir_bindings.
+	ScopeScratch BindingScope = "scratch"
 )
 
-// IsValid reports whether s is a supported BindingScope.
+// IsValid reports whether s is a supported persisted BindingScope (project or session).
 func (s BindingScope) IsValid() bool {
 	return s == ScopeProject || s == ScopeSession
 }
@@ -96,10 +100,50 @@ type managerConfig struct {
 	maxWriteBytes    int64
 	defaultReadLimit int
 	defaultReadBytes int
+	scratchRoot      string
+	userHomeDir      string
 }
 
 // ManagerOption configures a workspace Manager instance.
 type ManagerOption func(*managerConfig) error
+
+// WithScratchRoot enables automatic per-session scratch working directories at
+// <dir>/<session_id> for sessions whose session and project have no bound directory (#148).
+// dir must be an absolute path; scratch directories are created lazily on first use.
+func WithScratchRoot(dir string) ManagerOption {
+	return func(cfg *managerConfig) error {
+		cleaned, err := cleanAbsConfigDir("scratch root", dir)
+		if err != nil {
+			return err
+		}
+		cfg.scratchRoot = cleaned
+		return nil
+	}
+}
+
+// WithUserHomeDir overrides the directory used to expand "~" in tool file paths
+// (default: os.UserHomeDir). dir must be an absolute path.
+func WithUserHomeDir(dir string) ManagerOption {
+	return func(cfg *managerConfig) error {
+		cleaned, err := cleanAbsConfigDir("user home dir", dir)
+		if err != nil {
+			return err
+		}
+		cfg.userHomeDir = cleaned
+		return nil
+	}
+}
+
+func cleanAbsConfigDir(field, dir string) (string, error) {
+	if strings.TrimSpace(dir) == "" || strings.ContainsRune(dir, '\x00') {
+		return "", fmt.Errorf("%w: %s must be a non-empty path", ErrInvalidConfig, field)
+	}
+	cleaned := filepath.Clean(dir)
+	if !filepath.IsAbs(cleaned) {
+		return "", fmt.Errorf("%w: %s %q must be an absolute path", ErrInvalidConfig, field, dir)
+	}
+	return cleaned, nil
+}
 
 // WithIgnoredNames overrides the default entry names ignored by ListDir (default: ".git").
 func WithIgnoredNames(names ...string) ManagerOption {
@@ -159,11 +203,13 @@ func WithDefaultReadMaxBytes(n int) ManagerOption {
 	}
 }
 
-// Manager coordinates local directory bindings, one-time workspace trust enforcement,
-// path-sandboxed filesystem operations, and optimistic version-locked writes/edits.
+// Manager coordinates local directory bindings, session working-directory resolution
+// (dedicated session directory > project directory > scratch directory), trust records that gate
+// loading of directory rules and Skills, filesystem operations, and optimistic version-locked
+// writes/edits.
 //
-// Trust is keyed to the bound canonical path string (consistent with desktop IDE workspace trust
-// semantics, so re-cloning or recreating a directory at the same path does not invalidate trust).
+// Following #148 (aligned with pi), trust never gates file access: tool file paths may be relative
+// to the session working directory, absolute, or "~"-prefixed, without a workspace fence.
 // Path-level write locks are shared process-wide by canonical target path so multiple Manager
 // instances within the same process serialize writes to the same file.
 type Manager struct {
@@ -173,6 +219,8 @@ type Manager struct {
 	maxWriteBytes    int64
 	defaultReadLimit int
 	defaultReadBytes int
+	scratchRoot      string
+	userHomeDir      string
 }
 
 // NewManager constructs a concurrency-safe workspace Manager backed by st.
@@ -212,6 +260,8 @@ func NewManager(st *store.Store, opts ...ManagerOption) (*Manager, error) {
 		maxWriteBytes:    cfg.maxWriteBytes,
 		defaultReadLimit: cfg.defaultReadLimit,
 		defaultReadBytes: cfg.defaultReadBytes,
+		scratchRoot:      cfg.scratchRoot,
+		userHomeDir:      cfg.userHomeDir,
 	}, nil
 }
 

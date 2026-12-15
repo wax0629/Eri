@@ -10,7 +10,6 @@ import (
 	"runtime"
 	"testing"
 
-	"github.com/wax0629/eri/pkg/core"
 	"github.com/wax0629/eri/pkg/core/store"
 	"github.com/wax0629/eri/pkg/modules/workspace"
 )
@@ -219,7 +218,9 @@ func TestBindings_ProjectAndSessionCRUDTrustAndCascade(t *testing.T) {
 	}
 }
 
-func TestTrustAndRevoke_ImmediateEnforcement(t *testing.T) {
+// TestTrust_DoesNotGateFileAccess verifies #148: trust records only gate loading of directory rules
+// and Skills, so bound-but-untrusted and revoked directories remain fully readable and writable.
+func TestTrust_DoesNotGateFileAccess(t *testing.T) {
 	t.Parallel()
 	ctx := context.Background()
 	env := openTestEnv(t)
@@ -228,38 +229,30 @@ func TestTrustAndRevoke_ImmediateEnforcement(t *testing.T) {
 	wsDir := t.TempDir()
 	writeDiskFile(t, wsDir, "hello.txt", "hello world\n")
 
-	// Unbound session cannot read/write/edit/list, while pure chat (non-workspace targets) is unaffected.
+	// Without scratch support configured, an unbound session has no working directory.
 	if _, err := env.mgr.ReadFile(ctx, workspace.ReadFileRequest{SessionID: sess.ID, Path: "hello.txt"}); !errors.Is(err, workspace.ErrWorkspaceUnbound) {
 		t.Fatalf("ReadFile unbound = %v, want ErrWorkspaceUnbound", err)
 	}
 
-	// Bind without trusting -> blocked with ErrWorkspaceUntrusted.
+	// Bind without trusting -> file operations succeed.
 	if _, err := env.mgr.BindProjectDir(ctx, proj.ID, wsDir); err != nil {
 		t.Fatalf("BindProjectDir: %v", err)
 	}
-	if _, err := env.mgr.ReadFile(ctx, workspace.ReadFileRequest{SessionID: sess.ID, Path: "hello.txt"}); !errors.Is(err, workspace.ErrWorkspaceUntrusted) {
-		t.Fatalf("ReadFile untrusted = %v, want ErrWorkspaceUntrusted", err)
+	if res, err := env.mgr.ReadFile(ctx, workspace.ReadFileRequest{SessionID: sess.ID, Path: "hello.txt"}); err != nil || res.Content != "hello world\n" {
+		t.Fatalf("ReadFile untrusted = (%+v, %v), want hello world", res, err)
 	}
-	if _, err := env.mgr.WriteFile(ctx, workspace.WriteFileRequest{SessionID: sess.ID, Path: "new.txt", Content: "x"}); !errors.Is(err, workspace.ErrWorkspaceUntrusted) {
-		t.Fatalf("WriteFile untrusted = %v, want ErrWorkspaceUntrusted", err)
+	if _, err := env.mgr.WriteFile(ctx, workspace.WriteFileRequest{SessionID: sess.ID, Path: "new.txt", Content: "x"}); err != nil {
+		t.Fatalf("WriteFile untrusted: %v", err)
 	}
-	if _, err := env.mgr.ListDir(ctx, workspace.ListDirRequest{SessionID: sess.ID}); !errors.Is(err, workspace.ErrWorkspaceUntrusted) {
-		t.Fatalf("ListDir untrusted = %v, want ErrWorkspaceUntrusted", err)
-	}
-
-	// Trust -> operations succeed immediately.
-	if _, err := env.mgr.TrustBinding(ctx, workspace.ScopeProject, proj.ID); err != nil {
-		t.Fatalf("TrustBinding: %v", err)
-	}
-	readRes, err := env.mgr.ReadFile(ctx, workspace.ReadFileRequest{SessionID: sess.ID, Path: "hello.txt"})
-	if err != nil {
-		t.Fatalf("ReadFile after trust: %v", err)
-	}
-	if readRes.Content != "hello world\n" {
-		t.Fatalf("ReadFile content = %q, want %q", readRes.Content, "hello world\n")
+	if _, err := env.mgr.ListDir(ctx, workspace.ListDirRequest{SessionID: sess.ID}); err != nil {
+		t.Fatalf("ListDir untrusted: %v", err)
 	}
 
-	// RevokeTrust -> IMMEDIATELY blocks all subsequent operations and policy evaluations.
+	// Trust and revoke only flip the persisted trust state.
+	trusted, err := env.mgr.TrustBinding(ctx, workspace.ScopeProject, proj.ID)
+	if err != nil || !trusted.Trusted || trusted.TrustedAt == nil {
+		t.Fatalf("TrustBinding = (%+v, %v)", trusted, err)
+	}
 	revoked, err := env.mgr.RevokeTrust(ctx, workspace.ScopeProject, proj.ID)
 	if err != nil {
 		t.Fatalf("RevokeTrust: %v", err)
@@ -268,29 +261,22 @@ func TestTrustAndRevoke_ImmediateEnforcement(t *testing.T) {
 		t.Fatalf("expected revoked binding, got %+v", revoked)
 	}
 
-	if _, err := env.mgr.ReadFile(ctx, workspace.ReadFileRequest{SessionID: sess.ID, Path: "hello.txt"}); !errors.Is(err, workspace.ErrWorkspaceUntrusted) {
-		t.Fatalf("ReadFile after revoke = %v, want ErrWorkspaceUntrusted", err)
+	// After revocation, every operation still works (both confined and tool path APIs).
+	if _, err := env.mgr.ReadFile(ctx, workspace.ReadFileRequest{SessionID: sess.ID, Path: "hello.txt"}); err != nil {
+		t.Fatalf("ReadFile after revoke: %v", err)
 	}
-	if _, err := env.mgr.WriteFile(ctx, workspace.WriteFileRequest{SessionID: sess.ID, Path: "hello.txt", Content: "x"}); !errors.Is(err, workspace.ErrWorkspaceUntrusted) {
-		t.Fatalf("WriteFile after revoke = %v, want ErrWorkspaceUntrusted", err)
+	if _, err := env.mgr.EditFile(ctx, workspace.EditFileRequest{SessionID: sess.ID, Path: "hello.txt", OldText: "hello", NewText: "hi"}); err != nil {
+		t.Fatalf("EditFile after revoke: %v", err)
 	}
-	if _, err := env.mgr.EditFile(ctx, workspace.EditFileRequest{SessionID: sess.ID, Path: "hello.txt", OldText: "hello", NewText: "hi"}); !errors.Is(err, workspace.ErrWorkspaceUntrusted) {
-		t.Fatalf("EditFile after revoke = %v, want ErrWorkspaceUntrusted", err)
+	if res, err := env.mgr.ReadPath(ctx, workspace.ReadFileRequest{SessionID: sess.ID, Path: "hello.txt"}); err != nil || res.Content != "hi world\n" {
+		t.Fatalf("ReadPath after revoke = (%+v, %v), want hi world", res, err)
 	}
-	if _, err := env.mgr.ListDir(ctx, workspace.ListDirRequest{SessionID: sess.ID}); !errors.Is(err, workspace.ErrWorkspaceUntrusted) {
-		t.Fatalf("ListDir after revoke = %v, want ErrWorkspaceUntrusted", err)
+	if _, err := env.mgr.WritePath(ctx, workspace.WriteFileRequest{SessionID: sess.ID, Path: "revoked-write.txt", Content: "ok\n"}); err != nil {
+		t.Fatalf("WritePath after revoke: %v", err)
 	}
-
-	hook := workspace.NewPolicyHook(env.mgr)
-	dec, err := hook.Evaluate(ctx, core.PolicyRequest{
-		Call:           core.Call{SessionID: sess.ID, ToolName: "read"},
-		ResolvedTarget: "workspace:hello.txt",
-	})
-	if err != nil {
-		t.Fatalf("PolicyHook.Evaluate after revoke error: %v", err)
-	}
-	if !dec.IsDenied() || dec.Metadata["reason_code"] != workspace.ReasonWorkspaceUntrusted {
-		t.Fatalf("PolicyHook after revoke = %+v, want deny/%s", dec, workspace.ReasonWorkspaceUntrusted)
+	st, err := env.mgr.InspectProjectWorkspace(ctx, proj.ID)
+	if err != nil || st.Trusted || st.BlockingReason != "" {
+		t.Fatalf("InspectProjectWorkspace after revoke = (%+v, %v), want untrusted without blocking reason", st, err)
 	}
 }
 
@@ -339,8 +325,8 @@ func TestInspectWorkspace_ProjectAndSessionStatuses(t *testing.T) {
 	if err != nil {
 		t.Fatalf("InspectSessionWorkspace inherited: %v", err)
 	}
-	if !stSess.Bound || stSess.Source != workspace.ScopeProject || stSess.Dedicated || stSess.Trusted || !stSess.DirReady || stSess.BlockingReason != workspace.ReasonWorkspaceUntrusted {
-		t.Fatalf("unexpected inherited untrusted status: %+v", stSess)
+	if !stSess.Bound || stSess.Source != workspace.ScopeProject || stSess.Dedicated || stSess.Trusted || !stSess.DirReady || stSess.BlockingReason != "" {
+		t.Fatalf("unexpected inherited untrusted status (#148: untrusted is not blocking): %+v", stSess)
 	}
 
 	// Trust project -> ready and unblocked.
@@ -368,14 +354,16 @@ func TestInspectWorkspace_ProjectAndSessionStatuses(t *testing.T) {
 	}
 }
 
-// TestInvariant3_DedicatedWorkspaceMissingNeverFallsBack is a named regression test for Issue #5 §3.2 #3:
-// when a session has a dedicated directory/worktree binding whose directory is removed/inaccessible on disk,
-// every resolution, read, write, edit, directory listing, and policy check MUST fail explicitly with
-// ErrDedicatedWorkspaceMissing (or PolicyDeny) and NEVER silently fall back to the project default
-// directory or the process working directory (os.Getwd()).
+// TestInvariant3_DedicatedWorkspaceMissingNeverFallsBack is a named regression test for Issue #5 §3.2 #3
+// (narrowed by #148 to "relative path base never falls back"): when a session has a dedicated
+// directory/worktree binding whose directory is removed/inaccessible on disk, every resolution and every
+// relative-path read, write, edit, and directory listing MUST fail explicitly with
+// ErrDedicatedWorkspaceMissing and NEVER silently fall back to the project default directory, the scratch
+// directory, or the process working directory (os.Getwd()). Absolute tool paths remain usable.
 func TestInvariant3_DedicatedWorkspaceMissingNeverFallsBack(t *testing.T) {
 	ctx := context.Background()
-	env := openTestEnv(t)
+	scratchRoot := filepath.Join(t.TempDir(), "scratch")
+	env := openTestEnv(t, workspace.WithScratchRoot(scratchRoot))
 	proj, sess := createProjectAndSession(t, env.store)
 
 	// Prepare a trusted project default directory containing a decoy file.
@@ -451,17 +439,22 @@ func TestInvariant3_DedicatedWorkspaceMissingNeverFallsBack(t *testing.T) {
 		t.Fatalf("ListDir = %v, want ErrDedicatedWorkspaceMissing", err)
 	}
 
-	// 6. PolicyHook must return PolicyDeny with dedicated_workspace_missing reason code.
-	hook := workspace.NewPolicyHook(env.mgr)
-	dec, err := hook.Evaluate(ctx, core.PolicyRequest{
-		Call:           core.Call{SessionID: sess.ID, ToolName: "read"},
-		ResolvedTarget: "workspace:sentinel.txt",
-	})
-	if err != nil {
-		t.Fatalf("PolicyHook.Evaluate error: %v", err)
+	// 6. Tool path operations with relative paths must fail with ErrDedicatedWorkspaceMissing without
+	// touching the project, scratch, or CWD directories; absolute paths keep working (#148).
+	if _, err := env.mgr.ReadPath(ctx, workspace.ReadFileRequest{SessionID: sess.ID, Path: "sentinel.txt"}); !errors.Is(err, workspace.ErrDedicatedWorkspaceMissing) {
+		t.Fatalf("ReadPath relative = %v, want ErrDedicatedWorkspaceMissing", err)
 	}
-	if !dec.IsDenied() || dec.Metadata["reason_code"] != workspace.ReasonDedicatedWorkspaceMissing {
-		t.Fatalf("PolicyHook = %+v, want deny/%s", dec, workspace.ReasonDedicatedWorkspaceMissing)
+	if _, err := env.mgr.WritePath(ctx, workspace.WriteFileRequest{SessionID: sess.ID, Path: "sentinel.txt", Content: "SHOULD_NOT_WRITE\n"}); !errors.Is(err, workspace.ErrDedicatedWorkspaceMissing) {
+		t.Fatalf("WritePath relative = %v, want ErrDedicatedWorkspaceMissing", err)
+	}
+	if _, err := env.mgr.EditPath(ctx, workspace.EditFileRequest{SessionID: sess.ID, Path: "sentinel.txt", OldText: "PROJECT_DEFAULT_CONTENT", NewText: "CORRUPTED"}); !errors.Is(err, workspace.ErrDedicatedWorkspaceMissing) {
+		t.Fatalf("EditPath relative = %v, want ErrDedicatedWorkspaceMissing", err)
+	}
+	if _, err := os.Stat(filepath.Join(scratchRoot, sess.ID)); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("scratch directory must not be created as a fallback (err=%v)", err)
+	}
+	if res, err := env.mgr.ReadPath(ctx, workspace.ReadFileRequest{SessionID: sess.ID, Path: projFile}); err != nil || res.Content != "PROJECT_DEFAULT_CONTENT\n" {
+		t.Fatalf("ReadPath absolute with missing dedicated dir = (%+v, %v), want project content", res, err)
 	}
 
 	// 7. InspectSessionWorkspace reports dedicated missing without falling back to project.
@@ -491,9 +484,10 @@ func TestInvariant3_DedicatedWorkspaceMissingNeverFallsBack(t *testing.T) {
 	}
 }
 
-// TestInvariant3_DedicatedWorkspaceUntrustedNeverFallsBackToTrustedProject verifies that an untrusted
-// or revoked dedicated session binding never silently falls back to a trusted project default directory.
-func TestInvariant3_DedicatedWorkspaceUntrustedNeverFallsBackToTrustedProject(t *testing.T) {
+// TestInvariant3_UntrustedDedicatedBindingStillTakesPrecedence verifies that an untrusted dedicated session
+// binding is still the session working directory (trust never affects resolution, #148) and never falls back
+// to the project default directory.
+func TestInvariant3_UntrustedDedicatedBindingStillTakesPrecedence(t *testing.T) {
 	t.Parallel()
 	ctx := context.Background()
 	env := openTestEnv(t)
@@ -512,23 +506,14 @@ func TestInvariant3_DedicatedWorkspaceUntrustedNeverFallsBackToTrustedProject(t 
 		t.Fatalf("BindSessionDir: %v", err)
 	}
 
-	if _, err := env.mgr.ReadFile(ctx, workspace.ReadFileRequest{SessionID: sess.ID, Path: "info.txt"}); !errors.Is(err, workspace.ErrWorkspaceUntrusted) {
-		t.Fatalf("ReadFile with untrusted dedicated binding = %v, want ErrWorkspaceUntrusted", err)
+	if res, err := env.mgr.ReadFile(ctx, workspace.ReadFileRequest{SessionID: sess.ID, Path: "info.txt"}); err != nil || res.Content != "from-worktree\n" {
+		t.Fatalf("ReadFile with untrusted dedicated binding = (%+v, %v), want from-worktree", res, err)
+	}
+	if res, err := env.mgr.ReadPath(ctx, workspace.ReadFileRequest{SessionID: sess.ID, Path: "info.txt"}); err != nil || res.Content != "from-worktree\n" {
+		t.Fatalf("ReadPath with untrusted dedicated binding = (%+v, %v), want from-worktree", res, err)
 	}
 
-	hook := workspace.NewPolicyHook(env.mgr)
-	dec, err := hook.Evaluate(ctx, core.PolicyRequest{
-		Call:           core.Call{SessionID: sess.ID, ToolName: "read"},
-		ResolvedTarget: "workspace:info.txt",
-	})
-	if err != nil {
-		t.Fatalf("PolicyHook.Evaluate error: %v", err)
-	}
-	if !dec.IsDenied() || dec.Metadata["reason_code"] != workspace.ReasonWorkspaceUntrusted {
-		t.Fatalf("PolicyHook = %+v, want deny/%s", dec, workspace.ReasonWorkspaceUntrusted)
-	}
-
-	// Once the dedicated binding is explicitly unbound, session uses the trusted project default again.
+	// Once the dedicated binding is explicitly unbound, session uses the project default again.
 	if err := env.mgr.UnbindSessionDir(ctx, sess.ID); err != nil {
 		t.Fatalf("UnbindSessionDir: %v", err)
 	}
@@ -538,7 +523,7 @@ func TestInvariant3_DedicatedWorkspaceUntrustedNeverFallsBackToTrustedProject(t 
 	}
 }
 
-func TestResolve_MissingEntitiesReturnStoreNotFoundAndPolicyDeniesCleanly(t *testing.T) {
+func TestResolve_MissingEntitiesReturnStoreNotFound(t *testing.T) {
 	t.Parallel()
 	ctx := context.Background()
 	env := openTestEnv(t)
@@ -558,18 +543,8 @@ func TestResolve_MissingEntitiesReturnStoreNotFoundAndPolicyDeniesCleanly(t *tes
 	if _, err := env.mgr.ReadFile(ctx, workspace.ReadFileRequest{SessionID: "no-such-sess", ProjectID: "no-such-proj", Path: "a.txt"}); !errors.Is(err, store.ErrNotFound) || errors.Is(err, workspace.ErrWorkspaceUnbound) {
 		t.Fatalf("ReadFile missing session+project = %v, want store.ErrNotFound", err)
 	}
-
-	// PolicyHook keeps mapping unknown/missing sessions smoothly to PolicyDeny(ReasonWorkspaceUnbound).
-	hook := workspace.NewPolicyHook(env.mgr)
-	dec, err := hook.Evaluate(ctx, core.PolicyRequest{
-		Call:           core.Call{SessionID: "no-such-sess", ToolName: "read"},
-		ResolvedTarget: "workspace:a.txt",
-	})
-	if err != nil {
-		t.Fatalf("PolicyHook missing session error: %v", err)
-	}
-	if !dec.IsDenied() || dec.Metadata["reason_code"] != workspace.ReasonWorkspaceUnbound {
-		t.Fatalf("PolicyHook missing session = %+v, want deny/%s", dec, workspace.ReasonWorkspaceUnbound)
+	if _, err := env.mgr.ReadPath(ctx, workspace.ReadFileRequest{SessionID: "no-such-sess", Path: "a.txt"}); !errors.Is(err, store.ErrNotFound) || errors.Is(err, workspace.ErrWorkspaceUnbound) {
+		t.Fatalf("ReadPath relative missing session = %v, want store.ErrNotFound", err)
 	}
 }
 

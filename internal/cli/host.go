@@ -24,10 +24,11 @@ const (
 	DefaultLayer1SystemPrompt = `You are Eri, a local general-purpose AI Agent running in the Eri workbench and CLI.
 
 Operating principles:
-- Verify facts directly instead of guessing. Use the read tool to inspect workspace files, externalized action blobs (blob://<action_id>), or other supported resources before making claims or edits.
-- Use write to create new workspace files or replace whole files, and use edit for targeted text replacements on existing files. Pass expected_version from your latest read whenever updating an existing file so concurrent external edits are never silently overwritten.
+- Verify facts directly instead of guessing. Use the read tool to inspect local files, externalized action blobs (blob://<action_id>), or other supported resources before making claims or edits.
+- File paths may be relative to the session working directory (the bound project directory, a session-dedicated directory, or an automatic scratch directory when nothing is bound), absolute, or start with ~/ for the user's home directory.
+- Use write to create new files or replace whole files, and use edit for targeted text replacements on existing files. Pass expected_version from your latest read whenever updating an existing file so concurrent external edits are never silently overwritten.
 - Treat user requests and explicit steers as the sole source of task authorization; do not claim work is done without verified results.
-- When a tool call is blocked or fails—such as an unbound or untrusted workspace, a missing dedicated session directory, a path escape rejection, or a file version conflict—report the exact blocker and evidence honestly instead of fabricating outputs or bypassing constraints. For version conflicts, re-read the file to inspect the latest content before retrying.
+- When a tool call fails—such as a missing working directory or a file version conflict—report the exact blocker and evidence honestly instead of fabricating outputs. For version conflicts, re-read the file to inspect the latest content before retrying.
 - Keep responses clear, concise, and grounded in observed evidence.`
 )
 
@@ -48,9 +49,10 @@ type HostRuntime struct {
 
 // NewHostRuntime assembles the standard Eri host Runtime shared by `eri serve` and `eri run`.
 // It opens one SQLite Store at <homeDir>/state.db, wires pkg/modules/workspace onto that exact
-// Store, registers standard read/write/edit tools (bridged to workspace + <homeDir>/blobs), and
-// sets the byte-stable DefaultLayer1SystemPrompt. Callers must not override core.WithStore in
-// extraOpts.
+// Store (with per-session scratch working directories under <homeDir>/scratch, #148), registers
+// standard read/write/edit tools (bridged to pi-aligned unfenced workspace tool paths +
+// <homeDir>/blobs), and sets the byte-stable DefaultLayer1SystemPrompt. Callers must not override
+// core.WithStore in extraOpts.
 func NewHostRuntime(homeDir string, extraOpts ...core.Option) (*HostRuntime, error) {
 	resolvedHome, err := core.ResolveHome(homeDir)
 	if err != nil {
@@ -72,7 +74,7 @@ func NewHostRuntime(homeDir string, extraOpts ...core.Option) (*HostRuntime, err
 		}
 	}()
 
-	wsMgr, err := workspace.NewManager(st)
+	wsMgr, err := workspace.NewManager(st, workspace.WithScratchRoot(filepath.Join(absHome, "scratch")))
 	if err != nil {
 		return nil, fmt.Errorf("init workspace manager: %w", err)
 	}
@@ -208,7 +210,7 @@ func (a *workspaceToolsAdapter) ReadFile(ctx context.Context, req tools.ReadFile
 	if a == nil || a.mgr == nil {
 		return tools.ReadFileResult{}, fmt.Errorf("%w: workspace manager is not configured", tools.ErrCapabilityUnavailable)
 	}
-	res, err := a.mgr.ReadFile(ctx, workspace.ReadFileRequest{
+	res, err := a.mgr.ReadPath(ctx, workspace.ReadFileRequest{
 		SessionID: req.SessionID,
 		Path:      req.Path,
 		Offset:    req.Offset,
@@ -243,7 +245,7 @@ func (a *workspaceToolsAdapter) WriteFile(ctx context.Context, req tools.WriteFi
 	if a == nil || a.mgr == nil {
 		return tools.WriteFileResult{}, fmt.Errorf("%w: workspace manager is not configured", tools.ErrCapabilityUnavailable)
 	}
-	res, err := a.mgr.WriteFile(ctx, workspace.WriteFileRequest{
+	res, err := a.mgr.WritePath(ctx, workspace.WriteFileRequest{
 		SessionID:       req.SessionID,
 		Path:            req.Path,
 		Content:         req.Content,
@@ -268,7 +270,7 @@ func (a *workspaceToolsAdapter) EditFile(ctx context.Context, req tools.EditFile
 	if a == nil || a.mgr == nil {
 		return tools.EditFileResult{}, fmt.Errorf("%w: workspace manager is not configured", tools.ErrCapabilityUnavailable)
 	}
-	res, err := a.mgr.EditFile(ctx, workspace.EditFileRequest{
+	res, err := a.mgr.EditPath(ctx, workspace.EditFileRequest{
 		SessionID:       req.SessionID,
 		Path:            req.Path,
 		OldText:         req.OldText,

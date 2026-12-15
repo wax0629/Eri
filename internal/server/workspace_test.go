@@ -278,8 +278,8 @@ func TestWorkspaceProjectBindingTrustLifecycle(t *testing.T) {
 	st = decodeBody[wsStatusDTO](t, doWorkspaceReq(t, env.handler, http.MethodPut, "/api/projects/"+proj.ID+"/workspace", map[string]any{
 		"root_path": dir1,
 	}), http.StatusOK)
-	if !st.Bound || st.Trusted || !st.DirReady || st.Source != workspace.ScopeProject || st.RootPath != filepath.Clean(dir1) || st.BlockingReason != workspace.ReasonWorkspaceUntrusted {
-		t.Fatalf("bound untrusted status = %+v", st)
+	if !st.Bound || st.Trusted || !st.DirReady || st.Source != workspace.ScopeProject || st.RootPath != filepath.Clean(dir1) || st.BlockingReason != "" {
+		t.Fatalf("bound untrusted status (#148: untrusted is not blocking) = %+v", st)
 	}
 	if st.Binding == nil || st.Binding.TrustedAt != nil || st.Binding.RevokedAt != nil {
 		t.Fatalf("binding timestamps = %+v", st.Binding)
@@ -303,7 +303,7 @@ func TestWorkspaceProjectBindingTrustLifecycle(t *testing.T) {
 	st = decodeBody[wsStatusDTO](t, doWorkspaceReq(t, env.handler, http.MethodPut, "/api/projects/"+proj.ID+"/workspace", map[string]any{
 		"root_path": dir2,
 	}), http.StatusOK)
-	if st.Trusted || st.RootPath != filepath.Clean(dir2) || st.BlockingReason != workspace.ReasonWorkspaceUntrusted {
+	if st.Trusted || st.RootPath != filepath.Clean(dir2) || st.BlockingReason != "" {
 		t.Fatalf("re-bind new path should reset trust: %+v", st)
 	}
 
@@ -318,7 +318,7 @@ func TestWorkspaceProjectBindingTrustLifecycle(t *testing.T) {
 
 	// 7. POST /revoke-trust immediately revokes trust.
 	st = decodeBody[wsStatusDTO](t, doWorkspaceReq(t, env.handler, http.MethodPost, "/api/projects/"+proj.ID+"/workspace/revoke-trust", map[string]any{}), http.StatusOK)
-	if st.Trusted || st.BlockingReason != workspace.ReasonWorkspaceUntrusted || st.Binding == nil || st.Binding.RevokedAt == nil {
+	if st.Trusted || st.BlockingReason != "" || st.Binding == nil || st.Binding.RevokedAt == nil {
 		t.Fatalf("after revoke-trust status = %+v", st)
 	}
 
@@ -456,15 +456,13 @@ func TestWorkspaceFilesReadOnlyBrowseAndSecurity(t *testing.T) {
 	assertWorkspaceError(t, doWorkspaceReq(t, env.handler, http.MethodGet, "/api/projects/"+proj.ID+"/files", nil), http.StatusUnprocessableEntity, server.ErrCodeWorkspaceUnbound)
 	assertWorkspaceError(t, doWorkspaceReq(t, env.handler, http.MethodGet, "/api/projects/"+proj.ID+"/files/content?path=z.txt", nil), http.StatusUnprocessableEntity, server.ErrCodeWorkspaceUnbound)
 
-	// Bound but untrusted -> 403 workspace_untrusted.
+	// Bound but untrusted -> browsing works (#148: trust only gates rule/Skill loading).
 	decodeBody[wsStatusDTO](t, doWorkspaceReq(t, env.handler, http.MethodPut, "/api/projects/"+proj.ID+"/workspace", map[string]any{
 		"root_path": wsDir,
 	}), http.StatusOK)
-	assertWorkspaceError(t, doWorkspaceReq(t, env.handler, http.MethodGet, "/api/projects/"+proj.ID+"/files", nil), http.StatusForbidden, server.ErrCodeWorkspaceUntrusted)
-	assertWorkspaceError(t, doWorkspaceReq(t, env.handler, http.MethodGet, "/api/projects/"+proj.ID+"/files/content?path=z.txt", nil), http.StatusForbidden, server.ErrCodeWorkspaceUntrusted)
-
-	// Grant trust.
-	decodeBody[wsStatusDTO](t, doWorkspaceReq(t, env.handler, http.MethodPost, "/api/projects/"+proj.ID+"/workspace/trust", nil), http.StatusOK)
+	if untrusted := decodeBody[wsFileContentDTO](t, doWorkspaceReq(t, env.handler, http.MethodGet, "/api/projects/"+proj.ID+"/files/content?path=z.txt", nil), http.StatusOK); untrusted.TotalLines != 5 {
+		t.Fatalf("untrusted content = %+v", untrusted)
+	}
 
 	// Flat root listing: dirs first lexicographically, then files lexicographically; .git & escaping symlink excluded.
 	rootFiles := decodeBody[wsFilesDTO](t, doWorkspaceReq(t, env.handler, http.MethodGet, "/api/projects/"+proj.ID+"/files", nil), http.StatusOK)
@@ -549,10 +547,39 @@ func TestWorkspaceFilesReadOnlyBrowseAndSecurity(t *testing.T) {
 		}
 	}
 
-	// Revoke trust immediately blocks both /files and /files/content.
+	// Revoking trust does not block browsing (#148): trust only gates rule/Skill loading.
 	decodeBody[wsStatusDTO](t, doWorkspaceReq(t, env.handler, http.MethodPost, "/api/projects/"+proj.ID+"/workspace/revoke-trust", nil), http.StatusOK)
-	assertWorkspaceError(t, doWorkspaceReq(t, env.handler, http.MethodGet, "/api/projects/"+proj.ID+"/files", nil), http.StatusForbidden, server.ErrCodeWorkspaceUntrusted)
-	assertWorkspaceError(t, doWorkspaceReq(t, env.handler, http.MethodGet, "/api/projects/"+proj.ID+"/files/content?path=z.txt", nil), http.StatusForbidden, server.ErrCodeWorkspaceUntrusted)
+	decodeBody[wsFilesDTO](t, doWorkspaceReq(t, env.handler, http.MethodGet, "/api/projects/"+proj.ID+"/files", nil), http.StatusOK)
+	decodeBody[wsFileContentDTO](t, doWorkspaceReq(t, env.handler, http.MethodGet, "/api/projects/"+proj.ID+"/files/content?path=z.txt", nil), http.StatusOK)
+}
+
+// TestWorkspaceScratchSessionStatusAndBrowse verifies #148 scratch working directories over HTTP: an unbound
+// session reports source=scratch without a blocking reason, and the Files API browses it with session_id.
+func TestWorkspaceScratchSessionStatusAndBrowse(t *testing.T) {
+	t.Parallel()
+
+	scratchRoot := filepath.Join(t.TempDir(), "scratch")
+	env := newWorkspaceTestEnv(t, workspace.WithScratchRoot(scratchRoot))
+	proj := env.createProject(t, "ScratchProj")
+	sess := env.createSession(t, proj.ID, "ScratchSess")
+
+	st := decodeBody[wsStatusDTO](t, doWorkspaceReq(t, env.handler, http.MethodGet, "/api/sessions/"+sess.ID+"/workspace", nil), http.StatusOK)
+	wantDir := filepath.Join(scratchRoot, sess.ID)
+	if st.Bound || st.Source != workspace.ScopeScratch || st.RootPath != wantDir || st.BlockingReason != "" || st.Binding != nil {
+		t.Fatalf("scratch session status = %+v", st)
+	}
+
+	writeWorkspaceFile(t, wantDir, "draft.md", "hello\n")
+	files := decodeBody[wsFilesDTO](t, doWorkspaceReq(t, env.handler, http.MethodGet, "/api/projects/"+proj.ID+"/files?session_id="+url.QueryEscape(sess.ID), nil), http.StatusOK)
+	if len(files.Entries) != 1 || files.Entries[0].Name != "draft.md" || files.RootPath != wantDir {
+		t.Fatalf("scratch files = %+v", files)
+	}
+	content := decodeBody[wsFileContentDTO](t, doWorkspaceReq(t, env.handler, http.MethodGet, "/api/projects/"+proj.ID+"/files/content?path=draft.md&session_id="+url.QueryEscape(sess.ID), nil), http.StatusOK)
+	if content.TotalLines != 1 {
+		t.Fatalf("scratch content = %+v", content)
+	}
+	// Project-level browsing without session_id still requires a bound project directory.
+	assertWorkspaceError(t, doWorkspaceReq(t, env.handler, http.MethodGet, "/api/projects/"+proj.ID+"/files", nil), http.StatusUnprocessableEntity, server.ErrCodeWorkspaceUnbound)
 }
 
 func TestWorkspaceHTTPValidationSecurityAndRedaction(t *testing.T) {

@@ -31,14 +31,17 @@ var (
 	// ErrWorkspaceUnbound indicates neither the session nor its project has a bound local directory.
 	ErrWorkspaceUnbound = errors.New("workspace: no local directory bound")
 	// ErrWorkspaceUntrusted indicates the bound directory has not been trusted or its trust was revoked.
+	// Since #148 file operations never return it (trust only gates loading of directory rules and Skills);
+	// it is retained for API error-mapping compatibility.
 	ErrWorkspaceUntrusted = errors.New("workspace: directory is not trusted")
 	// ErrWorkspaceMissing indicates the bound directory does not exist or is not accessible on disk.
 	ErrWorkspaceMissing = errors.New("workspace: bound directory is missing or inaccessible")
 	// ErrDedicatedWorkspaceMissing indicates a session's dedicated directory or worktree is missing
 	// or inaccessible on disk; callers must never fall back to the project default directory or CWD (#5 §3.2 #3).
 	ErrDedicatedWorkspaceMissing = fmt.Errorf("%w: dedicated session workspace is missing", ErrWorkspaceMissing)
-	// ErrPathEscape indicates a path attempts to escape the trusted workspace root via traversal,
-	// absolute path, or symbolic link.
+	// ErrPathEscape indicates a workspace-confined path (ReadFile/WriteFile/EditFile/ListDir, used by the
+	// read-only Files API) attempts to escape the workspace root via traversal, absolute path, or symbolic
+	// link. Tool path operations (ReadPath/WritePath/EditPath) are unfenced and never return it (#148).
 	ErrPathEscape = errors.New("workspace: path escapes workspace root")
 	// ErrVersionConflict indicates an optimistic concurrency check (ExpectedVersion or CreateOnly)
 	// failed because the file on disk changed or already exists (#5 §3.2 #8).

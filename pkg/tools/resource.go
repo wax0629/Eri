@@ -15,7 +15,8 @@ import (
 type ResourceKind string
 
 const (
-	// ResourceKindWorkspaceFile identifies a file path relative to the active workspace root.
+	// ResourceKindWorkspaceFile identifies a local file path (#148, aligned with pi): relative to the
+	// session working directory (may contain ".."), absolute, or "~"-prefixed.
 	ResourceKindWorkspaceFile ResourceKind = "workspace_file"
 	// ResourceKindBlob identifies an externalized oversized action output under <HomeDir>/blobs/.
 	ResourceKindBlob ResourceKind = "blob"
@@ -31,6 +32,7 @@ const (
 // (such as pkg/modules/workspace) can match resource scopes without importing pkg/tools.
 const (
 	TargetPrefixWorkspace = "workspace:"
+	TargetPrefixFile      = "file:"
 	TargetPrefixBlob      = "blob:"
 	TargetPrefixWeb       = "web:"
 	TargetPrefixMemory    = "memory:"
@@ -126,12 +128,16 @@ type ResourceTarget struct {
 //   - blob://<action_id> (or canonical blob:<action_id>) -> blob (ResolvedTarget: blob:<action_id>)
 //   - memory://<rel-path> (or canonical memory:<rel-path>) -> memory (ResolvedTarget: memory:<rel-path>)
 //   - skill://<rel-path> (or canonical skill:<rel-path>) -> skill (ResolvedTarget: skill:<rel-path>)
-//   - file://<rel-path>, canonical workspace:<rel-path>, or plain workspace relative path -> workspace_file (ResolvedTarget: workspace:<rel-path>)
+//   - absolute local paths (/abs, C:\abs), file:///abs, or canonical file:<abs> -> workspace_file
+//     (ResolvedTarget: file:<abs-path>)
+//   - ~ or ~/... (or canonical file:~/...) -> workspace_file (ResolvedTarget: file:~/<rel>)
+//   - file://<rel-path>, canonical workspace:<rel-path>, or plain relative path (".." allowed) ->
+//     workspace_file resolved against the session working directory (ResolvedTarget: workspace:<rel-path>)
 //
-// Empty strings, invalid UTF-8, control characters, unknown URI schemes, single-colon URIs
-// (such as file:/..., data:..., mailto:...) per RFC 3986 §4.2, nested canonical prefixes,
-// absolute paths, drive-qualified paths, and parent-directory escapes are rejected with
-// ErrInvalidResourceTarget.
+// File paths are intentionally unfenced (#148, aligned with pi). Empty strings, invalid UTF-8,
+// control characters, unknown URI schemes, single-colon URIs other than the canonical prefixes
+// (such as data:..., mailto:...) per RFC 3986 §4.2, drive-relative paths (c:foo), nested canonical
+// prefixes, and escapes in memory/skill/blob locators are rejected with ErrInvalidResourceTarget.
 func ParseResourceTarget(raw string) (ResourceTarget, error) {
 	if !utf8.ValidString(raw) {
 		return ResourceTarget{}, fmt.Errorf("%w: target must be valid UTF-8", ErrInvalidResourceTarget)
@@ -157,19 +163,25 @@ func ParseResourceTarget(raw string) (ResourceTarget, error) {
 		case "skill":
 			return parseRelativeSchemeTarget(raw, ResourceKindSkill, TargetPrefixSkill, rest)
 		case "file":
-			return parseCanonicalWorkspaceTarget(raw, rest)
+			return parseFileURITarget(raw, rest)
 		default:
 			return ResourceTarget{}, fmt.Errorf("%w: unsupported URI scheme %q", ErrInvalidResourceTarget, scheme)
 		}
 	}
 
+	if isDriveAbsolute(trimmed) {
+		return parseLocalPathTarget(raw, trimmed)
+	}
+
 	// RFC 3986 §4.2: a relative-path reference cannot contain a colon in its first path segment.
-	// Accept the five canonical ResolvedTarget prefixes idempotently (so echoed tool output headers
+	// Accept the canonical ResolvedTarget prefixes idempotently (so echoed tool output headers
 	// round-trip safely and stay properly classified) and reject all other single-colon URIs.
 	if prefix, rest, hasColon := splitFirstSegmentColon(trimmed); hasColon {
 		switch strings.ToLower(prefix) {
 		case "workspace":
 			return parseCanonicalWorkspaceTarget(raw, rest)
+		case "file":
+			return parseCanonicalFileTarget(raw, rest)
 		case "blob":
 			return parseBlobTarget(raw, rest)
 		case "web":
@@ -183,7 +195,85 @@ func ParseResourceTarget(raw string) (ResourceTarget, error) {
 		}
 	}
 
-	return parseWorkspaceTarget(raw, trimmed)
+	return parseLocalPathTarget(raw, trimmed)
+}
+
+// parseFileURITarget handles file://<rest>: an absolute rest (file:///abs) is a local absolute path,
+// otherwise rest is a working-directory-relative path (backward compatible).
+func parseFileURITarget(raw, rest string) (ResourceTarget, error) {
+	trimmed := strings.TrimSpace(rest)
+	if strings.HasPrefix(trimmed, "/") {
+		if isDriveAbsolute(trimmed[1:]) {
+			trimmed = trimmed[1:]
+		}
+		return parseAbsoluteLocalTarget(raw, trimmed)
+	}
+	return parseCanonicalWorkspaceTarget(raw, rest)
+}
+
+// parseCanonicalFileTarget accepts the canonical file:<abs> and file:~/... ResolvedTarget forms.
+func parseCanonicalFileTarget(raw, rest string) (ResourceTarget, error) {
+	trimmed := strings.TrimSpace(rest)
+	switch {
+	case isHomeRelativePath(trimmed):
+		return parseHomeLocalTarget(raw, trimmed)
+	case strings.HasPrefix(trimmed, "/") || isDriveAbsolute(trimmed):
+		return parseAbsoluteLocalTarget(raw, trimmed)
+	default:
+		return ResourceTarget{}, fmt.Errorf("%w: file target %q must be an absolute or ~ path", ErrInvalidResourceTarget, raw)
+	}
+}
+
+// parseLocalPathTarget classifies a plain local path as home-relative, absolute, or relative to the
+// session working directory.
+func parseLocalPathTarget(raw, trimmed string) (ResourceTarget, error) {
+	switch {
+	case isHomeRelativePath(trimmed):
+		return parseHomeLocalTarget(raw, trimmed)
+	case strings.HasPrefix(trimmed, "/") || isDriveAbsolute(trimmed):
+		return parseAbsoluteLocalTarget(raw, trimmed)
+	default:
+		return parseWorkspaceTarget(raw, trimmed)
+	}
+}
+
+func parseAbsoluteLocalTarget(raw, abs string) (ResourceTarget, error) {
+	slashed := strings.ReplaceAll(abs, `\`, "/")
+	var locator string
+	if isDriveAbsolute(slashed) {
+		locator = slashed[:2] + path.Clean(slashed[2:])
+	} else {
+		locator = path.Clean(slashed)
+	}
+	return ResourceTarget{
+		Kind:           ResourceKindWorkspaceFile,
+		Raw:            raw,
+		Locator:        locator,
+		ResolvedTarget: TargetPrefixFile + locator,
+	}, nil
+}
+
+func parseHomeLocalTarget(raw, homePath string) (ResourceTarget, error) {
+	rest := strings.ReplaceAll(homePath[1:], `\`, "/")
+	locator := "~" + path.Clean("/"+strings.TrimLeft(rest, "/"))
+	if locator == "~/" {
+		locator = "~"
+	}
+	return ResourceTarget{
+		Kind:           ResourceKindWorkspaceFile,
+		Raw:            raw,
+		Locator:        locator,
+		ResolvedTarget: TargetPrefixFile + locator,
+	}, nil
+}
+
+func isHomeRelativePath(s string) bool {
+	return s == "~" || strings.HasPrefix(s, "~/") || strings.HasPrefix(s, `~\`)
+}
+
+// isDriveAbsolute reports whether s is a Windows drive-qualified absolute path such as C:\x or C:/x.
+func isDriveAbsolute(s string) bool {
+	return len(s) >= 3 && hasDrivePrefix(s) && (s[2] == '/' || s[2] == '\\')
 }
 
 func splitFirstSegmentColon(s string) (prefix, rest string, ok bool) {
@@ -334,7 +424,7 @@ func formatRetryPath(locator string) string {
 }
 
 func parseWorkspaceTarget(raw, rel string) (ResourceTarget, error) {
-	clean, err := normalizeRelativeLocator(rel, "workspace")
+	clean, err := normalizeWorkingDirRelative(rel)
 	if err != nil {
 		return ResourceTarget{}, err
 	}
@@ -344,6 +434,29 @@ func parseWorkspaceTarget(raw, rel string) (ResourceTarget, error) {
 		Locator:        clean,
 		ResolvedTarget: TargetPrefixWorkspace + clean,
 	}, nil
+}
+
+// normalizeWorkingDirRelative cleans a path relative to the session working directory. Unlike
+// memory/skill locators, ".." segments are allowed (#148); absolute and drive-qualified forms are
+// handled by the caller and rejected here.
+func normalizeWorkingDirRelative(rawRel string) (string, error) {
+	const scope = "workspace"
+	trimmed := strings.TrimSpace(rawRel)
+	if trimmed == "" {
+		return "", fmt.Errorf("%w: %s path must not be empty", ErrInvalidResourceTarget, scope)
+	}
+	if hasDrivePrefix(trimmed) {
+		return "", fmt.Errorf("%w: %s path %q is drive-relative; use an absolute path such as C:\\dir\\file", ErrInvalidResourceTarget, scope, rawRel)
+	}
+	slashed := strings.ReplaceAll(trimmed, `\`, "/")
+	if strings.HasPrefix(slashed, "/") {
+		return "", fmt.Errorf("%w: %s path %q must be relative", ErrInvalidResourceTarget, scope, rawRel)
+	}
+	cleaned := path.Clean(slashed)
+	if cleaned == "." {
+		return "", fmt.Errorf("%w: %s path %q refers to the working directory itself", ErrInvalidResourceTarget, scope, rawRel)
+	}
+	return cleaned, nil
 }
 
 func normalizeRelativeLocator(rawRel, scope string) (string, error) {

@@ -529,10 +529,14 @@ func TestServeAndStandaloneRunShareHostWiring(t *testing.T) {
 		}
 	})
 
-	t.Run("standalone eri run wires Layer 1 prompt, standard tools, and workspace policy", func(t *testing.T) {
+	t.Run("standalone eri run wires Layer 1 prompt, standard tools, scratch dir, and unfenced absolute paths", func(t *testing.T) {
 		t.Parallel()
 
 		home := filepath.Join(t.TempDir(), "standalone-host-home")
+		outsideFile := filepath.Join(t.TempDir(), "outside.txt")
+		if err := os.WriteFile(outsideFile, []byte("from-outside\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
 		reg, err := model.OpenModelRegistry(filepath.Join(home, "models.json"))
 		if err != nil {
 			t.Fatal(err)
@@ -542,12 +546,15 @@ func TestServeAndStandaloneRunShareHostWiring(t *testing.T) {
 		}
 
 		var (
-			mu         sync.Mutex
-			turn       int
-			seenSystem string
-			seenTools  []string
-			sawBlocked bool
+			mu           sync.Mutex
+			turn         int
+			seenSystem   string
+			seenTools    []string
+			sawScratchOK bool
+			sawOutsideOK bool
 		)
+		writeArgs, _ := json.Marshal(map[string]any{"path": "draft.txt", "content": "scratch-ok\n"})
+		readAbsArgs, _ := json.Marshal(map[string]any{"path": outsideFile})
 		prov := &cliScriptedProvider{
 			streamFn: func(_ context.Context, req *model.GenerateRequest) (<-chan model.StreamEvent, error) {
 				mu.Lock()
@@ -560,20 +567,27 @@ func TestServeAndStandaloneRunShareHostWiring(t *testing.T) {
 				}
 				for _, m := range req.Messages {
 					for _, b := range m.Content {
-						if b.Type == model.BlockTypeToolResult && b.IsError && strings.Contains(b.ToolOutput, "no local workspace directory is bound") {
-							sawBlocked = true
+						if b.Type == model.BlockTypeToolResult && !b.IsError {
+							if b.ToolUseID == "tu_ws_1" && strings.Contains(b.ToolOutput, "draft.txt") {
+								sawScratchOK = true
+							}
+							if b.ToolUseID == "tu_ws_2" && strings.Contains(b.ToolOutput, "from-outside") {
+								sawOutsideOK = true
+							}
 						}
 					}
 				}
 				mu.Unlock()
 
-				ch := make(chan model.StreamEvent, 4)
+				ch := make(chan model.StreamEvent, 8)
 				if curTurn == 1 {
-					ch <- model.StreamEvent{Type: model.StreamEventToolUseStart, ToolUseID: "tu_ws_1", ToolName: "read"}
-					ch <- model.StreamEvent{Type: model.StreamEventToolUseEnd, ToolUseID: "tu_ws_1", ToolName: "read", ToolInput: json.RawMessage(`{"path":"README.md"}`)}
+					ch <- model.StreamEvent{Type: model.StreamEventToolUseStart, ToolUseID: "tu_ws_1", ToolName: "write"}
+					ch <- model.StreamEvent{Type: model.StreamEventToolUseEnd, ToolUseID: "tu_ws_1", ToolName: "write", ToolInput: writeArgs}
+					ch <- model.StreamEvent{Type: model.StreamEventToolUseStart, ToolUseID: "tu_ws_2", ToolName: "read"}
+					ch <- model.StreamEvent{Type: model.StreamEventToolUseEnd, ToolUseID: "tu_ws_2", ToolName: "read", ToolInput: readAbsArgs}
 					ch <- model.StreamEvent{Type: model.StreamEventDone, StopReason: model.StopReasonToolUse}
 				} else {
-					ch <- model.StreamEvent{Type: model.StreamEventTextDelta, Delta: "workspace-blocked-reported"}
+					ch <- model.StreamEvent{Type: model.StreamEventTextDelta, Delta: "standalone-pi-aligned-ok"}
 					ch <- model.StreamEvent{Type: model.StreamEventDone, StopReason: model.StopReasonStop}
 				}
 				close(ch)
@@ -584,7 +598,7 @@ func TestServeAndStandaloneRunShareHostWiring(t *testing.T) {
 		var stdout, stderr bytes.Buffer
 		code := runRunWithCoreOptions(
 			context.Background(),
-			[]string{"--home", home, "--model", "mock/m1", "inspect readme"},
+			[]string{"--home", home, "--model", "mock/m1", "write draft and read outside"},
 			nil,
 			&stdout,
 			&stderr,
@@ -594,8 +608,8 @@ func TestServeAndStandaloneRunShareHostWiring(t *testing.T) {
 		if code != 0 {
 			t.Fatalf("standalone eri run failed: code=%d stderr=%q", code, stderr.String())
 		}
-		if strings.TrimSpace(stdout.String()) != "workspace-blocked-reported" {
-			t.Fatalf("stdout = %q, want workspace-blocked-reported", stdout.String())
+		if strings.TrimSpace(stdout.String()) != "standalone-pi-aligned-ok" {
+			t.Fatalf("stdout = %q, want standalone-pi-aligned-ok", stdout.String())
 		}
 		mu.Lock()
 		defer mu.Unlock()
@@ -605,8 +619,15 @@ func TestServeAndStandaloneRunShareHostWiring(t *testing.T) {
 		if !slices.Equal(seenTools, []string{"edit", "read", "write"}) {
 			t.Fatalf("standalone tools = %v, want [edit read write]", seenTools)
 		}
-		if !sawBlocked {
-			t.Fatal("expected standalone workspace PolicyHook to block unbound read tool call")
+		if !sawScratchOK {
+			t.Fatal("expected relative write in unbound standalone session to succeed in scratch dir")
+		}
+		if !sawOutsideOK {
+			t.Fatal("expected absolute read outside scratch dir to succeed (#148)")
+		}
+		matches, err := filepath.Glob(filepath.Join(home, "scratch", "*", "draft.txt"))
+		if err != nil || len(matches) != 1 {
+			t.Fatalf("scratch draft.txt glob = (%v, %v), want 1 file under <home>/scratch/<session_id>/", matches, err)
 		}
 	})
 

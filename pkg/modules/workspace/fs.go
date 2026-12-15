@@ -411,31 +411,48 @@ func (m *Manager) effectiveIgnoredNames(extra []string, disableDefaults bool) ma
 	return ignored
 }
 
-// ReadFile reads a line-ranged slice of a file inside a trusted workspace and returns
-// its full-file SHA-256 version fingerprint for subsequent optimistic writes/edits.
+// ReadFile reads a line-ranged slice of a file inside the bound (or scratch) workspace root and returns
+// its full-file SHA-256 version fingerprint for subsequent optimistic writes/edits. req.Path must be a
+// workspace-relative path confined to the root (used by the read-only Files HTTP API). Tool file access
+// uses ReadPath instead.
 func (m *Manager) ReadFile(ctx context.Context, req ReadFileRequest) (ReadFileResult, error) {
 	if req.Offset < 0 || req.Limit < 0 || req.MaxBytes < 0 {
 		return ReadFileResult{}, fmt.Errorf("%w: offset, limit, and max_bytes must be >= 0", ErrInvalidInput)
 	}
-	relPath, err := NormalizeRelPath(req.Path)
+	t, err := m.workspaceTarget(ctx, req.SessionID, req.ProjectID, req.Path)
 	if err != nil {
 		return ReadFileResult{}, err
 	}
-	h, err := m.openRoot(ctx, req.SessionID, req.ProjectID)
-	if err != nil {
-		return ReadFileResult{}, err
-	}
-	defer h.close()
+	defer t.close()
+	return m.readTarget(t, req)
+}
 
+// ReadPath reads a line-ranged slice of a local file addressed with tool path semantics (#148, aligned
+// with pi): relative paths resolve against the session working directory, while absolute and
+// "~"-prefixed paths are used directly without any workspace fence.
+func (m *Manager) ReadPath(ctx context.Context, req ReadFileRequest) (ReadFileResult, error) {
+	if req.Offset < 0 || req.Limit < 0 || req.MaxBytes < 0 {
+		return ReadFileResult{}, fmt.Errorf("%w: offset, limit, and max_bytes must be >= 0", ErrInvalidInput)
+	}
+	t, err := m.hostTarget(ctx, req.SessionID, req.ProjectID, req.Path)
+	if err != nil {
+		return ReadFileResult{}, err
+	}
+	defer t.close()
+	return m.readTarget(t, req)
+}
+
+func (m *Manager) readTarget(t fileTarget, req ReadFileRequest) (ReadFileResult, error) {
+	h, relPath, display := t.h, t.rel, t.display
 	resolved, err := resolveRelPathInRoot(h.root, h.realRoot, relPath, true)
 	if err != nil {
 		return ReadFileResult{}, err
 	}
 	if !resolved.Exists {
-		return ReadFileResult{}, fmt.Errorf("%w: %s", ErrFileNotFound, relPath)
+		return ReadFileResult{}, fmt.Errorf("%w: %s", ErrFileNotFound, display)
 	}
 	if resolved.IsDir || resolved.CanonicalRel == "." {
-		return ReadFileResult{}, fmt.Errorf("%w: %s", ErrIsDirectory, relPath)
+		return ReadFileResult{}, fmt.Errorf("%w: %s", ErrIsDirectory, display)
 	}
 
 	lockKey := lockKeyForCanonical(h.realRoot, resolved.CanonicalRel)
@@ -448,13 +465,13 @@ func (m *Manager) ReadFile(ctx context.Context, req ReadFileRequest) (ReadFileRe
 		return ReadFileResult{}, err
 	}
 	if !actual.Exists {
-		return ReadFileResult{}, fmt.Errorf("%w: %s", ErrFileNotFound, relPath)
+		return ReadFileResult{}, fmt.Errorf("%w: %s", ErrFileNotFound, display)
 	}
 	if actual.IsDir || actual.CanonicalRel == "." {
-		return ReadFileResult{}, fmt.Errorf("%w: %s", ErrIsDirectory, relPath)
+		return ReadFileResult{}, fmt.Errorf("%w: %s", ErrIsDirectory, display)
 	}
 
-	data, info, err := readRegularFileBounded(h.root, actual.CanonicalRel, relPath, m.maxReadBytes)
+	data, info, err := readRegularFileBounded(h.root, actual.CanonicalRel, display, m.maxReadBytes)
 	if err != nil {
 		return ReadFileResult{}, err
 	}
@@ -463,8 +480,8 @@ func (m *Manager) ReadFile(ctx context.Context, req ReadFileRequest) (ReadFileRe
 	sizeBytes := info.Size()
 	if isBinaryContent(data) {
 		return ReadFileResult{
-			RelPath:        relPath,
-			ResolvedTarget: FormatResolvedTarget(relPath),
+			RelPath:        display,
+			ResolvedTarget: t.resolvedTarget,
 			Version:        version,
 			SizeBytes:      sizeBytes,
 			IsBinary:       true,
@@ -486,8 +503,8 @@ func (m *Manager) ReadFile(ctx context.Context, req ReadFileRequest) (ReadFileRe
 
 	content, totalLines, startLine, endLine, truncated := sliceTextLines(string(data), offset, limit, maxBytes)
 	return ReadFileResult{
-		RelPath:        relPath,
-		ResolvedTarget: FormatResolvedTarget(relPath),
+		RelPath:        display,
+		ResolvedTarget: t.resolvedTarget,
 		Content:        content,
 		Version:        version,
 		TotalLines:     totalLines,
@@ -499,7 +516,9 @@ func (m *Manager) ReadFile(ctx context.Context, req ReadFileRequest) (ReadFileRe
 	}, nil
 }
 
-// WriteFile atomically creates or overwrites a file inside a trusted workspace under a path-level lock.
+// WriteFile atomically creates or overwrites a file inside the bound (or scratch) workspace root under a
+// path-level lock. req.Path must be workspace-relative and confined to the root. Tool file access uses
+// WritePath instead.
 //
 // Invariant #5 §3.2 #8: when CreateOnly is true on an existing entry, or ExpectedVersion does not match
 // the current on-disk version (including when a previously existing file was deleted), WriteFile returns
@@ -516,10 +535,33 @@ func (m *Manager) WriteFile(ctx context.Context, req WriteFileRequest) (WriteFil
 	if err != nil {
 		return WriteFileResult{}, err
 	}
-	defer h.close()
+	t := fileTarget{h: h, rel: relPath, display: relPath, resolvedTarget: FormatResolvedTarget(relPath)}
+	defer t.close()
+	return m.writeTarget(t, req)
+}
 
+// WritePath atomically creates or overwrites a local file addressed with tool path semantics (#148):
+// relative to the session working directory, absolute, or "~"-prefixed, without a workspace fence.
+// Missing parent directories are created. Invariant #8 version checks are identical to WriteFile.
+func (m *Manager) WritePath(ctx context.Context, req WriteFileRequest) (WriteFileResult, error) {
+	if int64(len(req.Content)) > m.maxWriteBytes {
+		return WriteFileResult{}, fmt.Errorf("%w: write content (%d bytes) exceeds limit (%d bytes)", ErrFileTooLarge, len(req.Content), m.maxWriteBytes)
+	}
+	t, err := m.hostTarget(ctx, req.SessionID, req.ProjectID, req.Path)
+	if err != nil {
+		return WriteFileResult{}, err
+	}
+	defer t.close()
+	return m.writeTarget(t, req)
+}
+
+func (m *Manager) writeTarget(t fileTarget, req WriteFileRequest) (WriteFileResult, error) {
+	h, relPath, display := t.h, t.rel, t.display
+	if relPath == "." {
+		return WriteFileResult{}, fmt.Errorf("%w: %s", ErrIsDirectory, display)
+	}
 	var result WriteFileResult
-	err = withWriteLock(h.root, h.realRoot, relPath, func(resolved resolvedRelPath) error {
+	err := withWriteLock(h.root, h.realRoot, relPath, func(resolved resolvedRelPath) error {
 		var (
 			created       bool
 			oldContent    string
@@ -532,27 +574,27 @@ func (m *Manager) WriteFile(ctx context.Context, req WriteFileRequest) (WriteFil
 		switch {
 		case lerr == nil:
 			if linfo.IsDir() || (resolved.Exists && resolved.IsDir) || resolved.CanonicalRel == "." {
-				return fmt.Errorf("%w: %s", ErrIsDirectory, relPath)
+				return fmt.Errorf("%w: %s", ErrIsDirectory, display)
 			}
 			// Check CreateOnly before dangling-symlink / content checks so any occupied path
 			// consistently reports ErrVersionConflict.
 			if req.CreateOnly {
-				return fmt.Errorf("%w: file %q already exists", ErrVersionConflict, relPath)
+				return fmt.Errorf("%w: file %q already exists", ErrVersionConflict, display)
 			}
 			if linfo.Mode()&os.ModeSymlink != 0 && !resolved.Exists {
-				return fmt.Errorf("%w: %q is a dangling symlink; write the target path directly or remove the symlink", ErrInvalidInput, relPath)
+				return fmt.Errorf("%w: %q is a dangling symlink; write the target path directly or remove the symlink", ErrInvalidInput, display)
 			}
 			if !resolved.Mode.IsRegular() {
-				return fmt.Errorf("%w: %s is not a regular file", ErrInvalidInput, relPath)
+				return fmt.Errorf("%w: %s is not a regular file", ErrInvalidInput, display)
 			}
 
-			oldBytes, statInfo, err := readRegularFileBounded(h.root, resolved.CanonicalRel, relPath, m.maxReadBytes)
+			oldBytes, statInfo, err := readRegularFileBounded(h.root, resolved.CanonicalRel, display, m.maxReadBytes)
 			if err != nil {
 				return err
 			}
 			currentVersion := ContentVersion(oldBytes)
 			if req.ExpectedVersion != "" && req.ExpectedVersion != currentVersion {
-				return fmt.Errorf("%w: file %q version mismatch (expected %s, current %s)", ErrVersionConflict, relPath, req.ExpectedVersion, currentVersion)
+				return fmt.Errorf("%w: file %q version mismatch (expected %s, current %s)", ErrVersionConflict, display, req.ExpectedVersion, currentVersion)
 			}
 			created = false
 			oldContent = string(oldBytes)
@@ -567,7 +609,7 @@ func (m *Manager) WriteFile(ctx context.Context, req WriteFileRequest) (WriteFil
 				return err
 			}
 			if req.ExpectedVersion != "" {
-				return fmt.Errorf("%w: file %q does not exist (expected %s)", ErrVersionConflict, relPath, req.ExpectedVersion)
+				return fmt.Errorf("%w: file %q does not exist (expected %s)", ErrVersionConflict, display, req.ExpectedVersion)
 			}
 			if err := ensureParentDirs(h.root, h.realRoot, path.Dir(relPath), true); err != nil {
 				return err
@@ -577,13 +619,13 @@ func (m *Manager) WriteFile(ctx context.Context, req WriteFileRequest) (WriteFil
 				return err
 			}
 			if post.CanonicalRel == "." {
-				return fmt.Errorf("%w: %s", ErrIsDirectory, relPath)
+				return fmt.Errorf("%w: %s", ErrIsDirectory, display)
 			}
 			canonWriteRel = post.CanonicalRel
 			created = true
 
 		default:
-			return classifyRootErr(relPath, lerr)
+			return classifyRootErr(display, lerr)
 		}
 
 		newBytes := []byte(req.Content)
@@ -592,10 +634,10 @@ func (m *Manager) WriteFile(ctx context.Context, req WriteFileRequest) (WriteFil
 		}
 
 		newVersion := ContentVersion(newBytes)
-		diff := BuildUnifiedDiff(relPath, oldContent, req.Content, created)
+		diff := BuildUnifiedDiff(display, oldContent, req.Content, created)
 		result = WriteFileResult{
-			RelPath:         relPath,
-			ResolvedTarget:  FormatResolvedTarget(relPath),
+			RelPath:         display,
+			ResolvedTarget:  t.resolvedTarget,
 			Created:         created,
 			PreviousVersion: prevVersion,
 			Version:         newVersion,
@@ -610,54 +652,76 @@ func (m *Manager) WriteFile(ctx context.Context, req WriteFileRequest) (WriteFil
 	return result, nil
 }
 
-// EditFile performs an optimistic-locked exact text replacement on an existing text file,
-// writing the updated content atomically and returning a standard unified diff + stable EditDiffRef.
+// EditFile performs an optimistic-locked exact text replacement on an existing text file inside the bound
+// (or scratch) workspace root, writing the updated content atomically and returning a standard unified
+// diff + stable EditDiffRef. Tool file access uses EditPath instead.
 func (m *Manager) EditFile(ctx context.Context, req EditFileRequest) (EditFileResult, error) {
+	if err := validateEditRequest(req); err != nil {
+		return EditFileResult{}, err
+	}
+	t, err := m.workspaceTarget(ctx, req.SessionID, req.ProjectID, req.Path)
+	if err != nil {
+		return EditFileResult{}, err
+	}
+	defer t.close()
+	return m.editTarget(t, req)
+}
+
+// EditPath performs EditFile semantics on a local file addressed with tool path semantics (#148):
+// relative to the session working directory, absolute, or "~"-prefixed, without a workspace fence.
+func (m *Manager) EditPath(ctx context.Context, req EditFileRequest) (EditFileResult, error) {
+	if err := validateEditRequest(req); err != nil {
+		return EditFileResult{}, err
+	}
+	t, err := m.hostTarget(ctx, req.SessionID, req.ProjectID, req.Path)
+	if err != nil {
+		return EditFileResult{}, err
+	}
+	defer t.close()
+	return m.editTarget(t, req)
+}
+
+func validateEditRequest(req EditFileRequest) error {
 	if req.OldText == "" {
-		return EditFileResult{}, fmt.Errorf("%w: old_text is required", ErrInvalidInput)
+		return fmt.Errorf("%w: old_text is required", ErrInvalidInput)
 	}
 	if req.OldText == req.NewText {
-		return EditFileResult{}, fmt.Errorf("%w: old_text and new_text are identical", ErrInvalidInput)
+		return fmt.Errorf("%w: old_text and new_text are identical", ErrInvalidInput)
 	}
-	relPath, err := NormalizeRelPath(req.Path)
-	if err != nil {
-		return EditFileResult{}, err
-	}
-	h, err := m.openRoot(ctx, req.SessionID, req.ProjectID)
-	if err != nil {
-		return EditFileResult{}, err
-	}
-	defer h.close()
+	return nil
+}
 
+func (m *Manager) editTarget(t fileTarget, req EditFileRequest) (EditFileResult, error) {
+	h, relPath, display := t.h, t.rel, t.display
 	var result EditFileResult
-	err = withWriteLock(h.root, h.realRoot, relPath, func(resolved resolvedRelPath) error {
+	err := withWriteLock(h.root, h.realRoot, relPath, func(resolved resolvedRelPath) error {
 		if !resolved.Exists {
-			return fmt.Errorf("%w: %s", ErrFileNotFound, relPath)
+			return fmt.Errorf("%w: %s", ErrFileNotFound, display)
 		}
 		if resolved.IsDir || resolved.CanonicalRel == "." {
-			return fmt.Errorf("%w: %s", ErrIsDirectory, relPath)
+			return fmt.Errorf("%w: %s", ErrIsDirectory, display)
 		}
 		if !resolved.Mode.IsRegular() {
-			return fmt.Errorf("%w: %s is not a regular file", ErrInvalidInput, relPath)
+			return fmt.Errorf("%w: %s is not a regular file", ErrInvalidInput, display)
 		}
 
-		oldBytes, statInfo, err := readRegularFileBounded(h.root, resolved.CanonicalRel, relPath, m.maxReadBytes)
+		oldBytes, statInfo, err := readRegularFileBounded(h.root, resolved.CanonicalRel, display, m.maxReadBytes)
 		if err != nil {
 			return err
 		}
 		if isBinaryContent(oldBytes) {
-			return fmt.Errorf("%w: %s", ErrBinaryFile, relPath)
+			return fmt.Errorf("%w: %s", ErrBinaryFile, display)
 		}
 
 		currentVersion := ContentVersion(oldBytes)
 		if req.ExpectedVersion != "" && req.ExpectedVersion != currentVersion {
-			return fmt.Errorf("%w: file %q version mismatch (expected %s, current %s)", ErrVersionConflict, relPath, req.ExpectedVersion, currentVersion)
+			return fmt.Errorf("%w: file %q version mismatch (expected %s, current %s)", ErrVersionConflict, display, req.ExpectedVersion, currentVersion)
 		}
 
 		oldContent := string(oldBytes)
 		firstIdx := strings.Index(oldContent, req.OldText)
 		if firstIdx < 0 {
-			return fmt.Errorf("%w: %s", ErrEditTargetNotFound, relPath)
+			return fmt.Errorf("%w: %s", ErrEditTargetNotFound, display)
 		}
 
 		var (
@@ -674,7 +738,7 @@ func (m *Manager) EditFile(ctx context.Context, req EditFileRequest) (EditFileRe
 		} else {
 			// Detect overlapping matches (e.g., OldText "aa" in "aaa") as ambiguous for single edits.
 			if strings.Contains(oldContent[firstIdx+1:], req.OldText) {
-				return fmt.Errorf("%w: %s (multiple matches)", ErrEditTargetAmbiguous, relPath)
+				return fmt.Errorf("%w: %s (multiple matches)", ErrEditTargetAmbiguous, display)
 			}
 			if err := checkReplacedSizeLimit(len(oldContent), len(req.OldText), len(req.NewText), 1, m.maxWriteBytes); err != nil {
 				return err
@@ -693,10 +757,10 @@ func (m *Manager) EditFile(ctx context.Context, req EditFileRequest) (EditFileRe
 		}
 
 		newVersion := ContentVersion(newBytes)
-		diff := BuildUnifiedDiff(relPath, oldContent, newContent, false)
+		diff := BuildUnifiedDiff(display, oldContent, newContent, false)
 		result = EditFileResult{
-			RelPath:         relPath,
-			ResolvedTarget:  FormatResolvedTarget(relPath),
+			RelPath:         display,
+			ResolvedTarget:  t.resolvedTarget,
 			PreviousVersion: currentVersion,
 			Version:         newVersion,
 			Replacements:    replacements,
@@ -848,6 +912,9 @@ func resolveRelPathInRoot(root *os.Root, realRoot, relPath string, followFinal b
 	finalSymlink := false
 	missing := false
 	var lastInfo os.FileInfo
+	// Beneath a filesystem root (tool host paths, #148) there is nothing to escape: ".." at the root
+	// stays at the root and absolute symlink targets on the same volume restart resolution from it.
+	fsRoot := isFilesystemRoot(realRoot)
 
 	for len(queue) > 0 {
 		seg := queue[0]
@@ -857,6 +924,9 @@ func resolveRelPathInRoot(root *os.Root, realRoot, relPath string, followFinal b
 		}
 		if seg == ".." {
 			if len(stack) == 0 {
+				if fsRoot {
+					continue
+				}
 				return resolvedRelPath{}, fmt.Errorf("%w: path %q traverses above workspace root", ErrPathEscape, relPath)
 			}
 			stack = stack[:len(stack)-1]
@@ -909,7 +979,12 @@ func resolveRelPathInRoot(root *os.Root, realRoot, relPath string, followFinal b
 				return resolvedRelPath{}, fmt.Errorf("%w: invalid symlink target at %q", ErrPathEscape, nextRel)
 			}
 			if filepath.IsAbs(linkTarget) || strings.HasPrefix(linkTarget, "/") || strings.HasPrefix(linkTarget, "\\") || hasWindowsDrivePrefix(linkTarget) {
-				return resolvedRelPath{}, fmt.Errorf("%w: absolute symlink %q is forbidden", ErrPathEscape, nextRel)
+				vol := filepath.VolumeName(linkTarget)
+				if !fsRoot || !strings.EqualFold(vol, filepath.VolumeName(realRoot)) {
+					return resolvedRelPath{}, fmt.Errorf("%w: absolute symlink %q is forbidden", ErrPathEscape, nextRel)
+				}
+				stack = stack[:0]
+				linkTarget = strings.TrimLeft(linkTarget[len(vol):], `/\`)
 			}
 
 			linkParts := strings.Split(strings.ReplaceAll(linkTarget, "\\", "/"), "/")
@@ -922,7 +997,7 @@ func resolveRelPathInRoot(root *os.Root, realRoot, relPath string, followFinal b
 		}
 
 		if !linfo.IsDir() && len(queue) > 0 {
-			if queueEscapesDepth(len(stack)+1, queue) {
+			if !fsRoot && queueEscapesDepth(len(stack)+1, queue) {
 				return resolvedRelPath{}, fmt.Errorf("%w: path %q traverses above workspace root", ErrPathEscape, relPath)
 			}
 			return resolvedRelPath{}, fmt.Errorf("%w: %s is not a directory", ErrNotDirectory, nextRel)

@@ -203,7 +203,7 @@ func mapDomainError(err error) APIError {
 		return APIError{
 			Status:  http.StatusForbidden,
 			Code:    ErrCodeForbidden,
-			Message: "path escapes trusted workspace root",
+			Message: "path escapes workspace root",
 			Details: map[string]any{"reason": workspace.ReasonPathEscape},
 		}
 	}

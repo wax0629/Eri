@@ -6,12 +6,19 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"path/filepath"
+	"strings"
 	"time"
 
 	"github.com/wax0629/eri/pkg/core/store"
 )
 
-// Blocking reason codes reported by WorkspaceStatus and PolicyHook metadata.
+const scratchDirPerm os.FileMode = 0o700
+
+// Blocking reason codes reported by WorkspaceStatus and returned workspace errors.
+//
+// Since #148, ReasonWorkspaceUntrusted is no longer reported as a blocking reason: trust only
+// gates loading of directory rules and Skills, never file access.
 const (
 	ReasonWorkspaceUnbound          = "workspace_unbound"
 	ReasonWorkspaceUntrusted        = "workspace_untrusted"
@@ -21,7 +28,9 @@ const (
 	ReasonInvalidPath               = "invalid_path"
 )
 
-// ResolvedWorkspace describes an active, trusted, ready-on-disk workspace root.
+// ResolvedWorkspace describes the effective, ready-on-disk working directory of a session or project.
+// Source is ScopeSession (dedicated), ScopeProject, or ScopeScratch (automatic scratch directory,
+// zero Binding).
 type ResolvedWorkspace struct {
 	Binding   Binding      `json:"binding"`
 	Source    BindingScope `json:"source"`
@@ -29,8 +38,9 @@ type ResolvedWorkspace struct {
 	Dedicated bool         `json:"dedicated"`
 }
 
-// Status summarizes the local binding, directory readiness, and trust state
-// for a project or session without erroring on unbound, untrusted, or missing directories.
+// Status summarizes the effective working directory, directory readiness, and rule-loading trust
+// state for a project or session without erroring on unbound or missing directories.
+// For sessions resolving to an automatic scratch directory, Bound is false and Source is ScopeScratch.
 type Status struct {
 	Bound          bool         `json:"bound"`
 	Source         BindingScope `json:"source,omitempty"`
@@ -42,8 +52,8 @@ type Status struct {
 	BlockingReason string       `json:"blocking_reason,omitempty"`
 }
 
-// TrustBinding grants one-time trust to an existing project or session directory binding.
-// The bound directory must currently exist and be accessible on disk.
+// TrustBinding grants one-time trust to an existing project or session directory binding, allowing
+// the directory's rules and Skills to be loaded (#148). The bound directory must currently exist.
 func (m *Manager) TrustBinding(ctx context.Context, scope BindingScope, scopeID string) (Binding, error) {
 	if err := m.requireReady(); err != nil {
 		return Binding{}, err
@@ -86,8 +96,8 @@ func (m *Manager) TrustBinding(ctx context.Context, scope BindingScope, scopeID 
 	return updated.Clone(), nil
 }
 
-// RevokeTrust immediately revokes trust for an existing project or session directory binding.
-// All subsequent workspace operations and policy evaluations are blocked immediately.
+// RevokeTrust immediately revokes trust for an existing project or session directory binding so its
+// rules and Skills stop being loaded. File access is unaffected (#148).
 func (m *Manager) RevokeTrust(ctx context.Context, scope BindingScope, scopeID string) (Binding, error) {
 	if err := m.requireReady(); err != nil {
 		return Binding{}, err
@@ -126,11 +136,13 @@ func (m *Manager) RevokeTrust(ctx context.Context, scope BindingScope, scopeID s
 	return updated.Clone(), nil
 }
 
-// ResolveSessionWorkspace resolves the active, trusted, ready-on-disk workspace for sessionID.
+// ResolveSessionWorkspace resolves the effective, ready-on-disk working directory for sessionID:
+// dedicated session directory, then project directory, then (when WithScratchRoot is configured)
+// an automatically created scratch directory. Trust does not affect resolution (#148).
 //
-// Invariant #5 §3.2 #3: if sessionID has a dedicated session binding record, resolution strictly
-// uses that binding and NEVER falls back to the project default directory or process CWD when
-// the dedicated directory is untrusted or missing/inaccessible on disk.
+// Invariant #5 §3.2 #3 (narrowed by #148): if sessionID has a dedicated session binding record,
+// resolution strictly uses that binding and NEVER falls back to the project directory, scratch
+// directory, or process CWD when the dedicated directory is missing/inaccessible on disk.
 // Returns store.ErrNotFound when sessionID does not exist.
 func (m *Manager) ResolveSessionWorkspace(ctx context.Context, sessionID string) (ResolvedWorkspace, error) {
 	if err := m.requireReady(); err != nil {
@@ -185,12 +197,12 @@ func (m *Manager) ResolveSessionWorkspace(ctx context.Context, sessionID string)
 		return ResolvedWorkspace{}, err
 	}
 	if !found {
-		return ResolvedWorkspace{}, fmt.Errorf("%w: session %s has no bound workspace", ErrWorkspaceUnbound, sessionID)
+		return m.resolveScratchOrUnbound(sessionID)
 	}
 	return finalizeResolvedWorkspace(binding, dedicated)
 }
 
-// ResolveProjectWorkspace resolves the active, trusted, ready-on-disk default workspace for projectID.
+// ResolveProjectWorkspace resolves the ready-on-disk default directory bound to projectID.
 // Returns store.ErrNotFound when projectID does not exist.
 func (m *Manager) ResolveProjectWorkspace(ctx context.Context, projectID string) (ResolvedWorkspace, error) {
 	if err := m.requireReady(); err != nil {
@@ -222,7 +234,7 @@ func (m *Manager) ResolveProjectWorkspace(ctx context.Context, projectID string)
 	return finalizeResolvedWorkspace(binding, false)
 }
 
-// InspectProjectWorkspace returns the current binding, trust, and disk readiness status for projectID.
+// InspectProjectWorkspace returns the current binding, rule-loading trust, and disk readiness status for projectID.
 // Returns store.ErrNotFound when projectID does not exist.
 func (m *Manager) InspectProjectWorkspace(ctx context.Context, projectID string) (Status, error) {
 	if err := m.requireReady(); err != nil {
@@ -253,8 +265,9 @@ func (m *Manager) InspectProjectWorkspace(ctx context.Context, projectID string)
 	return buildWorkspaceStatus(binding, false), nil
 }
 
-// InspectSessionWorkspace returns the effective binding, trust, and disk readiness status for sessionID.
-// If a dedicated session binding exists, it is inspected exclusively without falling back to the project binding (#5 §3.2 #3).
+// InspectSessionWorkspace returns the effective working directory, rule-loading trust, and disk readiness
+// status for sessionID. If a dedicated session binding exists, it is inspected exclusively without falling
+// back (#5 §3.2 #3). Unbound sessions report the scratch directory when WithScratchRoot is configured.
 // Returns store.ErrNotFound when sessionID does not exist.
 func (m *Manager) InspectSessionWorkspace(ctx context.Context, sessionID string) (Status, error) {
 	if err := m.requireReady(); err != nil {
@@ -305,6 +318,16 @@ func (m *Manager) InspectSessionWorkspace(ctx context.Context, sessionID string)
 		return Status{}, err
 	}
 	if !found {
+		if dir, ok := m.scratchDir(sessionID); ok {
+			info, statErr := os.Stat(dir)
+			return Status{
+				Bound:    false,
+				Source:   ScopeScratch,
+				RootPath: dir,
+				Trusted:  true,
+				DirReady: statErr == nil && info.IsDir(),
+			}, nil
+		}
 		return Status{Bound: false, BlockingReason: ReasonWorkspaceUnbound}, nil
 	}
 	return buildWorkspaceStatus(binding, dedicated), nil
@@ -368,7 +391,7 @@ func (m *Manager) resolveTargetWorkspace(ctx context.Context, sessionID, project
 			return ResolvedWorkspace{}, err
 		}
 		if !found {
-			return ResolvedWorkspace{}, fmt.Errorf("%w: session %s has no bound workspace", ErrWorkspaceUnbound, sessionID)
+			return m.resolveScratchOrUnbound(sessionID)
 		}
 		return finalizeResolvedWorkspace(binding, dedicated)
 	}
@@ -378,10 +401,37 @@ func (m *Manager) resolveTargetWorkspace(ctx context.Context, sessionID, project
 	return ResolvedWorkspace{}, fmt.Errorf("%w: session_id or project_id is required", ErrInvalidInput)
 }
 
-func finalizeResolvedWorkspace(binding Binding, dedicated bool) (ResolvedWorkspace, error) {
-	if !binding.Trusted {
-		return ResolvedWorkspace{}, fmt.Errorf("%w: %s %s (%s)", ErrWorkspaceUntrusted, binding.Scope, binding.ScopeID, binding.RootPath)
+// scratchDir returns the scratch working directory path for sessionID when scratch support is
+// configured and sessionID is a safe single path segment.
+func (m *Manager) scratchDir(sessionID string) (string, bool) {
+	if m == nil || m.scratchRoot == "" {
+		return "", false
 	}
+	if sessionID == "" || sessionID == "." || sessionID == ".." || strings.ContainsAny(sessionID, `/\:`) {
+		return "", false
+	}
+	return filepath.Join(m.scratchRoot, sessionID), true
+}
+
+// resolveScratchOrUnbound lazily creates and returns the scratch working directory for sessionID,
+// or ErrWorkspaceUnbound when scratch support is not configured.
+func (m *Manager) resolveScratchOrUnbound(sessionID string) (ResolvedWorkspace, error) {
+	dir, ok := m.scratchDir(sessionID)
+	if !ok {
+		return ResolvedWorkspace{}, fmt.Errorf("%w: session %s has no bound workspace", ErrWorkspaceUnbound, sessionID)
+	}
+	if err := os.MkdirAll(dir, scratchDirPerm); err != nil {
+		return ResolvedWorkspace{}, fmt.Errorf("%w: create scratch directory %s: %w", ErrWorkspaceMissing, dir, err)
+	}
+	if err := ensureBoundDirReady(ScopeScratch, dir); err != nil {
+		return ResolvedWorkspace{}, err
+	}
+	return ResolvedWorkspace{Source: ScopeScratch, RootPath: dir}, nil
+}
+
+// finalizeResolvedWorkspace verifies the bound directory is ready on disk. Trust is intentionally
+// not checked: since #148 trust only gates loading of directory rules and Skills.
+func finalizeResolvedWorkspace(binding Binding, dedicated bool) (ResolvedWorkspace, error) {
 	if err := ensureBoundDirReady(binding.Scope, binding.RootPath); err != nil {
 		return ResolvedWorkspace{}, err
 	}
@@ -399,8 +449,6 @@ func buildWorkspaceStatus(binding Binding, dedicated bool) Status {
 	dirReady := ensureBoundDirReady(cp.Scope, cp.RootPath) == nil
 	reason := ""
 	switch {
-	case !cp.Trusted:
-		reason = ReasonWorkspaceUntrusted
 	case !dirReady && dedicated:
 		reason = ReasonDedicatedWorkspaceMissing
 	case !dirReady:

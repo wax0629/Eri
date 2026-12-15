@@ -104,8 +104,8 @@ func TestReadTool_SchemaIsolationAndClassifyCall(t *testing.T) {
 		{"trailing_json_object", `{"path":"a.go"}{"extra":1}`},
 		{"negative_offset", `{"path":"a.go","offset":-1}`},
 		{"negative_limit", `{"path":"a.go","limit":-5}`},
-		{"parent_escape", `{"path":"../etc/passwd"}`},
-		{"single_colon_file_uri", `{"path":"file:/etc/passwd"}`},
+		{"canonical_file_relative", `{"path":"file:relative.txt"}`},
+		{"drive_relative", `{"path":"c:foo.txt"}`},
 	}
 
 	for _, tc := range invalidCases {
@@ -278,7 +278,7 @@ func TestReadTool_BlobWebKnowledgeAndMissingBackends(t *testing.T) {
 	}
 
 	// Invalid arguments return IsError result cleanly.
-	badRes, err := unwired.Execute(ctx, core.Call{Input: json.RawMessage(`{"path":"../escape"}`)})
+	badRes, err := unwired.Execute(ctx, core.Call{Input: json.RawMessage(`{"path":"file:escape"}`)})
 	if err != nil || !badRes.IsError || badRes.Metadata["error_code"] != "invalid_arguments" {
 		t.Fatalf("invalid args res=%+v err=%v", badRes, err)
 	}

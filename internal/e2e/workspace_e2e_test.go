@@ -114,67 +114,73 @@ type wsE2ERunActionsDTO struct {
 }
 
 // TestE2EWorkspaceLifecycleToolsConflictAndRevoke exercises the complete offline $0 Slice 2A
-// closed loop through production host assembly (cli.NewHostRuntime + server.WithWorkspace):
-//  1. Unbound & untrusted workspace blocks tool execution as BLOCKED while pure chat still works;
-//  2. HTTP bind + one-time trust unlocks read/write/edit to modify real files on disk, verified
-//     via GET /api/projects/{id}/files & /files/content and persisted Action ACCEPTED + edit_diff_ref;
+// closed loop through production host assembly (cli.NewHostRuntime + server.WithWorkspace)
+// aligned with #148 (pi-style unfenced file tools, automatic scratch dir, narrowed trust):
+//  1. Unbound session gets an automatic scratch working directory for relative tool paths and can
+//     read/write absolute host paths outside the scratch directory;
+//  2. Binding a project directory WITHOUT trusting unlocks project-relative read/write/edit and
+//     HTTP GET /files & /files/content immediately, persisting ACCEPTED + edit_diff_ref;
 //  3. External concurrent disk modification triggers optimistic version conflict on edit/write
 //     without overwriting the external content (Issue #5 §3.2 #8);
-//  4. Revoking trust immediately blocks both HTTP /files* and subsequent model tool calls as BLOCKED;
+//  4. Granting and revoking trust updates persisted trust state (for rule/Skill loading) without
+//     blocking HTTP /files* or subsequent model tool calls;
 //  5. Layer 1 base system prompt and sorted tool declarations remain byte-stable across all turns (#5 §3.2 #5).
 func TestE2EWorkspaceLifecycleToolsConflictAndRevoke(t *testing.T) {
 	t.Parallel()
 
 	home := filepath.Join(t.TempDir(), "ws-e2e-home")
 	projDir := t.TempDir()
+	outsideFile := filepath.Join(t.TempDir(), "outside-note.txt")
 
 	const (
-		seedAppGo     = "package app\n\nconst Greeting = \"hello\"\n"
-		editedAppGo   = "package app\n\nconst Greeting = \"hello eri\"\n"
-		externalAppGo = "package app\n\nconst Greeting = \"external-concurrent-edit\"\n"
-		createdDocMD  = "# Notes\nCreated by Eri write tool.\n"
+		seedAppGo      = "package app\n\nconst Greeting = \"hello\"\n"
+		editedAppGo    = "package app\n\nconst Greeting = \"hello eri\"\n"
+		externalAppGo  = "package app\n\nconst Greeting = \"external-concurrent-edit\"\n"
+		postRevokeApp  = "package app\n\nconst Greeting = \"edited-after-revoke\"\n"
+		createdDocMD   = "# Notes\nCreated by Eri write tool.\n"
+		scratchDraftMD = "# Scratch Draft\nAuto-provisioned per session.\n"
+		outsideSeed    = "external host content\n"
 	)
 	if err := os.WriteFile(filepath.Join(projDir, "app.go"), []byte(seedAppGo), 0o600); err != nil {
 		t.Fatalf("seed app.go: %v", err)
+	}
+	if err := os.WriteFile(outsideFile, []byte(outsideSeed), 0o600); err != nil {
+		t.Fatalf("seed outsideFile: %v", err)
 	}
 	vSeed := workspace.ContentVersion([]byte(seedAppGo))
 	vAfterEdit := workspace.ContentVersion([]byte(editedAppGo))
 	vExternal := workspace.ContentVersion([]byte(externalAppGo))
 
-	// Script all ReplayProvider turns across the 5 E2E runs:
-	// - Run 1 (unbound pure chat): 1 turn, plain text stop.
-	// - Run 2 (bound but untrusted): turn 1 attempts write (BLOCKED), turn 2 reports blocker.
-	// - Run 3 (trusted): turn 1 calls read(app.go), turn 2 calls write(notes.md) + edit(app.go, expected_version=vSeed), turn 3 summarizes.
-	// - Run 4 (concurrent external modification): turn 1 calls edit + write with stale expected_version=vAfterEdit (both version_conflict), turn 2 reports conflict.
-	// - Run 5 (trust revoked): turn 1 attempts read + edit (both BLOCKED), turn 2 reports revocation.
+	// Script all ReplayProvider turns across the 4 E2E runs:
+	// - Run 1 (unbound session): turn 1 writes relative scratch draft + reads absolute outside file, turn 2 summarizes.
+	// - Run 2 (bound untrusted project): turn 1 reads app.go, turn 2 writes docs/notes.md + edits app.go (vSeed), turn 3 summarizes.
+	// - Run 3 (concurrent external modification): turn 1 edits + writes with stale vAfterEdit (both version_conflict), turn 2 reports conflict.
+	// - Run 4 (trust revoked): turn 1 reads + edits app.go (both ACCEPTED since trust only gates rules/Skills), turn 2 summarizes.
 	replay := &capturingReplayProvider{
 		inner: model.NewReplayProvider([]model.ReplayTurn{
-			// Run 1: pure chat while unbound.
+			// Run 1 Step 1: unbound session -> relative write lands in scratch dir; absolute read reaches outsideFile.
 			{
 				Events: []model.StreamEvent{
-					{Type: model.StreamEventTextDelta, Delta: "pure-chat-ok"},
-					{Type: model.StreamEventDone, StopReason: model.StopReasonStop},
-				},
-			},
-			// Run 2 Step 1: untrusted write attempt -> BLOCKED by workspace PolicyHook.
-			{
-				Events: []model.StreamEvent{
-					{Type: model.StreamEventToolUseStart, ToolUseID: "tu_untrusted_w", ToolName: "write"},
-					{Type: model.StreamEventToolUseEnd, ToolUseID: "tu_untrusted_w", ToolName: "write", ToolInput: e2eJSONRaw(t, map[string]any{
-						"path":    "blocked.txt",
-						"content": "should never touch disk",
+					{Type: model.StreamEventToolUseStart, ToolUseID: "tu_scratch_w", ToolName: "write"},
+					{Type: model.StreamEventToolUseEnd, ToolUseID: "tu_scratch_w", ToolName: "write", ToolInput: e2eJSONRaw(t, map[string]any{
+						"path":    "draft.md",
+						"content": scratchDraftMD,
+					})},
+					{Type: model.StreamEventToolUseStart, ToolUseID: "tu_abs_r", ToolName: "read"},
+					{Type: model.StreamEventToolUseEnd, ToolUseID: "tu_abs_r", ToolName: "read", ToolInput: e2eJSONRaw(t, map[string]any{
+						"path": outsideFile,
 					})},
 					{Type: model.StreamEventDone, StopReason: model.StopReasonToolUse},
 				},
 			},
-			// Run 2 Step 2: report blocker honestly.
+			// Run 1 Step 2: finish summary.
 			{
 				Events: []model.StreamEvent{
-					{Type: model.StreamEventTextDelta, Delta: "blocked-untrusted-reported"},
+					{Type: model.StreamEventTextDelta, Delta: "scratch-and-absolute-ok"},
 					{Type: model.StreamEventDone, StopReason: model.StopReasonStop},
 				},
 			},
-			// Run 3 Step 1: trusted read of app.go.
+			// Run 2 Step 1: bound (untrusted) project read of app.go.
 			{
 				Events: []model.StreamEvent{
 					{Type: model.StreamEventToolUseStart, ToolUseID: "tu_read_1", ToolName: "read"},
@@ -184,7 +190,7 @@ func TestE2EWorkspaceLifecycleToolsConflictAndRevoke(t *testing.T) {
 					{Type: model.StreamEventDone, StopReason: model.StopReasonToolUse},
 				},
 			},
-			// Run 3 Step 2: trusted write(notes.md) and edit(app.go) with expected_version.
+			// Run 2 Step 2: write(docs/notes.md) and edit(app.go) with expected_version.
 			{
 				Events: []model.StreamEvent{
 					{Type: model.StreamEventToolUseStart, ToolUseID: "tu_write_1", ToolName: "write"},
@@ -203,14 +209,14 @@ func TestE2EWorkspaceLifecycleToolsConflictAndRevoke(t *testing.T) {
 					{Type: model.StreamEventDone, StopReason: model.StopReasonToolUse},
 				},
 			},
-			// Run 3 Step 3: finish summary.
+			// Run 2 Step 3: finish summary.
 			{
 				Events: []model.StreamEvent{
-					{Type: model.StreamEventTextDelta, Delta: "trusted-edits-complete"},
+					{Type: model.StreamEventTextDelta, Delta: "project-edits-complete"},
 					{Type: model.StreamEventDone, StopReason: model.StopReasonStop},
 				},
 			},
-			// Run 4 Step 1: stale expected_version after external disk edit -> version_conflict on both edit & write.
+			// Run 3 Step 1: stale expected_version after external disk edit -> version_conflict on both edit & write.
 			{
 				Events: []model.StreamEvent{
 					{Type: model.StreamEventToolUseStart, ToolUseID: "tu_conflict_edit", ToolName: "edit"},
@@ -229,14 +235,14 @@ func TestE2EWorkspaceLifecycleToolsConflictAndRevoke(t *testing.T) {
 					{Type: model.StreamEventDone, StopReason: model.StopReasonToolUse},
 				},
 			},
-			// Run 4 Step 2: report conflict.
+			// Run 3 Step 2: report conflict.
 			{
 				Events: []model.StreamEvent{
 					{Type: model.StreamEventTextDelta, Delta: "version-conflict-reported"},
 					{Type: model.StreamEventDone, StopReason: model.StopReasonStop},
 				},
 			},
-			// Run 5 Step 1: after revoke-trust -> both read & edit immediately BLOCKED.
+			// Run 4 Step 1: after revoke-trust -> both read & edit still succeed (#148).
 			{
 				Events: []model.StreamEvent{
 					{Type: model.StreamEventToolUseStart, ToolUseID: "tu_revoked_read", ToolName: "read"},
@@ -245,17 +251,18 @@ func TestE2EWorkspaceLifecycleToolsConflictAndRevoke(t *testing.T) {
 					})},
 					{Type: model.StreamEventToolUseStart, ToolUseID: "tu_revoked_edit", ToolName: "edit"},
 					{Type: model.StreamEventToolUseEnd, ToolUseID: "tu_revoked_edit", ToolName: "edit", ToolInput: e2eJSONRaw(t, map[string]any{
-						"path":     "app.go",
-						"old_text": "external-concurrent-edit",
-						"new_text": "should-never-apply",
+						"path":             "app.go",
+						"old_text":         "external-concurrent-edit",
+						"new_text":         "edited-after-revoke",
+						"expected_version": vExternal,
 					})},
 					{Type: model.StreamEventDone, StopReason: model.StopReasonToolUse},
 				},
 			},
-			// Run 5 Step 2: report trust revocation.
+			// Run 4 Step 2: report completion.
 			{
 				Events: []model.StreamEvent{
-					{Type: model.StreamEventTextDelta, Delta: "trust-revoked-reported"},
+					{Type: model.StreamEventTextDelta, Delta: "post-revoke-edit-ok"},
 					{Type: model.StreamEventDone, StopReason: model.StopReasonStop},
 				},
 			},
@@ -333,40 +340,58 @@ func TestE2EWorkspaceLifecycleToolsConflictAndRevoke(t *testing.T) {
 		return waitE2ERunTerminal(t, api, sess.ID, resp.EventID)
 	}
 
-	// --- Phase 1: Pure chat works while unbound; untrusted workspace blocks writes as BLOCKED ---
-	if _, status := sendTurn("e2e-ws-1-chat", "hello without workspace"); status != store.RunStatusCompleted {
-		t.Fatalf("Phase 1 pure chat status = %q, want completed", status)
+	// --- Phase 1: Unbound session uses automatic scratch dir & allows unfenced absolute paths (#148) ---
+	rawSessWS, _ := api.doJSON(t, http.MethodGet, "/api/sessions/"+sess.ID+"/workspace", nil, http.StatusOK)
+	sessWS := mustDecodeJSON[struct {
+		Bound          bool                   `json:"bound"`
+		Source         workspace.BindingScope `json:"source"`
+		RootPath       string                 `json:"root_path"`
+		BlockingReason string                 `json:"blocking_reason"`
+	}](t, rawSessWS)
+	wantScratchDir := filepath.Join(home, "scratch", sess.ID)
+	if sessWS.Bound || sessWS.Source != workspace.ScopeScratch || sessWS.RootPath != wantScratchDir || sessWS.BlockingReason != "" {
+		t.Fatalf("Phase 1 session scratch status = %+v, want source=scratch root=%q", sessWS, wantScratchDir)
 	}
 
-	// Bind project directory WITHOUT trust (trusted defaults to false).
-	api.doJSON(t, http.MethodPut, "/api/projects/"+proj.ID+"/workspace", map[string]any{
+	run1ID, run1Status := sendTurn("e2e-ws-1-scratch", "write draft.md and read outside file")
+	if run1Status != store.RunStatusCompleted {
+		t.Fatalf("Phase 1 scratch run status = %q, want completed", run1Status)
+	}
+	rawActs1, _ := api.doJSON(t, http.MethodGet, "/api/runs/"+run1ID+"/actions", nil, http.StatusOK)
+	acts1 := mustDecodeJSON[wsE2ERunActionsDTO](t, rawActs1)
+	if len(acts1.Actions) != 2 ||
+		acts1.Actions[0].State != store.ActionStateAccepted || acts1.Actions[0].ResultIsError || acts1.Actions[0].ResolvedTarget != "workspace:draft.md" ||
+		acts1.Actions[1].State != store.ActionStateAccepted || acts1.Actions[1].ResultIsError || acts1.Actions[1].ResolvedTarget != "file:"+filepath.ToSlash(outsideFile) ||
+		!strings.Contains(acts1.Actions[1].ResultContent, "external host content") {
+		t.Fatalf("Phase 1 scratch+absolute actions = %+v", acts1.Actions)
+	}
+	if gotScratch, err := os.ReadFile(filepath.Join(wantScratchDir, "draft.md")); err != nil || string(gotScratch) != scratchDraftMD {
+		t.Fatalf("scratch draft.md = (%q, %v), want %q", string(gotScratch), err, scratchDraftMD)
+	}
+	rawScratchFC, _ := api.doJSON(t, http.MethodGet, "/api/projects/"+proj.ID+"/files/content?path=draft.md&session_id="+url.QueryEscape(sess.ID), nil, http.StatusOK)
+	scratchFC := mustDecodeJSON[struct {
+		Content string `json:"content"`
+	}](t, rawScratchFC)
+	if scratchFC.Content != scratchDraftMD {
+		t.Fatalf("GET /files/content (scratch) = %+v, want %q", scratchFC, scratchDraftMD)
+	}
+
+	// --- Phase 2: Bind project WITHOUT trust -> read/write/edit modify project disk + GET /files works ---
+	rawBound, _ := api.doJSON(t, http.MethodPut, "/api/projects/"+proj.ID+"/workspace", map[string]any{
 		"root_path": projDir,
 	}, http.StatusOK)
-	// Read-only file API must reject untrusted workspace with 403 workspace_untrusted.
-	rawErr, _ := api.doJSON(t, http.MethodGet, "/api/projects/"+proj.ID+"/files", nil, http.StatusForbidden)
-	if env := mustDecodeJSON[server.ErrorEnvelope](t, rawErr); env.Error.Code != server.ErrCodeWorkspaceUntrusted {
-		t.Fatalf("untrusted GET /files error = %+v, want workspace_untrusted", env.Error)
+	boundSt := mustDecodeJSON[struct {
+		Bound          bool   `json:"bound"`
+		Trusted        bool   `json:"trusted"`
+		BlockingReason string `json:"blocking_reason"`
+	}](t, rawBound)
+	if !boundSt.Bound || boundSt.Trusted || boundSt.BlockingReason != "" {
+		t.Fatalf("Phase 2 bound untrusted status = %+v, want bound=true trusted=false blocking_reason=\"\"", boundSt)
 	}
 
-	run2ID, run2Status := sendTurn("e2e-ws-2-untrusted", "try writing before trust")
+	run2ID, run2Status := sendTurn("e2e-ws-2-project", "read app.go, create docs/notes.md, edit app.go")
 	if run2Status != store.RunStatusCompleted {
-		t.Fatalf("Phase 1 untrusted run status = %q, want completed", run2Status)
-	}
-	rawActs2, _ := api.doJSON(t, http.MethodGet, "/api/runs/"+run2ID+"/actions", nil, http.StatusOK)
-	acts2 := mustDecodeJSON[wsE2ERunActionsDTO](t, rawActs2)
-	if len(acts2.Actions) != 1 || acts2.Actions[0].State != store.ActionStateBlocked || acts2.Actions[0].ResolvedTarget != "workspace:blocked.txt" {
-		t.Fatalf("Phase 1 untrusted actions = %+v, want 1 BLOCKED action", acts2.Actions)
-	}
-	if _, err := os.Stat(filepath.Join(projDir, "blocked.txt")); !errors.Is(err, os.ErrNotExist) {
-		t.Fatalf("blocked.txt should not exist on disk, stat err=%v", err)
-	}
-
-	// --- Phase 2: Grant one-time trust -> read / write / edit modify disk + GET /files/content + edit_diff_ref ---
-	api.doJSON(t, http.MethodPost, "/api/projects/"+proj.ID+"/workspace/trust", map[string]any{}, http.StatusOK)
-
-	run3ID, run3Status := sendTurn("e2e-ws-3-trusted", "read app.go, create docs/notes.md, edit app.go")
-	if run3Status != store.RunStatusCompleted {
-		t.Fatalf("Phase 2 trusted run status = %q, want completed", run3Status)
+		t.Fatalf("Phase 2 project run status = %q, want completed", run2Status)
 	}
 
 	// Verify real disk contents.
@@ -379,7 +404,7 @@ func TestE2EWorkspaceLifecycleToolsConflictAndRevoke(t *testing.T) {
 		t.Fatalf("disk docs/notes.md = (%q, %v), want %q", string(gotDocDisk), err, createdDocMD)
 	}
 
-	// Verify GET /api/projects/{id}/files and /files/content reflect the updated files and versions.
+	// Verify GET /api/projects/{id}/files and /files/content work without trust and reflect updates.
 	rawTree, _ := api.doJSON(t, http.MethodGet, "/api/projects/"+proj.ID+"/files?recursive=true", nil, http.StatusOK)
 	tree := mustDecodeJSON[struct {
 		Entries []struct {
@@ -407,19 +432,19 @@ func TestE2EWorkspaceLifecycleToolsConflictAndRevoke(t *testing.T) {
 	}
 
 	// Verify persisted Actions: read/write/edit all ACCEPTED, write & edit carry non-empty edit_diff_ref.
-	rawActs3, _ := api.doJSON(t, http.MethodGet, "/api/runs/"+run3ID+"/actions", nil, http.StatusOK)
-	acts3 := mustDecodeJSON[wsE2ERunActionsDTO](t, rawActs3)
-	if len(acts3.Actions) != 3 {
-		t.Fatalf("Phase 2 actions count = %d, want 3 (%+v)", len(acts3.Actions), acts3.Actions)
+	rawActs2, _ := api.doJSON(t, http.MethodGet, "/api/runs/"+run2ID+"/actions", nil, http.StatusOK)
+	acts2 := mustDecodeJSON[wsE2ERunActionsDTO](t, rawActs2)
+	if len(acts2.Actions) != 3 {
+		t.Fatalf("Phase 2 actions count = %d, want 3 (%+v)", len(acts2.Actions), acts2.Actions)
 	}
-	if acts3.Actions[0].ToolName != "read" || acts3.Actions[0].State != store.ActionStateAccepted || acts3.Actions[0].SideEffect || acts3.Actions[0].ResultIsError {
-		t.Fatalf("read action = %+v", acts3.Actions[0])
+	if acts2.Actions[0].ToolName != "read" || acts2.Actions[0].State != store.ActionStateAccepted || acts2.Actions[0].SideEffect || acts2.Actions[0].ResultIsError {
+		t.Fatalf("read action = %+v", acts2.Actions[0])
 	}
-	if acts3.Actions[1].ToolName != "write" || acts3.Actions[1].State != store.ActionStateAccepted || !acts3.Actions[1].SideEffect || acts3.Actions[1].EditDiffRef == "" || acts3.Actions[1].ResultIsError {
-		t.Fatalf("write action = %+v, want ACCEPTED with edit_diff_ref", acts3.Actions[1])
+	if acts2.Actions[1].ToolName != "write" || acts2.Actions[1].State != store.ActionStateAccepted || !acts2.Actions[1].SideEffect || acts2.Actions[1].EditDiffRef == "" || acts2.Actions[1].ResultIsError {
+		t.Fatalf("write action = %+v, want ACCEPTED with edit_diff_ref", acts2.Actions[1])
 	}
-	if acts3.Actions[2].ToolName != "edit" || acts3.Actions[2].State != store.ActionStateAccepted || !acts3.Actions[2].SideEffect || acts3.Actions[2].EditDiffRef == "" || acts3.Actions[2].ResultIsError {
-		t.Fatalf("edit action = %+v, want ACCEPTED with edit_diff_ref", acts3.Actions[2])
+	if acts2.Actions[2].ToolName != "edit" || acts2.Actions[2].State != store.ActionStateAccepted || !acts2.Actions[2].SideEffect || acts2.Actions[2].EditDiffRef == "" || acts2.Actions[2].ResultIsError {
+		t.Fatalf("edit action = %+v, want ACCEPTED with edit_diff_ref", acts2.Actions[2])
 	}
 
 	// --- Phase 3: External concurrent modification -> optimistic version conflict rejects overwrite (#5 §3.2 #8) ---
@@ -427,16 +452,16 @@ func TestE2EWorkspaceLifecycleToolsConflictAndRevoke(t *testing.T) {
 		t.Fatalf("external write app.go: %v", err)
 	}
 
-	run4ID, run4Status := sendTurn("e2e-ws-4-conflict", "edit and write app.go with stale version")
-	if run4Status != store.RunStatusCompleted {
-		t.Fatalf("Phase 3 conflict run status = %q, want completed", run4Status)
+	run3ID, run3Status := sendTurn("e2e-ws-3-conflict", "edit and write app.go with stale version")
+	if run3Status != store.RunStatusCompleted {
+		t.Fatalf("Phase 3 conflict run status = %q, want completed", run3Status)
 	}
-	rawActs4, _ := api.doJSON(t, http.MethodGet, "/api/runs/"+run4ID+"/actions", nil, http.StatusOK)
-	acts4 := mustDecodeJSON[wsE2ERunActionsDTO](t, rawActs4)
-	if len(acts4.Actions) != 2 {
-		t.Fatalf("Phase 3 actions len = %d, want 2", len(acts4.Actions))
+	rawActs3, _ := api.doJSON(t, http.MethodGet, "/api/runs/"+run3ID+"/actions", nil, http.StatusOK)
+	acts3 := mustDecodeJSON[wsE2ERunActionsDTO](t, rawActs3)
+	if len(acts3.Actions) != 2 {
+		t.Fatalf("Phase 3 actions len = %d, want 2", len(acts3.Actions))
 	}
-	for i, a := range acts4.Actions {
+	for i, a := range acts3.Actions {
 		if a.State != store.ActionStateAccepted || !a.ResultIsError || a.ResultMetadata["error_code"] != "version_conflict" {
 			t.Fatalf("Phase 3 action[%d] = %+v, want tool error_code=version_conflict", i, a)
 		}
@@ -455,32 +480,39 @@ func TestE2EWorkspaceLifecycleToolsConflictAndRevoke(t *testing.T) {
 		t.Fatalf("HTTP /files/content after conflict = %+v, want external content & version", fcConflict)
 	}
 
-	// --- Phase 4: Revoke trust immediately blocks HTTP /files* and subsequent tool calls as BLOCKED ---
-	api.doJSON(t, http.MethodPost, "/api/projects/"+proj.ID+"/workspace/revoke-trust", map[string]any{}, http.StatusOK)
-
-	rawRevokedFiles, _ := api.doJSON(t, http.MethodGet, "/api/projects/"+proj.ID+"/files/content?path=app.go", nil, http.StatusForbidden)
-	if env := mustDecodeJSON[server.ErrorEnvelope](t, rawRevokedFiles); env.Error.Code != server.ErrCodeWorkspaceUntrusted {
-		t.Fatalf("revoked GET /files/content error = %+v, want workspace_untrusted", env.Error)
+	// --- Phase 4: Trust & revoke-trust update rule-loading trust state without blocking file access (#148) ---
+	api.doJSON(t, http.MethodPost, "/api/projects/"+proj.ID+"/workspace/trust", map[string]any{}, http.StatusOK)
+	rawRevoked, _ := api.doJSON(t, http.MethodPost, "/api/projects/"+proj.ID+"/workspace/revoke-trust", map[string]any{}, http.StatusOK)
+	revokedSt := mustDecodeJSON[struct {
+		Trusted        bool   `json:"trusted"`
+		BlockingReason string `json:"blocking_reason"`
+	}](t, rawRevoked)
+	if revokedSt.Trusted || revokedSt.BlockingReason != "" {
+		t.Fatalf("Phase 4 revoked status = %+v, want trusted=false blocking_reason=\"\"", revokedSt)
 	}
 
-	run5ID, run5Status := sendTurn("e2e-ws-5-revoked", "try read and edit after revoke")
-	if run5Status != store.RunStatusCompleted {
-		t.Fatalf("Phase 4 revoked run status = %q, want completed", run5Status)
+	api.doJSON(t, http.MethodGet, "/api/projects/"+proj.ID+"/files/content?path=app.go", nil, http.StatusOK)
+
+	run4ID, run4Status := sendTurn("e2e-ws-4-revoked", "read and edit after revoke-trust")
+	if run4Status != store.RunStatusCompleted {
+		t.Fatalf("Phase 4 revoked run status = %q, want completed", run4Status)
 	}
-	rawActs5, _ := api.doJSON(t, http.MethodGet, "/api/runs/"+run5ID+"/actions", nil, http.StatusOK)
-	acts5 := mustDecodeJSON[wsE2ERunActionsDTO](t, rawActs5)
-	if len(acts5.Actions) != 2 || acts5.Actions[0].State != store.ActionStateBlocked || acts5.Actions[1].State != store.ActionStateBlocked {
-		t.Fatalf("Phase 4 revoked actions = %+v, want 2 BLOCKED actions", acts5.Actions)
+	rawActs4, _ := api.doJSON(t, http.MethodGet, "/api/runs/"+run4ID+"/actions", nil, http.StatusOK)
+	acts4 := mustDecodeJSON[wsE2ERunActionsDTO](t, rawActs4)
+	if len(acts4.Actions) != 2 ||
+		acts4.Actions[0].State != store.ActionStateAccepted || acts4.Actions[0].ResultIsError ||
+		acts4.Actions[1].State != store.ActionStateAccepted || acts4.Actions[1].ResultIsError {
+		t.Fatalf("Phase 4 revoked actions = %+v, want 2 successful ACCEPTED actions", acts4.Actions)
 	}
 	afterRevokeDisk, err := os.ReadFile(filepath.Join(projDir, "app.go"))
-	if err != nil || string(afterRevokeDisk) != externalAppGo {
-		t.Fatalf("disk app.go mutated after revoke-trust: (%q, %v)", string(afterRevokeDisk), err)
+	if err != nil || string(afterRevokeDisk) != postRevokeApp {
+		t.Fatalf("disk app.go after post-revoke edit = (%q, %v), want %q", string(afterRevokeDisk), err, postRevokeApp)
 	}
 
 	// --- Phase 5: Assert Layer 1 prefix byte-stability across EVERY single LLM call (#5 §3.2 #5) ---
 	reqs := replay.Requests()
-	if len(reqs) != 10 {
-		t.Fatalf("observed %d LLM requests, want 10", len(reqs))
+	if len(reqs) != 9 {
+		t.Fatalf("observed %d LLM requests, want 9", len(reqs))
 	}
 	var baselineToolsJSON []byte
 	for i, req := range reqs {
@@ -505,9 +537,18 @@ func TestE2EWorkspaceLifecycleToolsConflictAndRevoke(t *testing.T) {
 
 // TestE2ERealServeWorkspaceAndDedicatedSessionNoFallback boots the real `eri serve` CLI entrypoint
 // against a local httptest SSE provider stub to verify real CLI-to-HTTP wiring and Issue #5 §3.2 #3
-// (a missing dedicated session worktree blocks both HTTP /files and agent tools without falling back).
+// (narrowed by #148): when a session's dedicated worktree is missing on disk, both HTTP /files and
+// relative-path tool calls fail explicitly without falling back to the project or scratch directory,
+// while absolute host paths remain usable.
 func TestE2ERealServeWorkspaceAndDedicatedSessionNoFallback(t *testing.T) {
 	t.Parallel()
+
+	outsideAbs := filepath.Join(t.TempDir(), "abs-readable.txt")
+	if err := os.WriteFile(outsideAbs, []byte("absolute-still-works\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	absArgs, _ := json.Marshal(map[string]any{"path": outsideAbs})
+	absArgsJSON, _ := json.Marshal(string(absArgs))
 
 	var (
 		mu   sync.Mutex
@@ -522,10 +563,13 @@ func TestE2ERealServeWorkspaceAndDedicatedSessionNoFallback(t *testing.T) {
 
 		w.Header().Set("Content-Type", "text/event-stream")
 		if cur == 1 {
-			_, _ = io.WriteString(w, "data: {\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_ded_1\",\"type\":\"function\",\"function\":{\"name\":\"read\",\"arguments\":\"{\\\"path\\\":\\\"origin.txt\\\"}\"}}]},\"finish_reason\":\"tool_calls\"}]}\n\ndata: [DONE]\n\n")
+			_, _ = io.WriteString(w, "data: {\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":["+
+				"{\"index\":0,\"id\":\"call_ded_rel\",\"type\":\"function\",\"function\":{\"name\":\"read\",\"arguments\":\"{\\\"path\\\":\\\"origin.txt\\\"}\"}},"+
+				"{\"index\":1,\"id\":\"call_ded_abs\",\"type\":\"function\",\"function\":{\"name\":\"read\",\"arguments\":"+string(absArgsJSON)+"}}"+
+				"]},\"finish_reason\":\"tool_calls\"}]}\n\ndata: [DONE]\n\n")
 			return
 		}
-		_, _ = io.WriteString(w, "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"dedicated-missing-blocked\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n")
+		_, _ = io.WriteString(w, "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"dedicated-missing-reported\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n")
 	}))
 	defer mockLLM.Close()
 
@@ -598,11 +642,12 @@ func TestE2ERealServeWorkspaceAndDedicatedSessionNoFallback(t *testing.T) {
 		ID string `json:"id"`
 	}](t, rawSess)
 
-	// Bind & trust both project default dir and session dedicated dir.
+	// Bind both project default dir and session dedicated dir.
 	api.doJSON(t, http.MethodPut, "/api/projects/"+proj.ID+"/workspace", map[string]any{"root_path": projDir, "trusted": true}, http.StatusOK)
 	api.doJSON(t, http.MethodPut, "/api/sessions/"+sess.ID+"/workspace", map[string]any{"root_path": dedDir, "trusted": true}, http.StatusOK)
 
-	// Remove dedicated directory on disk -> both HTTP files API and agent tool MUST fail/BLOCKED without falling back!
+	// Remove dedicated directory on disk -> HTTP /files and relative tool calls fail without falling back;
+	// absolute paths still succeed and no scratch directory is created.
 	if err := os.RemoveAll(dedDir); err != nil {
 		t.Fatal(err)
 	}
@@ -614,7 +659,7 @@ func TestE2ERealServeWorkspaceAndDedicatedSessionNoFallback(t *testing.T) {
 
 	rawSend, _ := api.doJSON(t, http.MethodPost, "/api/sessions/"+sess.ID+"/messages", map[string]any{
 		"idempotency_key": "real-serve-ded-missing",
-		"text":            "read origin.txt",
+		"text":            "read origin.txt and outside file",
 	}, http.StatusAccepted)
 	sent := mustDecodeJSON[struct {
 		EventID string `json:"event_id"`
@@ -626,7 +671,18 @@ func TestE2ERealServeWorkspaceAndDedicatedSessionNoFallback(t *testing.T) {
 	}
 	rawActs, _ := api.doJSON(t, http.MethodGet, "/api/runs/"+runID+"/actions", nil, http.StatusOK)
 	acts := mustDecodeJSON[wsE2ERunActionsDTO](t, rawActs)
-	if len(acts.Actions) != 1 || acts.Actions[0].State != store.ActionStateBlocked || !strings.Contains(acts.Actions[0].ResultContent, "fallback is forbidden") {
-		t.Fatalf("dedicated missing action = %+v, want BLOCKED with non-fallback reason", acts.Actions)
+	if len(acts.Actions) != 2 {
+		t.Fatalf("dedicated missing actions = %+v, want 2", acts.Actions)
+	}
+	relAct := acts.Actions[0]
+	if relAct.State != store.ActionStateAccepted || !relAct.ResultIsError || !strings.Contains(relAct.ResultContent, "dedicated session workspace is missing") || strings.Contains(relAct.ResultContent, "project-default") {
+		t.Fatalf("relative read with missing dedicated dir = %+v, want error without falling back to project-default", relAct)
+	}
+	absAct := acts.Actions[1]
+	if absAct.State != store.ActionStateAccepted || absAct.ResultIsError || !strings.Contains(absAct.ResultContent, "absolute-still-works") {
+		t.Fatalf("absolute read with missing dedicated dir = %+v, want success reading outsideAbs", absAct)
+	}
+	if _, err := os.Stat(filepath.Join(home, "scratch", sess.ID)); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("scratch directory must not be created when dedicated binding is missing (stat err=%v)", err)
 	}
 }

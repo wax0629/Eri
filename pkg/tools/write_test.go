@@ -41,6 +41,10 @@ func TestWriteTool_ClassifyCallAndNonWorkspaceRejection(t *testing.T) {
 		{`{"path":"src/new.go","content":"package src"}`, "workspace:src/new.go"},
 		{`{"path":"file://./docs/readme.md","content":"hi"}`, "workspace:docs/readme.md"},
 		{`{"path":"workspace:src/new.go","content":"hi"}`, "workspace:src/new.go"},
+		// #148: pi-aligned unfenced local paths.
+		{`{"path":"../sibling/new.go","content":"hi"}`, "workspace:../sibling/new.go"},
+		{`{"path":"/tmp/eri/out.txt","content":"hi"}`, "file:/tmp/eri/out.txt"},
+		{`{"path":"~/notes.md","content":"hi"}`, "file:~/notes.md"},
 	} {
 		meta, err := core.ResolveCallMetadata(ctx, wt, core.Call{ToolName: tools.ToolNameWrite, Input: json.RawMessage(tc.input)})
 		if err != nil {
@@ -85,9 +89,8 @@ func TestWriteTool_ClassifyCallAndNonWorkspaceRejection(t *testing.T) {
 	for _, raw := range []string{
 		``,
 		`{}`,
-		`{"path":"../escape.go","content":"x"}`,
-		`{"path":"/etc/passwd","content":"x"}`,
-		`{"path":"file:/etc/passwd","content":"x"}`,
+		`{"path":"file:relative.go","content":"x"}`,
+		`{"path":"c:drive-relative.go","content":"x"}`,
 		`{"path":"data:text/plain,hi","content":"x"}`,
 		`{"path":"workspace:workspace:src/main.go","content":"x"}`,
 		`{"path":"src/main.go","content":"x","expectedVersion":"v1"}`,

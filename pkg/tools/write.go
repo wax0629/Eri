@@ -19,7 +19,7 @@ const (
 	ToolNameWrite = "write"
 )
 
-var writeToolSchema = []byte(`{"type":"object","properties":{"path":{"type":"string","description":"Workspace-relative file path to create or overwrite."},"content":{"type":"string","description":"Full text content to write to the file."},"expected_version":{"type":"string","description":"Optional version fingerprint from a prior read; fails with a conflict error instead of overwriting if the file changed."},"create_only":{"type":"boolean","description":"When true, fail if the file already exists instead of overwriting it."}},"required":["path","content"],"additionalProperties":false}`)
+var writeToolSchema = []byte(`{"type":"object","properties":{"path":{"type":"string","description":"File path to create or overwrite: relative to the session working directory, absolute, or ~/ path."},"content":{"type":"string","description":"Full text content to write to the file."},"expected_version":{"type":"string","description":"Optional version fingerprint from a prior read; fails with a conflict error instead of overwriting if the file changed."},"create_only":{"type":"boolean","description":"When true, fail if the file already exists instead of overwriting it."}},"required":["path","content"],"additionalProperties":false}`)
 
 // WriteTool implements the model-visible standard "write" tool (core.Tool + core.CallClassifier).
 // It is stateless and safe for concurrent calls; path-level serialization is enforced by the backend FileWriter.
@@ -37,7 +37,7 @@ func (t *WriteTool) Name() string { return ToolNameWrite }
 
 // Description returns the model-facing description of the write tool.
 func (t *WriteTool) Description() string {
-	return "Create or atomically overwrite a workspace file. Pass expected_version from a prior read to prevent clobbering concurrent changes, or create_only=true to require creating a new file."
+	return "Create or atomically overwrite a local file (relative to the session working directory, absolute, or ~ path; missing parent directories are created). Pass expected_version from a prior read to prevent clobbering concurrent changes, or create_only=true to require creating a new file."
 }
 
 // Schema returns a cloned copy of the write tool's JSON Schema.

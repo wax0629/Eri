@@ -14,104 +14,6 @@ import (
 	"github.com/wax0629/eri/pkg/modules/workspace"
 )
 
-func TestPolicyHook_NonWorkspacePassthroughAndWorkspaceGuards(t *testing.T) {
-	t.Parallel()
-	ctx := context.Background()
-	env := openTestEnv(t)
-	proj, sess := createProjectAndSession(t, env.store)
-
-	hook := workspace.NewPolicyHook(env.mgr)
-
-	// 1. Non-workspace targets must always pass through untouched.
-	for _, target := range []string{"", "blob:act_123", "web:https://example.com", "memory:global/prefs.md", "skill:builtin/dream"} {
-		dec, err := hook.Evaluate(ctx, core.PolicyRequest{
-			Call:           core.Call{SessionID: sess.ID, ToolName: "read"},
-			ResolvedTarget: target,
-		})
-		if err != nil {
-			t.Fatalf("PolicyHook(%q) error: %v", target, err)
-		}
-		if !dec.IsAllowed() {
-			t.Fatalf("PolicyHook(%q) = %+v, want allow", target, dec)
-		}
-	}
-
-	// 2. Empty workspace path, missing session_id, and unbound session must be denied.
-	for _, tc := range []struct {
-		name     string
-		req      core.PolicyRequest
-		wantCode string
-	}{
-		{
-			name:     "empty_workspace_path",
-			req:      core.PolicyRequest{Call: core.Call{SessionID: sess.ID}, ResolvedTarget: "workspace:"},
-			wantCode: workspace.ReasonInvalidPath,
-		},
-		{
-			name:     "missing_session_id",
-			req:      core.PolicyRequest{Call: core.Call{}, ResolvedTarget: "workspace:a.txt"},
-			wantCode: workspace.ReasonWorkspaceUnbound,
-		},
-		{
-			name:     "unbound_session",
-			req:      core.PolicyRequest{Call: core.Call{SessionID: sess.ID}, ResolvedTarget: "workspace:a.txt"},
-			wantCode: workspace.ReasonWorkspaceUnbound,
-		},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			dec, err := hook.Evaluate(ctx, tc.req)
-			if err != nil {
-				t.Fatalf("Evaluate(%s) error: %v", tc.name, err)
-			}
-			if !dec.IsDenied() || dec.Metadata["reason_code"] != tc.wantCode {
-				t.Fatalf("Evaluate(%s) = %+v, want deny/%s", tc.name, dec, tc.wantCode)
-			}
-		})
-	}
-
-	// 3. Bound & trusted workspace allows existing files, whitespace filenames, and not-yet-created nested paths.
-	wsDir := t.TempDir()
-	writeDiskFile(t, wsDir, "existing.txt", "ok\n")
-	writeDiskFile(t, wsDir, " ", "single-space-name\n")
-	if _, err := env.mgr.BindProjectDir(ctx, proj.ID, wsDir, workspace.WithTrusted(true)); err != nil {
-		t.Fatalf("BindProjectDir: %v", err)
-	}
-	for _, target := range []string{"workspace:existing.txt", "workspace: ", "workspace:newdir/newfile.txt", "workspace:."} {
-		dec, err := hook.Evaluate(ctx, core.PolicyRequest{
-			Call:           core.Call{SessionID: sess.ID, ToolName: "write"},
-			ResolvedTarget: target,
-		})
-		if err != nil {
-			t.Fatalf("PolicyHook(%q) error: %v", target, err)
-		}
-		if !dec.IsAllowed() || dec.Metadata["workspace_scope"] != string(workspace.ScopeProject) {
-			t.Fatalf("PolicyHook(%q) = %+v, want allow with project scope", target, dec)
-		}
-	}
-	if rSpace, err := env.mgr.ReadFile(ctx, workspace.ReadFileRequest{SessionID: sess.ID, Path: " "}); err != nil || rSpace.Content != "single-space-name\n" {
-		t.Fatalf("ReadFile single-space filename = (%+v, %v)", rSpace, err)
-	}
-
-	// 4. Nil manager fails closed with ErrInvalidConfig on workspace targets.
-	nilHook := workspace.NewPolicyHook(nil)
-	if _, err := nilHook.Evaluate(ctx, core.PolicyRequest{
-		Call:           core.Call{SessionID: sess.ID},
-		ResolvedTarget: "workspace:existing.txt",
-	}); !errors.Is(err, workspace.ErrInvalidConfig) {
-		t.Fatalf("nil manager PolicyHook = %v, want ErrInvalidConfig", err)
-	}
-
-	// 5. Canceled context propagates context.Canceled.
-	canceledCtx, cancel := context.WithCancel(ctx)
-	cancel()
-	if _, err := hook.Evaluate(canceledCtx, core.PolicyRequest{
-		Call:           core.Call{SessionID: sess.ID},
-		ResolvedTarget: "workspace:existing.txt",
-	}); !errors.Is(err, context.Canceled) {
-		t.Fatalf("canceled PolicyHook = %v, want context.Canceled", err)
-	}
-}
-
 type stubWorkspaceTool struct {
 	name     string
 	target   string
@@ -132,7 +34,7 @@ func (s *stubWorkspaceTool) Execute(_ context.Context, _ core.Call) (core.Result
 	return core.Result{Output: "ok"}, nil
 }
 
-func TestModuleOption_CoreRuntimeCapabilityAndActionExecutorEnforcement(t *testing.T) {
+func TestModuleOption_CapabilityWithoutDefaultPathFence(t *testing.T) {
 	t.Parallel()
 	ctx := context.Background()
 
@@ -228,28 +130,33 @@ func TestModuleOption_CoreRuntimeCapabilityAndActionExecutorEnforcement(t *testi
 		return got[0]
 	}
 
-	// Step 1: untrusted workspace -> BLOCKED, tool execution count remains 0.
+	// #148: ModuleOption installs no default path-fencing PolicyHook, so workspace-targeted tool calls
+	// execute regardless of binding or trust state.
+	// Step 1: untrusted bound workspace -> ACCEPTED.
 	a1 := runOneToolStep(1, "tu_1")
-	if a1.State != store.ActionStateBlocked || execCount.Load() != 0 {
-		t.Fatalf("untrusted step action = %+v execCount=%d, want BLOCKED / 0", a1, execCount.Load())
+	if a1.State != store.ActionStateAccepted || execCount.Load() != 1 {
+		t.Fatalf("untrusted step action = %+v execCount=%d, want ACCEPTED / 1", a1, execCount.Load())
 	}
 
-	// Step 2: grant trust -> ACCEPTED, tool runs once.
+	// Step 2: revoke trust -> still ACCEPTED (trust only gates rule/Skill loading).
 	if _, err := mgr.TrustBinding(ctx, workspace.ScopeProject, proj.ID); err != nil {
 		t.Fatalf("TrustBinding: %v", err)
 	}
-	a2 := runOneToolStep(2, "tu_2")
-	if a2.State != store.ActionStateAccepted || execCount.Load() != 1 {
-		t.Fatalf("trusted step action = %+v execCount=%d, want ACCEPTED / 1", a2, execCount.Load())
-	}
-
-	// Step 3: revoke trust -> immediately BLOCKED, tool execution count stays 1.
 	if _, err := mgr.RevokeTrust(ctx, workspace.ScopeProject, proj.ID); err != nil {
 		t.Fatalf("RevokeTrust: %v", err)
 	}
+	a2 := runOneToolStep(2, "tu_2")
+	if a2.State != store.ActionStateAccepted || execCount.Load() != 2 {
+		t.Fatalf("revoked step action = %+v execCount=%d, want ACCEPTED / 2", a2, execCount.Load())
+	}
+
+	// Step 3: unbound project -> still ACCEPTED.
+	if err := mgr.UnbindProjectDir(ctx, proj.ID); err != nil {
+		t.Fatalf("UnbindProjectDir: %v", err)
+	}
 	a3 := runOneToolStep(3, "tu_3")
-	if a3.State != store.ActionStateBlocked || execCount.Load() != 1 {
-		t.Fatalf("revoked step action = %+v execCount=%d, want BLOCKED / 1", a3, execCount.Load())
+	if a3.State != store.ActionStateAccepted || execCount.Load() != 3 {
+		t.Fatalf("unbound step action = %+v execCount=%d, want ACCEPTED / 3", a3, execCount.Load())
 	}
 
 	// Step 4: ModuleOption supports read-only stores without attempting migrations.
