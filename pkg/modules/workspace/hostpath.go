@@ -70,26 +70,40 @@ func (m *Manager) hostTarget(ctx context.Context, sessionID, projectID, raw stri
 		if err != nil {
 			return fileTarget{}, err
 		}
-		rest := strings.TrimLeft(filepath.ToSlash(raw[1:]), "/")
-		cleanRest := path.Clean("/" + rest)
-		abs = filepath.Join(home, filepath.FromSlash(cleanRest))
-		display = "~" + cleanRest
-		if cleanRest == "/" {
+		rest := strings.ReplaceAll(raw[1:], `\`, "/")
+		trimmedRest := strings.TrimLeft(rest, "/")
+		if trimmedRest == "" {
+			abs = home
 			display = "~"
+		} else {
+			cleaned := path.Clean(trimmedRest)
+			if cleaned == "." || cleaned == "" {
+				abs = home
+				display = "~"
+			} else {
+				abs = filepath.Join(home, filepath.FromSlash(cleaned))
+				display = "~/" + cleaned
+			}
 		}
 		resolved = FileTargetPrefix + display
-	case filepath.IsAbs(raw):
-		abs = filepath.Clean(raw)
-		display = abs
-		resolved = FileTargetPrefix + abs
 	default:
-		cwd, err := m.resolveTargetWorkspace(c, sessionID, projectID)
-		if err != nil {
+		isAbs := filepath.IsAbs(raw)
+		if err := validateHostPlatformPath(raw, filepath.Separator, isAbs); err != nil {
 			return fileTarget{}, err
 		}
-		abs = filepath.Join(cwd.RootPath, filepath.FromSlash(raw))
-		display = path.Clean(filepath.ToSlash(raw))
-		resolved = TargetPrefix + display
+		if isAbs {
+			abs = filepath.Clean(raw)
+			display = abs
+			resolved = FileTargetPrefix + filepath.ToSlash(abs)
+		} else {
+			cwd, err := m.resolveTargetWorkspace(c, sessionID, projectID)
+			if err != nil {
+				return fileTarget{}, err
+			}
+			abs = filepath.Join(cwd.RootPath, filepath.FromSlash(raw))
+			display = path.Clean(filepath.ToSlash(raw))
+			resolved = TargetPrefix + display
+		}
 	}
 
 	canon := canonicalizeHostPath(abs)
@@ -114,6 +128,25 @@ func (m *Manager) hostTarget(ctx context.Context, sessionID, projectID, raw stri
 
 func isHomeRelative(raw string) bool {
 	return raw == "~" || strings.HasPrefix(raw, "~/") || (filepath.Separator == '\\' && strings.HasPrefix(raw, `~\`))
+}
+
+// validateHostPlatformPath prevents cross-OS absolute/rooted path forms (classified as file:<...>
+// by pkg/tools) from silently falling back to the session working directory when filepath.IsAbs is
+// false on the current host OS.
+func validateHostPlatformPath(raw string, sep byte, isAbs bool) error {
+	if isAbs {
+		return nil
+	}
+	if hasWindowsDrivePrefix(raw) {
+		if sep == '\\' {
+			return fmt.Errorf("%w: drive-relative path %q requires an explicit separator (e.g. C:\\dir\\file)", ErrInvalidInput, raw)
+		}
+		return fmt.Errorf("%w: Windows drive path %q is not valid on this host OS", ErrInvalidInput, raw)
+	}
+	if strings.HasPrefix(raw, "/") || (sep == '\\' && strings.HasPrefix(raw, `\`)) {
+		return fmt.Errorf("%w: rooted path %q without a drive letter is not valid on Windows; use an explicit drive path such as C:\\dir\\file", ErrInvalidInput, raw)
+	}
+	return nil
 }
 
 func (m *Manager) homeDir() (string, error) {

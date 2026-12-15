@@ -82,16 +82,18 @@ type ReadFileRequest struct {
 
 // ReadFileResult returns the requested file slice, full-file version fingerprint, and metadata.
 type ReadFileResult struct {
-	RelPath        string `json:"rel_path"`
-	ResolvedTarget string `json:"resolved_target"`
-	Content        string `json:"content"`
-	Version        string `json:"version"`
-	TotalLines     int    `json:"total_lines"`
-	StartLine      int    `json:"start_line"`
-	EndLine        int    `json:"end_line"`
-	SizeBytes      int64  `json:"size_bytes"`
-	IsBinary       bool   `json:"is_binary"`
-	Truncated      bool   `json:"truncated"`
+	RelPath          string `json:"rel_path"`
+	ResolvedTarget   string `json:"resolved_target"`
+	Content          string `json:"content"`
+	Version          string `json:"version"`
+	TotalLines       int    `json:"total_lines"`
+	StartLine        int    `json:"start_line"`
+	EndLine          int    `json:"end_line"`
+	NextOffset       int    `json:"next_offset"`
+	SizeBytes        int64  `json:"size_bytes"`
+	IsBinary         bool   `json:"is_binary"`
+	Truncated        bool   `json:"truncated"`
+	WrappedLongLines bool   `json:"wrapped_long_lines,omitempty"`
 }
 
 // WriteFileRequest configures a sandboxed atomic file create or overwrite inside a trusted workspace.
@@ -501,18 +503,20 @@ func (m *Manager) readTarget(t fileTarget, req ReadFileRequest) (ReadFileResult,
 		maxBytes = m.defaultReadBytes
 	}
 
-	content, totalLines, startLine, endLine, truncated := sliceTextLines(string(data), offset, limit, maxBytes)
+	sliced := sliceTextLines(string(data), offset, limit, maxBytes)
 	return ReadFileResult{
-		RelPath:        display,
-		ResolvedTarget: t.resolvedTarget,
-		Content:        content,
-		Version:        version,
-		TotalLines:     totalLines,
-		StartLine:      startLine,
-		EndLine:        endLine,
-		SizeBytes:      sizeBytes,
-		IsBinary:       false,
-		Truncated:      truncated,
+		RelPath:          display,
+		ResolvedTarget:   t.resolvedTarget,
+		Content:          sliced.content,
+		Version:          version,
+		TotalLines:       sliced.totalLines,
+		StartLine:        sliced.startLine,
+		EndLine:          sliced.endLine,
+		NextOffset:       sliced.nextOffset,
+		SizeBytes:        sizeBytes,
+		IsBinary:         false,
+		Truncated:        sliced.truncated,
+		WrappedLongLines: sliced.wrappedLongLines,
 	}, nil
 }
 
@@ -594,7 +598,11 @@ func (m *Manager) writeTarget(t fileTarget, req WriteFileRequest) (WriteFileResu
 			}
 			currentVersion := ContentVersion(oldBytes)
 			if req.ExpectedVersion != "" && req.ExpectedVersion != currentVersion {
-				return fmt.Errorf("%w: file %q version mismatch (expected %s, current %s)", ErrVersionConflict, display, req.ExpectedVersion, currentVersion)
+				return &VersionConflictError{
+					Path:            display,
+					ExpectedVersion: req.ExpectedVersion,
+					CurrentVersion:  currentVersion,
+				}
 			}
 			created = false
 			oldContent = string(oldBytes)
@@ -609,7 +617,11 @@ func (m *Manager) writeTarget(t fileTarget, req WriteFileRequest) (WriteFileResu
 				return err
 			}
 			if req.ExpectedVersion != "" {
-				return fmt.Errorf("%w: file %q does not exist (expected %s)", ErrVersionConflict, display, req.ExpectedVersion)
+				return &VersionConflictError{
+					Path:            display,
+					ExpectedVersion: req.ExpectedVersion,
+					Missing:         true,
+				}
 			}
 			if err := ensureParentDirs(h.root, h.realRoot, path.Dir(relPath), true); err != nil {
 				return err
@@ -715,7 +727,11 @@ func (m *Manager) editTarget(t fileTarget, req EditFileRequest) (EditFileResult,
 
 		currentVersion := ContentVersion(oldBytes)
 		if req.ExpectedVersion != "" && req.ExpectedVersion != currentVersion {
-			return fmt.Errorf("%w: file %q version mismatch (expected %s, current %s)", ErrVersionConflict, display, req.ExpectedVersion, currentVersion)
+			return &VersionConflictError{
+				Path:            display,
+				ExpectedVersion: req.ExpectedVersion,
+				CurrentVersion:  currentVersion,
+			}
 		}
 
 		oldContent := string(oldBytes)
@@ -1213,40 +1229,89 @@ func isBinaryContent(data []byte) bool {
 	return !utf8.Valid(sample)
 }
 
-func sliceTextLines(text string, offset, limit, maxBytes int) (content string, totalLines, startLine, endLine int, truncated bool) {
+type textSlice struct {
+	content          string
+	totalLines       int
+	startLine        int
+	endLine          int
+	nextOffset       int
+	truncated        bool
+	wrappedLongLines bool
+}
+
+// sliceTextLines paginates text by 1-based offset/limit within maxBytes. Any physical line longer
+// than maxBytes is softly wrapped at UTF-8 rune boundaries into sequential chunks (aligned with
+// pkg/tools.FSBlobReader) so callers can always resume losslessly via nextOffset without skipping
+// unread tails.
+func sliceTextLines(text string, offset, limit, maxBytes int) textSlice {
 	if text == "" {
-		return "", 0, 0, 0, false
+		return textSlice{}
 	}
-	lines := splitLinesPreserveEnding(text)
-	totalLines = len(lines)
+	lines, wrapped := splitWrappedLinesPreserveEnding(text, maxBytes)
+	totalLines := len(lines)
 	if offset > totalLines {
-		return "", totalLines, offset, 0, false
+		return textSlice{
+			totalLines:       totalLines,
+			wrappedLongLines: wrapped,
+		}
 	}
 
 	startIdx := offset - 1
 	endIdx := startIdx + min(limit, totalLines-startIdx)
-	if endIdx < totalLines {
-		truncated = true
-	}
 
 	var b strings.Builder
 	actualEnd := startIdx
 	for i := startIdx; i < endIdx; i++ {
 		line := lines[i]
-		if b.Len()+len(line) > maxBytes {
-			truncated = true
-			if b.Len() == 0 {
-				// Even the first selected line exceeds maxBytes; truncate cleanly on a UTF-8 boundary.
-				b.WriteString(truncateUTF8Bytes(line, maxBytes))
-				actualEnd = i + 1
-			}
+		if b.Len() > 0 && b.Len()+len(line) > maxBytes {
 			break
 		}
 		b.WriteString(line)
 		actualEnd = i + 1
 	}
 
-	return b.String(), totalLines, offset, actualEnd, truncated
+	truncated := actualEnd < totalLines
+	nextOffset := 0
+	if truncated && actualEnd > 0 {
+		nextOffset = actualEnd + 1
+	}
+	return textSlice{
+		content:          b.String(),
+		totalLines:       totalLines,
+		startLine:        offset,
+		endLine:          actualEnd,
+		nextOffset:       nextOffset,
+		truncated:        truncated,
+		wrappedLongLines: wrapped,
+	}
+}
+
+func splitWrappedLinesPreserveEnding(s string, maxBytes int) ([]string, bool) {
+	rawLines := splitLinesPreserveEnding(s)
+	if maxBytes <= 0 {
+		return rawLines, false
+	}
+	var (
+		out     []string
+		wrapped bool
+	)
+	for _, line := range rawLines {
+		if len(line) <= maxBytes {
+			out = append(out, line)
+			continue
+		}
+		wrapped = true
+		rem := line
+		for len(rem) > maxBytes {
+			cut := utf8SafeCut(rem, maxBytes)
+			out = append(out, rem[:cut])
+			rem = rem[cut:]
+		}
+		if len(rem) > 0 {
+			out = append(out, rem)
+		}
+	}
+	return out, wrapped
 }
 
 func splitLinesPreserveEnding(s string) []string {
@@ -1263,13 +1328,20 @@ func splitLinesPreserveEnding(s string) []string {
 	return lines
 }
 
-func truncateUTF8Bytes(s string, maxBytes int) string {
+// utf8SafeCut returns the largest UTF-8 rune-aligned byte prefix length <= maxBytes, always
+// advancing at least one rune so splitting makes forward progress even when maxBytes is smaller
+// than a multi-byte UTF-8 sequence.
+func utf8SafeCut(s string, maxBytes int) int {
 	if len(s) <= maxBytes {
-		return s
+		return len(s)
 	}
 	n := maxBytes
 	for n > 0 && !utf8.RuneStart(s[n]) {
 		n--
 	}
-	return s[:n]
+	if n == 0 {
+		_, size := utf8.DecodeRuneInString(s)
+		return size
+	}
+	return n
 }

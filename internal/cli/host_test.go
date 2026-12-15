@@ -5,12 +5,14 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -180,7 +182,7 @@ func TestWorkspaceToolsAdapterReadWriteEditAndErrors(t *testing.T) {
 		t.Fatalf("WriteFile CreateOnly duplicate err = %v, want tools.ErrAlreadyExists", err)
 	}
 
-	// 3. Stale ExpectedVersion on WriteFile maps to *tools.VersionConflictError / tools.ErrVersionConflict.
+	// 3. Stale ExpectedVersion on WriteFile maps to *tools.VersionConflictError with CurrentVersion.
 	if _, err := adapter.WriteFile(ctx, tools.WriteFileRequest{
 		SessionID:       sess.ID,
 		Path:            "notes.txt",
@@ -188,6 +190,25 @@ func TestWorkspaceToolsAdapterReadWriteEditAndErrors(t *testing.T) {
 		ExpectedVersion: "sha256:stale",
 	}); !errors.Is(err, tools.ErrVersionConflict) {
 		t.Fatalf("WriteFile stale version err = %v, want tools.ErrVersionConflict", err)
+	} else {
+		var vcErr *tools.VersionConflictError
+		if !errors.As(err, &vcErr) || vcErr.CurrentVersion != wRes.Version || vcErr.Missing {
+			t.Fatalf("WriteFile VersionConflictError = %+v, want CurrentVersion=%q Missing=false", vcErr, wRes.Version)
+		}
+	}
+	// Writing with ExpectedVersion after file deletion sets Missing=true on VersionConflictError.
+	if _, err := adapter.WriteFile(ctx, tools.WriteFileRequest{
+		SessionID:       sess.ID,
+		Path:            "deleted.txt",
+		Content:         "recreate",
+		ExpectedVersion: "sha256:old",
+	}); !errors.Is(err, tools.ErrVersionConflict) {
+		t.Fatalf("WriteFile missing expected_version err = %v, want tools.ErrVersionConflict", err)
+	} else {
+		var vcErr *tools.VersionConflictError
+		if !errors.As(err, &vcErr) || !vcErr.Missing || vcErr.CurrentVersion != "" {
+			t.Fatalf("WriteFile missing VersionConflictError = %+v, want Missing=true CurrentVersion=\"\"", vcErr)
+		}
 	}
 
 	// 4. ReadFile pagination, beyond EOF normalization, missing file, and binary file.
@@ -222,6 +243,11 @@ func TestWorkspaceToolsAdapterReadWriteEditAndErrors(t *testing.T) {
 		ExpectedVersion: r1.Version, // stale!
 	}); !errors.Is(err, tools.ErrVersionConflict) {
 		t.Fatalf("EditFile stale version err = %v, want tools.ErrVersionConflict", err)
+	} else {
+		var vcErr *tools.VersionConflictError
+		if !errors.As(err, &vcErr) || vcErr.CurrentVersion != eRes.Version || vcErr.Missing {
+			t.Fatalf("EditFile VersionConflictError = %+v, want CurrentVersion=%q Missing=false", vcErr, eRes.Version)
+		}
 	}
 	if _, err := adapter.EditFile(ctx, tools.EditFileRequest{
 		SessionID: sess.ID,
@@ -712,4 +738,223 @@ func TestServeAndStandaloneRunShareHostWiring(t *testing.T) {
 			t.Fatalf("tool names = %v, want [edit read write]", names)
 		}
 	})
+}
+
+// TestHostToolsReadPaginationInlineBudgetAndHomeParent guards P0-1 and P1-1 end-to-end through the
+// wired host ReadTool/WriteTool and ActionExecutor:
+//  1. "~/../shared/target.txt" writes the real parent sibling and leaves the decoy inside $HOME intact;
+//  2. a >48 KiB single-line file paginates losslessly via next_offset without dropping its tail;
+//  3. reading an 80 KiB multi-line file with default ReadTool stays inline (blob_path == "") inside
+//     core.DefaultInlineActionResultBytes (64 KiB) instead of triggering secondary blob externalization.
+func TestHostToolsReadPaginationInlineBudgetAndHomeParent(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+
+	// 1. P0-1: "~/../shared/target.txt" via real WriteTool + ReadTool + workspaceToolsAdapter.
+	parent := t.TempDir()
+	aliceHome := filepath.Join(parent, "alice")
+	sharedDir := filepath.Join(parent, "shared")
+	decoyDir := filepath.Join(aliceHome, "shared")
+	for _, d := range []string{sharedDir, decoyDir} {
+		if err := os.MkdirAll(d, 0o750); err != nil {
+			t.Fatal(err)
+		}
+	}
+	sharedFile := filepath.Join(sharedDir, "target.txt")
+	decoyFile := filepath.Join(decoyDir, "target.txt")
+	if err := os.WriteFile(sharedFile, []byte("shared-before\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(decoyFile, []byte("decoy-untouched\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	st, err := store.Open(filepath.Join(t.TempDir(), "state.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+	if err := st.RegisterMigration(workspace.MigrationNamespace, workspace.Migrations()); err != nil {
+		t.Fatal(err)
+	}
+	mgr, err := workspace.NewManager(st, workspace.WithUserHomeDir(aliceHome), workspace.WithScratchRoot(filepath.Join(t.TempDir(), "scratch")))
+	if err != nil {
+		t.Fatal(err)
+	}
+	sess, err := st.CreateSession(ctx, store.Session{Title: "home-parent-sess"})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	adapter := newWorkspaceToolsAdapter(mgr)
+	readTool := tools.NewReadTool(tools.ReadDeps{Files: adapter})
+	writeTool := tools.NewWriteTool(adapter)
+
+	rBefore, err := readTool.Execute(ctx, core.Call{
+		ToolName:  tools.ToolNameRead,
+		SessionID: sess.ID,
+		Input:     json.RawMessage(`{"path":"~/../shared/target.txt"}`),
+	})
+	if err != nil || rBefore.IsError || !strings.Contains(rBefore.Output, "shared-before") {
+		t.Fatalf("read ~/../shared/target.txt = (%+v, %v)", rBefore, err)
+	}
+	wRes, err := writeTool.Execute(ctx, core.Call{
+		ToolName:  tools.ToolNameWrite,
+		SessionID: sess.ID,
+		Input:     json.RawMessage(fmt.Sprintf(`{"path":"~/../shared/target.txt","content":"shared-after\n","expected_version":%q}`, rBefore.Metadata["version"])),
+	})
+	if err != nil || wRes.IsError {
+		t.Fatalf("write ~/../shared/target.txt = (%+v, %v)", wRes, err)
+	}
+	if got, _ := os.ReadFile(sharedFile); string(got) != "shared-after\n" {
+		t.Fatalf("shared target = %q, want shared-after", string(got))
+	}
+	if got, _ := os.ReadFile(decoyFile); string(got) != "decoy-untouched\n" {
+		t.Fatalf("decoy inside $HOME was unexpectedly modified: %q", string(got))
+	}
+
+	// 2. P1-1a: >48 KiB single line + LINE2 paginates losslessly via ReadTool next_offset.
+	longContent := "HEAD:" + strings.Repeat("x", 70*1024) + ":TAIL_MARKER\nLINE2\n"
+	longFile := filepath.Join(sharedDir, "long.txt")
+	if err := os.WriteFile(longFile, []byte(longContent), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	var rebuilt strings.Builder
+	offset := 1
+	for pageNum := 0; ; pageNum++ {
+		if pageNum > 10 {
+			t.Fatalf("ReadTool long-line pagination did not terminate")
+		}
+		res, err := readTool.Execute(ctx, core.Call{
+			ToolName:  tools.ToolNameRead,
+			SessionID: sess.ID,
+			Input:     json.RawMessage(fmt.Sprintf(`{"path":%q,"offset":%d}`, longFile, offset)),
+		})
+		if err != nil || res.IsError {
+			t.Fatalf("ReadTool page offset=%d failed: (%+v, %v)", offset, res, err)
+		}
+		if res.Metadata["wrapped_long_lines"] != "true" {
+			t.Fatalf("page offset=%d missing wrapped_long_lines=true: %+v", offset, res.Metadata)
+		}
+		_, body, ok := strings.Cut(res.Output, "\n---\n")
+		if !ok {
+			t.Fatalf("page offset=%d missing body separator:\n%s", offset, res.Output)
+		}
+		rebuilt.WriteString(body)
+		nextStr := res.Metadata["next_offset"]
+		if nextStr == "" {
+			break
+		}
+		next, convErr := strconv.Atoi(nextStr)
+		if convErr != nil || next <= offset {
+			t.Fatalf("invalid next_offset %q at offset=%d", nextStr, offset)
+		}
+		offset = next
+	}
+	if rebuilt.String() != longContent {
+		t.Fatalf("rebuilt long content mismatch: got %d bytes (has TAIL_MARKER=%v, has LINE2=%v), want %d bytes",
+			rebuilt.Len(), strings.Contains(rebuilt.String(), "TAIL_MARKER"), strings.Contains(rebuilt.String(), "LINE2"), len(longContent))
+	}
+
+	// 3. P1-1b: Full ActionExecutor reading an 80 KiB multi-line file stays inline (blob_path == "").
+	home := filepath.Join(t.TempDir(), "inline-budget-home")
+	reg, err := model.OpenModelRegistry(filepath.Join(home, "models.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := reg.UpsertProvider("replay", testkit.ProviderCfg("Replay", model.WireAPIOpenAICompletions, "http://replay.local/v1", testkit.ModelCfg("r1"))); err != nil {
+		t.Fatal(err)
+	}
+	wsDir := filepath.Join(t.TempDir(), "ws")
+	if err := os.MkdirAll(wsDir, 0o750); err != nil {
+		t.Fatal(err)
+	}
+	// ~80 KiB across 400 lines (< default 500 line limit, > 64 KiB inline cap if MaxBytes were 256 KiB).
+	var bigBuf strings.Builder
+	for i := 1; i <= 400; i++ {
+		fmt.Fprintf(&bigBuf, "line-%03d: %s\n", i, strings.Repeat("a", 190))
+	}
+	if err := os.WriteFile(filepath.Join(wsDir, "big80k.txt"), []byte(bigBuf.String()), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	replay := model.NewReplayProvider([]model.ReplayTurn{
+		{
+			Events: []model.StreamEvent{
+				{Type: model.StreamEventToolUseStart, ToolUseID: "tc_read_big", ToolName: "read"},
+				{Type: model.StreamEventToolUseEnd, ToolUseID: "tc_read_big", ToolName: "read", ToolInput: json.RawMessage(`{"path":"big80k.txt"}`)},
+				{Type: model.StreamEventDone, StopReason: model.StopReasonToolUse},
+			},
+		},
+		{
+			Events: []model.StreamEvent{
+				{Type: model.StreamEventTextDelta, Delta: "read-inline-ok"},
+				{Type: model.StreamEventDone, StopReason: model.StopReasonStop},
+			},
+		},
+	})
+	host, err := NewHostRuntime(home, core.WithProvider("replay", replay), core.WithPollInterval(10*time.Millisecond))
+	if err != nil {
+		t.Fatalf("NewHostRuntime: %v", err)
+	}
+	t.Cleanup(func() { _ = host.Close() })
+	if err := host.Runtime.Start(ctx); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	proj, err := host.Store.CreateProject(ctx, store.Project{Name: "InlineProj"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := host.Workspace.BindProjectDir(ctx, proj.ID, wsDir); err != nil {
+		t.Fatal(err)
+	}
+	runSess, err := host.Store.CreateSession(ctx, store.Session{ProjectID: proj.ID, Title: "InlineSess", ActiveModel: "replay/r1"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ev, _, err := host.Runtime.SendUserMessage(ctx, core.SendUserMessageRequest{
+		IdempotencyKey: "req-inline-big80k",
+		SessionID:      runSess.ID,
+		Text:           "read big80k.txt",
+	})
+	if err != nil {
+		t.Fatalf("SendUserMessage: %v", err)
+	}
+	var runID string
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		if runID == "" {
+			curEv, getErr := host.Store.GetEventByID(ctx, ev.ID)
+			if getErr != nil {
+				t.Fatal(getErr)
+			}
+			runID = curEv.RunID
+		}
+		if runID != "" {
+			cur, getErr := host.Store.GetRun(ctx, runID)
+			if getErr != nil {
+				t.Fatal(getErr)
+			}
+			if cur.Status == store.RunStatusCompleted {
+				break
+			}
+			if cur.Status.IsTerminal() {
+				t.Fatalf("run ended in unexpected status %q (err=%q)", cur.Status, cur.ErrorMessage)
+			}
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	if runID == "" {
+		t.Fatal("timed out waiting for inbox event to bind to a run")
+	}
+	actions, err := host.Store.ListActionsByRun(ctx, runID)
+	if err != nil || len(actions) != 1 {
+		t.Fatalf("ListActionsByRun = (%+v, %v), want 1 action", actions, err)
+	}
+	if actions[0].State != store.ActionStateAccepted {
+		t.Fatalf("action state = %q, want accepted", actions[0].State)
+	}
+	if actions[0].BlobPath != "" {
+		t.Fatalf("80 KiB default read was unnecessarily externalized to blob %q; want inline read under 64 KiB cap", actions[0].BlobPath)
+	}
 }

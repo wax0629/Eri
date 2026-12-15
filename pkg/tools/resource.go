@@ -71,16 +71,20 @@ var (
 	ErrBinaryFile = errors.New("binary file")
 )
 
-// VersionConflictError wraps ErrVersionConflict with optional expected and current version fingerprints.
+// VersionConflictError wraps ErrVersionConflict with optional expected and current version fingerprints
+// and whether the target file is currently missing on disk.
 type VersionConflictError struct {
 	Path            string
 	ExpectedVersion string
 	CurrentVersion  string
+	Missing         bool
 }
 
 // Error implements the error interface.
 func (e *VersionConflictError) Error() string {
 	switch {
+	case e.Missing && e.ExpectedVersion != "":
+		return fmt.Sprintf("%s: %s no longer exists (expected %q)", ErrVersionConflict, e.Path, e.ExpectedVersion)
 	case e.ExpectedVersion != "" && e.CurrentVersion != "":
 		return fmt.Sprintf("%s: %s (expected %q, current %q)", ErrVersionConflict, e.Path, e.ExpectedVersion, e.CurrentVersion)
 	case e.Path != "":
@@ -255,9 +259,13 @@ func parseAbsoluteLocalTarget(raw, abs string) (ResourceTarget, error) {
 
 func parseHomeLocalTarget(raw, homePath string) (ResourceTarget, error) {
 	rest := strings.ReplaceAll(homePath[1:], `\`, "/")
-	locator := "~" + path.Clean("/"+strings.TrimLeft(rest, "/"))
-	if locator == "~/" {
-		locator = "~"
+	trimmedRest := strings.TrimLeft(rest, "/")
+	locator := "~"
+	if trimmedRest != "" {
+		cleaned := path.Clean(trimmedRest)
+		if cleaned != "." && cleaned != "" {
+			locator = "~/" + cleaned
+		}
 	}
 	return ResourceTarget{
 		Kind:           ResourceKindWorkspaceFile,
@@ -500,16 +508,17 @@ type ReadFileRequest struct {
 
 // ReadFileResult returns file text, line pagination bounds, and an optimistic-lock version fingerprint.
 type ReadFileResult struct {
-	Path       string
-	Content    string
-	Version    string
-	StartLine  int
-	EndLine    int
-	TotalLines int
-	TotalBytes int64
-	Truncated  bool
-	NextOffset int
-	IsBinary   bool
+	Path             string
+	Content          string
+	Version          string
+	StartLine        int
+	EndLine          int
+	TotalLines       int
+	TotalBytes       int64
+	Truncated        bool
+	NextOffset       int
+	WrappedLongLines bool
+	IsBinary         bool
 }
 
 // FileReader reads files from the active session's bound workspace.

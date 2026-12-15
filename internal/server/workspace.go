@@ -74,7 +74,7 @@ type workspaceDirEntryDTO struct {
 }
 
 type workspaceFilesResponse struct {
-	ProjectID      string                 `json:"project_id"`
+	ProjectID      string                 `json:"project_id,omitempty"`
 	SessionID      string                 `json:"session_id,omitempty"`
 	RootPath       string                 `json:"root_path"`
 	RelPath        string                 `json:"rel_path"`
@@ -84,19 +84,20 @@ type workspaceFilesResponse struct {
 }
 
 type workspaceFileContentResponse struct {
-	ProjectID      string `json:"project_id"`
-	SessionID      string `json:"session_id,omitempty"`
-	RelPath        string `json:"rel_path"`
-	ResolvedTarget string `json:"resolved_target"`
-	Content        string `json:"content"`
-	Version        string `json:"version"`
-	TotalLines     int    `json:"total_lines"`
-	StartLine      int    `json:"start_line"`
-	EndLine        int    `json:"end_line"`
-	NextOffset     int    `json:"next_offset"`
-	SizeBytes      int64  `json:"size_bytes"`
-	IsBinary       bool   `json:"is_binary"`
-	Truncated      bool   `json:"truncated"`
+	ProjectID        string `json:"project_id,omitempty"`
+	SessionID        string `json:"session_id,omitempty"`
+	RelPath          string `json:"rel_path"`
+	ResolvedTarget   string `json:"resolved_target"`
+	Content          string `json:"content"`
+	Version          string `json:"version"`
+	TotalLines       int    `json:"total_lines"`
+	StartLine        int    `json:"start_line"`
+	EndLine          int    `json:"end_line"`
+	NextOffset       int    `json:"next_offset"`
+	SizeBytes        int64  `json:"size_bytes"`
+	IsBinary         bool   `json:"is_binary"`
+	Truncated        bool   `json:"truncated"`
+	WrappedLongLines bool   `json:"wrapped_long_lines,omitempty"`
 }
 
 type listWorkspaceFilesQuery struct {
@@ -127,6 +128,8 @@ func (s *Server) registerWorkspaceRoutes(mux *http.ServeMux) {
 
 	mux.HandleFunc("GET /api/projects/{project_id}/files", s.handleListWorkspaceFiles)
 	mux.HandleFunc("GET /api/projects/{project_id}/files/content", s.handleReadWorkspaceFileContent)
+	mux.HandleFunc("GET /api/sessions/{session_id}/files", s.handleListSessionWorkspaceFiles)
+	mux.HandleFunc("GET /api/sessions/{session_id}/files/content", s.handleReadSessionWorkspaceFileContent)
 }
 
 func (s *Server) workspaceManager() (*workspace.Manager, error) {
@@ -320,7 +323,7 @@ func (s *Server) handleListWorkspaceFiles(w http.ResponseWriter, r *http.Request
 		writeAPIError(w, err)
 		return
 	}
-	q, err := parseListWorkspaceFilesQuery(r)
+	q, err := parseListWorkspaceFilesQuery(r, true)
 	if err != nil {
 		writeAPIError(w, err)
 		return
@@ -351,7 +354,7 @@ func (s *Server) handleReadWorkspaceFileContent(w http.ResponseWriter, r *http.R
 		writeAPIError(w, err)
 		return
 	}
-	q, err := parseReadWorkspaceFileContentQuery(r)
+	q, err := parseReadWorkspaceFileContentQuery(r, true)
 	if err != nil {
 		writeAPIError(w, err)
 		return
@@ -368,6 +371,65 @@ func (s *Server) handleReadWorkspaceFileContent(w http.ResponseWriter, r *http.R
 		return
 	}
 	writeJSON(w, http.StatusOK, toWorkspaceFileContentResponse(projectID, q.sessionID, res))
+}
+
+func (s *Server) handleListSessionWorkspaceFiles(w http.ResponseWriter, r *http.Request) {
+	mgr, err := s.workspaceManager()
+	if err != nil {
+		writeAPIError(w, err)
+		return
+	}
+	sessionID, err := pathIDParam(r, "session_id")
+	if err != nil {
+		writeAPIError(w, err)
+		return
+	}
+	q, err := parseListWorkspaceFilesQuery(r, false)
+	if err != nil {
+		writeAPIError(w, err)
+		return
+	}
+	res, err := mgr.ListDir(r.Context(), workspace.ListDirRequest{
+		SessionID:  sessionID,
+		Path:       q.path,
+		Recursive:  q.recursive,
+		MaxDepth:   q.maxDepth,
+		MaxEntries: q.maxEntries,
+	})
+	if err != nil {
+		writeAPIError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, toWorkspaceFilesResponse("", sessionID, res))
+}
+
+func (s *Server) handleReadSessionWorkspaceFileContent(w http.ResponseWriter, r *http.Request) {
+	mgr, err := s.workspaceManager()
+	if err != nil {
+		writeAPIError(w, err)
+		return
+	}
+	sessionID, err := pathIDParam(r, "session_id")
+	if err != nil {
+		writeAPIError(w, err)
+		return
+	}
+	q, err := parseReadWorkspaceFileContentQuery(r, false)
+	if err != nil {
+		writeAPIError(w, err)
+		return
+	}
+	res, err := mgr.ReadFile(r.Context(), workspace.ReadFileRequest{
+		SessionID: sessionID,
+		Path:      q.path,
+		Offset:    q.offset,
+		Limit:     q.limit,
+	})
+	if err != nil {
+		writeAPIError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, toWorkspaceFileContentResponse("", sessionID, res))
 }
 
 func parseBindWorkspaceRequest(w http.ResponseWriter, r *http.Request) (parsedBindWorkspace, error) {
@@ -389,7 +451,7 @@ func parseBindWorkspaceRequest(w http.ResponseWriter, r *http.Request) (parsedBi
 	return out, nil
 }
 
-func parseListWorkspaceFilesQuery(r *http.Request) (listWorkspaceFilesQuery, error) {
+func parseListWorkspaceFilesQuery(r *http.Request, allowSessionQuery bool) (listWorkspaceFilesQuery, error) {
 	var out listWorkspaceFilesQuery
 	if r == nil || r.URL == nil || r.URL.RawQuery == "" {
 		return out, nil
@@ -398,8 +460,12 @@ func parseListWorkspaceFilesQuery(r *http.Request) (listWorkspaceFilesQuery, err
 	if err != nil {
 		return listWorkspaceFilesQuery{}, newAPIError(http.StatusBadRequest, ErrCodeInvalidInput, "invalid query string", nil)
 	}
-	if out.sessionID, err = parseOptionalSessionIDQuery(q); err != nil {
-		return listWorkspaceFilesQuery{}, err
+	if allowSessionQuery {
+		if out.sessionID, err = parseOptionalSessionIDQuery(q); err != nil {
+			return listWorkspaceFilesQuery{}, err
+		}
+	} else if _, hasSess := q["session_id"]; hasSess {
+		return listWorkspaceFilesQuery{}, invalidFieldError("session_id", "session_id query parameter is not allowed on session-scoped files endpoint")
 	}
 	if val, ok, err := singleQueryValue(q, "path"); err != nil {
 		return listWorkspaceFilesQuery{}, err
@@ -449,7 +515,7 @@ func parseListWorkspaceFilesQuery(r *http.Request) (listWorkspaceFilesQuery, err
 	return out, nil
 }
 
-func parseReadWorkspaceFileContentQuery(r *http.Request) (readWorkspaceFileContentQuery, error) {
+func parseReadWorkspaceFileContentQuery(r *http.Request, allowSessionQuery bool) (readWorkspaceFileContentQuery, error) {
 	if r == nil || r.URL == nil || r.URL.RawQuery == "" {
 		return readWorkspaceFileContentQuery{}, invalidFieldError("path", "path query parameter is required")
 	}
@@ -467,8 +533,12 @@ func parseReadWorkspaceFileContentQuery(r *http.Request) (readWorkspaceFileConte
 	}
 	out.path = pathVal
 
-	if out.sessionID, err = parseOptionalSessionIDQuery(q); err != nil {
-		return readWorkspaceFileContentQuery{}, err
+	if allowSessionQuery {
+		if out.sessionID, err = parseOptionalSessionIDQuery(q); err != nil {
+			return readWorkspaceFileContentQuery{}, err
+		}
+	} else if _, hasSess := q["session_id"]; hasSess {
+		return readWorkspaceFileContentQuery{}, invalidFieldError("session_id", "session_id query parameter is not allowed on session-scoped files endpoint")
 	}
 	if val, ok, err := singleQueryValue(q, "offset"); err != nil {
 		return readWorkspaceFileContentQuery{}, err
@@ -579,27 +649,20 @@ func toWorkspaceFilesResponse(projectID, sessionID string, res workspace.ListDir
 }
 
 func toWorkspaceFileContentResponse(projectID, sessionID string, res workspace.ReadFileResult) workspaceFileContentResponse {
-	startLine := res.StartLine
-	if res.EndLine == 0 && res.Content == "" {
-		startLine = 0
-	}
-	nextOffset := 0
-	if res.Truncated && res.EndLine > 0 && res.EndLine < res.TotalLines {
-		nextOffset = res.EndLine + 1
-	}
 	return workspaceFileContentResponse{
-		ProjectID:      projectID,
-		SessionID:      sessionID,
-		RelPath:        res.RelPath,
-		ResolvedTarget: res.ResolvedTarget,
-		Content:        res.Content,
-		Version:        res.Version,
-		TotalLines:     res.TotalLines,
-		StartLine:      startLine,
-		EndLine:        res.EndLine,
-		NextOffset:     nextOffset,
-		SizeBytes:      res.SizeBytes,
-		IsBinary:       res.IsBinary,
-		Truncated:      res.Truncated,
+		ProjectID:        projectID,
+		SessionID:        sessionID,
+		RelPath:          res.RelPath,
+		ResolvedTarget:   res.ResolvedTarget,
+		Content:          res.Content,
+		Version:          res.Version,
+		TotalLines:       res.TotalLines,
+		StartLine:        res.StartLine,
+		EndLine:          res.EndLine,
+		NextOffset:       res.NextOffset,
+		SizeBytes:        res.SizeBytes,
+		IsBinary:         res.IsBinary,
+		Truncated:        res.Truncated,
+		WrappedLongLines: res.WrappedLongLines,
 	}
 }

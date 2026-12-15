@@ -179,12 +179,12 @@ func TestReadFile_PagingBinaryAndLimits(t *testing.T) {
 		t.Fatalf("unexpected page 2 result: %+v", r2)
 	}
 
-	// Offset past EOF returns empty slice without error.
+	// Offset past EOF returns empty slice with normalized start_line=0, end_line=0, next_offset=0.
 	rPast, err := env.mgr.ReadFile(ctx, workspace.ReadFileRequest{SessionID: sess.ID, Path: "src/notes.txt", Offset: 99, Limit: 5})
 	if err != nil {
 		t.Fatalf("ReadFile past EOF: %v", err)
 	}
-	if rPast.Content != "" || rPast.TotalLines != 5 || rPast.EndLine != 0 || rPast.Truncated {
+	if rPast.Content != "" || rPast.TotalLines != 5 || rPast.StartLine != 0 || rPast.EndLine != 0 || rPast.NextOffset != 0 || rPast.Truncated {
 		t.Fatalf("unexpected past-EOF result: %+v", rPast)
 	}
 
@@ -212,13 +212,47 @@ func TestReadFile_PagingBinaryAndLimits(t *testing.T) {
 		t.Fatalf("ReadFile crlf = (%+v, %v)", rCRLF, err)
 	}
 
-	// MaxBytes UTF-8 boundary truncation on single long line.
+	// MaxBytes UTF-8 boundary soft-wrapping on single long line allows lossless continuation via NextOffset.
 	rUTF8, err := env.mgr.ReadFile(ctx, workspace.ReadFileRequest{SessionID: sess.ID, Path: "utf8.txt", MaxBytes: 7})
 	if err != nil {
 		t.Fatalf("ReadFile utf8 cap: %v", err)
 	}
-	if rUTF8.Content != "你好" || !rUTF8.Truncated {
-		t.Fatalf("ReadFile utf8 cap = %+v, want %q truncated", rUTF8, "你好")
+	if rUTF8.Content != "你好" || !rUTF8.Truncated || !rUTF8.WrappedLongLines || rUTF8.NextOffset != 2 {
+		t.Fatalf("ReadFile utf8 cap = %+v, want %q truncated+wrapped next_offset=2", rUTF8, "你好")
+	}
+	var utf8Rebuilt strings.Builder
+	utf8Rebuilt.WriteString(rUTF8.Content)
+	for off := rUTF8.NextOffset; off != 0; {
+		nextPage, err := env.mgr.ReadFile(ctx, workspace.ReadFileRequest{SessionID: sess.ID, Path: "utf8.txt", Offset: off, MaxBytes: 7})
+		if err != nil {
+			t.Fatalf("ReadFile utf8 offset=%d: %v", off, err)
+		}
+		if !nextPage.WrappedLongLines {
+			t.Fatalf("ReadFile utf8 offset=%d missing WrappedLongLines=true: %+v", off, nextPage)
+		}
+		utf8Rebuilt.WriteString(nextPage.Content)
+		off = nextPage.NextOffset
+	}
+	if utf8Rebuilt.String() != "你好世界你好世界\n" {
+		t.Fatalf("ReadFile utf8 rebuilt = %q, want %q", utf8Rebuilt.String(), "你好世界你好世界\n")
+	}
+
+	// Tiny MaxBytes smaller than a single multi-byte UTF-8 rune still makes forward progress losslessly.
+	writeDiskFile(t, wsDir, "tiny_utf8.txt", "你好\n")
+	var tinyRebuilt strings.Builder
+	for off := 1; ; {
+		p, err := env.mgr.ReadFile(ctx, workspace.ReadFileRequest{SessionID: sess.ID, Path: "tiny_utf8.txt", Offset: off, MaxBytes: 1})
+		if err != nil {
+			t.Fatalf("tiny utf8 offset=%d: %v", off, err)
+		}
+		tinyRebuilt.WriteString(p.Content)
+		if p.NextOffset == 0 {
+			break
+		}
+		off = p.NextOffset
+	}
+	if tinyRebuilt.String() != "你好\n" {
+		t.Fatalf("tiny utf8 rebuilt = %q, want %q", tinyRebuilt.String(), "你好\n")
 	}
 
 	// Binary detection.
@@ -245,6 +279,58 @@ func TestReadFile_PagingBinaryAndLimits(t *testing.T) {
 	}
 	if _, err := env.mgr.ReadFile(ctx, workspace.ReadFileRequest{SessionID: sess.ID, Path: "src/notes.txt", Offset: -1}); !errors.Is(err, workspace.ErrInvalidInput) {
 		t.Fatalf("ReadFile negative offset = %v, want ErrInvalidInput", err)
+	}
+}
+
+// TestReadFile_WrappedLongLineLosslessPagination guards P1-1: a single line exceeding the per-page
+// MaxBytes budget is softly wrapped at UTF-8 boundaries so resuming via NextOffset reconstructs the
+// full line tail and subsequent lines without skipping unread bytes.
+func TestReadFile_WrappedLongLineLosslessPagination(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	env := openTestEnv(t)
+	proj, sess := createProjectAndSession(t, env.store)
+	wsDir := t.TempDir()
+	if _, err := env.mgr.BindProjectDir(ctx, proj.ID, wsDir); err != nil {
+		t.Fatalf("BindProjectDir: %v", err)
+	}
+
+	longLineContent := "HEAD:" + strings.Repeat("x", 70*1024) + ":TAIL_MARKER\nLINE2\n"
+	writeDiskFile(t, wsDir, "long_line.txt", longLineContent)
+
+	var rebuilt strings.Builder
+	offset := 1
+	for pages := 0; ; pages++ {
+		if pages > 10 {
+			t.Fatalf("pagination did not terminate after %d pages", pages)
+		}
+		page, err := env.mgr.ReadFile(ctx, workspace.ReadFileRequest{
+			SessionID: sess.ID,
+			Path:      "long_line.txt",
+			Offset:    offset,
+			Limit:     100,
+			MaxBytes:  48 << 10,
+		})
+		if err != nil {
+			t.Fatalf("ReadFile long_line page offset=%d: %v", offset, err)
+		}
+		if !page.WrappedLongLines {
+			t.Fatalf("page offset=%d missing WrappedLongLines=true: %+v", offset, page)
+		}
+		rebuilt.WriteString(page.Content)
+		if page.NextOffset == 0 {
+			if page.Truncated {
+				t.Fatalf("final page must not be Truncated: %+v", page)
+			}
+			break
+		}
+		if !page.Truncated || page.NextOffset <= offset {
+			t.Fatalf("non-final page invalid pagination: %+v", page)
+		}
+		offset = page.NextOffset
+	}
+	if rebuilt.String() != longLineContent {
+		t.Fatalf("rebuilt long_line mismatch: got %d bytes, want %d bytes", rebuilt.Len(), len(longLineContent))
 	}
 }
 

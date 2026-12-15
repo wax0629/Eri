@@ -215,29 +215,23 @@ func (a *workspaceToolsAdapter) ReadFile(ctx context.Context, req tools.ReadFile
 		Path:      req.Path,
 		Offset:    req.Offset,
 		Limit:     req.Limit,
+		MaxBytes:  tools.DefaultBlobReadMaxBytes,
 	})
 	if err != nil {
 		return tools.ReadFileResult{}, mapWorkspaceReadError(err)
 	}
-	startLine := res.StartLine
-	if res.EndLine == 0 && res.Content == "" {
-		startLine = 0
-	}
-	nextOffset := 0
-	if res.Truncated && res.EndLine > 0 && res.EndLine < res.TotalLines {
-		nextOffset = res.EndLine + 1
-	}
 	return tools.ReadFileResult{
-		Path:       res.RelPath,
-		Content:    res.Content,
-		Version:    res.Version,
-		StartLine:  startLine,
-		EndLine:    res.EndLine,
-		TotalLines: res.TotalLines,
-		TotalBytes: res.SizeBytes,
-		Truncated:  res.Truncated,
-		NextOffset: nextOffset,
-		IsBinary:   res.IsBinary,
+		Path:             res.RelPath,
+		Content:          res.Content,
+		Version:          res.Version,
+		StartLine:        res.StartLine,
+		EndLine:          res.EndLine,
+		TotalLines:       res.TotalLines,
+		TotalBytes:       res.SizeBytes,
+		Truncated:        res.Truncated,
+		NextOffset:       res.NextOffset,
+		WrappedLongLines: res.WrappedLongLines,
+		IsBinary:         res.IsBinary,
 	}, nil
 }
 
@@ -310,10 +304,7 @@ func mapWorkspaceWriteError(req tools.WriteFileRequest, err error) error {
 		if req.CreateOnly {
 			return fmt.Errorf("%w: %w", tools.ErrAlreadyExists, err)
 		}
-		return &tools.VersionConflictError{
-			Path:            req.Path,
-			ExpectedVersion: req.ExpectedVersion,
-		}
+		return toToolsVersionConflict(req.Path, req.ExpectedVersion, err)
 	case errors.Is(err, workspace.ErrInvalidConfig):
 		return fmt.Errorf("%w: %w", tools.ErrCapabilityUnavailable, err)
 	default:
@@ -324,10 +315,7 @@ func mapWorkspaceWriteError(req tools.WriteFileRequest, err error) error {
 func mapWorkspaceEditError(req tools.EditFileRequest, err error) error {
 	switch {
 	case errors.Is(err, workspace.ErrVersionConflict):
-		return &tools.VersionConflictError{
-			Path:            req.Path,
-			ExpectedVersion: req.ExpectedVersion,
-		}
+		return toToolsVersionConflict(req.Path, req.ExpectedVersion, err)
 	case errors.Is(err, workspace.ErrEditTargetNotFound):
 		return fmt.Errorf("%w: %w", tools.ErrEditMatchNotFound, err)
 	case errors.Is(err, workspace.ErrEditTargetAmbiguous):
@@ -341,6 +329,22 @@ func mapWorkspaceEditError(req tools.EditFileRequest, err error) error {
 	default:
 		return err
 	}
+}
+
+func toToolsVersionConflict(path, expected string, err error) error {
+	out := &tools.VersionConflictError{
+		Path:            path,
+		ExpectedVersion: expected,
+	}
+	var wvc *workspace.VersionConflictError
+	if errors.As(err, &wvc) {
+		if wvc.ExpectedVersion != "" {
+			out.ExpectedVersion = wvc.ExpectedVersion
+		}
+		out.CurrentVersion = wvc.CurrentVersion
+		out.Missing = wvc.Missing
+	}
+	return out
 }
 
 func countContentLines(content string) int {

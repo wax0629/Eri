@@ -203,19 +203,20 @@ type wsFilesDTO struct {
 }
 
 type wsFileContentDTO struct {
-	ProjectID      string `json:"project_id"`
-	SessionID      string `json:"session_id"`
-	RelPath        string `json:"rel_path"`
-	ResolvedTarget string `json:"resolved_target"`
-	Content        string `json:"content"`
-	Version        string `json:"version"`
-	TotalLines     int    `json:"total_lines"`
-	StartLine      int    `json:"start_line"`
-	EndLine        int    `json:"end_line"`
-	NextOffset     int    `json:"next_offset"`
-	SizeBytes      int64  `json:"size_bytes"`
-	IsBinary       bool   `json:"is_binary"`
-	Truncated      bool   `json:"truncated"`
+	ProjectID        string `json:"project_id"`
+	SessionID        string `json:"session_id"`
+	RelPath          string `json:"rel_path"`
+	ResolvedTarget   string `json:"resolved_target"`
+	Content          string `json:"content"`
+	Version          string `json:"version"`
+	TotalLines       int    `json:"total_lines"`
+	StartLine        int    `json:"start_line"`
+	EndLine          int    `json:"end_line"`
+	NextOffset       int    `json:"next_offset"`
+	SizeBytes        int64  `json:"size_bytes"`
+	IsBinary         bool   `json:"is_binary"`
+	Truncated        bool   `json:"truncated"`
+	WrappedLongLines bool   `json:"wrapped_long_lines"`
 }
 
 func TestServerWithoutWorkspaceOptionBackwardCompatible(t *testing.T) {
@@ -492,13 +493,19 @@ func TestWorkspaceFilesReadOnlyBrowseAndSecurity(t *testing.T) {
 		t.Fatalf("max_entries=2 got len=%d truncated=%v", len(truncFiles.Entries), truncFiles.Truncated)
 	}
 
-	// Empty subdir serializes entries as [] (never null).
+	// Empty subdir serializes top-level entries as [] (never null), verified structurally.
 	if err := os.MkdirAll(filepath.Join(wsDir, "empty_dir"), 0o750); err != nil {
 		t.Fatal(err)
 	}
 	emptyRec := doWorkspaceReq(t, env.handler, http.MethodGet, "/api/projects/"+proj.ID+"/files?path=empty_dir", nil)
-	if emptyRec.Code != http.StatusOK || !strings.Contains(emptyRec.Body.String(), `"entries":[]`) {
-		t.Fatalf("empty dir response = (%d, %s), want entries:[]", emptyRec.Code, emptyRec.Body.String())
+	emptyDTO := decodeBody[wsFilesDTO](t, emptyRec, http.StatusOK)
+	var rawEmpty map[string]json.RawMessage
+	if err := json.Unmarshal(emptyRec.Body.Bytes(), &rawEmpty); err != nil {
+		t.Fatalf("unmarshal raw empty dir response: %v", err)
+	}
+	entriesRaw, hasEntries := rawEmpty["entries"]
+	if !hasEntries || bytes.Equal(bytes.TrimSpace(entriesRaw), []byte("null")) || emptyDTO.Entries == nil || len(emptyDTO.Entries) != 0 {
+		t.Fatalf("empty dir entries = (present=%v raw=%s decoded=%#v), want []", hasEntries, string(entriesRaw), emptyDTO.Entries)
 	}
 
 	// Paginated file read with offset & limit.
@@ -580,6 +587,93 @@ func TestWorkspaceScratchSessionStatusAndBrowse(t *testing.T) {
 	}
 	// Project-level browsing without session_id still requires a bound project directory.
 	assertWorkspaceError(t, doWorkspaceReq(t, env.handler, http.MethodGet, "/api/projects/"+proj.ID+"/files", nil), http.StatusUnprocessableEntity, server.ErrCodeWorkspaceUnbound)
+}
+
+// TestWorkspaceSessionScopedFilesAPIAndMissingProject404 guards P1-3 and HTTP P1-1 pagination:
+//   - projectless sessions (project_id == "") can browse their scratch or dedicated directory via
+//     GET /api/sessions/{session_id}/files and /files/content;
+//   - nonexistent project_id on /api/projects/{project_id}/files?session_id=<valid> returns 404 not_found;
+//   - HTTP /files/content soft-wraps lines > 256 KiB so pagination via next_offset is 100% lossless.
+func TestWorkspaceSessionScopedFilesAPIAndMissingProject404(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+
+	scratchRoot := filepath.Join(t.TempDir(), "scratch")
+	env := newWorkspaceTestEnv(t, workspace.WithScratchRoot(scratchRoot))
+
+	// 1. Projectless session writing into scratch directory via workspace.Manager.WritePath.
+	standalone := env.createSession(t, "", "ProjectlessScratch")
+	if _, err := env.mgr.WritePath(ctx, workspace.WriteFileRequest{
+		SessionID: standalone.ID,
+		Path:      "draft/plan.md",
+		Content:   "# Plan\nstep 1\n",
+	}); err != nil {
+		t.Fatalf("WritePath scratch: %v", err)
+	}
+
+	listRec := doWorkspaceReq(t, env.handler, http.MethodGet, "/api/sessions/"+standalone.ID+"/files?recursive=true", nil)
+	files := decodeBody[wsFilesDTO](t, listRec, http.StatusOK)
+	var rawList map[string]json.RawMessage
+	if err := json.Unmarshal(listRec.Body.Bytes(), &rawList); err != nil {
+		t.Fatalf("unmarshal raw session files: %v", err)
+	}
+	if _, hasProj := rawList["project_id"]; hasProj {
+		t.Fatalf("session-scoped files response must omit project_id: %s", listRec.Body.String())
+	}
+	if files.SessionID != standalone.ID || files.RootPath != filepath.Join(scratchRoot, standalone.ID) || len(files.Entries) != 2 {
+		t.Fatalf("session scratch files = %+v", files)
+	}
+
+	contentRec := doWorkspaceReq(t, env.handler, http.MethodGet, "/api/sessions/"+standalone.ID+"/files/content?path=draft/plan.md", nil)
+	fc := decodeBody[wsFileContentDTO](t, contentRec, http.StatusOK)
+	if fc.SessionID != standalone.ID || fc.Content != "# Plan\nstep 1\n" || fc.TotalLines != 2 || !strings.HasPrefix(fc.Version, "sha256:") {
+		t.Fatalf("session scratch content = %+v", fc)
+	}
+
+	// Reject redundant ?session_id= on session-scoped files endpoints.
+	assertWorkspaceError(t, doWorkspaceReq(t, env.handler, http.MethodGet, "/api/sessions/"+standalone.ID+"/files?session_id="+standalone.ID, nil), http.StatusBadRequest, server.ErrCodeInvalidInput)
+	assertWorkspaceError(t, doWorkspaceReq(t, env.handler, http.MethodGet, "/api/sessions/"+standalone.ID+"/files/content?path=draft/plan.md&session_id="+standalone.ID, nil), http.StatusBadRequest, server.ErrCodeInvalidInput)
+	assertWorkspaceError(t, doWorkspaceReq(t, env.handler, http.MethodGet, "/api/sessions/ses_missing/files", nil), http.StatusNotFound, server.ErrCodeNotFound)
+
+	// 2. Nonexistent project_id with valid session_id returns 404 not_found (not 400 invalid_input).
+	assertWorkspaceError(t, doWorkspaceReq(t, env.handler, http.MethodGet, "/api/projects/prj_missing/files?session_id="+url.QueryEscape(standalone.ID), nil), http.StatusNotFound, server.ErrCodeNotFound)
+	assertWorkspaceError(t, doWorkspaceReq(t, env.handler, http.MethodGet, "/api/projects/prj_missing/files/content?path=draft/plan.md&session_id="+url.QueryEscape(standalone.ID), nil), http.StatusNotFound, server.ErrCodeNotFound)
+
+	// 3. Dedicated directory on a projectless session + missing dedicated dir never falls back (#5 §3.2 #3).
+	dedDir := filepath.Join(t.TempDir(), "dedicated-standalone")
+	writeWorkspaceFile(t, dedDir, "only.txt", "dedicated-only\n")
+	decodeBody[wsStatusDTO](t, doWorkspaceReq(t, env.handler, http.MethodPut, "/api/sessions/"+standalone.ID+"/workspace", map[string]any{
+		"root_path": dedDir,
+	}), http.StatusOK)
+	dedFiles := decodeBody[wsFilesDTO](t, doWorkspaceReq(t, env.handler, http.MethodGet, "/api/sessions/"+standalone.ID+"/files", nil), http.StatusOK)
+	if len(dedFiles.Entries) != 1 || dedFiles.Entries[0].Name != "only.txt" {
+		t.Fatalf("dedicated session files = %+v", dedFiles)
+	}
+
+	// 4. HTTP /files/content soft-wraps a >256 KiB single line so next_offset pagination is 100% lossless.
+	hugeLine := "HTTP_HEAD:" + strings.Repeat("z", 300*1024) + ":HTTP_TAIL\nLINE2\n"
+	writeWorkspaceFile(t, dedDir, "single_300k.txt", hugeLine)
+	var rebuilt strings.Builder
+	for off := 1; ; {
+		page := decodeBody[wsFileContentDTO](t, doWorkspaceReq(t, env.handler, http.MethodGet, fmt.Sprintf("/api/sessions/%s/files/content?path=single_300k.txt&offset=%d", standalone.ID, off), nil), http.StatusOK)
+		if !page.WrappedLongLines {
+			t.Fatalf("HTTP long-line page offset=%d missing wrapped_long_lines=true: %+v", off, page)
+		}
+		rebuilt.WriteString(page.Content)
+		if page.NextOffset == 0 {
+			break
+		}
+		off = page.NextOffset
+	}
+	if rebuilt.String() != hugeLine {
+		t.Fatalf("HTTP rebuilt 300 KiB single line mismatch: got %d bytes, want %d bytes", rebuilt.Len(), len(hugeLine))
+	}
+
+	if err := os.RemoveAll(dedDir); err != nil {
+		t.Fatal(err)
+	}
+	assertWorkspaceError(t, doWorkspaceReq(t, env.handler, http.MethodGet, "/api/sessions/"+standalone.ID+"/files", nil), http.StatusUnprocessableEntity, server.ErrCodeDedicatedWorkspaceMissing)
+	assertWorkspaceError(t, doWorkspaceReq(t, env.handler, http.MethodGet, "/api/sessions/"+standalone.ID+"/files/content?path=only.txt", nil), http.StatusUnprocessableEntity, server.ErrCodeDedicatedWorkspaceMissing)
 }
 
 func TestWorkspaceHTTPValidationSecurityAndRedaction(t *testing.T) {

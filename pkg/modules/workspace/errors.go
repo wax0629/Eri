@@ -62,6 +62,32 @@ var (
 	ErrEditTargetAmbiguous = errors.New("workspace: edit target text matched multiple locations")
 )
 
+// VersionConflictError wraps ErrVersionConflict with optional expected and current version fingerprints
+// and whether the target file is currently missing on disk (#5 §3.2 #8).
+type VersionConflictError struct {
+	Path            string
+	ExpectedVersion string
+	CurrentVersion  string
+	Missing         bool
+}
+
+// Error implements the error interface.
+func (e *VersionConflictError) Error() string {
+	switch {
+	case e.Missing && e.ExpectedVersion != "":
+		return fmt.Sprintf("%s: file %q does not exist (expected %s)", ErrVersionConflict, e.Path, e.ExpectedVersion)
+	case e.ExpectedVersion != "" && e.CurrentVersion != "":
+		return fmt.Sprintf("%s: file %q version mismatch (expected %s, current %s)", ErrVersionConflict, e.Path, e.ExpectedVersion, e.CurrentVersion)
+	case e.Path != "":
+		return fmt.Sprintf("%s: file %q", ErrVersionConflict, e.Path)
+	default:
+		return ErrVersionConflict.Error()
+	}
+}
+
+// Unwrap allows errors.Is(err, ErrVersionConflict) to match VersionConflictError.
+func (e *VersionConflictError) Unwrap() error { return ErrVersionConflict }
+
 // FormatResolvedTarget formats a normalized workspace-relative path as a canonical ResolvedTarget.
 func FormatResolvedTarget(relPath string) string {
 	return TargetPrefix + relPath

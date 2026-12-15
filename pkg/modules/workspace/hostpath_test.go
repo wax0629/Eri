@@ -242,3 +242,79 @@ func TestHostPath_SymlinksFollowedOutsideWorkspace(t *testing.T) {
 		t.Fatalf("WritePath dangling symlink = %v, want ErrInvalidInput", err)
 	}
 }
+
+// TestHostPath_HomeParentTraversalTargetsRealParentNotHome guards P0-1: "~/../..." must expand
+// relative to the real user home directory rather than clamping ".." at "/" and writing inside $HOME.
+func TestHostPath_HomeParentTraversalTargetsRealParentNotHome(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	parent := t.TempDir()
+	aliceHome := filepath.Join(parent, "alice")
+	sharedTarget := writeDiskFile(t, filepath.Join(parent, "shared"), "target.txt", "real-shared-v1\n")
+	decoyTarget := writeDiskFile(t, filepath.Join(aliceHome, "shared"), "target.txt", "alice-decoy-intact\n")
+
+	env := openTestEnv(t, workspace.WithUserHomeDir(aliceHome))
+	_, sess := createProjectAndSession(t, env.store)
+
+	r, err := env.mgr.ReadPath(ctx, workspace.ReadFileRequest{SessionID: sess.ID, Path: "~/../shared/target.txt"})
+	if err != nil {
+		t.Fatalf("ReadPath(~/../shared/target.txt): %v", err)
+	}
+	if r.Content != "real-shared-v1\n" || r.RelPath != "~/../shared/target.txt" || r.ResolvedTarget != "file:~/../shared/target.txt" {
+		t.Fatalf("ReadPath result = %+v", r)
+	}
+
+	w, err := env.mgr.WritePath(ctx, workspace.WriteFileRequest{
+		SessionID:       sess.ID,
+		Path:            "~/../shared/target.txt",
+		Content:         "real-shared-v2\n",
+		ExpectedVersion: r.Version,
+	})
+	if err != nil {
+		t.Fatalf("WritePath(~/../shared/target.txt): %v", err)
+	}
+	if w.RelPath != "~/../shared/target.txt" || w.ResolvedTarget != "file:~/../shared/target.txt" {
+		t.Fatalf("WritePath result = %+v", w)
+	}
+	if got := readDiskFile(t, sharedTarget); got != "real-shared-v2\n" {
+		t.Fatalf("real target = %q, want real-shared-v2", got)
+	}
+	if got := readDiskFile(t, decoyTarget); got != "alice-decoy-intact\n" {
+		t.Fatalf("decoy inside $HOME was modified: %q", got)
+	}
+}
+
+// TestHostPath_RejectsCrossOSAbsolutePaths guards P1-2: cross-OS absolute path forms must fail with
+// ErrInvalidInput instead of silently falling back to the session working directory.
+func TestHostPath_RejectsCrossOSAbsolutePaths(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	wsDir := t.TempDir()
+	env := openTestEnv(t)
+	proj, sess := createProjectAndSession(t, env.store)
+	if _, err := env.mgr.BindProjectDir(ctx, proj.ID, wsDir); err != nil {
+		t.Fatalf("BindProjectDir: %v", err)
+	}
+
+	var rejected []string
+	if runtime.GOOS == "windows" {
+		rejected = []string{"/tmp/eri/out.txt", `\tmp\eri\out.txt`, "c:foo.txt"}
+	} else {
+		rejected = []string{`C:\Windows\win.ini`, "C:/Windows/win.ini", "c:foo.txt"}
+	}
+	for _, bad := range rejected {
+		if _, err := env.mgr.WritePath(ctx, workspace.WriteFileRequest{SessionID: sess.ID, Path: bad, Content: "nope"}); !errors.Is(err, workspace.ErrInvalidInput) {
+			t.Fatalf("WritePath(%q) = %v, want ErrInvalidInput", bad, err)
+		}
+		if _, err := env.mgr.ReadPath(ctx, workspace.ReadFileRequest{SessionID: sess.ID, Path: bad}); !errors.Is(err, workspace.ErrInvalidInput) {
+			t.Fatalf("ReadPath(%q) = %v, want ErrInvalidInput", bad, err)
+		}
+	}
+	entries, err := os.ReadDir(wsDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(entries) != 0 {
+		t.Fatalf("cross-OS paths unexpectedly wrote into workspace: %v", entries)
+	}
+}

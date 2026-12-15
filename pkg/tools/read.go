@@ -159,6 +159,9 @@ func (t *ReadTool) execWorkspaceRead(ctx context.Context, call core.Call, in rea
 	if res.Truncated && res.NextOffset > 0 {
 		meta["next_offset"] = strconv.Itoa(res.NextOffset)
 	}
+	if res.WrappedLongLines {
+		meta["wrapped_long_lines"] = "true"
+	}
 	if res.IsBinary {
 		meta["is_binary"] = "true"
 	}
@@ -172,7 +175,7 @@ func (t *ReadTool) execWorkspaceRead(ctx context.Context, call core.Call, in rea
 		fmt.Fprintf(&b, "binary: true (bytes=%d; binary file cannot be edited as text)", res.TotalBytes)
 		return core.Result{Output: b.String(), Metadata: meta}, nil
 	}
-	writeLineHeader(&b, in.Offset, res.StartLine, res.EndLine, res.TotalLines, res.Truncated, res.NextOffset, false)
+	writeLineHeader(&b, in.Offset, res.StartLine, res.EndLine, res.TotalLines, res.Truncated, res.NextOffset, res.WrappedLongLines)
 	if res.Content != "" || res.StartLine > 0 {
 		b.WriteString("\n---\n")
 		b.WriteString(res.Content)

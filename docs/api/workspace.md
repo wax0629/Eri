@@ -25,8 +25,10 @@
 | `GET /api/sessions/{session_id}/workspace` | 查询会话生效工作目录状态（专用绑定 > 项目绑定 > 自动草稿目录 `scratch`） | `200 OK` |
 | `PUT /api/sessions/{session_id}/workspace` | 绑定或重绑会话专用本机目录 / Worktree（支持可选 `trusted`） | `200 OK` |
 | `DELETE /api/sessions/{session_id}/workspace` | 解绑会话专用目录（不影响所属项目默认绑定） | `204 No Content` |
-| `GET /api/projects/{project_id}/files` | 列出工作区（或带 `session_id` 时的会话草稿/专用目录）的稳定排序目录树 | `200 OK` |
-| `GET /api/projects/{project_id}/files/content` | 分段只读查看工作区内的文件内容、行数与 SHA-256 版本指纹 | `200 OK` |
+| `GET /api/projects/{project_id}/files` | 列出项目工作区（或带 `session_id` 时的会话草稿/专用目录）的稳定排序目录树 | `200 OK` |
+| `GET /api/projects/{project_id}/files/content` | 分段只读查看项目工作区内的文件内容、行数与 SHA-256 版本指纹 | `200 OK` |
+| `GET /api/sessions/{session_id}/files` | 列出指定会话生效工作目录（专用目录 > 项目目录 > 草稿目录，支持 `project_id == ""` 无项目会话）的稳定排序目录树 | `200 OK` |
+| `GET /api/sessions/{session_id}/files/content` | 分段只读查看指定会话生效工作目录内的文件内容、行数与 SHA-256 版本指纹 | `200 OK` |
 
 ---
 
@@ -115,8 +117,8 @@
 
 | 字段 | 类型 | 约束与说明 |
 | :--- | :--- | :--- |
-| `project_id` | `string` | 目标项目 ID。 |
-| `session_id` | `string` | 传入可选 `session_id` 时回显，未传时省略。 |
+| `project_id` | `string` | 项目级端点返回目标 `project_id`；会话级端点（`/api/sessions/{session_id}/files`）省略。 |
+| `session_id` | `string` | 会话级端点固定返回目标 `session_id`；项目级端点传入可选 `session_id` 时回显，未传时省略。 |
 | `root_path` | `string` | 本次生效的工作区根目录绝对路径（项目目录、会话专用目录或会话草稿目录）。 |
 | `rel_path` | `string` | 规范化后的查询目录相对路径（根目录固定为 `"."`）。 |
 | `resolved_target` | `string` | 规范目标标识（`workspace:<rel_path>`）。 |
@@ -151,19 +153,20 @@
 
 | 字段 | 类型 | 约束与说明 |
 | :--- | :--- | :--- |
-| `project_id` | `string` | 目标项目 ID。 |
-| `session_id` | `string` | 传入可选 `session_id` 时回显，未传时省略。 |
+| `project_id` | `string` | 项目级端点返回目标 `project_id`；会话级端点（`/api/sessions/{session_id}/files/content`）省略。 |
+| `session_id` | `string` | 会话级端点固定返回目标 `session_id`；项目级端点传入可选 `session_id` 时回显，未传时省略。 |
 | `rel_path` | `string` | 规范化后的相对文件路径。 |
 | `resolved_target` | `string` | 规范目标标识（`workspace:<rel_path>`）。 |
 | `content` | `string` | 请求行区间内的文本内容（保留原换行符）；二进制文件、空文件或 `offset > total_lines` 时为 `""`。 |
 | `version` | `string` | 完整磁盘文件的 SHA-256 版本指纹（`sha256:<64 位小写十六进制>`），可用于核对并发修改。 |
-| `total_lines` | `int` | 文本文件总行数（空文件或二进制文件为 `0`）。 |
+| `total_lines` | `int` | 文本文件总行数（或存在超过单次字节预算的超长单行软折行时的总逻辑块数；空文件或二进制文件为 `0`）。 |
 | `start_line` | `int` | 本次返回起始行号（1-based；无返回内容时为 `0`）。 |
 | `end_line` | `int` | 本次返回结束行号（1-based；无返回内容时为 `0`）。 |
-| `next_offset` | `int` | 仍有后续行时的下一页 `offset`（`end_line + 1`）；未截断或已在末行时为 `0`。 |
+| `next_offset` | `int` | 仍有后续行/块时的下一页 `offset`（`end_line + 1`）；未截断或已在末页时为 `0`。 |
 | `size_bytes` | `int64` | 完整磁盘文件字节数。 |
 | `is_binary` | `boolean` | 嗅探到 NUL 字节或非法 UTF-8 时为 `true`（`content` 为 `""`，仍返回 `version` 与 `size_bytes`）。 |
 | `truncated` | `boolean` | 命中行数上限（`limit`）或单次响应字节预算（默认 `256 KiB`）时为 `true`。 |
+| `wrapped_long_lines` | `boolean` | 可选（为 `false` 时省略）。当文件包含超过单次字节预算的超长单行、服务端按 UTF-8 边界软折行编号以确保 `next_offset` 无损续读时为 `true`。 |
 
 ---
 
@@ -260,12 +263,15 @@
 
 ---
 
-### 3.9 `GET /api/projects/{project_id}/files` — 工作区只读文件树
+### 3.9 `GET /api/projects/{project_id}/files` 与 `GET /api/sessions/{session_id}/files` — 工作区只读文件树
 
 面向前端 `Files` 面板开放只读目录树浏览（不要求目录处于 `trusted: true`）；全程通过 `os.OpenRoot` 与逐跳符号链接检查将查询约束在目标根目录内。
 
+* **路径区分**：
+  * `GET /api/projects/{project_id}/files`：按项目工作区浏览，可通过可选 `?session_id=` 指定同项目会话（若 `project_id` 不存在优先返回 `404 not_found`；若 `session_id` 不属于该 `project_id` 返回 `400 invalid_input`）。
+  * `GET /api/sessions/{session_id}/files`：直接按会话生效工作目录浏览（专用目录 > 所属项目默认目录 > 自动草稿目录 `scratch`），支持无项目会话（`project_id == ""`）；禁止再传 `?session_id=` 查询参数（否则 `400 invalid_input`）。
 * **查询参数**：
-  * `session_id`（可选 `string`）：按指定会话解析工作目录（要求 `session_id` 必须归属路径中的 `project_id`，否则 `400 invalid_input`；有专用绑定时优先并禁止回退；均未绑定且启用草稿目录时自动解析并浏览该会话的草稿目录）。
+  * `session_id`（仅项目级端点可选 `string`）：按指定会话解析工作目录（要求 `session_id` 必须归属路径中的 `project_id`，否则 `400 invalid_input`；有专用绑定时优先并禁止回退；均未绑定且启用草稿目录时自动解析并浏览该会话的草稿目录）。
   * `path`（可选 `string`，默认 `""` / `"."`）：相对工作区根目录的子目录路径；传绝对路径、`..` 穿越或越界符号链接返回 `403 forbidden`（`details.reason = "path_escape"`）。
   * `recursive`（可选 `bool`，`"true"` / `"false"`，默认 `false`）：是否递归遍历真实子目录（永不递归符号链接目录）。
   * `max_depth`（可选 `int`，`>= 1`）：`recursive=true` 时的最大递归深度；不传表示不限深度。
@@ -273,7 +279,7 @@
   * 任何查询参数重复传入或越界/类型非法均返回 `400 invalid_input`。
 * **成功响应 (`200 OK`)**：返回 `WorkspaceFiles`。
 * **典型错误**：
-  * `400 invalid_input`：参数非法、目标 `path` 是文件而非目录、`session_id` 不属于该 `project_id`；
+  * `400 invalid_input`：参数非法、目标 `path` 是文件而非目录、`session_id` 不属于该 `project_id`，或在会话级端点重复传 `?session_id=`；
   * `403 forbidden`（`details.reason = "path_escape"`）：`path` 或符号链接尝试逃逸工作区根目录；
   * `404 not_found`：项目/会话不存在，或目标子目录不存在；
   * `422 workspace_unbound`：未传 `session_id` 且项目未绑定本机目录（或未启用草稿目录的会话未绑定）；
@@ -281,18 +287,18 @@
 
 ---
 
-### 3.10 `GET /api/projects/{project_id}/files/content` — 工作区只读文件内容
+### 3.10 `GET /api/projects/{project_id}/files/content` 与 `GET /api/sessions/{session_id}/files/content` — 工作区只读文件内容
 
-面向前端只读查看工作区文件内容（不要求 `trusted: true`）；在规范路径读锁下读取磁盘文件并计算全文件 SHA-256 版本指纹，单文件读取硬上限为 `10 MiB`，单次响应文本字节预算默认 `256 KiB`。
+面向前端只读查看工作区文件内容（不要求 `trusted: true`）；在规范路径读锁下读取磁盘文件并计算全文件 SHA-256 版本指纹，单文件读取硬上限为 `10 MiB`，单次响应文本字节预算默认 `256 KiB`（单行超预算时自动按 UTF-8 边界软折行并置 `wrapped_long_lines: true`，确保按 `next_offset` 无损续读）。
 
 * **查询参数**：
   * `path`（**必填** `string`）：工作区相对文件路径（不允许为空、`.`、绝对路径或 `..` 穿越；支持含空格文件名）。
-  * `session_id`（可选 `string`）：同 `GET /files`，必须归属该 `project_id`，支持自动草稿目录并遵守不变量 `#3`。
-  * `offset`（可选 `int`，`>= 1`，默认 `1`）：1-based 起始行号。
-  * `limit`（可选 `int`，范围 `1..2000`，默认 `500`）：本次最多返回行数。
+  * `session_id`（仅项目级端点可选 `string`）：同 `GET /files`，必须归属该 `project_id`，支持自动草稿目录并遵守不变量 `#3`；会话级端点禁止传 `?session_id=`。
+  * `offset`（可选 `int`，`>= 1`，默认 `1`）：1-based 起始行号（存在软折行时为逻辑块号）。
+  * `limit`（可选 `int`，范围 `1..2000`，默认 `500`）：本次最多返回行数/块数。
 * **成功响应 (`200 OK`)**：返回 `WorkspaceFileContent`（二进制文件返回 `200 OK`、`is_binary: true`、`content: ""` 与 `version`/`size_bytes`）。
 * **典型错误**：
-  * `400 invalid_input`：缺少 `path`、参数非法、`path` 指向目录、`session_id` 不属于该 `project_id`；
+  * `400 invalid_input`：缺少 `path`、参数非法、`path` 指向目录、`session_id` 不属于该 `project_id`，或在会话级端点传 `?session_id=`；
   * `403 forbidden`（`details.reason = "path_escape"`）：`path` 或符号链接逃逸工作区根目录；
   * `404 not_found`：项目/会话不存在，或目标文件不存在；
   * `422 workspace_unbound` / `422 workspace_missing` / `422 dedicated_workspace_missing`：工作区未绑定或目录缺失；

@@ -351,6 +351,11 @@ func (m *Manager) resolveTargetWorkspace(ctx context.Context, sessionID, project
 			dedicated bool
 		)
 		err := m.store.WithReadTx(c, func(tx *sql.Tx) error {
+			if projectID != "" {
+				if err := ensureScopeEntityExistsTx(c, tx, ScopeProject, projectID); err != nil {
+					return err
+				}
+			}
 			sessProjID, exists, err := lookupSessionProjectIDTx(c, tx, sessionID)
 			if err != nil {
 				return err

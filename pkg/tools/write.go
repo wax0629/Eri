@@ -200,10 +200,29 @@ func handleWriteError(ctx context.Context, target ResourceTarget, reqExpectedVer
 func versionConflictResult(op string, target ResourceTarget, reqExpectedVersion string, err error) core.Result {
 	expected := reqExpectedVersion
 	current := ""
+	missing := false
 	var vcErr *VersionConflictError
 	if errors.As(err, &vcErr) {
 		expected = cmp.Or(vcErr.ExpectedVersion, expected)
 		current = vcErr.CurrentVersion
+		missing = vcErr.Missing
+	}
+
+	if missing {
+		var b strings.Builder
+		fmt.Fprintf(&b, "version conflict during %s on %s: the file no longer exists on disk and was not overwritten", op, target.ResolvedTarget)
+		if expected != "" {
+			fmt.Fprintf(&b, " (expected_version=%q)", expected)
+		}
+		fmt.Fprintf(&b, ". Verify whether %q was deleted or moved; omit expected_version (or set create_only=true) to recreate it.", formatRetryPath(target.Locator))
+		return errorResult(
+			"version_conflict",
+			target.ResolvedTarget,
+			b.String(),
+			"resource_kind", string(target.Kind),
+			"expected_version", expected,
+			"file_missing", "true",
+		)
 	}
 
 	var b strings.Builder
