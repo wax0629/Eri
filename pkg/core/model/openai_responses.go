@@ -994,11 +994,7 @@ func newResponsesErr(provider string, kind ProviderErrorKind, msg string, err er
 }
 
 func summarizeErrorText(raw string) string {
-	cleaned := redactErrorSecrets(truncateUTF8Bytes(strings.TrimSpace(raw), maxProviderErrorScanBytes))
-	if len(cleaned) > maxProviderErrorTextBytes {
-		return truncateUTF8Bytes(cleaned, maxProviderErrorTextBytes)
-	}
-	return cleaned
+	return summarizeProviderErrorText(raw)
 }
 
 func ensureResponsesProviderError(provider string, err error) *ProviderError {

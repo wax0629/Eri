@@ -254,9 +254,9 @@ type (
 		FunctionDeclarations []geminiFunctionDeclaration `json:"functionDeclarations"`
 	}
 	geminiFunctionDeclaration struct {
-		Name        string          `json:"name"`
-		Description string          `json:"description,omitempty"`
-		Parameters  json.RawMessage `json:"parameters,omitempty"`
+		Name                 string          `json:"name"`
+		Description          string          `json:"description,omitempty"`
+		ParametersJSONSchema json.RawMessage `json:"parametersJsonSchema,omitempty"`
 	}
 	geminiGenerationConfig struct {
 		MaxOutputTokens *int                  `json:"maxOutputTokens,omitempty"`
@@ -445,15 +445,79 @@ func encodeGeminiTools(providerName string, tools []ToolDefinition) ([]geminiFun
 			return nil, geminiInvalidErr(providerName, WireAPIGoogleGemini, "tool definition name is required", nil)
 		}
 		var params json.RawMessage
-		if trimmed := bytes.TrimSpace(tool.Parameters); len(trimmed) > 0 {
+		if trimmed := bytes.TrimSpace(tool.Parameters); len(trimmed) > 0 && !bytes.Equal(trimmed, []byte("null")) {
 			if !json.Valid(trimmed) {
 				return nil, geminiInvalidErr(providerName, WireAPIGoogleGemini, fmt.Sprintf("tool %q parameters is not valid JSON", name), nil)
 			}
-			params = cloneBytes(trimmed)
+			params = normalizeGeminiJSONSchema(trimmed)
 		}
-		decls = append(decls, geminiFunctionDeclaration{Name: name, Description: tool.Description, Parameters: params})
+		decls = append(decls, geminiFunctionDeclaration{
+			Name:                 name,
+			Description:          tool.Description,
+			ParametersJSONSchema: params,
+		})
 	}
 	return decls, nil
+}
+
+// normalizeGeminiJSONSchema prepares a standard JSON Schema for Gemini's
+// parametersJsonSchema field by stripping JSON Schema "$schema" metadata keys
+// (which Gemini rejects) while preserving original bytes verbatim when absent.
+func normalizeGeminiJSONSchema(raw json.RawMessage) json.RawMessage {
+	if !bytes.Contains(raw, []byte(`"$schema"`)) {
+		return cloneBytes(raw)
+	}
+	var root map[string]any
+	if err := json.Unmarshal(raw, &root); err != nil || root == nil {
+		return cloneBytes(raw)
+	}
+	if !stripJSONSchemaMeta(root) {
+		return cloneBytes(raw)
+	}
+	cleaned, err := json.Marshal(root)
+	if err != nil {
+		return cloneBytes(raw)
+	}
+	return cleaned
+}
+
+func stripJSONSchemaMeta(node map[string]any) bool {
+	if node == nil {
+		return false
+	}
+	changed := false
+	if _, ok := node["$schema"]; ok {
+		delete(node, "$schema")
+		changed = true
+	}
+	for _, mapKey := range []string{"properties", "patternProperties", "$defs", "definitions", "dependentSchemas"} {
+		subMap, ok := node[mapKey].(map[string]any)
+		if !ok {
+			continue
+		}
+		for _, child := range subMap {
+			if childMap, ok := child.(map[string]any); ok && stripJSONSchemaMeta(childMap) {
+				changed = true
+			}
+		}
+	}
+	for _, objKey := range []string{"items", "additionalProperties", "not", "if", "then", "else", "propertyNames", "contains"} {
+		if childMap, ok := node[objKey].(map[string]any); ok && stripJSONSchemaMeta(childMap) {
+			changed = true
+		}
+	}
+	for _, listKey := range []string{"anyOf", "oneOf", "allOf", "prefixItems", "items"} {
+		list, ok := node[listKey].([]any)
+		if !ok {
+			continue
+		}
+		for _, item := range list {
+			if childMap, ok := item.(map[string]any); ok && stripJSONSchemaMeta(childMap) {
+				changed = true
+			}
+		}
+	}
+	return changed
 }
 
 func buildGeminiGenerationConfig(req *GenerateRequest, target ModelSpec) *geminiGenerationConfig {
@@ -819,7 +883,7 @@ func mapGeminiFinishReason(finishReason, finishMessage, blockedReason string, ha
 		return StopReasonError, "gemini stream finished with unknown reason"
 	default:
 		if finishMessage != "" {
-			cleaned := redactErrorSecrets(truncateUTF8Bytes(finishMessage, maxProviderErrorTextBytes))
+			cleaned := summarizeProviderErrorText(finishMessage)
 			return StopReasonError, fmt.Sprintf("gemini finishReason %s: %s", finishReason, cleaned)
 		}
 		return StopReasonError, "gemini finishReason: " + finishReason

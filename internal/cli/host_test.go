@@ -609,4 +609,86 @@ func TestServeAndStandaloneRunShareHostWiring(t *testing.T) {
 			t.Fatal("expected standalone workspace PolicyHook to block unbound read tool call")
 		}
 	})
+
+	t.Run("host built-in read/write/edit tools encode via Gemini parametersJsonSchema", func(t *testing.T) {
+		t.Parallel()
+
+		var (
+			mu          sync.Mutex
+			capturedRaw []byte
+		)
+		mockGemini := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			raw, _ := io.ReadAll(r.Body)
+			mu.Lock()
+			capturedRaw = append([]byte(nil), raw...)
+			mu.Unlock()
+			w.Header().Set("Content-Type", "text/event-stream")
+			_, _ = io.WriteString(w, "data: {\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"text\":\"gemini-4-ok\"}]},\"finishReason\":\"STOP\"}]}\n\n")
+		}))
+		defer mockGemini.Close()
+
+		home := filepath.Join(t.TempDir(), "gemini-host-home")
+		reg, err := model.OpenModelRegistry(filepath.Join(home, "models.json"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := reg.UpsertProvider("google", testkit.ProviderCfg("Google", model.WireAPIGoogleGemini, mockGemini.URL+"/v1beta", testkit.ModelCfg("gemini-4-neon"))); err != nil {
+			t.Fatal(err)
+		}
+		auth, err := model.OpenAuthStore(filepath.Join(home, "auth.json"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := auth.SetCredential("google", model.AuthCredential{Type: model.AuthTypeAPIKey, Key: "AIzaTestKey1234567890"}); err != nil {
+			t.Fatal(err)
+		}
+
+		var stdout, stderr bytes.Buffer
+		code := runRunWithCoreOptions(
+			context.Background(),
+			[]string{"--home", home, "--model", "google/gemini-4-neon", "ping"},
+			nil,
+			&stdout,
+			&stderr,
+			core.WithPollInterval(15*time.Millisecond),
+		)
+		if code != 0 {
+			t.Fatalf("eri run with Gemini failed: code=%d stderr=%q", code, stderr.String())
+		}
+		if strings.TrimSpace(stdout.String()) != "gemini-4-ok" {
+			t.Fatalf("stdout = %q, want gemini-4-ok", stdout.String())
+		}
+
+		mu.Lock()
+		raw := capturedRaw
+		mu.Unlock()
+		var payload struct {
+			Tools []struct {
+				FunctionDeclarations []struct {
+					Name                 string         `json:"name"`
+					Parameters           map[string]any `json:"parameters"`
+					ParametersJSONSchema map[string]any `json:"parametersJsonSchema"`
+				} `json:"functionDeclarations"`
+			} `json:"tools"`
+		}
+		if err := json.Unmarshal(raw, &payload); err != nil {
+			t.Fatalf("unmarshal gemini wire payload: %v\nraw=%s", err, string(raw))
+		}
+		if len(payload.Tools) != 1 || len(payload.Tools[0].FunctionDeclarations) != 3 {
+			t.Fatalf("gemini tools = %+v, want 3 declarations (edit/read/write)", payload.Tools)
+		}
+		var names []string
+		for _, decl := range payload.Tools[0].FunctionDeclarations {
+			names = append(names, decl.Name)
+			if decl.Parameters != nil {
+				t.Fatalf("tool %q must not emit legacy Gemini parameters field: %+v", decl.Name, decl.Parameters)
+			}
+			if ap, ok := decl.ParametersJSONSchema["additionalProperties"].(bool); !ok || ap {
+				t.Fatalf("tool %q parametersJsonSchema.additionalProperties = %#v, want false", decl.Name, decl.ParametersJSONSchema["additionalProperties"])
+			}
+		}
+		if !slices.Equal(names, []string{"edit", "read", "write"}) {
+			t.Fatalf("tool names = %v, want [edit read write]", names)
+		}
+	})
 }

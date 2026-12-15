@@ -2,6 +2,7 @@ package model_test
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"io"
 	"net/http"
@@ -108,12 +109,36 @@ func TestProviderErrorClassificationAndRetryAfter(t *testing.T) {
 		}
 	}
 
-	// Large multi-byte error body truncates linearly on valid UTF-8 boundaries and scrubs echoed secrets.
+	// Large multi-byte error body truncates linearly on valid UTF-8 boundaries with "..." and scrubs echoed secrets.
 	largeBody := strings.Repeat("错", 40000)
 	largeErr := model.ClassifyHTTPStatusError("openai", model.WireAPIOpenAICompletions, 500, nil, []byte(largeBody))
-	if len(largeErr.Message) == 0 || len(largeErr.Message) > 256 || !utf8.ValidString(largeErr.Message) {
-		t.Fatalf("large summary invalid: len=%d valid=%v", len(largeErr.Message), utf8.ValidString(largeErr.Message))
+	if len(largeErr.Message) == 0 || len(largeErr.Message) > 1024 || !utf8.ValidString(largeErr.Message) || !strings.HasSuffix(largeErr.Message, "...") {
+		t.Fatalf("large summary invalid: len=%d valid=%v msg=%q", len(largeErr.Message), utf8.ValidString(largeErr.Message), largeErr.Message)
 	}
+
+	// Medium multi-sentence upstream validation errors (>256 bytes, <=1024 bytes) are preserved intact without ellipsis.
+	mediumMsg := strings.Join([]string{
+		`Invalid JSON payload received. Unknown name "foo" at 'tools[0].function_declarations[0].parameters': Cannot find field.`,
+		`Invalid JSON payload received. Unknown name "foo" at 'tools[0].function_declarations[1].parameters': Cannot find field.`,
+		`Invalid JSON payload received. Unknown name "foo" at 'tools[0].function_declarations[2].parameters': Cannot find field.`,
+	}, "\n")
+	mediumBody, err := json.Marshal(map[string]any{"error": map[string]any{"code": 400, "message": mediumMsg}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	mediumErr := model.ClassifyHTTPStatusError("google-ai-studio", model.WireAPIGoogleGemini, 400, nil, mediumBody)
+	wantMedium := strings.ReplaceAll(mediumMsg, "\n", " ")
+	if mediumErr.Message != wantMedium {
+		t.Fatalf("medium summary = %q (len=%d), want full %q (len=%d)", mediumErr.Message, len(mediumErr.Message), wantMedium, len(wantMedium))
+	}
+
+	// Exact-limit body with trailing whitespace is NOT falsely marked truncated.
+	exact1024 := strings.Repeat("a", 1024)
+	exactErr := model.ClassifyHTTPStatusError("google-ai-studio", model.WireAPIGoogleGemini, 400, nil, []byte(exact1024+"   \n\t"))
+	if exactErr.Message != exact1024 {
+		t.Fatalf("exact 1024 summary = len %d suffix %q, want untruncated 1024 bytes", len(exactErr.Message), exactErr.Message[max(0, len(exactErr.Message)-10):])
+	}
+
 	echoErr := model.ClassifyHTTPStatusError("openai", model.WireAPIOpenAICompletions, 401, nil,
 		[]byte(`{"error":{"message":"invalid model key sk-live1234567890 and Bearer topsecret999 api_key=mysecret"}}`))
 	if !strings.Contains(echoErr.Message, "invalid model") ||
