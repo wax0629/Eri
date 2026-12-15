@@ -2,12 +2,14 @@ import { ApiError } from '../../api/client';
 import { stepKey, type Draft, type EventState } from '../../api/sync';
 import type * as DTO from '../../api/types';
 import type {
+  ActionDiff,
   ActionItem,
   ActionState,
   Message,
   MessageForkTarget,
   ModelOption,
   Project,
+  ReadActionMeta,
   Session,
 } from '../../types/eri';
 
@@ -107,7 +109,7 @@ export function resolveModelLabel(modelRef: string | undefined, models: ModelOpt
   return byBare ? byBare.label : bare || modelRef;
 }
 
-export function adaptProject(dto: DTO.Project): Project {
+export function adaptProject(dto: DTO.Project, workspaceStatus?: DTO.WorkspaceStatus): Project {
   return {
     id: dto.id,
     name: dto.name,
@@ -115,7 +117,66 @@ export function adaptProject(dto: DTO.Project): Project {
     repoRef: dto.repo_ref,
     syncStatus: 'local_only',
     originDevice: '本机',
-    defaultLocalDir: null,
+    defaultLocalDir: workspaceStatus?.bound ? workspaceStatus.root_path : null,
+    workspaceStatus,
+  };
+}
+
+export function deriveSessionWorkspaceFields(
+  status?: DTO.WorkspaceStatus
+): Pick<Session, 'bindingMode' | 'localDir' | 'worktreePath' | 'workspaceStatus'> {
+  if (!status) {
+    return {
+      bindingMode: 'unbound_chat',
+      localDir: null,
+      worktreePath: null,
+    };
+  }
+  if (status.blocking_reason === 'dedicated_workspace_missing') {
+    return {
+      bindingMode: 'worktree_missing',
+      localDir: null,
+      worktreePath: status.root_path || status.binding?.root_path || null,
+      workspaceStatus: status,
+    };
+  }
+  if (status.blocking_reason === 'workspace_missing') {
+    return {
+      bindingMode: 'workspace_missing',
+      localDir: status.root_path || status.binding?.root_path || null,
+      worktreePath: null,
+      workspaceStatus: status,
+    };
+  }
+  if (status.source === 'session') {
+    return {
+      bindingMode: 'bound_repo',
+      localDir: status.root_path || null,
+      worktreePath: status.root_path || null,
+      workspaceStatus: status,
+    };
+  }
+  if (status.source === 'project') {
+    return {
+      bindingMode: 'bound_repo',
+      localDir: status.root_path || null,
+      worktreePath: null,
+      workspaceStatus: status,
+    };
+  }
+  if (status.source === 'scratch') {
+    return {
+      bindingMode: 'scratch',
+      localDir: status.root_path || null,
+      worktreePath: null,
+      workspaceStatus: status,
+    };
+  }
+  return {
+    bindingMode: 'unbound_chat',
+    localDir: null,
+    worktreePath: null,
+    workspaceStatus: status,
   };
 }
 
@@ -172,13 +233,20 @@ export function mergeLiveAction(
   if (!b) return a;
   const ra = ACTION_STATE_RANK[a.state];
   const rb = ACTION_STATE_RANK[b.state];
-  // Keep richer HTTP fields (args_json, result_content, started_at, finished_at) while never regressing state.
+  // Keep richer HTTP fields (args_json, result_content, result_metadata, timestamps) while never regressing state.
   if (rb > ra) {
     return {
       ...a,
       ...b,
       args_json: b.args_json ?? a.args_json,
+      resolved_target: b.resolved_target || a.resolved_target,
       result_content: b.result_content || a.result_content,
+      result_is_error: b.result_is_error ?? a.result_is_error,
+      result_metadata:
+        b.result_metadata && Object.keys(b.result_metadata).length > 0
+          ? b.result_metadata
+          : a.result_metadata,
+      edit_diff_ref: b.edit_diff_ref || a.edit_diff_ref,
       started_at: b.started_at ?? a.started_at,
       finished_at: b.finished_at ?? a.finished_at,
     };
@@ -187,7 +255,14 @@ export function mergeLiveAction(
     ...b,
     ...a,
     args_json: a.args_json ?? b.args_json,
+    resolved_target: a.resolved_target || b.resolved_target,
     result_content: a.result_content || b.result_content,
+    result_is_error: a.result_is_error ?? b.result_is_error,
+    result_metadata:
+      a.result_metadata && Object.keys(a.result_metadata).length > 0
+        ? a.result_metadata
+        : b.result_metadata,
+    edit_diff_ref: a.edit_diff_ref || b.edit_diff_ref,
     started_at: a.started_at ?? b.started_at,
     finished_at: a.finished_at ?? b.finished_at,
   };
@@ -204,7 +279,8 @@ export function adaptSessionsAndRuntime(
   mergedSessions: ReadonlyMap<string, LiveSession>,
   mergedRuns: ReadonlyMap<string, LiveRun>,
   mergedActions: ReadonlyMap<string, LiveAction>,
-  deletedSessionIds: ReadonlySet<string>
+  deletedSessionIds: ReadonlySet<string>,
+  sessionWorkspaces?: ReadonlyMap<string, DTO.WorkspaceStatus>
 ): DerivedSessionsRuntime {
   const activeRunIdBySession: Record<string, string> = {};
   const latestRunBySession = new Map<string, LiveRun>();
@@ -263,6 +339,7 @@ export function adaptSessionsAndRuntime(
 
     const rawTitle = dto.title ?? '';
     const displayTitle = rawTitle.trim() || '未命名会话';
+    const workspaceFields = deriveSessionWorkspaceFields(sessionWorkspaces?.get(dto.id));
 
     return {
       id: dto.id,
@@ -273,9 +350,7 @@ export function adaptSessionsAndRuntime(
       modelId: dto.active_model ?? '',
       thinkingLevel: dto.thinking_level ?? '',
       status,
-      bindingMode: 'unbound_chat',
-      localDir: null,
-      workspaceTrusted: false,
+      ...workspaceFields,
       activeRunId: activeRunIdBySession[dto.id] ?? latestRunBySession.get(dto.id)?.id ?? '',
       version: dto.version ?? 1,
       paused: isPaused,
@@ -387,21 +462,388 @@ function extractThinkingAndText(content: DTO.ContentBlock[]): {
   };
 }
 
+export function stripWorkspaceTargetPrefix(raw?: string): string {
+  if (!raw) return '';
+  return raw.startsWith('workspace:') ? raw.slice('workspace:'.length) : raw;
+}
+
+function countTextLines(text: string): number {
+  if (!text) return 0;
+  const normalized = text.endsWith('\n') ? text.slice(0, -1) : text;
+  if (!normalized) return 0;
+  return normalized.split('\n').length;
+}
+
+function inferLanguageFromPath(filePath: string): string {
+  const dot = filePath.lastIndexOf('.');
+  if (dot < 0 || dot === filePath.length - 1) return 'text';
+  const ext = filePath.slice(dot + 1).toLowerCase();
+  const map: Record<string, string> = {
+    ts: 'typescript',
+    tsx: 'tsx',
+    js: 'javascript',
+    jsx: 'jsx',
+    go: 'go',
+    py: 'python',
+    rs: 'rust',
+    md: 'markdown',
+    json: 'json',
+    yaml: 'yaml',
+    yml: 'yaml',
+    css: 'css',
+    html: 'html',
+    sh: 'bash',
+    sql: 'sql',
+  };
+  return map[ext] ?? ext;
+}
+
+interface ParsedToolOutput {
+  headers: Record<string, string>;
+  body: string;
+  hasSeparator: boolean;
+}
+
+function parseToolOutputBlock(raw?: string): ParsedToolOutput {
+  if (!raw) return { headers: {}, body: '', hasSeparator: false };
+  const normalized = raw.replace(/\r\n/g, '\n');
+  let headerSection = normalized;
+  let body = '';
+  let hasSeparator = false;
+
+  const sepIdx = normalized.indexOf('\n---\n');
+  if (sepIdx >= 0) {
+    headerSection = normalized.slice(0, sepIdx);
+    body = normalized.slice(sepIdx + 5);
+    hasSeparator = true;
+  } else if (normalized.endsWith('\n---')) {
+    headerSection = normalized.slice(0, -4);
+    body = '';
+    hasSeparator = true;
+  }
+
+  const lines = headerSection.split('\n');
+  if (lines.length === 0 || !/^[a-z_]+:\s*/.test(lines[0])) {
+    return { headers: {}, body: raw, hasSeparator: false };
+  }
+
+  const headers: Record<string, string> = {};
+  for (const line of lines) {
+    const match = /^([a-z_]+):\s*(.*)$/.exec(line);
+    if (!match) return { headers: {}, body: raw, hasSeparator: false };
+    headers[match[1]] = match[2].trim();
+  }
+  return { headers, body, hasSeparator };
+}
+
+function parseOptionalInt(value?: string): number | undefined {
+  if (!value) return undefined;
+  const n = Number.parseInt(value, 10);
+  return Number.isFinite(n) ? n : undefined;
+}
+
+function parseDiffSummaryCounts(summary?: string): { addedLines: number; removedLines: number } | null {
+  if (!summary) return null;
+  const match = /\+(\d+)\s*\/?\s*-(\d+)/.exec(summary);
+  if (!match) return null;
+  return {
+    addedLines: Number.parseInt(match[1], 10),
+    removedLines: Number.parseInt(match[2], 10),
+  };
+}
+
+interface ParsedUnifiedPatch {
+  hunkCount: number;
+  addedLines: number;
+  removedLines: number;
+  oldContent: string;
+  newContent: string;
+}
+
+function parseUnifiedPatch(patch: string): ParsedUnifiedPatch {
+  const lines = patch.replace(/\r\n/g, '\n').split('\n');
+  const oldLines: string[] = [];
+  const newLines: string[] = [];
+  let hunkCount = 0;
+  let addedLines = 0;
+  let removedLines = 0;
+  let inHunk = false;
+  let lastOp: ' ' | '-' | '+' | '' = '';
+  let oldNoNewline = false;
+  let newNoNewline = false;
+
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i];
+    if (line.startsWith('@@ ')) {
+      inHunk = true;
+      hunkCount += 1;
+      lastOp = '';
+      continue;
+    }
+    if (!inHunk) continue;
+    if (line.startsWith('\\ No newline at end of file')) {
+      if (lastOp === '-' || lastOp === ' ') oldNoNewline = true;
+      if (lastOp === '+' || lastOp === ' ') newNoNewline = true;
+      continue;
+    }
+    if (line === '' && i === lines.length - 1) continue;
+    const prefix = line[0];
+    const text = line.slice(1);
+    if (prefix === ' ') {
+      oldLines.push(text);
+      newLines.push(text);
+      lastOp = ' ';
+    } else if (prefix === '-') {
+      removedLines += 1;
+      oldLines.push(text);
+      lastOp = '-';
+    } else if (prefix === '+') {
+      addedLines += 1;
+      newLines.push(text);
+      lastOp = '+';
+    }
+  }
+
+  return {
+    hunkCount,
+    addedLines,
+    removedLines,
+    oldContent:
+      oldLines.length > 0 ? oldLines.join('\n') + (oldNoNewline ? '' : '\n') : '',
+    newContent:
+      newLines.length > 0 ? newLines.join('\n') + (newNoNewline ? '' : '\n') : '',
+  };
+}
+
+function buildCreateUnifiedPatch(filePath: string, content: string): string {
+  const total = countTextLines(content);
+  if (total === 0) {
+    return `--- /dev/null\n+++ b/${filePath}\n`;
+  }
+  const trimmed = content.endsWith('\n') ? content.slice(0, -1) : content;
+  const body = trimmed
+    .split('\n')
+    .map((line) => `+${line}`)
+    .join('\n');
+  return `--- /dev/null\n+++ b/${filePath}\n@@ -0,0 +1,${total} @@\n${body}\n`;
+}
+
+function buildSimpleEditPatch(filePath: string, oldText: string, newText: string): string {
+  const oldLines = oldText ? (oldText.endsWith('\n') ? oldText.slice(0, -1) : oldText).split('\n') : [];
+  const newLines = newText ? (newText.endsWith('\n') ? newText.slice(0, -1) : newText).split('\n') : [];
+  const body = [
+    ...oldLines.map((l) => `-${l}`),
+    ...newLines.map((l) => `+${l}`),
+  ].join('\n');
+  return `--- a/${filePath}\n+++ b/${filePath}\n@@ -1,${oldLines.length} +1,${newLines.length} @@\n${body}\n`;
+}
+
+function buildReadMeta(
+  targetPath: string,
+  meta: Record<string, string> | undefined,
+  parsed: ParsedToolOutput
+): ReadActionMeta {
+  let startLine = parseOptionalInt(meta?.start_line);
+  let endLine = parseOptionalInt(meta?.end_line);
+  let totalLines = parseOptionalInt(meta?.total_lines);
+  let truncated = meta?.truncated === 'true';
+  let nextOffset = parseOptionalInt(meta?.next_offset);
+  let wrappedLongLines = meta?.wrapped_long_lines === 'true';
+  let isBinary = meta?.is_binary === 'true';
+  let totalBytes = parseOptionalInt(meta?.total_bytes);
+
+  const linesHeader = parsed.headers.lines;
+  if (linesHeader) {
+    const rangeMatch = /^(\d+)-(\d+)\s*\/\s*(\d+)/.exec(linesHeader);
+    if (rangeMatch) {
+      startLine ??= Number.parseInt(rangeMatch[1], 10);
+      endLine ??= Number.parseInt(rangeMatch[2], 10);
+      totalLines ??= Number.parseInt(rangeMatch[3], 10);
+    } else if (/^0\s*\/\s*0\b/.test(linesHeader)) {
+      startLine ??= 0;
+      endLine ??= 0;
+      totalLines ??= 0;
+    }
+    if (linesHeader.includes('truncated')) truncated = true;
+    const nextMatch = /offset=(\d+)/.exec(linesHeader);
+    if (nextMatch) nextOffset ??= Number.parseInt(nextMatch[1], 10);
+    if (linesHeader.includes('long lines wrapped')) wrappedLongLines = true;
+  }
+
+  const binaryHeader = parsed.headers.binary;
+  if (binaryHeader && binaryHeader.startsWith('true')) {
+    isBinary = true;
+    const bytesMatch = /bytes=(\d+)/.exec(binaryHeader);
+    if (bytesMatch) totalBytes ??= Number.parseInt(bytesMatch[1], 10);
+  }
+
+  let contentPreview: string | undefined;
+  if (parsed.hasSeparator && parsed.body) {
+    const previewLines = parsed.body.replace(/\r\n/g, '\n').split('\n').slice(0, 6).join('\n');
+    contentPreview =
+      previewLines.length > 360 ? `${previewLines.slice(0, 360)}…` : previewLines;
+  }
+
+  return {
+    path: stripWorkspaceTargetPrefix(meta?.path || parsed.headers.target || targetPath),
+    startLine,
+    endLine,
+    totalLines,
+    truncated,
+    nextOffset,
+    wrappedLongLines,
+    isBinary,
+    totalBytes,
+    version: meta?.version || parsed.headers.version || undefined,
+    contentPreview,
+  };
+}
+
+function buildFileActionDiff(
+  toolName: string,
+  itemId: string,
+  filePath: string,
+  argsJson: Record<string, unknown>,
+  action: LiveAction | undefined,
+  parsed: ParsedToolOutput,
+  stepNo: number
+): ActionDiff | undefined {
+  if (!filePath) return undefined;
+  const meta = action?.result_metadata;
+  const diffRef = action?.edit_diff_ref || meta?.edit_diff_ref || parsed.headers.edit_diff_ref || '';
+  const summaryCounts = parseDiffSummaryCounts(meta?.diff_summary || parsed.headers.diff_summary);
+  const timestamp = formatShortTimestamp(action?.finished_at ?? action?.created_at);
+
+  if (toolName === 'write') {
+    if (typeof argsJson.content !== 'string') return undefined;
+    const newContent = argsJson.content;
+    const explicitCreated =
+      meta?.created === 'true'
+        ? true
+        : meta?.created === 'false'
+          ? false
+          : parsed.headers.status === 'created'
+            ? true
+            : parsed.headers.status === 'updated'
+              ? false
+              : diffRef.startsWith('diff:create:')
+                ? true
+                : diffRef.startsWith('diff:edit:')
+                  ? false
+                  : true;
+    const addedLines = summaryCounts?.addedLines ?? countTextLines(newContent);
+    const removedLines = summaryCounts?.removedLines ?? 0;
+    const totalLines = countTextLines(newContent);
+    return {
+      actionId: itemId,
+      filePath,
+      language: inferLanguageFromPath(filePath),
+      operation: 'write',
+      isNewFile: explicitCreated,
+      addedLines,
+      removedLines,
+      oldContent: '',
+      newContent,
+      unifiedPatch: buildCreateUnifiedPatch(filePath, newContent),
+      timestamp,
+      stepNumber: action?.step_no ?? stepNo,
+      summary: explicitCreated
+        ? `创建 ${filePath}（${totalLines} 行）`
+        : `覆写 ${filePath}（+${addedLines}/-${removedLines}）`,
+    };
+  }
+
+  if (toolName === 'edit') {
+    const patchBody =
+      parsed.hasSeparator && (parsed.body.includes('@@ ') || parsed.body.startsWith('--- '))
+        ? parsed.body
+        : '';
+    const parsedPatch = patchBody ? parseUnifiedPatch(patchBody) : null;
+    const argOld = typeof argsJson.old_text === 'string' ? argsJson.old_text : undefined;
+    const argNew = typeof argsJson.new_text === 'string' ? argsJson.new_text : undefined;
+
+    let oldContent: string;
+    let newContent: string;
+    if (parsedPatch && parsedPatch.hunkCount === 1 && (parsedPatch.oldContent || parsedPatch.newContent)) {
+      oldContent = parsedPatch.oldContent;
+      newContent = parsedPatch.newContent;
+    } else if (argOld !== undefined && argNew !== undefined) {
+      oldContent = argOld;
+      newContent = argNew;
+    } else if (parsedPatch && parsedPatch.hunkCount > 0) {
+      oldContent = parsedPatch.oldContent;
+      newContent = parsedPatch.newContent;
+    } else {
+      return undefined;
+    }
+
+    const addedLines = summaryCounts?.addedLines ?? parsedPatch?.addedLines ?? countTextLines(newContent);
+    const removedLines =
+      summaryCounts?.removedLines ?? parsedPatch?.removedLines ?? countTextLines(oldContent);
+
+    return {
+      actionId: itemId,
+      filePath,
+      language: inferLanguageFromPath(filePath),
+      operation: 'edit',
+      isNewFile: false,
+      addedLines,
+      removedLines,
+      oldContent,
+      newContent,
+      unifiedPatch: patchBody || buildSimpleEditPatch(filePath, oldContent, newContent),
+      timestamp,
+      stepNumber: action?.step_no ?? stepNo,
+      summary: `修改 ${filePath}（+${addedLines}/-${removedLines}）`,
+    };
+  }
+
+  return undefined;
+}
+
 function buildActionItem(
   toolUse: (DTO.ContentBlock & { arguments_delta?: string; ended?: boolean }) | undefined,
   action: LiveAction | undefined,
   toolResult: DTO.ContentBlock | undefined,
-  fallbackId: string
+  fallbackId: string,
+  stepNo = 0
 ): ActionItem {
   const argsJson =
     action?.args_json && Object.keys(action.args_json).length > 0
       ? action.args_json
       : parseArgsJson(toolUse?.tool_input, toolUse?.arguments_delta);
   const toolName = action?.tool_name || toolUse?.tool_name || 'tool';
-  const targetPath = action?.resolved_target || extractTargetFromArgs(argsJson);
+  const rawTarget =
+    action?.result_metadata?.path ||
+    action?.resolved_target ||
+    extractTargetFromArgs(argsJson);
+  const targetPath = rawTarget ? stripWorkspaceTargetPrefix(rawTarget) : undefined;
   const state: ActionState =
     action?.state ??
     (toolResult ? 'ACCEPTED' : toolUse?.ended ? 'pending' : 'running');
+  const isError = Boolean(action?.result_is_error || toolResult?.is_error);
+  const rawOutput = action?.result_content || toolResult?.tool_output || '';
+  const parsedOutput = parseToolOutputBlock(rawOutput);
+  const itemId = action?.id || toolUse?.tool_use_id || fallbackId;
+
+  const isReadTool = toolName === 'read' || toolName === 'read_file';
+  const readMeta =
+    isReadTool && !isError && (state === 'ACCEPTED' || Boolean(rawOutput))
+      ? buildReadMeta(targetPath ?? '', action?.result_metadata, parsedOutput)
+      : undefined;
+
+  const diff =
+    (toolName === 'write' || toolName === 'edit') && state === 'ACCEPTED' && !isError
+      ? buildFileActionDiff(
+          toolName,
+          itemId,
+          targetPath ?? '',
+          argsJson,
+          action,
+          parsedOutput,
+          stepNo
+        )
+      : undefined;
 
   const outputPreview =
     action?.result_summary ||
@@ -410,11 +852,14 @@ function buildActionItem(
     (state !== 'UNKNOWN' ? action?.error_message : undefined) ||
     undefined;
 
+  const defaultSideEffect = toolName === 'write' || toolName === 'edit' || toolName === 'bash';
+
   return {
-    id: action?.id || toolUse?.tool_use_id || fallbackId,
+    id: itemId,
     toolName,
-    category: action?.side_effect ? 'side_effect' : 'read_only',
+    category: (action?.side_effect ?? defaultSideEffect) ? 'side_effect' : 'read_only',
     state,
+    isError: isError || undefined,
     title: formatActionTitle(toolName, targetPath),
     targetPath,
     argsSummary: summarizeArgs(argsJson, targetPath),
@@ -430,6 +875,8 @@ function buildActionItem(
         ? action?.error_message ||
           '进程在 side_effect 执行期间中断，内核不会自动重跑；请核对实际状态后再决定后续操作。'
         : undefined,
+    readMeta,
+    diff,
     blobRef: action?.blob_path || undefined,
   };
 }
@@ -587,7 +1034,7 @@ export function buildDialogueMessages(
         pairedMaxSeq = matchedResult.seq;
       }
       actionItems.push(
-        buildActionItem(tu, matchedAction, matchedResult?.block, `${msg.id}:tool:${i}`)
+        buildActionItem(tu, matchedAction, matchedResult?.block, `${msg.id}:tool:${i}`, msg.step_no)
       );
     }
 
@@ -598,7 +1045,7 @@ export function buildDialogueMessages(
       if (matchedResult && matchedResult.seq > pairedMaxSeq) {
         pairedMaxSeq = matchedResult.seq;
       }
-      actionItems.push(buildActionItem(undefined, act, matchedResult?.block, act.id));
+      actionItems.push(buildActionItem(undefined, act, matchedResult?.block, act.id, msg.step_no));
     }
 
     const costStatus = msg.cost?.status ?? 'unknown';
@@ -687,12 +1134,14 @@ export function buildDialogueMessages(
         ? stepActionByToolUseId.get(tu.tool_use_id)
         : undefined;
       if (matchedAction) usedActionIds.add(matchedAction.id);
-      actionItems.push(buildActionItem(tu, matchedAction, undefined, `draft:${key}:tool:${i}`));
+      actionItems.push(
+        buildActionItem(tu, matchedAction, undefined, `draft:${key}:tool:${i}`, draft.step_no)
+      );
     }
     for (const act of stepActions) {
       if (usedActionIds.has(act.id)) continue;
       usedActionIds.add(act.id);
-      actionItems.push(buildActionItem(undefined, act, undefined, act.id));
+      actionItems.push(buildActionItem(undefined, act, undefined, act.id, draft.step_no));
     }
 
     const modelRef = meta?.provider && meta?.model ? `${meta.provider}/${meta.model}` : meta?.model;
@@ -730,6 +1179,21 @@ export function formatApiError(error: unknown, fallback: string): string {
     }
     if (error.code === 'runtime_closed') {
       return '后端 Runtime 正在关闭或未连接';
+    }
+    if (error.code === 'dedicated_workspace_missing') {
+      return '会话专用目录在本机不存在或不可访问，已拒绝静默回退';
+    }
+    if (error.code === 'workspace_missing') {
+      return '目标目录在本机不存在或不可访问，请核对路径后重试';
+    }
+    if (error.code === 'workspace_unbound') {
+      return '当前尚未绑定本地工作目录';
+    }
+    if (error.code === 'file_too_large') {
+      return '文件体积超过只读预览上限（10 MiB）';
+    }
+    if (error.code === 'forbidden' && error.details?.reason === 'path_escape') {
+      return '目标路径超出当前工作区根目录范围';
     }
     if (error.code === 'conflict') {
       return error.message || '数据版本已变更，请重试';

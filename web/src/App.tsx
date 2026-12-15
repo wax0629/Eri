@@ -12,7 +12,7 @@ import {
   type SidebarViewPref,
   type ThemeMode,
   type WorkbenchStateContextValue,
-  type WorkspaceBindingMode,
+  type WorkspaceBindingDialogTarget,
 } from './types/eri';
 import { AppShell } from './shell/AppShell';
 import { automationPack } from './shell/SettingsModal';
@@ -33,7 +33,7 @@ export default function App() {
 
   const [sidebarPrefs, setSidebarPrefs] =
     useState<SidebarViewPref[]>(DEFAULT_SIDEBAR_PREFS);
-  const [rightSidebarCollapsed, setRightSidebarCollapsed] = useState<boolean>(false);
+  const [rightSidebarCollapsed, setRightSidebarCollapsed] = useState<boolean>(true);
   const [activeSidebarTabId, setActiveSidebarTabId] = useState<string | null>('files');
 
   const [focusedDiffActionId, setFocusedDiffActionId] = useState<string | null>(null);
@@ -42,6 +42,8 @@ export default function App() {
 
   const [settingsOpen, setSettingsOpen] = useState<boolean>(false);
   const [settingsInitialTab, setSettingsInitialTab] = useState<string>('models');
+  const [workspaceDialogTarget, setWorkspaceDialogTarget] =
+    useState<WorkspaceBindingDialogTarget | null>(null);
   const [toastMessage, setToastMessage] = useState<string | null>(null);
   const toastTimerRef = useRef<number | null>(null);
 
@@ -118,12 +120,28 @@ export default function App() {
     setThemeState((prev) => (prev === 'dark' ? 'light' : 'dark'));
   }, []);
 
-  const setSessionBindingMode = useCallback(
-    (_sessionId: string, _mode: WorkspaceBindingMode) => {
-      notify('本地目录与 Worktree 绑定由 Coding Pack 后端模块提供');
+  const openWorkspaceBinding = useCallback(
+    (target?: WorkspaceBindingDialogTarget) => {
+      const fallbackProjectId =
+        target?.projectId ||
+        (live.activeSessionId ? live.activeSession.projectId : live.draftProjectId) ||
+        undefined;
+      const fallbackSessionId = target?.sessionId ?? (live.activeSessionId || undefined);
+      const scope: 'project' | 'session' =
+        target?.scope ?? (fallbackSessionId ? 'session' : 'project');
+      if (!fallbackProjectId && !fallbackSessionId) return;
+      setWorkspaceDialogTarget({
+        scope,
+        projectId: fallbackProjectId,
+        sessionId: fallbackSessionId,
+      });
     },
-    [notify]
+    [live.activeSessionId, live.activeSession.projectId, live.draftProjectId]
   );
+
+  const closeWorkspaceBinding = useCallback(() => {
+    setWorkspaceDialogTarget(null);
+  }, []);
 
   const resumeActiveRun = useCallback(() => {
     // 真实内核运行控制为 Abort 收敛模型，不再提供本地假暂停/继续。
@@ -243,7 +261,17 @@ export default function App() {
       archiveSession: controller.archiveSession,
       deleteSession: controller.deleteSession,
       refreshModels: controller.refreshModels,
-      setSessionBindingMode,
+      projectWorkspaces: live.projectWorkspaces,
+      sessionWorkspaces: live.sessionWorkspaces,
+      workspaceRevision: live.workspaceRevision,
+      bindProjectWorkspace: controller.bindProjectWorkspace,
+      unbindProjectWorkspace: controller.unbindProjectWorkspace,
+      bindSessionWorkspace: controller.bindSessionWorkspace,
+      unbindSessionWorkspace: controller.unbindSessionWorkspace,
+      refreshActiveWorkspace: controller.refreshActiveWorkspace,
+      workspaceDialogTarget,
+      openWorkspaceBinding,
+      closeWorkspaceBinding,
       setSessionModel: controller.setSessionModel,
       setSessionThinkingLevel: controller.setSessionThinkingLevel,
       setSessionModelAndThinking: controller.setSessionModelAndThinking,
@@ -297,7 +325,9 @@ export default function App() {
       toggleTheme,
       live,
       controller,
-      setSessionBindingMode,
+      workspaceDialogTarget,
+      openWorkspaceBinding,
+      closeWorkspaceBinding,
       resumeActiveRun,
       resolveUnknownAction,
       packs,

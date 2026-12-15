@@ -317,3 +317,95 @@ export interface ExpediteResponse {
   aborted_run_id: string;
   event: InboxEvent;
 }
+
+export type WorkspaceBindingScope = 'project' | 'session';
+export type WorkspaceSource = WorkspaceBindingScope | 'scratch' | '';
+export type WorkspaceBlockingReason =
+  | ''
+  | 'workspace_unbound'
+  | 'workspace_missing'
+  | 'dedicated_workspace_missing';
+
+export interface WorkspaceBinding {
+  scope: WorkspaceBindingScope;
+  scope_id: string;
+  project_id?: string;
+  session_id?: string;
+  root_path: string;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface WorkspaceStatus {
+  project_id?: string;
+  session_id?: string;
+  bound: boolean;
+  source: WorkspaceSource;
+  root_path: string;
+  dir_ready: boolean;
+  dedicated: boolean;
+  blocking_reason: WorkspaceBlockingReason;
+  binding: WorkspaceBinding | null;
+}
+
+export interface BindWorkspaceInput {
+  root_path: string;
+}
+
+export interface WorkspaceDirEntry {
+  name: string;
+  rel_path: string;
+  resolved_target: string;
+  is_dir: boolean;
+  is_symlink: boolean;
+  size_bytes: number;
+  mod_time: string;
+}
+
+export interface WorkspaceFiles {
+  project_id?: string;
+  session_id?: string;
+  root_path: string;
+  rel_path: string;
+  resolved_target: string;
+  entries: WorkspaceDirEntry[];
+  truncated: boolean;
+}
+
+export interface WorkspaceFileContent {
+  project_id?: string;
+  session_id?: string;
+  rel_path: string;
+  resolved_target: string;
+  content: string;
+  version: string;
+  total_lines: number;
+  start_line: number;
+  end_line: number;
+  next_offset: number;
+  size_bytes: number;
+  is_binary: boolean;
+  truncated: boolean;
+  wrapped_long_lines?: boolean;
+}
+
+export interface WorkspaceFilesQuery {
+  path?: string;
+  recursive?: boolean;
+  max_depth?: number;
+  max_entries?: number;
+}
+
+export interface ProjectWorkspaceFilesQuery extends WorkspaceFilesQuery {
+  session_id?: string;
+}
+
+export interface WorkspaceFileContentQuery {
+  path: string;
+  offset?: number;
+  limit?: number;
+}
+
+export interface ProjectWorkspaceFileContentQuery extends WorkspaceFileContentQuery {
+  session_id?: string;
+}

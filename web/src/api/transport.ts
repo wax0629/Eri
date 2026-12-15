@@ -3,8 +3,9 @@ import type { Cursor, Page, PageQuery } from './types';
 export type ApiErrorCode =
   | 'invalid_input' | 'forbidden' | 'not_found' | 'method_not_allowed'
   | 'conflict' | 'stale_epoch' | 'invalid_transition' | 'request_too_large'
-  | 'unsupported_media_type' | 'auth_not_configured' | 'rate_limited'
-  | 'upstream_error' | 'runtime_closed' | 'internal_error' | 'http_error';
+  | 'unsupported_media_type' | 'auth_not_configured' | 'workspace_unbound'
+  | 'workspace_missing' | 'dedicated_workspace_missing' | 'file_too_large'
+  | 'rate_limited' | 'upstream_error' | 'runtime_closed' | 'internal_error' | 'http_error';
 
 export class ApiError extends Error {
   constructor(

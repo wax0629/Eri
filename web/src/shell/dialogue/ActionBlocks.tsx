@@ -10,6 +10,7 @@ import {
 import {
   useWorkbench,
   type ActionItem,
+  type ReadActionMeta,
   type Session,
 } from '../../types/eri';
 import { ThinkingMarkdown } from './MarkdownContent';
@@ -100,7 +101,7 @@ export function groupConsecutiveActions(actions: ActionItem[]): GroupedActionEnt
   };
 
   for (const act of actions) {
-    if (act.category === 'read_only' && act.state === 'ACCEPTED') {
+    if (act.category === 'read_only' && act.state === 'ACCEPTED' && !act.isError) {
       roBuffer.push(act);
     } else {
       flushBuffer();
@@ -124,6 +125,7 @@ function summarizeReadOnlyGroup(items: ActionItem[]): {
   for (const item of items) {
     totalDurationMs += item.durationMs ?? 0;
     if (
+      item.toolName === 'read' ||
       item.toolName === 'read_file' ||
       item.toolName === 'list_dir' ||
       item.toolName === 'glob_files' ||
@@ -148,6 +150,48 @@ function summarizeReadOnlyGroup(items: ActionItem[]): {
   };
 }
 
+function formatReadRangeInline(meta?: ReadActionMeta): string {
+  if (!meta) return '';
+  if (meta.isBinary) return '二进制';
+  if (meta.totalLines === 0 && !meta.truncated) return '空文件';
+  if (meta.startLine && meta.endLine) {
+    if (meta.totalLines && meta.totalLines > meta.endLine) {
+      return `L${meta.startLine}–${meta.endLine} / ${meta.totalLines}`;
+    }
+    return `L${meta.startLine}–${meta.endLine}`;
+  }
+  return '';
+}
+
+function formatReadSegmentSummary(meta: ReadActionMeta): string {
+  const parts: string[] = [];
+  if (meta.isBinary) {
+    parts.push('二进制文件');
+  } else if (meta.totalLines === 0 && !meta.truncated) {
+    parts.push('空文件（0 行）');
+  } else if (meta.startLine && meta.endLine) {
+    parts.push(
+      meta.totalLines
+        ? `第 ${meta.startLine}–${meta.endLine} 行 · 共 ${meta.totalLines} 行`
+        : `第 ${meta.startLine}–${meta.endLine} 行`
+    );
+  }
+  if (meta.wrappedLongLines) {
+    parts.push('超长行已按字节分段');
+  }
+  if (meta.truncated) {
+    parts.push(meta.nextOffset ? `已截断（下一页从第 ${meta.nextOffset} 行起）` : '已截断');
+  }
+  if (meta.totalBytes !== undefined && meta.totalBytes > 0) {
+    parts.push(
+      meta.totalBytes >= 1024
+        ? `${(meta.totalBytes / 1024).toFixed(1)} KiB`
+        : `${meta.totalBytes} B`
+    );
+  }
+  return parts.join(' · ');
+}
+
 export function ReadOnlyActionGroup({ items }: { items: ActionItem[] }) {
   const [expanded, setExpanded] = useState(false);
   const { headline, totalDurationMs } = summarizeReadOnlyGroup(items);
@@ -161,19 +205,21 @@ export function ReadOnlyActionGroup({ items }: { items: ActionItem[] }) {
         className="eri-disclosure-trigger group inline-flex items-center gap-1.5 py-0.5 text-left text-[13.5px]"
       >
         <ChevronRight
-          size={13}
+          size={14}
           className="eri-chevron shrink-0 opacity-70 group-hover:opacity-100"
           style={{
             transform: expanded ? 'rotate(90deg)' : 'rotate(0deg)',
           }}
         />
         <span>{headline}</span>
-        <span
-          className="font-mono text-[12px] tabular-nums opacity-0 transition-opacity group-hover:opacity-100"
-          style={{ color: 'var(--text-muted)' }}
-        >
-          {totalDurationMs}ms
-        </span>
+        {totalDurationMs > 0 && (
+          <span
+            className="font-mono text-[12px] tabular-nums opacity-0 transition-opacity group-hover:opacity-100"
+            style={{ color: 'var(--text-muted)' }}
+          >
+            {totalDurationMs}ms
+          </span>
+        )}
       </button>
 
       {expanded && (
@@ -181,30 +227,56 @@ export function ReadOnlyActionGroup({ items }: { items: ActionItem[] }) {
           className="eri-disclosure-enter mt-1.5 ml-1.5 pl-3.5 space-y-1.5 py-0.5"
           style={{ borderLeft: '1px solid var(--border-subtle)' }}
         >
-          {items.map((act) => (
-            <div key={act.id} className="text-[13px] leading-[1.55]">
-              <div className="flex items-baseline justify-between gap-3">
-                <span style={{ color: 'var(--text-secondary)' }}>{act.title}</span>
-                {act.durationMs !== undefined && (
-                  <span
-                    className="shrink-0 font-mono text-[11.5px] tabular-nums"
-                    style={{ color: 'var(--text-muted)' }}
-                  >
-                    {act.durationMs}ms
-                  </span>
+          {items.map((act) => {
+            const rangeText = formatReadRangeInline(act.readMeta);
+            const segmentText = act.readMeta ? formatReadSegmentSummary(act.readMeta) : '';
+            return (
+              <div key={act.id} className="text-[13px] leading-[1.55]">
+                <div className="flex items-baseline justify-between gap-3">
+                  <div className="flex items-baseline gap-2 min-w-0">
+                    <span
+                      className="font-mono text-[12.5px] truncate"
+                      style={{ color: 'var(--text-secondary)' }}
+                      title={act.readMeta?.path || act.targetPath || act.title}
+                    >
+                      {act.readMeta?.path || act.targetPath || act.title}
+                    </span>
+                    {rangeText && (
+                      <span
+                        className="shrink-0 font-mono text-[11.5px] tabular-nums"
+                        style={{ color: 'var(--text-muted)' }}
+                      >
+                        {rangeText}
+                      </span>
+                    )}
+                  </div>
+                  {act.durationMs !== undefined && (
+                    <span
+                      className="shrink-0 font-mono text-[11.5px] tabular-nums"
+                      style={{ color: 'var(--text-muted)' }}
+                    >
+                      {act.durationMs}ms
+                    </span>
+                  )}
+                </div>
+                {segmentText ? (
+                  <div className="text-[12px]" style={{ color: 'var(--text-muted)' }}>
+                    {segmentText}
+                  </div>
+                ) : (
+                  act.outputPreview && (
+                    <div
+                      className="truncate font-mono text-[12px]"
+                      style={{ color: 'var(--text-muted)' }}
+                      title={act.outputPreview}
+                    >
+                      {act.outputPreview}
+                    </div>
+                  )
                 )}
               </div>
-              {act.outputPreview && (
-                <div
-                  className="truncate font-mono text-[12px]"
-                  style={{ color: 'var(--text-muted)' }}
-                  title={act.outputPreview}
-                >
-                  {act.outputPreview}
-                </div>
-              )}
-            </div>
-          ))}
+            );
+          })}
         </div>
       )}
     </div>
@@ -218,22 +290,43 @@ export function ReadOnlyActionGroup({ items }: { items: ActionItem[] }) {
  * ============================================================================ */
 
 function formatQuietActionLabel(action: ActionItem): string {
-  const baseName = action.targetPath
-    ? action.targetPath.split('/').pop() || action.targetPath
-    : '';
+  const path = action.readMeta?.path || action.targetPath || '';
+  const baseName = path ? path.split('/').pop() || path : '';
 
   if (action.state === 'BLOCKED') {
-    const target = action.targetPath ?? action.title;
+    const target = path || action.title;
     const isWrite = action.toolName === 'write' || action.toolName === 'edit';
     return isWrite
       ? `PolicyHook 已拦截越界写入 · ${target}`
       : `PolicyHook 已拦截 · ${target}`;
   }
   if (action.state === 'running') {
+    if (action.toolName === 'read' || action.toolName === 'read_file') {
+      return baseName ? `正在读取 ${baseName}` : '正在读取文件';
+    }
+    if (action.toolName === 'write') {
+      return baseName ? `正在写入 ${baseName}` : '正在写入文件';
+    }
+    if (action.toolName === 'edit') {
+      return baseName ? `正在修改 ${baseName}` : '正在修改文件';
+    }
     return `正在执行：${action.title}`;
   }
   if (action.state === 'pending') {
     return `等待执行：${action.title}`;
+  }
+
+  if (action.isError) {
+    if (action.toolName === 'read' || action.toolName === 'read_file') {
+      return baseName ? `读取失败 · ${baseName}` : '读取失败';
+    }
+    if (action.toolName === 'write') {
+      return baseName ? `写入失败 · ${baseName}` : '写入失败';
+    }
+    if (action.toolName === 'edit') {
+      return baseName ? `修改失败 · ${baseName}` : '修改失败';
+    }
+    return `执行失败 · ${action.title}`;
   }
 
   if (action.toolName === 'write' && baseName) {
@@ -242,7 +335,7 @@ function formatQuietActionLabel(action: ActionItem): string {
   if (action.toolName === 'edit' && baseName) {
     return `已修改 ${baseName}`;
   }
-  if (action.toolName === 'read_file' && baseName) {
+  if ((action.toolName === 'read' || action.toolName === 'read_file') && baseName) {
     return `已读取 ${baseName}`;
   }
   return action.title;
@@ -364,8 +457,12 @@ export function GenericActionCard({
 
   /* 其余 4 态（ACCEPTED / BLOCKED / running / pending）：安静无边框单行披露 */
   const isBlocked = action.state === 'BLOCKED';
+  const isError = Boolean(action.isError);
   const isRunning = action.state === 'running';
   const isPending = action.state === 'pending';
+  const readRangeInline = !isError ? formatReadRangeInline(action.readMeta) : '';
+  const readSummaryText =
+    action.readMeta && !isError ? formatReadSegmentSummary(action.readMeta) : '';
 
   let stateIcon: ReactNode;
   if (isBlocked) {
@@ -376,22 +473,30 @@ export function GenericActionCard({
         style={{ color: 'var(--status-danger-text)' }}
       />
     );
+  } else if (isError) {
+    stateIcon = (
+      <AlertTriangle
+        size={14}
+        className="shrink-0"
+        style={{ color: 'var(--status-warning-text)' }}
+      />
+    );
   } else if (isRunning) {
     stateIcon = (
       <Loader2
-        size={13}
+        size={14}
         className="shrink-0 animate-spin"
         style={{ color: 'var(--accent-primary)' }}
       />
     );
   } else if (isPending) {
     stateIcon = (
-      <Clock size={13} className="shrink-0" style={{ color: 'var(--text-muted)' }} />
+      <Clock size={14} className="shrink-0" style={{ color: 'var(--text-muted)' }} />
     );
   } else {
     stateIcon = (
       <Check
-        size={13}
+        size={14}
         className="shrink-0"
         style={{ color: 'var(--status-success-text)' }}
       />
@@ -399,22 +504,33 @@ export function GenericActionCard({
   }
 
   return (
-    <div data-action-id={action.id} data-action-state={action.state}>
+    <div
+      data-action-id={action.id}
+      data-action-state={action.state}
+      data-tool={action.toolName}
+    >
       <button
         type="button"
         onClick={() => setExpanded((v) => !v)}
         aria-expanded={expanded}
         className={`group inline-flex max-w-full items-center gap-1.5 py-0.5 text-left text-[13.5px] ${
-          isBlocked
+          isBlocked || isError
             ? 'transition-opacity hover:opacity-80'
             : isPending
               ? 'eri-disclosure-trigger-muted'
               : 'eri-disclosure-trigger'
         }`}
-        style={isBlocked ? { color: 'var(--status-danger-text)' } : undefined}
+        style={
+          isBlocked
+            ? { color: 'var(--status-danger-text)' }
+            : isError
+              ? { color: 'var(--status-warning-text)' }
+              : undefined
+        }
+        title={action.readMeta?.path || action.targetPath || action.title}
       >
         <ChevronRight
-          size={13}
+          size={14}
           className="eri-chevron shrink-0 opacity-70 group-hover:opacity-100"
           style={{
             transform: expanded ? 'rotate(90deg)' : 'rotate(0deg)',
@@ -424,6 +540,15 @@ export function GenericActionCard({
         <span className="truncate">
           {formatQuietActionLabel(action)}
         </span>
+
+        {readRangeInline && (
+          <span
+            className="shrink-0 font-mono text-[11.5px] tabular-nums"
+            style={{ color: 'var(--text-muted)' }}
+          >
+            {readRangeInline}
+          </span>
+        )}
 
         {action.diff && (
           <span className="shrink-0 font-mono text-[12px] tabular-nums">
@@ -453,7 +578,11 @@ export function GenericActionCard({
           className="eri-disclosure-enter mt-1.5 ml-1.5 pl-3.5 py-1 space-y-2 text-[12.5px]"
           style={{
             borderLeft: `1px solid ${
-              isBlocked ? 'var(--status-danger-border)' : 'var(--border-default)'
+              isBlocked
+                ? 'var(--status-danger-border)'
+                : isError
+                  ? 'var(--status-warning-border)'
+                  : 'var(--border-default)'
             }`,
           }}
         >
@@ -461,33 +590,69 @@ export function GenericActionCard({
             <p style={{ color: 'var(--status-danger-text)' }}>{action.policyReason}</p>
           )}
 
-          {action.outputPreview && (
-            <div style={{ color: 'var(--text-secondary)' }}>{action.outputPreview}</div>
-          )}
+          {action.readMeta && !isError ? (
+            <div className="space-y-1.5">
+              <div
+                className="font-mono text-[12px] break-all"
+                style={{ color: 'var(--text-primary)' }}
+              >
+                {action.readMeta.path}
+              </div>
+              {readSummaryText && (
+                <div className="text-[12px]" style={{ color: 'var(--text-muted)' }}>
+                  {readSummaryText}
+                </div>
+              )}
+              {action.readMeta.contentPreview && (
+                <pre
+                  className="m-0 max-h-44 overflow-auto rounded-lg p-2.5 font-mono text-[12px] leading-[1.55]"
+                  style={{
+                    backgroundColor: 'var(--bg-code)',
+                    color: 'var(--text-secondary)',
+                  }}
+                >
+                  {action.readMeta.contentPreview}
+                </pre>
+              )}
+            </div>
+          ) : (
+            <>
+              {action.outputPreview && (
+                <div
+                  className="whitespace-pre-wrap break-words"
+                  style={{
+                    color: isError ? 'var(--status-warning-text)' : 'var(--text-secondary)',
+                  }}
+                >
+                  {action.outputPreview}
+                </div>
+              )}
 
-          {/* 当代码工作区扩展包关闭时，内核自带零耦合纯文本差异回退 */}
-          {action.diff && (
-            <pre
-              className="m-0 max-h-52 overflow-auto rounded-lg p-2.5 font-mono text-[12px] leading-[1.55]"
-              style={{
-                backgroundColor: 'var(--bg-code)',
-                color: 'var(--text-secondary)',
-              }}
-            >
-              {action.diff.unifiedPatch.replace(/\n$/, '')}
-            </pre>
-          )}
+              {/* 当代码工作区扩展包关闭时，内核自带零耦合纯文本差异回退 */}
+              {action.diff && (
+                <pre
+                  className="m-0 max-h-52 overflow-auto rounded-lg p-2.5 font-mono text-[12px] leading-[1.55]"
+                  style={{
+                    backgroundColor: 'var(--bg-code)',
+                    color: 'var(--text-secondary)',
+                  }}
+                >
+                  {action.diff.unifiedPatch.replace(/\n$/, '')}
+                </pre>
+              )}
 
-          {!action.diff && (
-            <pre
-              className="m-0 overflow-x-auto rounded-lg p-2.5 font-mono text-[12px] leading-[1.55]"
-              style={{
-                backgroundColor: 'var(--bg-code)',
-                color: 'var(--text-secondary)',
-              }}
-            >
-              {JSON.stringify(argsJson, null, 2)}
-            </pre>
+              {!action.diff && (
+                <pre
+                  className="m-0 overflow-x-auto rounded-lg p-2.5 font-mono text-[12px] leading-[1.55]"
+                  style={{
+                    backgroundColor: 'var(--bg-code)',
+                    color: 'var(--text-secondary)',
+                  }}
+                >
+                  {JSON.stringify(argsJson, null, 2)}
+                </pre>
+              )}
+            </>
           )}
         </div>
       )}
@@ -523,15 +688,22 @@ export function ActionSlotDispatcher({
 
   const canDelegate =
     Boolean(activeRenderer) &&
+    !action.isError &&
     action.state !== 'BLOCKED' &&
     action.state !== 'UNKNOWN' &&
+    action.state !== 'pending' &&
+    action.state !== 'running' &&
     !((action.toolName === 'edit' || action.toolName === 'write') && !action.diff);
 
   if (canDelegate && activeRenderer) {
     const customNode = activeRenderer({ action, session });
     if (customNode !== null && customNode !== undefined && customNode !== false) {
       return (
-        <div className="my-1.5" data-slot="message-renderer" data-tool={action.toolName}>
+        <div
+          className="my-1.5 w-full min-w-0"
+          data-slot="message-renderer"
+          data-tool={action.toolName}
+        >
           {customNode}
         </div>
       );

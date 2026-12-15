@@ -49,7 +49,6 @@ function makeWorkbench(
     renameSession: vi.fn(),
     archiveSession: vi.fn(),
     deleteSession: vi.fn(),
-    setSessionBindingMode: vi.fn(),
     setSessionModel: vi.fn(),
     inboxPausedBySession: {},
     toggleSessionPause: vi.fn(),

@@ -8,6 +8,7 @@ import { LeftNav } from './LeftNav';
 import { DialogueView } from './dialogue/DialogueView';
 import { SidebarViewControls } from './packs/PackManager';
 import { SettingsModal } from './SettingsModal';
+import { WorkspaceBindingDialog } from './WorkspaceControls';
 
 const SIDEBAR_OPEN_MS = 185;
 const SIDEBAR_CLOSE_MS = 175;
@@ -550,6 +551,9 @@ function WorkbenchLayout() {
                 onToggleLeft={handleToggleLeft}
                 availableSidebarCount={availablePackViews.size}
                 visibleSidebarCount={visibleSidebarTabs.length}
+                collapsedSidebarLabel={
+                  visibleSidebarTabs.length === 1 ? visibleSidebarTabs[0].title : '侧栏'
+                }
               />
 
               <div ref={stageRegionRef} className="relative flex-1 min-h-0 overflow-hidden">
@@ -781,6 +785,7 @@ function WorkbenchLayout() {
       )}
 
       <SettingsModal />
+      <WorkspaceBindingDialog />
     </div>
   );
 }

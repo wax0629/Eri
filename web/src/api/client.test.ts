@@ -192,3 +192,147 @@ it('prevents snapshot retries from repeating a mutation', async () => {
   })).rejects.toThrow('Snapshot loads are read-only');
   expect(fetch).not.toHaveBeenCalled();
 });
+
+it('handles workspace bindings, scratch/project file browsing, and sends only root_path on PUT', async () => {
+  const calls: Array<[string, string, unknown]> = [];
+  vi.stubGlobal('fetch', async (path: string, init: RequestInit) => {
+    const method = init.method ?? 'GET';
+    const parsedBody = init.body ? JSON.parse(String(init.body)) : undefined;
+    calls.push([method, path, parsedBody]);
+    if (method === 'DELETE') return response('ws', 10, undefined, 204);
+    if (path.includes('/files/content')) {
+      return response('ws', 11, {
+        session_id: 'ses_1',
+        rel_path: 'src/long.txt',
+        resolved_target: 'workspace:src/long.txt',
+        content: 'line1\n',
+        version: 'sha256:abc',
+        total_lines: 2,
+        start_line: 1,
+        end_line: 1,
+        next_offset: 2,
+        size_bytes: 1024,
+        is_binary: false,
+        truncated: true,
+        wrapped_long_lines: true,
+      });
+    }
+    if (path.includes('/files')) {
+      return response('ws', 12, {
+        session_id: 'ses_1',
+        root_path: '/tmp/eri/scratch/ses_1',
+        rel_path: '.',
+        resolved_target: 'workspace:.',
+        entries: [],
+        truncated: false,
+      });
+    }
+    return response('ws', 13, {
+      session_id: 'ses_1',
+      bound: false,
+      source: 'scratch',
+      root_path: '/tmp/eri/scratch/ses_1',
+      dir_ready: false,
+      dedicated: false,
+      blocking_reason: '',
+      binding: null,
+    });
+  });
+
+  await api.getProjectWorkspace('prj_1');
+  // Even if extra fields slip through a cast at runtime, PUT must strictly send only root_path.
+  await api.bindProjectWorkspace('prj_1', {
+    root_path: '/abs/repo',
+    extra_field: true,
+  } as unknown as { root_path: string });
+  await expect(api.unbindProjectWorkspace('prj_1')).resolves.toBeUndefined();
+
+  const sessWs = await api.getSessionWorkspace('ses_1');
+  expect(sessWs.source).toBe('scratch');
+  await api.bindSessionWorkspace('ses_1', {
+    root_path: '/abs/worktree',
+    ignored: 1,
+  } as unknown as { root_path: string });
+  await expect(api.unbindSessionWorkspace('ses_1')).resolves.toBeUndefined();
+
+  await api.listProjectWorkspaceFiles('prj_1', {
+    session_id: 'ses_1',
+    path: 'src',
+    recursive: true,
+    max_depth: 3,
+    max_entries: 500,
+  });
+  await api.readProjectWorkspaceFileContent('prj_1', {
+    session_id: 'ses_1',
+    path: 'src/main.go',
+    offset: 10,
+    limit: 100,
+  });
+  await api.listSessionWorkspaceFiles('ses_1', {
+    recursive: true,
+    max_entries: 2000,
+  });
+  const content = await api.readSessionWorkspaceFileContent('ses_1', {
+    path: 'src/long.txt',
+    offset: 1,
+    limit: 50,
+  });
+  expect(content.wrapped_long_lines).toBe(true);
+
+  expect(calls).toEqual([
+    ['GET', '/api/projects/prj_1/workspace', undefined],
+    ['PUT', '/api/projects/prj_1/workspace', { root_path: '/abs/repo' }],
+    ['DELETE', '/api/projects/prj_1/workspace', undefined],
+    ['GET', '/api/sessions/ses_1/workspace', undefined],
+    ['PUT', '/api/sessions/ses_1/workspace', { root_path: '/abs/worktree' }],
+    ['DELETE', '/api/sessions/ses_1/workspace', undefined],
+    [
+      'GET',
+      '/api/projects/prj_1/files?session_id=ses_1&path=src&recursive=true&max_depth=3&max_entries=500',
+      undefined,
+    ],
+    [
+      'GET',
+      '/api/projects/prj_1/files/content?session_id=ses_1&path=src%2Fmain.go&offset=10&limit=100',
+      undefined,
+    ],
+    ['GET', '/api/sessions/ses_1/files?recursive=true&max_entries=2000', undefined],
+    [
+      'GET',
+      '/api/sessions/ses_1/files/content?path=src%2Flong.txt&offset=1&limit=50',
+      undefined,
+    ],
+  ]);
+});
+
+it('preserves workspace missing and file_too_large API error codes', async () => {
+  const fetch = vi.fn()
+    .mockResolvedValueOnce(
+      response(
+        'ws_err',
+        1,
+        { error: { code: 'dedicated_workspace_missing', message: 'dedicated missing' } },
+        422
+      )
+    )
+    .mockResolvedValueOnce(
+      response(
+        'ws_err',
+        2,
+        { error: { code: 'file_too_large', message: 'too large' } },
+        422
+      )
+    );
+  vi.stubGlobal('fetch', fetch);
+
+  await expect(api.listSessionWorkspaceFiles('ses_missing')).rejects.toMatchObject({
+    status: 422,
+    code: 'dedicated_workspace_missing',
+  });
+  await expect(
+    api.readSessionWorkspaceFileContent('ses_1', { path: 'big.bin' })
+  ).rejects.toMatchObject({
+    status: 422,
+    code: 'file_too_large',
+  });
+});

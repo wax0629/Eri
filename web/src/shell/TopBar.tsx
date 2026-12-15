@@ -9,12 +9,14 @@ import {
 } from 'lucide-react';
 import { useWorkbench } from '../types/eri';
 import { SidebarViewControls } from './packs/PackManager';
+import { WorkspaceHeaderCapsule } from './WorkspaceControls';
 
 interface TopBarProps {
   leftCollapsed: boolean;
   onToggleLeft: () => void;
   availableSidebarCount: number;
   visibleSidebarCount: number;
+  collapsedSidebarLabel?: string;
 }
 
 export function TopBar({
@@ -22,6 +24,7 @@ export function TopBar({
   onToggleLeft,
   availableSidebarCount,
   visibleSidebarCount,
+  collapsedSidebarLabel = '侧栏',
 }: TopBarProps) {
   const {
     theme,
@@ -154,6 +157,8 @@ export function TopBar({
           </div>
         )}
 
+        <WorkspaceHeaderCapsule />
+
         {sessionHeaderNodes.length > 0 && (
           <div className="flex items-center gap-2 shrink-0">
             {sessionHeaderNodes.map((item) => (
@@ -210,7 +215,7 @@ export function TopBar({
                 title="展开右侧面板"
               >
                 <PanelRightOpen size={14} />
-                <span>侧栏</span>
+                <span className="leading-none">{collapsedSidebarLabel}</span>
               </button>
             ) : (
               <SidebarViewControls />
