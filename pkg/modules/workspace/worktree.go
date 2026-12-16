@@ -159,7 +159,7 @@ func (s *GitService) CreateSessionWorktree(ctx context.Context, req CreateWorktr
 		return WorktreeInfo{}, fmt.Errorf("git worktree add failed (exit %d): %s", addRes.exitCode, strings.TrimSpace(addRes.stderr))
 	}
 
-	binding, bindErr := s.wsMgr.BindSessionDir(c, req.SessionID, wtPath)
+	binding, bindErr := wtBindSessionDirIfAbsent(c, s.wsMgr.store, req.SessionID, wtPath)
 	if bindErr != nil {
 		s.wtRollbackCreate(meta.repoRoot, wtPath, branch, sessionRoot)
 		return WorktreeInfo{}, bindErr
@@ -273,7 +273,7 @@ func (s *GitService) RemoveSessionWorktree(ctx context.Context, req RemoveWorktr
 		return fmt.Errorf("stat worktree %s: %w", wtPath, statErr)
 	}
 
-	if err := s.wsMgr.UnbindSessionDir(c, req.SessionID); err != nil && !errors.Is(err, ErrBindingNotFound) {
+	if err := wtUnbindSessionDirMatching(c, s.wsMgr.store, req.SessionID, wtPath); err != nil {
 		return err
 	}
 	wtCleanupEmptySessionDir(sessionRoot)
@@ -285,18 +285,17 @@ func (s *GitService) wtAllocateBranchAndPath(
 	repoRoot, sessionRoot, sessionID, rawBranch string,
 ) (branch, wtPath string, err error) {
 	if rawBranch != "" {
-		sanitized := wtSanitizeBranch(rawBranch)
-		if err := s.wtValidateBranchName(ctx, repoRoot, sanitized); err != nil {
+		if err := s.wtValidateBranchName(ctx, repoRoot, rawBranch); err != nil {
 			return "", "", err
 		}
-		exists, err := s.wtBranchExists(ctx, repoRoot, sanitized)
+		exists, err := s.wtBranchExists(ctx, repoRoot, rawBranch)
 		if err != nil {
 			return "", "", err
 		}
 		if exists {
-			return "", "", fmt.Errorf("%w: branch %q already exists", ErrWorktreeExists, sanitized)
+			return "", "", fmt.Errorf("%w: branch %q already exists", ErrWorktreeExists, rawBranch)
 		}
-		slug := wtSafeSlug(sanitized)
+		slug := wtSafeSlug(rawBranch)
 		candidate := filepath.Join(sessionRoot, slug)
 		if !wtIsStrictSubpath(gitCanonicalPath(sessionRoot), gitCanonicalPath(candidate)) {
 			return "", "", fmt.Errorf("%w: worktree slug %q escapes managed root", ErrPathEscape, slug)
@@ -306,7 +305,7 @@ func (s *GitService) wtAllocateBranchAndPath(
 		} else if !errors.Is(statErr, os.ErrNotExist) {
 			return "", "", fmt.Errorf("stat worktree candidate %s: %w", candidate, statErr)
 		}
-		return sanitized, candidate, nil
+		return rawBranch, candidate, nil
 	}
 
 	for attempt := 0; attempt < wtMaxBranchGenAttempts; attempt++ {
@@ -401,8 +400,9 @@ func (s *GitService) wtFindMainRepoDir(ctx context.Context, wtPath string, meta 
 	res, err := s.gitRun(ctx, wtPath, gitMetadataMaxStdoutBytes, "worktree", "list", "--porcelain")
 	if err == nil && res.exitCode == 0 {
 		for _, line := range strings.Split(string(res.stdout), "\n") {
-			if strings.HasPrefix(line, "worktree ") {
-				candidate := strings.TrimSpace(strings.TrimPrefix(line, "worktree "))
+			trimmedLine := strings.TrimSuffix(line, "\r")
+			if strings.HasPrefix(trimmedLine, "worktree ") {
+				candidate := strings.TrimPrefix(trimmedLine, "worktree ")
 				if candidate != "" {
 					return gitCanonicalPath(candidate), nil
 				}
@@ -419,12 +419,15 @@ func (s *GitService) wtFindMainRepoDir(ctx context.Context, wtPath string, meta 
 }
 
 func (s *GitService) wtIsWorktreeDirty(ctx context.Context, wtPath string) (bool, error) {
-	res, err := s.gitRun(ctx, wtPath, gitMetadataMaxStdoutBytes, "status", "--porcelain=v2", "-z", "--untracked-files=all")
+	res, err := s.gitRun(ctx, wtPath, gitMetadataMaxStdoutBytes, "status", "--porcelain=v2", "-z", "--untracked-files=normal")
 	if err != nil {
 		return false, err
 	}
 	if res.exitCode != 0 {
 		return false, fmt.Errorf("git status failed for worktree %s (exit %d): %s", wtPath, res.exitCode, strings.TrimSpace(res.stderr))
+	}
+	if res.truncated {
+		return true, nil
 	}
 	parsed := gitParseStatus(res.stdout, "")
 	return len(parsed.items) > 0, nil
@@ -477,15 +480,77 @@ func wtValidateSessionSegment(sessionID string) error {
 	return nil
 }
 
+func wtBindSessionDirIfAbsent(ctx context.Context, st *store.Store, sessionID, rootPath string) (Binding, error) {
+	if err := validateScopeID(ScopeSession, sessionID); err != nil {
+		return Binding{}, err
+	}
+	cleanRoot, err := validateRootDirPath(rootPath)
+	if err != nil {
+		return Binding{}, err
+	}
+	c := ctxOrBG(ctx)
+	var result Binding
+	err = st.WithTx(c, func(tx *sql.Tx) error {
+		if err := ensureScopeEntityExistsTx(c, tx, ScopeSession, sessionID); err != nil {
+			return err
+		}
+		_, found, err := queryBindingTx(c, tx, ScopeSession, sessionID)
+		if err != nil {
+			return err
+		}
+		if found {
+			return fmt.Errorf("%w: session %s", ErrSessionHasDedicatedWorkspace, sessionID)
+		}
+		now := time.Now().UTC()
+		sessID := sql.NullString{String: sessionID, Valid: true}
+		const insertSQL = `
+			INSERT INTO local_dir_bindings (
+				scope_type, scope_id, project_id, session_id, root_path, created_at, updated_at
+			) VALUES (?, ?, ?, ?, ?, ?, ?)`
+		if _, err := tx.ExecContext(c, insertSQL,
+			string(ScopeSession), sessionID, sql.NullString{}, sessID, cleanRoot,
+			formatTime(now), formatTime(now),
+		); err != nil {
+			return fmt.Errorf("insert session worktree binding (%s): %w", sessionID, err)
+		}
+		result = Binding{
+			Scope:     ScopeSession,
+			ScopeID:   sessionID,
+			SessionID: sessionID,
+			RootPath:  cleanRoot,
+			CreatedAt: now,
+			UpdatedAt: now,
+		}
+		return nil
+	})
+	if err != nil {
+		return Binding{}, err
+	}
+	return result.Clone(), nil
+}
+
+func wtUnbindSessionDirMatching(ctx context.Context, st *store.Store, sessionID, expectedRootPath string) error {
+	if err := validateScopeID(ScopeSession, sessionID); err != nil {
+		return err
+	}
+	c := ctxOrBG(ctx)
+	return st.WithTx(c, func(tx *sql.Tx) error {
+		if _, err := tx.ExecContext(
+			c,
+			`DELETE FROM local_dir_bindings WHERE scope_type = ? AND scope_id = ? AND root_path = ?`,
+			string(ScopeSession), sessionID, expectedRootPath,
+		); err != nil {
+			return fmt.Errorf("delete session worktree binding (%s): %w", sessionID, err)
+		}
+		return nil
+	})
+}
+
 func wtValidateRefInput(field, raw string) error {
 	if strings.ContainsAny(raw, " \t\r\n\x00") || strings.HasPrefix(raw, "-") {
 		return fmt.Errorf("%w: invalid %s %q", ErrInvalidInput, field, raw)
 	}
 	return nil
-}
-
-func wtSanitizeBranch(raw string) string {
-	return strings.TrimSpace(raw)
 }
 
 func wtGenerateBranch(sessionID string) (branch, slug string, err error) {

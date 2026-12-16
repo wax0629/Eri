@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"math"
 	"os"
 	"os/exec"
@@ -392,6 +393,9 @@ func TestInspectGitStatus_DetachedHeadAheadBehindAndSubdirBinding(t *testing.T) 
 	if !strings.Contains(diffSub.OldContent, "return 1") || !strings.Contains(diffSub.NewContent, "return 2") || diffSub.AddedLines != 1 || diffSub.RemovedLines != 1 {
 		t.Fatalf("unexpected subDir diff: %+v", diffSub)
 	}
+	if !strings.Contains(diffSub.Patch, "--- a/main.go") || !strings.Contains(diffSub.Patch, "+++ b/main.go") || strings.Contains(diffSub.Patch, "packages/app/main.go") {
+		t.Fatalf("subDir patch header must be workspace-relative, got:\n%s", diffSub.Patch)
+	}
 
 	// Re-bind repo root and detach HEAD.
 	if _, err := env.mgr.BindProjectDir(ctx, proj.ID, repo); err != nil {
@@ -726,15 +730,17 @@ func TestInspectGitStatusAndDiff_MergeConflictEntry(t *testing.T) {
 	proj, _ := createProjectAndSession(t, env.store)
 	repo := initTestGitRepo(t, true)
 
-	// Create diverging branches modifying README.md so merge produces a UU conflict.
+	// Create diverging branches producing both UU (README.md) and AA (both_added.txt) conflicts.
 	runTestGit(t, repo, "checkout", "-b", "side")
 	writeDiskFile(t, repo, "README.md", "# Side Version\nline 2\n")
-	runTestGit(t, repo, "add", "README.md")
+	writeDiskFile(t, repo, "both_added.txt", "side_aa\n")
+	runTestGit(t, repo, "add", "README.md", "both_added.txt")
 	runTestGit(t, repo, "commit", "-m", "side edit")
 
 	runTestGit(t, repo, "checkout", "main")
 	writeDiskFile(t, repo, "README.md", "# Main Version\nline 2\n")
-	runTestGit(t, repo, "add", "README.md")
+	writeDiskFile(t, repo, "both_added.txt", "main_aa\n")
+	runTestGit(t, repo, "add", "README.md", "both_added.txt")
 	runTestGit(t, repo, "commit", "-m", "main edit")
 
 	// Intentionally allow merge to exit non-zero due to conflict.
@@ -742,6 +748,7 @@ func TestInspectGitStatusAndDiff_MergeConflictEntry(t *testing.T) {
 	mergeCmd.Dir = repo
 	mergeCmd.Env = append(os.Environ(),
 		"GIT_TERMINAL_PROMPT=0",
+		"GIT_CONFIG_NOSYSTEM=1",
 		"GIT_AUTHOR_NAME=Test Author",
 		"GIT_AUTHOR_EMAIL=test@example.com",
 		"GIT_COMMITTER_NAME=Test Committer",
@@ -758,14 +765,211 @@ func TestInspectGitStatusAndDiff_MergeConflictEntry(t *testing.T) {
 	if err != nil {
 		t.Fatalf("InspectGitStatus conflict: %v", err)
 	}
-	if st.Clean || len(st.Entries) != 1 || st.Entries[0].Code != "UU" || !st.Entries[0].Unstaged {
+	byPath := make(map[string]workspace.GitStatusEntry, len(st.Entries))
+	for _, e := range st.Entries {
+		byPath[e.Path] = e
+	}
+	if st.Clean || len(st.Entries) != 2 ||
+		byPath["README.md"].Code != "UU" || byPath["README.md"].Staged || !byPath["README.md"].Unstaged ||
+		byPath["both_added.txt"].Code != "AA" || byPath["both_added.txt"].Staged || !byPath["both_added.txt"].Unstaged {
 		t.Fatalf("unexpected merge conflict status: %+v", st)
 	}
-	diff, err := gs.GetGitDiff(ctx, workspace.GitDiffRequest{ProjectID: proj.ID, Path: "README.md"})
+
+	// UU conflict: Staged=true must return empty diff (never IsDeleted=true or "* Unmerged path").
+	uuStaged, err := gs.GetGitDiff(ctx, workspace.GitDiffRequest{ProjectID: proj.ID, Path: "README.md", Staged: true})
 	if err != nil {
-		t.Fatalf("GetGitDiff conflict: %v", err)
+		t.Fatalf("GetGitDiff UU staged: %v", err)
 	}
-	if !strings.Contains(diff.NewContent, "<<<<<<<") || !strings.Contains(diff.OldContent, "# Test Repo") {
-		t.Fatalf("unexpected conflict diff: %+v", diff)
+	if uuStaged.IsDeleted || uuStaged.IsNewFile || uuStaged.Patch != "" || uuStaged.AddedLines != 0 || uuStaged.RemovedLines != 0 {
+		t.Fatalf("unexpected UU staged diff: %+v", uuStaged)
+	}
+
+	// UU conflict: Staged=false must produce a standard 2-way unified diff with accurate line counts.
+	uuDiff, err := gs.GetGitDiff(ctx, workspace.GitDiffRequest{ProjectID: proj.ID, Path: "README.md", Staged: false})
+	if err != nil {
+		t.Fatalf("GetGitDiff UU unstaged: %v", err)
+	}
+	if uuDiff.IsDeleted || uuDiff.IsNewFile ||
+		!strings.Contains(uuDiff.NewContent, "<<<<<<<") ||
+		uuDiff.OldContent != "# Test Repo\nline 2\n" ||
+		!strings.Contains(uuDiff.Patch, "@@ -") ||
+		strings.Contains(uuDiff.Patch, "@@@") ||
+		uuDiff.AddedLines != 5 || uuDiff.RemovedLines != 1 {
+		t.Fatalf("unexpected UU unstaged diff: %+v", uuDiff)
+	}
+
+	// AA conflict (no stage 1 common ancestor): Staged=true must return empty diff (never ErrFileNotFound).
+	aaStaged, err := gs.GetGitDiff(ctx, workspace.GitDiffRequest{ProjectID: proj.ID, Path: "both_added.txt", Staged: true})
+	if err != nil {
+		t.Fatalf("GetGitDiff AA staged: %v", err)
+	}
+	if aaStaged.IsDeleted || aaStaged.IsNewFile || aaStaged.Patch != "" || aaStaged.AddedLines != 0 || aaStaged.RemovedLines != 0 {
+		t.Fatalf("unexpected AA staged diff: %+v", aaStaged)
+	}
+
+	// AA conflict: Staged=false falls back to HEAD as OldContent and renders standard 2-way unified diff.
+	aaDiff, err := gs.GetGitDiff(ctx, workspace.GitDiffRequest{ProjectID: proj.ID, Path: "both_added.txt", Staged: false})
+	if err != nil {
+		t.Fatalf("GetGitDiff AA unstaged: %v", err)
+	}
+	if aaDiff.IsDeleted || aaDiff.IsNewFile ||
+		aaDiff.OldContent != "main_aa\n" ||
+		!strings.Contains(aaDiff.NewContent, "<<<<<<<") ||
+		!strings.Contains(aaDiff.Patch, "@@ -") ||
+		strings.Contains(aaDiff.Patch, "@@@") ||
+		aaDiff.AddedLines != 4 || aaDiff.RemovedLines != 0 {
+		t.Fatalf("unexpected AA unstaged diff: %+v", aaDiff)
+	}
+}
+
+func TestGetGitDiff_RejectsDirectoriesAndAllowsGitlink(t *testing.T) {
+	ctx := context.Background()
+	env := openTestEnv(t)
+	gs, err := workspace.NewGitService(env.mgr)
+	if err != nil {
+		t.Fatalf("NewGitService: %v", err)
+	}
+	proj, _ := createProjectAndSession(t, env.store)
+	repo := initTestGitRepo(t, true)
+
+	writeDiskFile(t, repo, "packages/app/main.go", "package app\nfunc V() int { return 1 }\n")
+	runTestGit(t, repo, "add", "packages/app/main.go")
+	runTestGit(t, repo, "commit", "-m", "add packages/app")
+	if _, err := env.mgr.BindProjectDir(ctx, proj.ID, repo); err != nil {
+		t.Fatalf("BindProjectDir: %v", err)
+	}
+
+	// 1. Clean committed subdirectory and root "." must return ErrIsDirectory for both staged and unstaged.
+	for _, dirPath := range []string{".", "packages", "packages/app"} {
+		for _, staged := range []bool{false, true} {
+			if diff, err := gs.GetGitDiff(ctx, workspace.GitDiffRequest{ProjectID: proj.ID, Path: dirPath, Staged: staged}); !errors.Is(err, workspace.ErrIsDirectory) {
+				t.Fatalf("GetGitDiff(clean dir=%q, staged=%v) = (%+v, %v), want ErrIsDirectory", dirPath, staged, diff, err)
+			}
+		}
+	}
+
+	// 2. Dirty committed subdirectory (both staged and unstaged edits inside) + untracked subdirectory must also fail with ErrIsDirectory.
+	writeDiskFile(t, repo, "packages/app/main.go", "package app\nfunc V() int { return 2 }\n")
+	runTestGit(t, repo, "add", "packages/app/main.go")
+	writeDiskFile(t, repo, "packages/app/main.go", "package app\nfunc V() int { return 3 }\n")
+	writeDiskFile(t, repo, "untracked_dir/child.txt", "untracked\n")
+
+	for _, dirPath := range []string{"packages", "packages/app", "untracked_dir"} {
+		for _, staged := range []bool{false, true} {
+			if diff, err := gs.GetGitDiff(ctx, workspace.GitDiffRequest{ProjectID: proj.ID, Path: dirPath, Staged: staged}); !errors.Is(err, workspace.ErrIsDirectory) {
+				t.Fatalf("GetGitDiff(dirty dir=%q, staged=%v) = (%+v, %v), want ErrIsDirectory", dirPath, staged, diff, err)
+			}
+		}
+	}
+
+	// 3. A real submodule gitlink (mode 160000) directory on disk must not be misclassified as ErrIsDirectory.
+	if err := os.MkdirAll(filepath.Join(repo, "vendor/submod"), 0o750); err != nil {
+		t.Fatalf("MkdirAll submod: %v", err)
+	}
+	runTestGit(t, repo, "update-index", "--add", "--cacheinfo", "160000,1111111111111111111111111111111111111111,vendor/submod")
+	runTestGit(t, repo, "commit", "-m", "add gitlink")
+	runTestGit(t, repo, "update-index", "--cacheinfo", "160000,2222222222222222222222222222222222222222,vendor/submod")
+
+	glDiff, err := gs.GetGitDiff(ctx, workspace.GitDiffRequest{ProjectID: proj.ID, Path: "vendor/submod", Staged: true})
+	if err != nil {
+		t.Fatalf("GetGitDiff(gitlink staged) = %v, want nil", err)
+	}
+	if glDiff.IsNewFile || glDiff.IsDeleted || !strings.Contains(glDiff.Patch, "Subproject commit 2222222222222222222222222222222222222222") {
+		t.Fatalf("unexpected gitlink staged diff: %+v", glDiff)
+	}
+}
+
+func TestInspectGitStatusAndDiff_LargeUntrackedDirFallbackAndIsolation(t *testing.T) {
+	ctx := context.Background()
+	env := openTestEnv(t)
+	gs, err := workspace.NewGitService(env.mgr)
+	if err != nil {
+		t.Fatalf("NewGitService: %v", err)
+	}
+	proj, _ := createProjectAndSession(t, env.store)
+	repo := initTestGitRepo(t, true)
+
+	// Build an untracked directory whose --untracked-files=all status output exceeds 4 MiB
+	// (~6000 files x ~740-byte relative paths > 4.4 MiB) while staying safely below macOS PATH_MAX (1024).
+	segA := strings.Repeat("a", 160)
+	segB := strings.Repeat("b", 160)
+	segC := strings.Repeat("c", 160)
+	deepDir := filepath.Join(repo, "untracked_bulk", segA, segB, segC)
+	if err := os.MkdirAll(deepDir, 0o750); err != nil {
+		t.Fatalf("MkdirAll deepDir: %v", err)
+	}
+	filePad := strings.Repeat("f", 200)
+	for i := 0; i < 6200; i++ {
+		name := fmt.Sprintf("%s_%05d.txt", filePad, i)
+		f, openErr := os.OpenFile(filepath.Join(deepDir, name), os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o600)
+		if openErr != nil {
+			t.Fatalf("create bulk file %d: %v", i, openErr)
+		}
+		if closeErr := f.Close(); closeErr != nil {
+			t.Fatalf("close bulk file %d: %v", i, closeErr)
+		}
+	}
+
+	// Add a tracked modification and a lexicographically later untracked UTF-8 file.
+	writeDiskFile(t, repo, "README.md", "# Updated Repo\nline 2\n")
+	writeDiskFile(t, repo, "靠后_新文件.txt", "第一行\n第二行\n")
+
+	if _, err := env.mgr.BindProjectDir(ctx, proj.ID, repo); err != nil {
+		t.Fatalf("BindProjectDir: %v", err)
+	}
+
+	// 1. Single-file GetGitDiff isolates to the target path without hitting the 4 MiB full-repo cap.
+	laterDiff, err := gs.GetGitDiff(ctx, workspace.GitDiffRequest{ProjectID: proj.ID, Path: "靠后_新文件.txt", Staged: false})
+	if err != nil {
+		t.Fatalf("GetGitDiff(靠后_新文件.txt, unstaged): %v", err)
+	}
+	if !laterDiff.IsNewFile || laterDiff.IsDeleted || laterDiff.AddedLines != 2 || laterDiff.RemovedLines != 0 ||
+		laterDiff.NewContent != "第一行\n第二行\n" || !strings.Contains(laterDiff.Patch, "--- /dev/null") {
+		t.Fatalf("unexpected unstaged diff for later untracked file: %+v", laterDiff)
+	}
+
+	// Staged diff for an untracked file under --untracked-files=no still returns empty diff cleanly.
+	laterStaged, err := gs.GetGitDiff(ctx, workspace.GitDiffRequest{ProjectID: proj.ID, Path: "靠后_新文件.txt", Staged: true})
+	if err != nil {
+		t.Fatalf("GetGitDiff(靠后_新文件.txt, staged): %v", err)
+	}
+	if laterStaged.IsNewFile || laterStaged.IsDeleted || laterStaged.Patch != "" {
+		t.Fatalf("unexpected staged diff for untracked file: %+v", laterStaged)
+	}
+
+	// Requesting the huge untracked directory itself fails immediately with ErrIsDirectory.
+	if _, err := gs.GetGitDiff(ctx, workspace.GitDiffRequest{ProjectID: proj.ID, Path: "untracked_bulk", Staged: false}); !errors.Is(err, workspace.ErrIsDirectory) {
+		t.Fatalf("GetGitDiff(untracked_bulk) = %v, want ErrIsDirectory", err)
+	}
+
+	// 2. InspectGitStatus detects the 4 MiB truncation and falls back to --untracked-files=normal
+	// so every returned entry is valid UTF-8, real on disk, and untracked_bulk/ is cleanly collapsed.
+	st, err := gs.InspectGitStatus(ctx, workspace.GitScope{ProjectID: proj.ID})
+	if err != nil {
+		t.Fatalf("InspectGitStatus fallback: %v", err)
+	}
+	if st.Clean {
+		t.Fatalf("expected dirty status with bulk untracked dir, got clean: %+v", st)
+	}
+	foundBulkDir, foundReadme, foundLater := false, false, false
+	for _, e := range st.Entries {
+		if !utf8.ValidString(e.Path) {
+			t.Fatalf("invalid UTF-8 status entry path: %q", e.Path)
+		}
+		diskPath := filepath.Join(repo, filepath.FromSlash(strings.TrimSuffix(e.Path, "/")))
+		if _, statErr := os.Lstat(diskPath); statErr != nil {
+			t.Fatalf("status entry %q does not exist on disk: %v", e.Path, statErr)
+		}
+		switch e.Path {
+		case "untracked_bulk/":
+			foundBulkDir = true
+		case "README.md":
+			foundReadme = true
+		case "靠后_新文件.txt":
+			foundLater = true
+		}
+	}
+	if !foundBulkDir || !foundReadme || !foundLater {
+		t.Fatalf("fallback status missing expected entries (bulk=%v readme=%v later=%v): %+v", foundBulkDir, foundReadme, foundLater, st.Entries)
 	}
 }

@@ -4,12 +4,14 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"runtime"
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/wax0629/eri/pkg/core/store"
 	"github.com/wax0629/eri/pkg/modules/workspace"
@@ -572,5 +574,166 @@ func TestWorktree_ConcurrentCreateSerializesCleanly(t *testing.T) {
 	entries, err := os.ReadDir(filepath.Join(wtRoot, sess.ID))
 	if err != nil || len(entries) != 1 {
 		t.Fatalf("expected exactly 1 worktree dir under session root, got entries=%v err=%v", entries, err)
+	}
+}
+
+func TestWorktree_CrossEntrypointBindTOCTOU(t *testing.T) {
+	ctx := context.Background()
+	env := openTestEnv(t)
+	wtRoot := filepath.Join(t.TempDir(), "worktrees")
+	gs, err := workspace.NewGitService(env.mgr, workspace.WithWorktreesRoot(wtRoot))
+	if err != nil {
+		t.Fatalf("NewGitService: %v", err)
+	}
+
+	proj, _ := createProjectAndSession(t, env.store)
+	repo := initTestGitRepo(t, true)
+	if _, err := env.mgr.BindProjectDir(ctx, proj.ID, repo); err != nil {
+		t.Fatalf("BindProjectDir: %v", err)
+	}
+
+	// 1. CreateSessionWorktree racing against Manager.BindSessionDir must never overwrite customDir;
+	// if BindSessionDir wins during git worktree add, CreateSessionWorktree must return
+	// ErrSessionHasDedicatedWorkspace and roll back both the worktree directory and branch.
+	hitCreateRollback := false
+	for attempt := 0; attempt < 5; attempt++ {
+		sess, err := env.store.CreateSession(ctx, store.Session{ProjectID: proj.ID, Title: fmt.Sprintf("toctou-create-%d", attempt)})
+		if err != nil {
+			t.Fatalf("CreateSession: %v", err)
+		}
+		customDir := t.TempDir()
+		sessionRoot := filepath.Join(wtRoot, sess.ID)
+		branch := fmt.Sprintf("feat/toctou-create-%d", attempt)
+
+		doneWatch := make(chan error, 1)
+		go func() {
+			deadline := time.Now().Add(5 * time.Second)
+			for time.Now().Before(deadline) {
+				if _, statErr := os.Stat(sessionRoot); statErr == nil {
+					_, bindErr := env.mgr.BindSessionDir(ctx, sess.ID, customDir)
+					doneWatch <- bindErr
+					return
+				}
+				time.Sleep(200 * time.Microsecond)
+			}
+			_, bindErr := env.mgr.BindSessionDir(ctx, sess.ID, customDir)
+			doneWatch <- bindErr
+		}()
+
+		_, createErr := gs.CreateSessionWorktree(ctx, workspace.CreateWorktreeRequest{
+			SessionID: sess.ID,
+			Branch:    branch,
+		})
+		if bindErr := <-doneWatch; bindErr != nil {
+			t.Fatalf("attempt %d BindSessionDir: %v", attempt, bindErr)
+		}
+
+		binding, err := env.mgr.GetSessionBinding(ctx, sess.ID)
+		if err != nil {
+			t.Fatalf("attempt %d GetSessionBinding: %v", attempt, err)
+		}
+		if binding.RootPath != filepath.Clean(customDir) {
+			t.Fatalf("attempt %d binding.RootPath = %q, want %q (createErr=%v)", attempt, binding.RootPath, filepath.Clean(customDir), createErr)
+		}
+		if createErr != nil {
+			if !errors.Is(createErr, workspace.ErrSessionHasDedicatedWorkspace) {
+				t.Fatalf("attempt %d createErr = %v, want ErrSessionHasDedicatedWorkspace", attempt, createErr)
+			}
+			hitCreateRollback = true
+			if refs := runTestGit(t, repo, "show-ref", "--heads"); strings.Contains(refs, "refs/heads/"+branch) {
+				t.Fatalf("attempt %d branch %q leaked after TOCTOU rollback:\n%s", attempt, branch, refs)
+			}
+			if _, statErr := os.Stat(sessionRoot); !errors.Is(statErr, os.ErrNotExist) {
+				t.Fatalf("attempt %d sessionRoot %s was not cleaned up after rollback (err=%v)", attempt, sessionRoot, statErr)
+			}
+			break
+		}
+	}
+	if !hitCreateRollback {
+		t.Log("concurrent BindSessionDir completed after CreateSessionWorktree in all attempts; binding invariant still held")
+	}
+
+	// 2. RemoveSessionWorktree racing against Manager.BindSessionDir must never delete the newly rebound customDir.
+	for attempt := 0; attempt < 5; attempt++ {
+		sess, err := env.store.CreateSession(ctx, store.Session{ProjectID: proj.ID, Title: fmt.Sprintf("toctou-remove-%d", attempt)})
+		if err != nil {
+			t.Fatalf("CreateSession remove: %v", err)
+		}
+		info, err := gs.CreateSessionWorktree(ctx, workspace.CreateWorktreeRequest{
+			SessionID: sess.ID,
+			Branch:    fmt.Sprintf("feat/toctou-remove-%d", attempt),
+		})
+		if err != nil {
+			t.Fatalf("CreateSessionWorktree remove setup: %v", err)
+		}
+		customDir := t.TempDir()
+
+		doneRebind := make(chan error, 1)
+		go func() {
+			deadline := time.Now().Add(5 * time.Second)
+			for time.Now().Before(deadline) {
+				if _, statErr := os.Stat(info.Path); errors.Is(statErr, os.ErrNotExist) {
+					_, bindErr := env.mgr.BindSessionDir(ctx, sess.ID, customDir)
+					doneRebind <- bindErr
+					return
+				}
+				time.Sleep(200 * time.Microsecond)
+			}
+			_, bindErr := env.mgr.BindSessionDir(ctx, sess.ID, customDir)
+			doneRebind <- bindErr
+		}()
+
+		rmErr := gs.RemoveSessionWorktree(ctx, workspace.RemoveWorktreeRequest{SessionID: sess.ID, Force: false})
+		if bindErr := <-doneRebind; bindErr != nil {
+			t.Fatalf("remove attempt %d BindSessionDir: %v", attempt, bindErr)
+		}
+		if rmErr != nil && !errors.Is(rmErr, workspace.ErrWorktreeNotManaged) {
+			t.Fatalf("remove attempt %d RemoveSessionWorktree: %v", attempt, rmErr)
+		}
+		binding, err := env.mgr.GetSessionBinding(ctx, sess.ID)
+		if err != nil {
+			t.Fatalf("remove attempt %d GetSessionBinding = %v, want %q preserved", attempt, err, customDir)
+		}
+		if binding.RootPath != filepath.Clean(customDir) {
+			t.Fatalf("remove attempt %d binding.RootPath = %q, want %q", attempt, binding.RootPath, filepath.Clean(customDir))
+		}
+	}
+}
+
+func TestWorktree_MainRepoTrailingSpacePath(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("Windows disallows trailing spaces in directory names")
+	}
+	ctx := context.Background()
+	env := openTestEnv(t)
+	wtRoot := filepath.Join(t.TempDir(), "worktrees")
+	gs, err := workspace.NewGitService(env.mgr, workspace.WithWorktreesRoot(wtRoot))
+	if err != nil {
+		t.Fatalf("NewGitService: %v", err)
+	}
+
+	proj, sess := createProjectAndSession(t, env.store)
+	spacedRepo := filepath.Join(t.TempDir(), "repo trailing space ")
+	if err := os.MkdirAll(spacedRepo, 0o750); err != nil {
+		t.Fatalf("MkdirAll(%q): %v", spacedRepo, err)
+	}
+	runTestGit(t, spacedRepo, "init")
+	runTestGit(t, spacedRepo, "symbolic-ref", "HEAD", "refs/heads/main")
+	writeDiskFile(t, spacedRepo, "README.md", "spaced\n")
+	runTestGit(t, spacedRepo, "add", "README.md")
+	runTestGit(t, spacedRepo, "commit", "-m", "init")
+
+	if _, err := env.mgr.BindProjectDir(ctx, proj.ID, spacedRepo); err != nil {
+		t.Fatalf("BindProjectDir: %v", err)
+	}
+	info, err := gs.CreateSessionWorktree(ctx, workspace.CreateWorktreeRequest{SessionID: sess.ID, Branch: "feat/spaced"})
+	if err != nil {
+		t.Fatalf("CreateSessionWorktree: %v", err)
+	}
+	if err := gs.RemoveSessionWorktree(ctx, workspace.RemoveWorktreeRequest{SessionID: sess.ID, Force: false}); err != nil {
+		t.Fatalf("RemoveSessionWorktree on trailing-space main repo: %v", err)
+	}
+	if _, err := os.Stat(info.Path); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("worktree path %q still exists (err=%v)", info.Path, err)
 	}
 }

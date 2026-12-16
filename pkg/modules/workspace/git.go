@@ -242,8 +242,15 @@ type gitParsedStatus struct {
 type gitBlobData struct {
 	exists    bool
 	isBinary  bool
+	isDir     bool
+	isGitlink bool
 	truncated bool
 	content   string
+}
+
+type gitWorktreePathInfo struct {
+	exists bool
+	isDir  bool
 }
 
 // InspectGitStatus inspects the read-only Git status of the workspace resolved from scope.
@@ -288,6 +295,22 @@ func (s *GitService) InspectGitStatus(ctx context.Context, scope GitScope) (GitS
 	if res.exitCode != 0 {
 		return GitStatusResult{}, fmt.Errorf("git status failed (exit %d): %s", res.exitCode, strings.TrimSpace(res.stderr))
 	}
+	if res.truncated {
+		fallbackArgs := []string{"status", "--porcelain=v2", "--branch", "-z", "--untracked-files=normal"}
+		if meta.subPrefix != "" {
+			fallbackArgs = append(fallbackArgs, "--", ".")
+		}
+		res, err = s.gitRun(c, resolved.RootPath, gitMetadataMaxStdoutBytes, fallbackArgs...)
+		if err != nil {
+			return GitStatusResult{}, err
+		}
+		if res.exitCode != 0 {
+			return GitStatusResult{}, fmt.Errorf("git status failed (exit %d): %s", res.exitCode, strings.TrimSpace(res.stderr))
+		}
+		if res.truncated {
+			return GitStatusResult{}, fmt.Errorf("git status output exceeded %d byte limit", gitMetadataMaxStdoutBytes)
+		}
+	}
 
 	parsed := gitParseStatus(res.stdout, meta.subPrefix)
 	entries := make([]GitStatusEntry, len(parsed.items))
@@ -329,6 +352,9 @@ func (s *GitService) GetGitDiff(ctx context.Context, req GitDiffRequest) (GitDif
 	if err != nil {
 		return GitDiffResult{}, err
 	}
+	if relPath == "." {
+		return GitDiffResult{}, fmt.Errorf("%w: %s", ErrIsDirectory, relPath)
+	}
 	resolved, err := s.gitResolveScope(c, GitScope{ProjectID: req.ProjectID, SessionID: req.SessionID})
 	if err != nil {
 		return GitDiffResult{}, err
@@ -342,9 +368,31 @@ func (s *GitService) GetGitDiff(ctx context.Context, req GitDiffRequest) (GitDif
 		return GitDiffResult{}, fmt.Errorf("%w: %s", ErrNotGitRepo, resolved.RootPath)
 	}
 
-	statusArgs := []string{"status", "--porcelain=v2", "-z", "--untracked-files=all"}
-	if meta.subPrefix != "" {
-		statusArgs = append(statusArgs, "--", ".")
+	repoRelPath := gitJoinRepoRel(meta.subPrefix, relPath)
+	wtInfo, err := gitStatWorktreePath(resolved.RootPath, relPath)
+	if err != nil {
+		return GitDiffResult{}, err
+	}
+	isGitlink := false
+	if wtInfo.isDir {
+		gitlink, glErr := s.gitIsGitlinkPath(c, meta.repoRoot, repoRelPath)
+		if glErr != nil {
+			return GitDiffResult{}, glErr
+		}
+		if !gitlink {
+			return GitDiffResult{}, fmt.Errorf("%w: %s", ErrIsDirectory, relPath)
+		}
+		isGitlink = true
+	}
+
+	var statusArgs []string
+	if req.Staged {
+		statusArgs = []string{"status", "--porcelain=v2", "-z", "--untracked-files=no"}
+		if meta.subPrefix != "" {
+			statusArgs = append(statusArgs, "--", ".")
+		}
+	} else {
+		statusArgs = []string{"--literal-pathspecs", "status", "--porcelain=v2", "-z", "--untracked-files=all", "--", relPath}
 	}
 	stRes, err := s.gitRun(c, resolved.RootPath, gitMetadataMaxStdoutBytes, statusArgs...)
 	if err != nil {
@@ -352,6 +400,9 @@ func (s *GitService) GetGitDiff(ctx context.Context, req GitDiffRequest) (GitDif
 	}
 	if stRes.exitCode != 0 {
 		return GitDiffResult{}, fmt.Errorf("git status failed (exit %d): %s", stRes.exitCode, strings.TrimSpace(stRes.stderr))
+	}
+	if stRes.truncated {
+		return GitDiffResult{}, fmt.Errorf("git status output exceeded %d byte limit", gitMetadataMaxStdoutBytes)
 	}
 	parsedStatus := gitParseStatus(stRes.stdout, meta.subPrefix)
 
@@ -366,13 +417,16 @@ func (s *GitService) GetGitDiff(ctx context.Context, req GitDiffRequest) (GitDif
 	if !req.Staged && matched != nil && matched.entry.Untracked {
 		return s.gitBuildUntrackedDiff(resolved.RootPath, relPath)
 	}
-	return s.gitBuildTrackedDiff(c, resolved.RootPath, meta, relPath, req.Staged, matched)
+	return s.gitBuildTrackedDiff(c, resolved.RootPath, meta, relPath, req.Staged, matched, wtInfo, isGitlink)
 }
 
 func (s *GitService) gitBuildUntrackedDiff(rootPath, relPath string) (GitDiffResult, error) {
 	newBlob, err := gitReadWorktreeFileBounded(rootPath, relPath, s.maxDiffBytes)
 	if err != nil {
 		return GitDiffResult{}, err
+	}
+	if newBlob.isDir {
+		return GitDiffResult{}, fmt.Errorf("%w: %s", ErrIsDirectory, relPath)
 	}
 	if !newBlob.exists {
 		return GitDiffResult{}, fmt.Errorf("%w: %s", ErrFileNotFound, relPath)
@@ -414,8 +468,15 @@ func (s *GitService) gitBuildTrackedDiff(
 	relPath string,
 	staged bool,
 	matched *gitParsedEntry,
+	wtInfo gitWorktreePathInfo,
+	isGitlink bool,
 ) (GitDiffResult, error) {
 	repoRelPath := gitJoinRepoRel(meta.subPrefix, relPath)
+	isUnmerged := matched != nil && gitIsUnmergedCode(matched.entry.Code)
+	if isUnmerged && staged {
+		// Unmerged entries are reported as unstaged only (Staged: false, Unstaged: true).
+		return GitDiffResult{Path: relPath}, nil
+	}
 
 	var (
 		oldDisplayPath string
@@ -439,8 +500,23 @@ func (s *GitService) gitBuildTrackedDiff(
 		if err != nil {
 			return GitDiffResult{}, err
 		}
+		if isGitlink {
+			if !oldBlob.exists {
+				if inHead, headErr := s.gitHasTreeGitlink(ctx, meta.repoRoot, oldRepoRelPath); headErr == nil && inHead {
+					oldBlob = gitBlobData{exists: true, isGitlink: true}
+				}
+			}
+			if !newBlob.exists {
+				if inIdx, idxErr := s.gitHasIndexGitlink(ctx, meta.repoRoot, repoRelPath); idxErr == nil && inIdx {
+					newBlob = gitBlobData{exists: true, isGitlink: true}
+				}
+			}
+		}
 		if !oldBlob.exists && !newBlob.exists {
-			if matched != nil && matched.entry.Untracked {
+			if wtInfo.isDir {
+				return GitDiffResult{}, fmt.Errorf("%w: %s", ErrIsDirectory, relPath)
+			}
+			if wtInfo.exists || (matched != nil && matched.entry.Untracked) {
 				return GitDiffResult{Path: relPath}, nil
 			}
 			return GitDiffResult{}, fmt.Errorf("%w: %s", ErrFileNotFound, relPath)
@@ -450,8 +526,13 @@ func (s *GitService) gitBuildTrackedDiff(
 		if err != nil {
 			return GitDiffResult{}, err
 		}
+		if !oldBlob.exists && isGitlink {
+			if inIdx, idxErr := s.gitHasIndexGitlink(ctx, meta.repoRoot, repoRelPath); idxErr == nil && inIdx {
+				oldBlob = gitBlobData{exists: true, isGitlink: true}
+			}
+		}
 		// Fallback for unmerged files where stage 0 does not exist: try stage 1 (common ancestor) or HEAD.
-		if !oldBlob.exists && matched != nil && gitIsUnmergedCode(matched.entry.Code) {
+		if !oldBlob.exists && isUnmerged {
 			oldBlob, err = s.gitReadObjectBounded(ctx, meta.repoRoot, ":1:"+repoRelPath)
 			if err != nil {
 				return GitDiffResult{}, err
@@ -466,6 +547,9 @@ func (s *GitService) gitBuildTrackedDiff(
 		newBlob, err = gitReadWorktreeFileBounded(rootPath, relPath, s.maxDiffBytes)
 		if err != nil {
 			return GitDiffResult{}, err
+		}
+		if newBlob.isDir && !oldBlob.isGitlink && !isGitlink {
+			return GitDiffResult{}, fmt.Errorf("%w: %s", ErrIsDirectory, relPath)
 		}
 		if !oldBlob.exists && !newBlob.exists {
 			if matched != nil && matched.entry.Staged {
@@ -488,11 +572,42 @@ func (s *GitService) gitBuildTrackedDiff(
 		}, nil
 	}
 
+	if isUnmerged {
+		// git diff outputs a 3-way combined diff ("diff --cc" / "@@@") for unmerged paths.
+		// Generate a standard 2-way unified diff directly from OldContent -> NewContent so the
+		// patch, line counts, and side-by-side contents are completely self-consistent.
+		diffSummary := BuildUnifiedDiff(relPath, oldBlob.content, newBlob.content, isNewFile)
+		patchText := diffSummary.Patch
+		patchTruncated := false
+		if int64(len(patchText)) > s.maxDiffBytes {
+			patchText = gitTruncateUTF8(patchText, s.maxDiffBytes)
+			patchTruncated = true
+		}
+		return GitDiffResult{
+			Path:         relPath,
+			OldPath:      oldDisplayPath,
+			Patch:        patchText,
+			OldContent:   oldBlob.content,
+			NewContent:   newBlob.content,
+			IsBinary:     false,
+			IsNewFile:    isNewFile,
+			IsDeleted:    isDeleted,
+			AddedLines:   diffSummary.AddedLines,
+			RemovedLines: diffSummary.RemovedLines,
+			Truncated:    oldBlob.truncated || newBlob.truncated || patchTruncated,
+		}, nil
+	}
+
 	diffPaths := []string{repoRelPath}
+	relativePrefix := meta.subPrefix
 	if staged && oldRepoRelPath != "" && oldRepoRelPath != repoRelPath {
 		diffPaths = []string{oldRepoRelPath, repoRelPath}
+		if relativePrefix != "" && !strings.HasPrefix(oldRepoRelPath, relativePrefix+"/") {
+			// Cross-subtree rename: keep repo-relative paths so git diff -M preserves rename headers.
+			relativePrefix = ""
+		}
 	}
-	patchBytes, patchTruncated, err := s.gitDiffPatch(ctx, meta.repoRoot, staged, diffPaths)
+	patchBytes, patchTruncated, err := s.gitDiffPatch(ctx, meta.repoRoot, staged, relativePrefix, diffPaths)
 	if err != nil {
 		return GitDiffResult{}, err
 	}
@@ -513,7 +628,7 @@ func (s *GitService) gitBuildTrackedDiff(
 
 	added, removed := gitCountPatchLines(patchText)
 	if patchTruncated {
-		if numAdded, numRemoved, ok := s.gitDiffNumstat(ctx, meta.repoRoot, staged, diffPaths); ok {
+		if numAdded, numRemoved, ok := s.gitDiffNumstat(ctx, meta.repoRoot, staged, relativePrefix, diffPaths); ok {
 			added, removed = numAdded, numRemoved
 		}
 	}
@@ -533,8 +648,9 @@ func (s *GitService) gitBuildTrackedDiff(
 	}, nil
 }
 
-func (s *GitService) gitDiffPatch(ctx context.Context, repoRoot string, staged bool, repoPaths []string) ([]byte, bool, error) {
+func (s *GitService) gitDiffPatch(ctx context.Context, repoRoot string, staged bool, relativePrefix string, repoPaths []string) ([]byte, bool, error) {
 	args := []string{
+		"--literal-pathspecs",
 		"-c", "diff.noprefix=false",
 		"-c", "diff.mnemonicPrefix=false",
 		"diff",
@@ -545,6 +661,9 @@ func (s *GitService) gitDiffPatch(ctx context.Context, repoRoot string, staged b
 	}
 	if staged {
 		args = append(args, "--cached")
+	}
+	if relativePrefix != "" {
+		args = append(args, "--relative="+relativePrefix)
 	}
 	args = append(args, "--")
 	args = append(args, repoPaths...)
@@ -559,10 +678,13 @@ func (s *GitService) gitDiffPatch(ctx context.Context, repoRoot string, staged b
 	return res.stdout, res.truncated, nil
 }
 
-func (s *GitService) gitDiffNumstat(ctx context.Context, repoRoot string, staged bool, repoPaths []string) (int, int, bool) {
-	args := []string{"diff", "--no-ext-diff", "--no-textconv", "--numstat", "-M"}
+func (s *GitService) gitDiffNumstat(ctx context.Context, repoRoot string, staged bool, relativePrefix string, repoPaths []string) (int, int, bool) {
+	args := []string{"--literal-pathspecs", "diff", "--no-ext-diff", "--no-textconv", "--numstat", "-M"}
 	if staged {
 		args = append(args, "--cached")
+	}
+	if relativePrefix != "" {
+		args = append(args, "--relative="+relativePrefix)
 	}
 	args = append(args, "--")
 	args = append(args, repoPaths...)
@@ -616,8 +738,12 @@ func (s *GitService) gitReadObjectBounded(ctx context.Context, repoRoot, spec st
 		return gitBlobData{exists: false}, nil
 	}
 	header := strings.TrimSuffix(string(res.stdout[:nlIdx]), "\r")
-	if header == spec+" missing" || strings.HasSuffix(header, " missing") {
+	if header == spec+" missing" {
 		return gitBlobData{exists: false}, nil
+	}
+	if strings.HasSuffix(header, " missing") {
+		// Unfetched submodule gitlink entries resolve to "<commit-oid> missing" in some Git builds.
+		return gitBlobData{exists: true, isGitlink: true}, nil
 	}
 
 	fields := strings.Fields(header)
@@ -625,8 +751,14 @@ func (s *GitService) gitReadObjectBounded(ctx context.Context, repoRoot, spec st
 		return gitBlobData{}, fmt.Errorf("unexpected git cat-file header %q", header)
 	}
 	objType := fields[1]
-	if objType != "blob" {
-		// Submodule gitlink or tree entries have no text blob payload.
+	switch objType {
+	case "blob":
+		// handled below
+	case "tree":
+		return gitBlobData{}, fmt.Errorf("%w: %s", ErrIsDirectory, spec)
+	case "commit":
+		return gitBlobData{exists: true, isGitlink: true}, nil
+	default:
 		return gitBlobData{exists: true}, nil
 	}
 	size, err := strconv.ParseInt(fields[2], 10, 64)
@@ -673,6 +805,9 @@ func gitReadWorktreeFileBounded(rootPath, relPath string, maxBytes int64) (gitBl
 
 	resolved, err := resolveRelPathInRoot(root, realRoot, relPath, false)
 	if err != nil {
+		if errors.Is(err, ErrNotDirectory) {
+			return gitBlobData{exists: false}, nil
+		}
 		return gitBlobData{}, err
 	}
 	if !resolved.Exists {
@@ -695,7 +830,7 @@ func gitReadWorktreeFileBounded(rootPath, relPath string, maxBytes int64) (gitBl
 		return gitBlobData{exists: true, truncated: truncated, content: target}, nil
 	}
 	if resolved.IsDir {
-		return gitBlobData{exists: true}, nil
+		return gitBlobData{exists: true, isDir: true}, nil
 	}
 	if !resolved.Mode.IsRegular() {
 		return gitBlobData{}, fmt.Errorf("%w: %s is not a regular file", ErrInvalidInput, relPath)
@@ -712,7 +847,7 @@ func gitReadWorktreeFileBounded(rootPath, relPath string, maxBytes int64) (gitBl
 		return gitBlobData{}, fmt.Errorf("stat %s: %w", relPath, err)
 	}
 	if info.IsDir() {
-		return gitBlobData{exists: true}, nil
+		return gitBlobData{exists: true, isDir: true}, nil
 	}
 	if !info.Mode().IsRegular() {
 		return gitBlobData{}, fmt.Errorf("%w: %s is not a regular file", ErrInvalidInput, relPath)
@@ -764,13 +899,91 @@ func (s *GitService) gitRequireReady() error {
 	return s.wsMgr.requireReady()
 }
 
+func gitStatWorktreePath(rootPath, relPath string) (gitWorktreePathInfo, error) {
+	root, err := os.OpenRoot(rootPath)
+	if err != nil {
+		return gitWorktreePathInfo{}, fmt.Errorf("%w: %s: %w", ErrWorkspaceMissing, rootPath, err)
+	}
+	defer func() { _ = root.Close() }()
+
+	realRoot, err := filepath.EvalSymlinks(rootPath)
+	if err != nil {
+		return gitWorktreePathInfo{}, fmt.Errorf("%w: %s: %w", ErrWorkspaceMissing, rootPath, err)
+	}
+	resolved, err := resolveRelPathInRoot(root, filepath.Clean(realRoot), relPath, false)
+	if err != nil {
+		if errors.Is(err, ErrNotDirectory) {
+			return gitWorktreePathInfo{}, nil
+		}
+		return gitWorktreePathInfo{}, err
+	}
+	if !resolved.Exists {
+		return gitWorktreePathInfo{}, nil
+	}
+	return gitWorktreePathInfo{
+		exists: true,
+		isDir:  resolved.IsDir && !resolved.FinalSymlink,
+	}, nil
+}
+
+func (s *GitService) gitIsGitlinkPath(ctx context.Context, repoRoot, repoRelPath string) (bool, error) {
+	inIdx, err := s.gitHasIndexGitlink(ctx, repoRoot, repoRelPath)
+	if err != nil {
+		return false, err
+	}
+	if inIdx {
+		return true, nil
+	}
+	return s.gitHasTreeGitlink(ctx, repoRoot, repoRelPath)
+}
+
+func (s *GitService) gitHasIndexGitlink(ctx context.Context, repoRoot, repoRelPath string) (bool, error) {
+	res, err := s.gitRun(ctx, repoRoot, gitMetadataMaxStdoutBytes, "--literal-pathspecs", "ls-files", "--stage", "-z", "--", repoRelPath)
+	if err != nil {
+		return false, err
+	}
+	if res.exitCode != 0 {
+		return false, nil
+	}
+	for _, rec := range bytes.Split(res.stdout, []byte{0}) {
+		if len(rec) == 0 {
+			continue
+		}
+		metaPart, pathPart, ok := strings.Cut(string(rec), "\t")
+		if !ok || pathPart != repoRelPath {
+			continue
+		}
+		if strings.HasPrefix(metaPart, "160000 ") {
+			return true, nil
+		}
+	}
+	return false, nil
+}
+
+func (s *GitService) gitHasTreeGitlink(ctx context.Context, repoRoot, repoRelPath string) (bool, error) {
+	res, err := s.gitRun(ctx, repoRoot, gitMetadataMaxStdoutBytes, "--literal-pathspecs", "ls-tree", "-z", "HEAD", "--", repoRelPath)
+	if err != nil {
+		return false, err
+	}
+	if res.exitCode != 0 {
+		return false, nil
+	}
+	for _, rec := range bytes.Split(res.stdout, []byte{0}) {
+		if len(rec) == 0 {
+			continue
+		}
+		metaPart, pathPart, ok := strings.Cut(string(rec), "\t")
+		if !ok || pathPart != repoRelPath {
+			continue
+		}
+		if strings.HasPrefix(metaPart, "160000 commit ") {
+			return true, nil
+		}
+	}
+	return false, nil
+}
+
 func (s *GitService) gitResolveScope(ctx context.Context, scope GitScope) (ResolvedWorkspace, error) {
-	if scope.SessionID != "" && scope.ProjectID == "" {
-		return s.wsMgr.ResolveSessionWorkspace(ctx, scope.SessionID)
-	}
-	if scope.SessionID == "" && scope.ProjectID != "" {
-		return s.wsMgr.ResolveProjectWorkspace(ctx, scope.ProjectID)
-	}
 	return s.wsMgr.resolveTargetWorkspace(ctx, scope.SessionID, scope.ProjectID)
 }
 
@@ -804,9 +1017,9 @@ func (s *GitService) gitInspectRepoMeta(ctx context.Context, rootPath string, is
 	}
 
 	canonRoot := gitCanonicalPath(rootPath)
-	repoRoot := gitCanonicalPath(strings.TrimSpace(lines[1]))
-	gitDir := gitResolveDirPath(rootPath, strings.TrimSpace(lines[2]))
-	gitCommonDir := gitResolveDirPath(rootPath, strings.TrimSpace(lines[3]))
+	repoRoot := gitCanonicalPath(strings.TrimSuffix(lines[1], "\r"))
+	gitDir := gitResolveDirPath(rootPath, strings.TrimSuffix(lines[2], "\r"))
+	gitCommonDir := gitResolveDirPath(rootPath, strings.TrimSuffix(lines[3], "\r"))
 
 	// Prevent an unbound scratch directory (for example under ./.runtime/dev/scratch/) from
 	// accidentally inheriting an ancestor repository unless the scratch directory itself is a repo.
