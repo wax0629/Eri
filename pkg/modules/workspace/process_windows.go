@@ -18,7 +18,21 @@ import (
 	"golang.org/x/sys/windows"
 )
 
-const procWinPostKillWindow = 250 * time.Millisecond
+const (
+	procWinPollInterval   = 10 * time.Millisecond
+	procWinPostKillWindow = 250 * time.Millisecond
+)
+
+type procWinJobBasicAccountingInfo struct {
+	TotalUserTime             int64
+	TotalKernelTime           int64
+	ThisPeriodTotalUserTime   int64
+	ThisPeriodTotalKernelTime int64
+	TotalPageFaultCount       uint32
+	TotalProcesses            uint32
+	ActiveProcesses           uint32
+	TotalTerminatedProcesses  uint32
+}
 
 type procPlatformHandle struct {
 	mu  sync.Mutex
@@ -33,20 +47,51 @@ func procDefaultShell() (string, []string) {
 	return "cmd.exe", []string{"/C"}
 }
 
-func procPrepareCmd(shellBin string, shellArgs []string, command, cwd string, env []string) *exec.Cmd {
-	args := make([]string, 0, len(shellArgs)+1)
-	args = append(args, slices.Clone(shellArgs)...)
-	args = append(args, command)
+func procWinBaseName(p string) string {
+	idx := strings.LastIndexAny(p, `\/`)
+	if idx >= 0 {
+		return p[idx+1:]
+	}
+	return p
+}
 
-	// #nosec G204 -- ProcessManager intentionally executes caller-provided shell commands via the configured shell.
-	cmd := exec.Command(shellBin, args...)
+func procWinIsCmdShell(shellBin string, shellArgs []string) bool {
+	base := strings.ToLower(procWinBaseName(strings.TrimSpace(shellBin)))
+	if base != "cmd" && base != "cmd.exe" {
+		return false
+	}
+	return len(shellArgs) == 1 && strings.EqualFold(strings.TrimSpace(shellArgs[0]), "/c")
+}
+
+func procPrepareCmd(shellBin string, shellArgs []string, command, cwd string, env []string) *exec.Cmd {
+	var cmd *exec.Cmd
+	sysAttr := &syscall.SysProcAttr{
+		CreationFlags: windows.CREATE_NEW_PROCESS_GROUP,
+	}
+
+	if procWinIsCmdShell(shellBin, shellArgs) {
+		// #nosec G204 -- ProcessManager intentionally executes caller-provided shell commands via cmd.exe.
+		cmd = exec.Command(shellBin)
+		exeArg := cmd.Path
+		if exeArg == "" {
+			exeArg = shellBin
+		}
+		// Pass the command verbatim via /d /s /c "..." so syscall.EscapeArg never corrupts embedded quotes.
+		sysAttr.CmdLine = syscall.EscapeArg(exeArg) + ` /d /s /c "` + command + `"`
+	} else {
+		args := make([]string, 0, len(shellArgs)+1)
+		args = append(args, slices.Clone(shellArgs)...)
+		args = append(args, command)
+
+		// #nosec G204 -- ProcessManager intentionally executes caller-provided shell commands via the configured shell.
+		cmd = exec.Command(shellBin, args...)
+	}
+
 	cmd.Dir = cwd
 	if len(env) > 0 {
 		cmd.Env = env
 	}
-	cmd.SysProcAttr = &syscall.SysProcAttr{
-		CreationFlags: windows.CREATE_NEW_PROCESS_GROUP,
-	}
+	cmd.SysProcAttr = sysAttr
 	return cmd
 }
 
@@ -115,6 +160,78 @@ func procReleasePlatform(h *procPlatformHandle) {
 	}
 }
 
+func procGroupAlive(h *procPlatformHandle) bool {
+	if h == nil {
+		return false
+	}
+	h.mu.Lock()
+	job := h.job
+	h.mu.Unlock()
+	return procWinJobAlive(job)
+}
+
+func procWinJobAlive(job windows.Handle) bool {
+	if job == 0 {
+		return false
+	}
+	var info procWinJobBasicAccountingInfo
+	// #nosec G103 -- required by golang.org/x/sys/windows.QueryInformationJobObject API.
+	if err := windows.QueryInformationJobObject(
+		job,
+		windows.JobObjectBasicAccountingInformation,
+		uintptr(unsafe.Pointer(&info)),
+		uint32(unsafe.Sizeof(info)),
+		nil,
+	); err != nil {
+		return false
+	}
+	return info.ActiveProcesses > 0
+}
+
+func procWinIsWaitDone(waitDone <-chan struct{}) bool {
+	if waitDone == nil {
+		return true
+	}
+	select {
+	case <-waitDone:
+		return true
+	default:
+		return false
+	}
+}
+
+func procWinWaitGroupGone(ctx context.Context, job windows.Handle, waitDone <-chan struct{}) bool {
+	if procWinIsWaitDone(waitDone) && !procWinJobAlive(job) {
+		return true
+	}
+
+	ticker := time.NewTicker(procWinPollInterval)
+	defer ticker.Stop()
+
+	for {
+		if !procWinIsWaitDone(waitDone) {
+			select {
+			case <-waitDone:
+				if !procWinJobAlive(job) {
+					return true
+				}
+			case <-ctx.Done():
+				return procWinIsWaitDone(waitDone) && !procWinJobAlive(job)
+			}
+			continue
+		}
+
+		if !procWinJobAlive(job) {
+			return true
+		}
+		select {
+		case <-ticker.C:
+		case <-ctx.Done():
+			return !procWinJobAlive(job)
+		}
+	}
+}
+
 func procKillGroup(ctx context.Context, h *procPlatformHandle, grace time.Duration, waitDone <-chan struct{}) error {
 	if h == nil {
 		return nil
@@ -130,20 +247,23 @@ func procKillGroup(ctx context.Context, h *procPlatformHandle, grace time.Durati
 	c := ctxOrBG(ctx)
 
 	if grace > 0 && c.Err() == nil && pid > 0 {
-		// Request graceful process tree shutdown first.
 		graceCtx, cancel := context.WithTimeout(c, grace)
-		_ = procWinRunTaskkill(graceCtx, pid, false)
-		select {
-		case <-waitDone:
-			cancel()
-			if job != 0 {
-				// Ensure no detached child/grandchild survives in the job object.
-				_ = windows.TerminateJobObject(job, 1)
+		gracefulSent := false
+		if pid <= math.MaxUint32 {
+			if err := windows.GenerateConsoleCtrlEvent(windows.CTRL_BREAK_EVENT, uint32(pid)); err == nil {
+				gracefulSent = true
 			}
-			return nil
-		case <-graceCtx.Done():
-			cancel()
 		}
+		if !gracefulSent && !procWinIsWaitDone(waitDone) {
+			if err := procWinRunTaskkill(graceCtx, pid, false); err == nil {
+				gracefulSent = true
+			}
+		}
+		if gracefulSent && procWinWaitGroupGone(graceCtx, job, waitDone) {
+			cancel()
+			return nil
+		}
+		cancel()
 	}
 
 	return procWinForceKillTree(pid, job, waitDone)
@@ -156,7 +276,7 @@ func procWinForceKillTree(pid int, job windows.Handle, waitDone <-chan struct{})
 			killErr = err
 		}
 	}
-	if pid > 0 && (job == 0 || killErr != nil) {
+	if pid > 0 && !procWinIsWaitDone(waitDone) && (job == 0 || killErr != nil) {
 		killCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 		if err := procWinRunTaskkill(killCtx, pid, true); err != nil && killErr == nil {
 			killErr = err
@@ -164,14 +284,9 @@ func procWinForceKillTree(pid int, job windows.Handle, waitDone <-chan struct{})
 		cancel()
 	}
 
-	if waitDone != nil {
-		timer := time.NewTimer(procWinPostKillWindow)
-		defer timer.Stop()
-		select {
-		case <-waitDone:
-		case <-timer.C:
-		}
-	}
+	postCtx, cancel := context.WithTimeout(context.Background(), procWinPostKillWindow)
+	defer cancel()
+	_ = procWinWaitGroupGone(postCtx, job, waitDone)
 	return killErr
 }
 

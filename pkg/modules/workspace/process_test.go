@@ -2,6 +2,7 @@ package workspace_test
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
@@ -39,6 +40,22 @@ func requireUnixShell(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		t.Skip("POSIX shell process-group test runs on Unix")
 	}
+}
+
+func waitForFileNonEmpty(t *testing.T, path string, timeout time.Duration) string {
+	t.Helper()
+	deadline := time.Now().Add(timeout)
+	for time.Now().Before(deadline) {
+		raw, err := os.ReadFile(path)
+		if err == nil {
+			if s := strings.TrimSpace(string(raw)); s != "" {
+				return s
+			}
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	t.Fatalf("timed out waiting for non-empty file %s", path)
+	return ""
 }
 
 func waitForPIDFile(t *testing.T, path string, timeout time.Duration) int {
@@ -161,6 +178,8 @@ func TestProcessManager_ConfigAndRequestValidation(t *testing.T) {
 	badReqs := []workspace.CommandRequest{
 		{SessionID: "", Command: "echo hi"},
 		{SessionID: "bad id", Command: "echo hi"},
+		{SessionID: sess.ID, RunID: "run 1", Command: "echo hi"},
+		{SessionID: sess.ID, ActionID: "act 1", Command: "echo hi"},
 		{SessionID: sess.ID, Command: "   "},
 		{SessionID: sess.ID, Command: "echo \x00hi"},
 		{SessionID: sess.ID, Command: "echo hi", ForegroundTimeout: -time.Millisecond},
@@ -455,7 +474,7 @@ func TestProcessManager_SyncSuccessNonZeroAndTimeout(t *testing.T) {
 	toRes, err := pm.RunCommand(ctx, workspace.CommandRequest{
 		SessionID:         sess.ID,
 		ForegroundTimeout: 5 * time.Second,
-		Timeout:           350 * time.Millisecond,
+		Timeout:           400 * time.Millisecond,
 		Command:           fmt.Sprintf(`sleep 30 & echo $! > %q; wait`, pidFile),
 	})
 	if err != nil {
@@ -464,11 +483,8 @@ func TestProcessManager_SyncSuccessNonZeroAndTimeout(t *testing.T) {
 	if toRes.Status != workspace.TaskStatusTimedOut || toRes.Backgrounded {
 		t.Fatalf("timeout result = %+v, want timed_out foreground", toRes)
 	}
-	if raw, readErr := os.ReadFile(pidFile); readErr == nil {
-		if pid, convErr := strconv.Atoi(strings.TrimSpace(string(raw))); convErr == nil && pid > 0 {
-			assertUnixPIDDead(t, pid, "timed-out grandchild")
-		}
-	}
+	gcPID := waitForPIDFile(t, pidFile, 3*time.Second)
+	assertUnixPIDDead(t, gcPID, "timed-out grandchild")
 }
 
 func TestProcessManager_ForegroundCancelKillsProcessGroup(t *testing.T) {
@@ -650,7 +666,9 @@ func TestProcessManager_AutoBackgroundAndUTF8CursorPagination(t *testing.T) {
 		t.Fatalf("ReadTaskOutput past EOF = (%+v, %v)", pastEOF, err)
 	}
 
-	// Verify single oversized write ring buffer eviction keeps UTF-8 boundaries valid and sets Truncated=true.
+	// Verify single oversized write ring buffer eviction keeps deterministic UTF-8 boundaries and sets Truncated=true.
+	// 72 bytes ("你好世界"*6) in a 16-byte ring keeps logical offsets [56..72); offset 56 is a trailing continuation byte
+	// of '世' (54..56), so alignment advances to 57 -> "界你好世界" (15 bytes).
 	smallPM := newTestProcessManager(t, env.mgr, workspace.WithMaxOutputBytes(16))
 	payload := strings.Repeat("你好世界", 6) // 6 * 12 = 72 bytes (> 16 byte ring buffer)
 	evictRes, err := smallPM.RunCommand(ctx, workspace.CommandRequest{
@@ -660,24 +678,24 @@ func TestProcessManager_AutoBackgroundAndUTF8CursorPagination(t *testing.T) {
 	if err != nil {
 		t.Fatalf("RunCommand ring buffer overflow: %v", err)
 	}
-	if !evictRes.Truncated || evictRes.OutputOffset <= 0 || evictRes.TotalBytes != int64(len(payload)) {
-		t.Fatalf("eviction result = %+v, want Truncated=true, OutputOffset>0, TotalBytes=%d", evictRes, len(payload))
+	if !evictRes.Truncated || evictRes.OutputOffset != 57 || evictRes.NextOffset != 72 || evictRes.TotalBytes != 72 {
+		t.Fatalf("eviction result = %+v, want Truncated=true, OutputOffset=57, NextOffset=72, TotalBytes=72", evictRes)
 	}
-	if !utf8.ValidString(evictRes.Output) || !strings.HasSuffix(payload, evictRes.Output) {
-		t.Fatalf("evicted output = %q (validUTF8=%v), want valid UTF-8 suffix of payload", evictRes.Output, utf8.ValidString(evictRes.Output))
+	if evictRes.Output != "界你好世界" || !utf8.ValidString(evictRes.Output) {
+		t.Fatalf("evicted output = %q, want %q", evictRes.Output, "界你好世界")
 	}
 
-	// Arbitrary mid-rune caller offset also aligns cleanly to the next UTF-8 rune start.
+	// Arbitrary mid-rune caller offset (58, inside '界' at 57..59) aligns cleanly to the next rune start (60).
 	mid, err := smallPM.ReadTaskOutput(workspace.TaskOutputRequest{
 		TaskID:     evictRes.TaskID,
-		Offset:     evictRes.OutputOffset + 1,
+		Offset:     58,
 		LimitBytes: 64,
 	})
 	if err != nil {
 		t.Fatalf("ReadTaskOutput mid-rune: %v", err)
 	}
-	if !utf8.ValidString(mid.Output) || !mid.EOF {
-		t.Fatalf("mid-rune read = %+v, want valid UTF-8 + EOF", mid)
+	if mid.Offset != 60 || mid.NextOffset != 72 || mid.Output != "你好世界" || !mid.EOF {
+		t.Fatalf("mid-rune read = %+v, want Offset=60, NextOffset=72, Output=%q, EOF=true", mid, "你好世界")
 	}
 }
 
@@ -762,10 +780,11 @@ func TestProcessManager_GrandchildReaping_Stop_ReapRun_ReapSession_Close(t *test
 	spawnGrandchild := func(sessionID, runID, name string, daemon, ignoreTERM bool) (string, int) {
 		t.Helper()
 		pidFile := filepath.Join(wsDir, name+".pid")
+		readyFile := filepath.Join(wsDir, name+".ready")
 		var script string
 		if ignoreTERM {
-			// Grandchild ignores SIGTERM so we verify SIGTERM -> SIGKILL escalation kills it.
-			script = fmt.Sprintf(`(trap '' TERM; sleep 60) & echo $! > %q; wait`, pidFile)
+			// Grandchild installs trap '' TERM and writes readyFile before exec'ing sleep so SIGKILL escalation is deterministically exercised.
+			script = fmt.Sprintf(`(trap '' TERM; echo ready > %q; exec sleep 60) & echo $! > %q; wait`, readyFile, pidFile)
 		} else {
 			script = fmt.Sprintf(`sleep 60 & echo $! > %q; wait`, pidFile)
 		}
@@ -781,6 +800,9 @@ func TestProcessManager_GrandchildReaping_Stop_ReapRun_ReapSession_Close(t *test
 		}
 		if !res.Backgrounded || res.Status != workspace.TaskStatusRunning {
 			t.Fatalf("spawn %s should be backgrounded running, got %+v", name, res)
+		}
+		if ignoreTERM {
+			waitForFileNonEmpty(t, readyFile, 3*time.Second)
 		}
 		gcPID := waitForPIDFile(t, pidFile, 3*time.Second)
 		if !isUnixPIDAlive(gcPID) {
@@ -1070,7 +1092,16 @@ func TestProcessManager_ConcurrentOperationsRaceFree(t *testing.T) {
 	if _, err := env.mgr.BindProjectDir(ctx, proj.ID, wsDir); err != nil {
 		t.Fatalf("BindProjectDir: %v", err)
 	}
-	pm := newTestProcessManager(t, env.mgr, workspace.WithGracefulStopTimeout(150*time.Millisecond))
+	run0Started := make(chan struct{})
+	var run0StartedOnce sync.Once
+	pm := newTestProcessManager(t, env.mgr,
+		workspace.WithGracefulStopTimeout(150*time.Millisecond),
+		workspace.WithOnTaskChange(func(snap workspace.TaskSnapshot) {
+			if snap.RunID == "run_0" && snap.Status == workspace.TaskStatusRunning {
+				run0StartedOnce.Do(func() { close(run0Started) })
+			}
+		}),
+	)
 
 	var wg sync.WaitGroup
 	for i := 0; i < 6; i++ {
@@ -1100,13 +1131,50 @@ func TestProcessManager_ConcurrentOperationsRaceFree(t *testing.T) {
 		}(i)
 	}
 
-	// Concurrently exercise ReapRunNonDaemons and Close against active launches.
-	time.Sleep(60 * time.Millisecond)
-	_ = pm.ReapRunNonDaemons(ctx, "run_0")
+	// Deterministically wait until at least one run_0 task is registered as running before reaping.
+	select {
+	case <-run0Started:
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for run_0 task to enter running state")
+	}
+	if err := pm.ReapRunNonDaemons(ctx, "run_0"); err != nil {
+		t.Fatalf("ReapRunNonDaemons(run_0): %v", err)
+	}
 	wg.Wait()
 
+	// Interleave pm.Close directly with concurrent in-flight RunCommand launches to stress lifecycleMu.
+	startGate := make(chan struct{})
+	var closeWG sync.WaitGroup
+	for i := 0; i < 6; i++ {
+		closeWG.Add(1)
+		go func(idx int) {
+			defer closeWG.Done()
+			<-startGate
+			_, err := pm.RunCommand(ctx, workspace.CommandRequest{
+				SessionID:         sess.ID,
+				RunID:             "run_close_race",
+				ForegroundTimeout: 80 * time.Millisecond,
+				Daemon:            idx%2 == 0,
+				Command:           fmt.Sprintf(`echo "late-%d"; sleep 5`, idx),
+			})
+			if err != nil && !errors.Is(err, workspace.ErrProcessManagerClosed) {
+				t.Errorf("late worker %d RunCommand: %v", idx, err)
+			}
+		}(i)
+	}
+	closeErrCh := make(chan error, 1)
+	go func() {
+		<-startGate
+		closeErrCh <- pm.Close(ctx)
+	}()
+	close(startGate)
+	closeWG.Wait()
+	if err := <-closeErrCh; err != nil {
+		t.Fatalf("Close interleaved with concurrent RunCommand: %v", err)
+	}
+	// Idempotent second Close ensures any task that entered before close flag is fully reaped.
 	if err := pm.Close(ctx); err != nil {
-		t.Fatalf("Close after concurrent ops: %v", err)
+		t.Fatalf("second Close: %v", err)
 	}
 	if running := pm.ListTasks(workspace.TaskListFilter{}); len(running) != 0 {
 		t.Fatalf("running tasks after Close = %+v, want empty", running)
@@ -1151,14 +1219,16 @@ func TestProcessManager_BackgroundTimeoutDetachedGrandchildAndCustomShell(t *tes
 	// 2. Direct shell exits immediately while backgrounded grandchild holds stdout open;
 	// StopTask with short context deadline escalates to SIGKILL and leaves zero orphans.
 	detachedPIDFile := filepath.Join(wsDir, "detached_gc.pid")
+	detachedReadyFile := filepath.Join(wsDir, "detached_gc.ready")
 	detRes, err := pm.RunCommand(ctx, workspace.CommandRequest{
 		SessionID:         sess.ID,
 		ForegroundTimeout: 100 * time.Millisecond,
-		Command:           fmt.Sprintf(`(trap '' TERM; sleep 60) & echo $! > %q; echo started`, detachedPIDFile),
+		Command:           fmt.Sprintf(`(trap '' TERM; echo ready > %q; exec sleep 60) & echo $! > %q; echo started`, detachedReadyFile, detachedPIDFile),
 	})
 	if err != nil || !detRes.Backgrounded {
 		t.Fatalf("detached grandchild launch = (%+v, %v)", detRes, err)
 	}
+	waitForFileNonEmpty(t, detachedReadyFile, 3*time.Second)
 	detPID := waitForPIDFile(t, detachedPIDFile, 2*time.Second)
 	shortStopCtx, cancelShort := context.WithTimeout(ctx, 50*time.Millisecond)
 	defer cancelShort()
@@ -1181,5 +1251,288 @@ func TestProcessManager_BackgroundTimeoutDetachedGrandchildAndCustomShell(t *tes
 	}
 	if tasks := badShellPM.ListTasks(workspace.TaskListFilter{IncludeFinished: true}); len(tasks) != 0 {
 		t.Fatalf("failed start should leave 0 tasks, got %+v", tasks)
+	}
+}
+
+// TestProcessManager_RedirectedOutputGrandchildLifecycleAndReaping guards P0-1:
+// same-group descendants that redirect stdout/stderr away from the captured pipes must keep the
+// task supervised (no orphan leak on Unix; no premature Job Object kill on Windows), honor
+// ReapRunNonDaemons vs Daemon preservation, ReapSession, and total Timeout.
+func TestProcessManager_RedirectedOutputGrandchildLifecycleAndReaping(t *testing.T) {
+	requireUnixShell(t)
+	t.Parallel()
+	ctx := context.Background()
+
+	wsDir := t.TempDir()
+	env := openTestEnv(t)
+	proj, sess := createProjectAndSession(t, env.store)
+	if _, err := env.mgr.BindProjectDir(ctx, proj.ID, wsDir); err != nil {
+		t.Fatalf("BindProjectDir: %v", err)
+	}
+	pm := newTestProcessManager(t, env.mgr, workspace.WithGracefulStopTimeout(150*time.Millisecond))
+
+	const runID = "run_redirected_group"
+	spawnRedirected := func(name string, daemon bool, timeout time.Duration) (workspace.CommandResult, int) {
+		t.Helper()
+		pidFile := filepath.Join(wsDir, name+".pid")
+		readyFile := filepath.Join(wsDir, name+".ready")
+		res, err := pm.RunCommand(ctx, workspace.CommandRequest{
+			SessionID:         sess.ID,
+			RunID:             runID,
+			Daemon:            daemon,
+			ForegroundTimeout: 120 * time.Millisecond,
+			Timeout:           timeout,
+			Command:           fmt.Sprintf(`(trap '' TERM; echo ready > %q; exec sleep 60 >/dev/null 2>&1) & echo $! > %q; echo started`, readyFile, pidFile),
+		})
+		if err != nil {
+			t.Fatalf("spawn redirected %s: %v", name, err)
+		}
+		if !res.Backgrounded || res.Status != workspace.TaskStatusRunning {
+			t.Fatalf("redirected %s result = %+v, want Backgrounded=true Status=running", name, res)
+		}
+		if !strings.Contains(res.Output, "started") {
+			t.Fatalf("redirected %s output = %q, want 'started'", name, res.Output)
+		}
+		waitForFileNonEmpty(t, readyFile, 3*time.Second)
+		gcPID := waitForPIDFile(t, pidFile, 3*time.Second)
+		if !isUnixPIDAlive(gcPID) {
+			t.Fatalf("redirected %s grandchild pid=%d exited prematurely", name, gcPID)
+		}
+		return res, gcPID
+	}
+
+	nonDaemonRes, nonDaemonPID := spawnRedirected("nondaemon", false, 0)
+	daemonRes, daemonPID := spawnRedirected("daemon", true, 0)
+
+	// Abort/Run reap kills the redirected non-daemon descendant while keeping the daemon alive.
+	if err := pm.ReapRunNonDaemons(ctx, runID); err != nil {
+		t.Fatalf("ReapRunNonDaemons: %v", err)
+	}
+	nonDaemonSnap := waitForTaskStatus(t, pm, nonDaemonRes.TaskID, workspace.TaskStatusStopped, 3*time.Second)
+	if nonDaemonSnap.Status != workspace.TaskStatusStopped {
+		t.Fatalf("non-daemon snapshot = %+v, want stopped", nonDaemonSnap)
+	}
+	assertUnixPIDDead(t, nonDaemonPID, "redirected non-daemon grandchild")
+
+	daemonSnap, err := pm.GetTask(daemonRes.TaskID)
+	if err != nil {
+		t.Fatalf("GetTask daemon: %v", err)
+	}
+	if daemonSnap.Status != workspace.TaskStatusRunning || !isUnixPIDAlive(daemonPID) {
+		t.Fatalf("redirected daemon should remain running after ReapRunNonDaemons: snap=%+v alive=%v", daemonSnap, isUnixPIDAlive(daemonPID))
+	}
+
+	// Session reap kills the redirected daemon descendant cleanly with zero orphans.
+	if err := pm.ReapSession(ctx, sess.ID); err != nil {
+		t.Fatalf("ReapSession: %v", err)
+	}
+	waitForTaskStatus(t, pm, daemonRes.TaskID, workspace.TaskStatusStopped, 3*time.Second)
+	assertUnixPIDDead(t, daemonPID, "redirected daemon grandchild")
+
+	// Total Timeout also terminates redirected descendants cleanly and marks timed_out.
+	timeoutRes, timeoutPID := spawnRedirected("timedout", false, 450*time.Millisecond)
+	toSnap := waitForTaskStatus(t, pm, timeoutRes.TaskID, workspace.TaskStatusTimedOut, 5*time.Second)
+	if toSnap.Error == "" {
+		t.Fatalf("redirected timed_out snapshot should record error: %+v", toSnap)
+	}
+	assertUnixPIDDead(t, timeoutPID, "redirected timed-out grandchild")
+}
+
+// TestProcessManager_WriteTaskInputFullPipeCancelAndStopNoDeadlock guards P0-2 / P1-3:
+// a blocked WriteTaskInput on a full stdin pipe must not deadlock task shutdown/StopTask, and a
+// queued WriteTaskInput with a context deadline must cancel promptly instead of hanging on a lock.
+func TestProcessManager_WriteTaskInputFullPipeCancelAndStopNoDeadlock(t *testing.T) {
+	requireUnixShell(t)
+	t.Parallel()
+	ctx := context.Background()
+
+	wsDir := t.TempDir()
+	env := openTestEnv(t)
+	proj, sess := createProjectAndSession(t, env.store)
+	if _, err := env.mgr.BindProjectDir(ctx, proj.ID, wsDir); err != nil {
+		t.Fatalf("BindProjectDir: %v", err)
+	}
+	pm := newTestProcessManager(t, env.mgr, workspace.WithGracefulStopTimeout(150*time.Millisecond))
+
+	res, err := pm.RunCommand(ctx, workspace.CommandRequest{
+		SessionID:         sess.ID,
+		ForegroundTimeout: 80 * time.Millisecond,
+		Command:           `sleep 60`,
+	})
+	if err != nil || !res.Backgrounded {
+		t.Fatalf("RunCommand silent sleeper = (%+v, %v)", res, err)
+	}
+
+	// Goroutine A writes 512 KiB (far larger than OS pipe buffer) with an uncanceled context so it
+	// blocks inside stdin.Write while holding stdinSem.
+	bigPayload := strings.Repeat("A", 512*1024)
+	writeAErrCh := make(chan error, 1)
+	go func() {
+		writeAErrCh <- pm.WriteTaskInput(ctx, res.TaskID, bigPayload)
+	}()
+
+	// Wait briefly to confirm Goroutine A is blocked on the full pipe rather than returning immediately.
+	select {
+	case wErr := <-writeAErrCh:
+		t.Fatalf("expected WriteTaskInput(512KiB) to block on unread pipe, returned early: %v", wErr)
+	case <-time.After(120 * time.Millisecond):
+	}
+
+	// Goroutine B queues behind A with a short timeout and must return DeadlineExceeded promptly.
+	bCtx, bCancel := context.WithTimeout(ctx, 60*time.Millisecond)
+	defer bCancel()
+	bStart := time.Now()
+	bErr := pm.WriteTaskInput(bCtx, res.TaskID, "ping\n")
+	if !errors.Is(bErr, context.DeadlineExceeded) {
+		t.Fatalf("queued WriteTaskInput err = %v, want context.DeadlineExceeded", bErr)
+	}
+	if elapsed := time.Since(bStart); elapsed > 1*time.Second {
+		t.Fatalf("queued WriteTaskInput took %s, want prompt cancellation", elapsed)
+	}
+
+	// StopTask must complete cleanly without deadlocking against Goroutine A's blocked write.
+	stopCtx, stopCancel := context.WithTimeout(ctx, 5*time.Second)
+	defer stopCancel()
+	stopped, err := pm.StopTask(stopCtx, res.TaskID)
+	if err != nil {
+		t.Fatalf("StopTask while stdin write blocked: %v", err)
+	}
+	if stopped.Status != workspace.TaskStatusStopped {
+		t.Fatalf("stopped status = %q, want stopped", stopped.Status)
+	}
+
+	// Closing stdin during task finalization must unblock Goroutine A with an error.
+	select {
+	case aErr := <-writeAErrCh:
+		if aErr == nil {
+			t.Fatal("blocked WriteTaskInput unexpectedly succeeded after StopTask")
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("blocked WriteTaskInput leaked / deadlocked after StopTask")
+	}
+}
+
+type helperSubprocessPayload struct {
+	Cwd  string   `json:"cwd"`
+	Args []string `json:"args"`
+}
+
+// TestProcessManager_HelperSubprocess acts as a cross-platform helper executable invoked by
+// TestProcessManager_CrossPlatformExecutableHelper when ERI_PROC_TEST_HELPER=1 is set.
+func TestProcessManager_HelperSubprocess(_ *testing.T) {
+	if os.Getenv("ERI_PROC_TEST_HELPER") != "1" {
+		return
+	}
+	sep := -1
+	for i, arg := range os.Args {
+		if arg == "--" {
+			sep = i
+			break
+		}
+	}
+	if sep < 0 || sep+1 >= len(os.Args) {
+		os.Exit(2)
+	}
+	mode := os.Args[sep+1]
+	rest := os.Args[sep+2:]
+	switch mode {
+	case "echo":
+		wd, err := os.Getwd()
+		if err != nil {
+			os.Exit(3)
+		}
+		raw, err := json.Marshal(helperSubprocessPayload{Cwd: wd, Args: rest})
+		if err != nil {
+			os.Exit(4)
+		}
+		fmt.Printf("HELPER_JSON:%s\n", raw)
+		os.Exit(0)
+	case "sleep":
+		fmt.Println("HELPER_SLEEP_READY")
+		time.Sleep(30 * time.Second)
+		os.Exit(0)
+	default:
+		os.Exit(5)
+	}
+}
+
+// TestProcessManager_CrossPlatformExecutableHelper runs on both Unix and Windows without skipping,
+// verifying quoted argument preservation (P1-1), workspace Cwd resolution, and StopTask termination.
+func TestProcessManager_CrossPlatformExecutableHelper(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatalf("os.Executable: %v", err)
+	}
+
+	wsDir := t.TempDir()
+	env := openTestEnv(t)
+	proj, sess := createProjectAndSession(t, env.store)
+	if _, err := env.mgr.BindProjectDir(ctx, proj.ID, wsDir); err != nil {
+		t.Fatalf("BindProjectDir: %v", err)
+	}
+	pm := newTestProcessManager(t, env.mgr, workspace.WithGracefulStopTimeout(200*time.Millisecond))
+	helperEnv := append(os.Environ(), "ERI_PROC_TEST_HELPER=1")
+
+	// 1. Quoted arguments with spaces and embedded quotes must survive shell invocation verbatim.
+	echoCmd := fmt.Sprintf(`"%s" -test.run=^TestProcessManager_HelperSubprocess$ -- echo "arg with spaces" "hello \"quoted\" world"`, exe)
+	res, err := pm.RunCommand(ctx, workspace.CommandRequest{
+		SessionID: sess.ID,
+		Env:       helperEnv,
+		Command:   echoCmd,
+	})
+	if err != nil {
+		t.Fatalf("RunCommand cross-platform echo: %v", err)
+	}
+	if res.Status != workspace.TaskStatusExited || res.Backgrounded || res.ExitCode == nil || *res.ExitCode != 0 {
+		t.Fatalf("cross-platform echo result = %+v, want exited(0)", res)
+	}
+	var payload helperSubprocessPayload
+	foundJSON := false
+	for _, line := range strings.Split(res.Output, "\n") {
+		line = strings.TrimSpace(line)
+		if raw, ok := strings.CutPrefix(line, "HELPER_JSON:"); ok {
+			if err := json.Unmarshal([]byte(raw), &payload); err != nil {
+				t.Fatalf("unmarshal helper JSON %q: %v", raw, err)
+			}
+			foundJSON = true
+			break
+		}
+	}
+	if !foundJSON {
+		t.Fatalf("helper output missing HELPER_JSON line: %q", res.Output)
+	}
+	wantArgs := []string{"arg with spaces", `hello "quoted" world`}
+	if len(payload.Args) != len(wantArgs) || payload.Args[0] != wantArgs[0] || payload.Args[1] != wantArgs[1] {
+		t.Fatalf("helper args = %#v, want %#v", payload.Args, wantArgs)
+	}
+	wantCwd, _ := filepath.EvalSymlinks(wsDir)
+	gotCwd, _ := filepath.EvalSymlinks(payload.Cwd)
+	if gotCwd != wantCwd {
+		t.Fatalf("helper cwd = %q, want %q", gotCwd, wantCwd)
+	}
+
+	// 2. Backgrounded helper process is cleanly terminated by StopTask on both Unix and Windows.
+	sleepCmd := fmt.Sprintf(`"%s" -test.run=^TestProcessManager_HelperSubprocess$ -- sleep`, exe)
+	bgRes, err := pm.RunCommand(ctx, workspace.CommandRequest{
+		SessionID:         sess.ID,
+		Env:               helperEnv,
+		ForegroundTimeout: 200 * time.Millisecond,
+		Command:           sleepCmd,
+	})
+	if err != nil {
+		t.Fatalf("RunCommand cross-platform sleep: %v", err)
+	}
+	if !bgRes.Backgrounded || bgRes.Status != workspace.TaskStatusRunning {
+		t.Fatalf("cross-platform sleep result = %+v, want Backgrounded=true Status=running", bgRes)
+	}
+	stopSnap, err := pm.StopTask(ctx, bgRes.TaskID)
+	if err != nil {
+		t.Fatalf("StopTask cross-platform helper: %v", err)
+	}
+	if stopSnap.Status != workspace.TaskStatusStopped {
+		t.Fatalf("cross-platform stop status = %q, want stopped", stopSnap.Status)
 	}
 }

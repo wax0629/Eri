@@ -13,6 +13,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 	"unicode/utf8"
 
@@ -38,6 +39,7 @@ const (
 
 	procTaskIDPrefix       = "tsk"
 	procReadBufSize        = 32 * 1024
+	procGroupPollInterval  = 50 * time.Millisecond
 	procPostKillDrainWait  = 150 * time.Millisecond
 	procPostKillDoneWait   = 2 * time.Second
 	procPostCancelDoneWait = 500 * time.Millisecond
@@ -165,7 +167,7 @@ type TaskListFilter struct {
 type TaskOutputRequest struct {
 	TaskID     string
 	Offset     int64 // 0-based byte offset in the logical output stream (must be >= 0).
-	LimitBytes int   // Maximum bytes to return (0 uses ProcessManager default; < 0 rejected).
+	LimitBytes int   // Target maximum bytes to return (0 uses ProcessManager default; < 0 rejected). When smaller than the next full UTF-8 rune, at least 1 complete rune (up to 4 bytes) is returned to guarantee forward cursor progress.
 }
 
 // TaskOutputResult holds a UTF-8 boundary-safe output slice and cursor metadata.
@@ -777,6 +779,7 @@ func (pm *ProcessManager) procStartTask(
 		status:        TaskStatusRunning,
 		output:        procNewRingBuffer(pm.maxOutputBytes),
 		stdin:         inW,
+		stdinSem:      make(chan struct{}, 1),
 		outRead:       outR,
 		platform:      platform,
 		waitDone:      make(chan struct{}),
@@ -837,8 +840,25 @@ func (pm *ProcessManager) procSuperviseTask(task *procTask, waitErrCh <-chan err
 		case <-task.killDone:
 			procDrainOutOrClose(task.outDone, task.forceCloseOutRead, procPostKillDrainWait)
 		case <-timeoutCh:
+			timeoutCh = nil
 			task.killForTimeout(pm.gracefulStopTimeout)
 			procDrainOutOrClose(task.outDone, task.forceCloseOutRead, procPostKillDrainWait)
+		}
+	}
+
+	// Keep supervising the task while same-group descendants (e.g. background services with
+	// redirected stdout/stderr) remain alive after the shell leader exited and pipes closed.
+	if !task.isKillDone() && procGroupAlive(task.platform) {
+		ticker := time.NewTicker(procGroupPollInterval)
+		defer ticker.Stop()
+		for !task.isKillDone() && procGroupAlive(task.platform) {
+			select {
+			case <-task.killDone:
+			case <-timeoutCh:
+				timeoutCh = nil
+				task.killForTimeout(pm.gracefulStopTimeout)
+			case <-ticker.C:
+			}
 		}
 	}
 
@@ -896,6 +916,16 @@ func procValidateCommandRequest(req CommandRequest) error {
 	if err := validateEntityID("session_id", req.SessionID); err != nil {
 		return fmt.Errorf("%w: %w", ErrCommandInvalid, err)
 	}
+	if req.RunID != "" {
+		if err := validateEntityID("run_id", req.RunID); err != nil {
+			return fmt.Errorf("%w: %w", ErrCommandInvalid, err)
+		}
+	}
+	if req.ActionID != "" {
+		if err := validateEntityID("action_id", req.ActionID); err != nil {
+			return fmt.Errorf("%w: %w", ErrCommandInvalid, err)
+		}
+	}
 	if strings.TrimSpace(req.Command) == "" || strings.ContainsRune(req.Command, '\x00') {
 		return fmt.Errorf("%w: command must be a non-empty string without NUL bytes", ErrCommandInvalid)
 	}
@@ -940,9 +970,10 @@ type procTask struct {
 	errMsg     string
 	output     procRingBuffer
 
-	stdinMu     sync.Mutex
-	stdin       *os.File
-	stdinClosed bool
+	stdin          *os.File // immutable after task creation; closed exclusively via stdinCloseOnce
+	stdinClosed    atomic.Bool
+	stdinCloseOnce sync.Once
+	stdinSem       chan struct{} // capacity-1 semaphore serializing stdin writes with ctx cancellation
 
 	outRead      *os.File
 	outCloseOnce sync.Once
@@ -985,15 +1016,12 @@ func (t *procTask) forceCloseOutRead() {
 }
 
 func (t *procTask) closeStdin() {
-	t.stdinMu.Lock()
-	defer t.stdinMu.Unlock()
-	if !t.stdinClosed {
-		t.stdinClosed = true
+	t.stdinClosed.Store(true)
+	t.stdinCloseOnce.Do(func() {
 		if t.stdin != nil {
 			_ = t.stdin.Close()
-			t.stdin = nil
 		}
-	}
+	})
 }
 
 func (t *procTask) markKillDone() {
@@ -1108,21 +1136,37 @@ func (t *procTask) readOutputLocked(offset int64, limit int) TaskOutputResult {
 }
 
 func (t *procTask) writeInput(ctx context.Context, data string) error {
-	t.stdinMu.Lock()
-	defer t.stdinMu.Unlock()
-
-	if t.isTerminal() || t.stdinClosed || t.stdin == nil {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if t.isTerminal() || t.stdinClosed.Load() || t.stdin == nil {
 		return fmt.Errorf("%w: task %s", ErrTaskNotRunning, t.id)
 	}
 	if len(data) == 0 {
 		return nil
 	}
 
-	if err := procWriteWithContext(ctx, t.stdin, []byte(data)); err != nil {
+	select {
+	case t.stdinSem <- struct{}{}:
+	case <-t.doneCh:
+		return fmt.Errorf("%w: task %s", ErrTaskNotRunning, t.id)
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+
+	if t.isTerminal() || t.stdinClosed.Load() || t.stdin == nil {
+		<-t.stdinSem
+		return fmt.Errorf("%w: task %s", ErrTaskNotRunning, t.id)
+	}
+
+	if err := procWriteWithContext(ctx, t.stdin, []byte(data), t.stdinSem); err != nil {
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}
-		if t.isTerminal() || errors.Is(err, os.ErrClosed) || errors.Is(err, io.ErrClosedPipe) {
+		if errors.Is(err, os.ErrDeadlineExceeded) {
+			return context.DeadlineExceeded
+		}
+		if t.isTerminal() || t.stdinClosed.Load() || errors.Is(err, os.ErrClosed) || errors.Is(err, io.ErrClosedPipe) {
 			return fmt.Errorf("%w: task %s: %w", ErrTaskNotRunning, t.id, err)
 		}
 		return fmt.Errorf("%w: task %s write stdin: %w", ErrTaskNotRunning, t.id, err)
@@ -1146,10 +1190,13 @@ func (t *procTask) killForTimeout(grace time.Duration) {
 	if t.isDone() || t.isKillDone() {
 		return
 	}
-	if !t.isWaitDone() || !t.isOutDone() {
-		_ = procKillGroup(context.Background(), t.platform, grace, t.waitDone)
+	var killErr error
+	if !t.isWaitDone() || !t.isOutDone() || procGroupAlive(t.platform) {
+		killErr = procKillGroup(context.Background(), t.platform, grace, t.waitDone)
 	}
-	t.markKillDone()
+	if killErr == nil {
+		t.markKillDone()
+	}
 }
 
 func (t *procTask) terminate(ctx context.Context, reason TaskStatus, grace time.Duration) error {
@@ -1166,11 +1213,13 @@ func (t *procTask) terminate(ctx context.Context, reason TaskStatus, grace time.
 	var killErr error
 	t.killMu.Lock()
 	if !t.isDone() && !t.isKillDone() {
-		// Only signal the OS process group while the process or an output-holding descendant is still live.
-		if !t.isWaitDone() || !t.isOutDone() {
+		// Signal the OS process group while the leader, output pipe, or any same-group descendant is live.
+		if !t.isWaitDone() || !t.isOutDone() || procGroupAlive(t.platform) {
 			killErr = procKillGroup(ctx, t.platform, grace, t.waitDone)
 		}
-		t.markKillDone()
+		if killErr == nil {
+			t.markKillDone()
+		}
 	}
 	t.killMu.Unlock()
 
@@ -1192,13 +1241,23 @@ func (t *procTask) terminate(ctx context.Context, reason TaskStatus, grace time.
 		case <-t.doneCh:
 			return killErr
 		case <-graceTimer.C:
+			if t.isDone() {
+				return killErr
+			}
 			if killErr != nil {
 				return errors.Join(killErr, ctx.Err())
 			}
 			return ctx.Err()
 		}
 	case <-waitTimer.C:
-		return killErr
+		if t.isDone() {
+			return killErr
+		}
+		waitErr := fmt.Errorf("workspace: timed out waiting for task %s termination", t.id)
+		if killErr != nil {
+			return errors.Join(killErr, waitErr)
+		}
+		return waitErr
 	}
 }
 
@@ -1253,13 +1312,39 @@ func procDrainOutOrClose(outDone <-chan struct{}, closeOutRead func(), wait time
 	}
 }
 
-func procWriteWithContext(ctx context.Context, f *os.File, data []byte) error {
+func procWriteWithContext(ctx context.Context, f *os.File, data []byte, sem chan struct{}) error {
 	if err := ctx.Err(); err != nil {
+		<-sem
 		return err
 	}
+
+	var dlErr error
 	if dl, ok := ctx.Deadline(); ok {
-		_ = f.SetWriteDeadline(dl)
+		dlErr = f.SetWriteDeadline(dl)
+	} else if ctx.Done() != nil {
+		dlErr = f.SetWriteDeadline(time.Time{})
 	}
+
+	if errors.Is(dlErr, os.ErrNoDeadline) {
+		// Windows anonymous pipes do not support deadlines; isolate the blocking write in a
+		// goroutine that holds sem until Write returns (or stdin closes) so later writes cannot
+		// interleave while callers still return ctx.Err() promptly.
+		writeErrCh := make(chan error, 1)
+		go func() {
+			_, wErr := f.Write(data)
+			<-sem
+			writeErrCh <- wErr
+		}()
+		select {
+		case err := <-writeErrCh:
+			return err
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}
+
+	defer func() { <-sem }()
+
 	done := make(chan struct{})
 	var watchWG sync.WaitGroup
 	if ctx.Done() != nil {

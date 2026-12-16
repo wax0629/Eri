@@ -59,6 +59,16 @@ func procReleasePlatform(h *procPlatformHandle) {
 	h.mu.Unlock()
 }
 
+func procGroupAlive(h *procPlatformHandle) bool {
+	if h == nil {
+		return false
+	}
+	h.mu.Lock()
+	pgid := h.pgid
+	h.mu.Unlock()
+	return procUnixGroupAlive(pgid)
+}
+
 func procKillGroup(ctx context.Context, h *procPlatformHandle, grace time.Duration, waitDone <-chan struct{}) error {
 	if h == nil {
 		return nil
@@ -93,8 +103,10 @@ func procUnixForceKillGroup(pgid int, waitDone <-chan struct{}) error {
 	if err := unix.Kill(-pgid, unix.SIGKILL); err != nil && !errors.Is(err, unix.ESRCH) {
 		killErr = err
 	}
-	// Defensive fallback to the leader PID in case it moved out of the group.
-	_ = unix.Kill(pgid, unix.SIGKILL)
+	if !procUnixIsWaitDone(waitDone) {
+		// Defensive fallback to the leader PID only before cmd.Wait has reaped it.
+		_ = unix.Kill(pgid, unix.SIGKILL)
+	}
 
 	_ = procUnixWaitGroupGone(context.Background(), pgid, procUnixPostKillWindow, waitDone)
 	return killErr
