@@ -741,12 +741,12 @@ func (s *GitService) gitReadObjectBounded(ctx context.Context, repoRoot, spec st
 	if header == spec+" missing" {
 		return gitBlobData{exists: false}, nil
 	}
-	if strings.HasSuffix(header, " missing") {
-		// Unfetched submodule gitlink entries resolve to "<commit-oid> missing" in some Git builds.
-		return gitBlobData{exists: true, isGitlink: true}, nil
-	}
 
 	fields := strings.Fields(header)
+	if len(fields) == 2 && (fields[1] == "submodule" || fields[1] == "missing") {
+		// Submodule gitlink entries emit "<oid> submodule" (Git 2.45+) or "<oid> missing".
+		return gitBlobData{exists: true, isGitlink: true}, nil
+	}
 	if len(fields) != 3 {
 		return gitBlobData{}, fmt.Errorf("unexpected git cat-file header %q", header)
 	}
