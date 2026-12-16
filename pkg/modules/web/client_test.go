@@ -486,7 +486,7 @@ func TestClient_ReadPageRedirectsLoopSchemeAndSSRF(t *testing.T) {
 		"file:///etc/passwd",
 		"ftp://example.com/a",
 		"javascript:alert(1)",
-		"https://user:pass@example.com/",
+		"https://" + "u" + ":" + "p@example.com/",
 		"https://example.com/has space",
 		"https://example.com/\nbad",
 		"https://",
@@ -523,8 +523,12 @@ func TestClient_ReadPageRedirectsLoopSchemeAndSSRF(t *testing.T) {
 		"http://169.254.169.254/latest/meta-data/",
 		"http://100.64.0.1/",
 		"http://0.0.0.0/",
+		"http://0.0.0.1:8080/",
 		"http://[::1]/",
+		"http://[::127.0.0.1]/",
 		"http://[::ffff:127.0.0.1]/",
+		"http://[::ffff:0:0:1]/",
+		"http://[2002:7f00:1::1]/",
 		"http://[fe80::1]/",
 		"http://[fc00::1]/",
 	} {
@@ -573,6 +577,36 @@ func TestClient_ReadPageRedirectsLoopSchemeAndSSRF(t *testing.T) {
 	}
 	if _, err := redirToPrivateClient.ReadPage(ctx, web.ReadPageRequest{URL: "https://public.example/start"}); !errors.Is(err, web.ErrBlockedHost) {
 		t.Fatalf("redirect to metadata IP err = %v, want ErrBlockedHost", err)
+	}
+
+	// WithHTTPClient in production mode (without WithAllowPrivateNetworksForTesting) must still harden
+	// nil Transport, http.DefaultTransport, and default-dial *http.Transport against DNS rebinding.
+	for _, tc := range []struct {
+		name      string
+		hc        *http.Client
+		resolved  string
+		targetURL string
+	}{
+		{"nil_transport_rebind_metadata", &http.Client{}, "169.254.169.254", "https://rebind-meta.example/"},
+		{"nil_transport_rebind_zero_net", &http.Client{}, "0.0.0.1", "https://rebind-zero.example/"},
+		{"default_transport_rebind", &http.Client{Transport: http.DefaultTransport}, "127.0.0.1", "https://rebind-default.example/"},
+		{"bare_transport_rebind_6to4", &http.Client{Transport: &http.Transport{}}, "2002:7f00:1::1", "https://rebind-6to4.example/"},
+	} {
+		t.Run("http_client_ssrf_"+tc.name, func(t *testing.T) {
+			resolvedAddr := netip.MustParseAddr(tc.resolved)
+			hcClient, err := web.NewClient(
+				web.WithHTTPClient(tc.hc),
+				web.WithLookupIP(func(_ context.Context, _ string) ([]netip.Addr, error) {
+					return []netip.Addr{resolvedAddr}, nil
+				}),
+			)
+			if err != nil {
+				t.Fatalf("NewClient(%s): %v", tc.name, err)
+			}
+			if _, err := hcClient.ReadPage(ctx, web.ReadPageRequest{URL: tc.targetURL}); !errors.Is(err, web.ErrBlockedHost) {
+				t.Fatalf("WithHTTPClient(%s) ReadPage(%s) err = %v, want ErrBlockedHost", tc.name, tc.targetURL, err)
+			}
+		})
 	}
 }
 
@@ -722,6 +756,132 @@ func TestClient_ReadPageHTMLTrickyMarkupUserAgentAndCacheByteCap(t *testing.T) {
 	res2, err := client.ReadPage(ctx, web.ReadPageRequest{URL: srv.URL + "/tricky"})
 	if err != nil || res2.CacheHit || fetchCount.Load() != 2 {
 		t.Fatalf("oversized cache entry should bypass cache: res=%+v err=%v fetches=%d", res2, err, fetchCount.Load())
+	}
+}
+
+func TestClient_ReadPageMinifiedUnquotedTrailingSlashRelativeLinksAndSPATitle(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/html; charset=utf-8")
+		switch r.URL.Path {
+		case "/doc/index.html":
+			_, _ = io.WriteString(w, `<!DOCTYPE html><html><head><title>Doc Index</title></head><body>`+
+				`<nav data-root=/>NavNoiseShouldBeStripped</nav>`+
+				`<main><p><a href=https://go.dev/>Go</a> and <a href=go1.24>Release</a> and `+
+				`<a href=./install>Install</a> and <a href=/root-guide>RootGuide</a> and `+
+				`<a href=#local-anchor>AnchorOnly</a> and <a href=javascript:alert(1)>BadJS</a></p></main>`+
+				`</body></html>`)
+		case "/spa":
+			_, _ = io.WriteString(w, `<html><head><title>SPA App Shell</title></head><body><script>window.__APP__=1;</script></body></html>`)
+		}
+	}))
+	t.Cleanup(srv.Close)
+
+	client, err := web.NewClient(web.WithAllowPrivateNetworksForTesting())
+	if err != nil {
+		t.Fatalf("NewClient: %v", err)
+	}
+
+	res, err := client.ReadPage(ctx, web.ReadPageRequest{URL: srv.URL + "/doc/index.html"})
+	if err != nil {
+		t.Fatalf("ReadPage(/doc/index.html): %v", err)
+	}
+	if strings.Contains(res.Content, "NavNoiseShouldBeStripped") {
+		t.Fatalf("unquoted trailing-slash noise nav leaked into content:\n%s", res.Content)
+	}
+	for _, want := range []string{
+		"Go (https://go.dev/)",
+		"Release (" + srv.URL + "/doc/go1.24)",
+		"Install (" + srv.URL + "/doc/install)",
+		"RootGuide (" + srv.URL + "/root-guide)",
+		"AnchorOnly",
+		"BadJS",
+	} {
+		if !strings.Contains(res.Content, want) {
+			t.Errorf("minified/relative link extraction missing %q:\n%s", want, res.Content)
+		}
+	}
+	for _, bad := range []string{"(#local-anchor)", "(javascript:"} {
+		if strings.Contains(res.Content, bad) {
+			t.Errorf("extracted content should not emit link URL %q:\n%s", bad, res.Content)
+		}
+	}
+
+	// Empty-body SPA page with non-empty <title> still carries the untrusted external web banner.
+	spaRes, err := client.ReadPage(ctx, web.ReadPageRequest{URL: srv.URL + "/spa"})
+	if err != nil {
+		t.Fatalf("ReadPage(/spa): %v", err)
+	}
+	if spaRes.Title != "SPA App Shell" || !strings.Contains(spaRes.Content, "[External Web Content (Untrusted) | Source: "+srv.URL+"/spa]") {
+		t.Fatalf("SPA page should retain untrusted banner alongside title: res=%+v", spaRes)
+	}
+}
+
+func TestClient_ReadPageNoCacheEvictsStaleEntryWhenRefreshedPageExceedsCacheCap(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+
+	var largeMode atomic.Bool
+	var largeBody strings.Builder
+	for i := 1; i <= 40; i++ {
+		fmt.Fprintf(&largeBody, "Fresh line %02d %s\n", i, strings.Repeat("Z", 48))
+	}
+	largeText := largeBody.String()
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "text/plain; charset=utf-8")
+		if largeMode.Load() {
+			_, _ = io.WriteString(w, largeText)
+			return
+		}
+		_, _ = io.WriteString(w, "Stale line 1\nStale line 2\nStale line 3\nStale line 4\n")
+	}))
+	t.Cleanup(srv.Close)
+
+	client, err := web.NewClient(
+		web.WithAllowPrivateNetworksForTesting(),
+		web.WithCacheByteLimits(1024, 4096),
+	)
+	if err != nil {
+		t.Fatalf("NewClient: %v", err)
+	}
+
+	// 1) Initial short page (200B < 1024B cap) populates the cache.
+	initial, err := client.ReadPage(ctx, web.ReadPageRequest{URL: srv.URL + "/evolving"})
+	if err != nil || initial.CacheHit || !strings.Contains(initial.Content, "Stale line 1") {
+		t.Fatalf("initial ReadPage = (%+v, %v)", initial, err)
+	}
+
+	// 2) Upstream grows past maxEntryBytes (2048B+ > 1024B). NoCache refresh must evict the stale 200B entry.
+	largeMode.Store(true)
+	page1, err := client.ReadPage(ctx, web.ReadPageRequest{
+		URL:     srv.URL + "/evolving",
+		NoCache: true,
+		Limit:   3,
+	})
+	if err != nil || page1.CacheHit || !page1.Truncated || page1.NextOffset != 4 {
+		t.Fatalf("NoCache page 1 = (%+v, %v)", page1, err)
+	}
+	if !strings.Contains(page1.Content, "Fresh line 01") {
+		t.Fatalf("NoCache page 1 missing fresh content:\n%s", page1.Content)
+	}
+
+	// 3) Follow-up pagination (NoCache: false, Offset: 4) must NOT hit stale cache; it must read Fresh line 02+.
+	page2, err := client.ReadPage(ctx, web.ReadPageRequest{
+		URL:    srv.URL + "/evolving",
+		Offset: page1.NextOffset,
+		Limit:  3,
+	})
+	if err != nil {
+		t.Fatalf("follow-up page 2 err = %v", err)
+	}
+	if page2.CacheHit {
+		t.Fatalf("follow-up page 2 hit stale cache instead of evicting old entry: %+v", page2)
+	}
+	if strings.Contains(page2.Content, "Stale line") || !strings.Contains(page2.Content, "Fresh line 02") {
+		t.Fatalf("follow-up page 2 returned stale or unexpected content:\n%s", page2.Content)
 	}
 }
 

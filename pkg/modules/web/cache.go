@@ -7,7 +7,6 @@ import (
 )
 
 type cachedPage struct {
-	URL         string
 	FinalURL    string
 	Title       string
 	ContentType string
@@ -76,15 +75,16 @@ func (c *pageCache) Put(key string, page cachedPage) {
 		return
 	}
 	size := cachedPageSize(key, page)
-	if c.maxEntryBytes > 0 && size > c.maxEntryBytes {
-		return
-	}
-	if c.maxTotalBytes > 0 && size > c.maxTotalBytes {
-		return
-	}
 
 	c.mu.Lock()
 	defer c.mu.Unlock()
+
+	if (c.maxEntryBytes > 0 && size > c.maxEntryBytes) || (c.maxTotalBytes > 0 && size > c.maxTotalBytes) {
+		if elem, ok := c.items[key]; ok {
+			c.removeElementLocked(elem)
+		}
+		return
+	}
 
 	now := c.now()
 	expiresAt := now.Add(c.ttl)
@@ -153,5 +153,5 @@ func (c *pageCache) removeElementLocked(elem *list.Element) {
 }
 
 func cachedPageSize(key string, p cachedPage) int {
-	return len(key) + len(p.URL) + len(p.FinalURL) + len(p.Title) + len(p.ContentType) + len(p.Text)
+	return len(key) + len(p.FinalURL) + len(p.Title) + len(p.ContentType) + len(p.Text)
 }

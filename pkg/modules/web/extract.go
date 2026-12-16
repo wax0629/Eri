@@ -7,6 +7,7 @@ import (
 	"html"
 	"mime"
 	"net/http"
+	"net/url"
 	"strings"
 	"unicode"
 	"unicode/utf8"
@@ -73,7 +74,7 @@ func mediaTypeToKind(mt string) contentKind {
 	return contentKindUnsupported
 }
 
-func extractDocument(headerContentType string, rawBody []byte) (extractedDocument, error) {
+func extractDocument(headerContentType, baseURLStr string, rawBody []byte) (extractedDocument, error) {
 	mt, charset, kind, hasHeader := classifyMediaType(headerContentType)
 	if !hasHeader {
 		sniffed := http.DetectContentType(rawBody)
@@ -89,7 +90,7 @@ func extractDocument(headerContentType string, rawBody []byte) (extractedDocumen
 	text := decodeTextBytes(rawBody, charset)
 	switch kind {
 	case contentKindHTML:
-		title, body := extractHTML(text)
+		title, body := extractHTML(text, baseURLStr)
 		return extractedDocument{
 			Title:       title,
 			ContentType: mt,
@@ -259,9 +260,9 @@ func (s *htmlScanner) next() htmlToken {
 			}
 			rawAttrs := strings.TrimSpace(s.src[attrStart:tagEnd])
 			selfClosing := isVoidTag(tagName)
-			if strings.HasSuffix(rawAttrs, "/") {
+			if hasSelfClosingSlash(rawAttrs) {
 				selfClosing = true
-				rawAttrs = strings.TrimSpace(strings.TrimSuffix(rawAttrs, "/"))
+				rawAttrs = strings.TrimSpace(rawAttrs[:len(rawAttrs)-1])
 			}
 			s.pos = tagEnd + 1
 			return htmlToken{
@@ -351,6 +352,18 @@ func findTagClose(src string, start int) int {
 		}
 	}
 	return -1
+}
+
+func hasSelfClosingSlash(rawAttrs string) bool {
+	n := len(rawAttrs)
+	if n == 0 || rawAttrs[n-1] != '/' {
+		return false
+	}
+	if n == 1 {
+		return true
+	}
+	prev := rawAttrs[n-2]
+	return prev == ' ' || prev == '\t' || prev == '\n' || prev == '\r' || prev == '"' || prev == '\''
 }
 
 func isASCIILetter(b byte) bool {
@@ -558,9 +571,18 @@ func countTrailingNewlines(s string) int {
 	return n
 }
 
-func extractHTML(raw string) (title, body string) {
+func extractHTML(raw, baseURLStr string) (title, body string) {
 	sc := newHTMLScanner(raw)
 	w := newHTMLTextWriter()
+	var baseURL *url.URL
+	if strings.TrimSpace(baseURLStr) != "" {
+		if parsed, err := url.Parse(baseURLStr); err == nil {
+			scheme := strings.ToLower(parsed.Scheme)
+			if (scheme == "http" || scheme == "https") && parsed.Hostname() != "" {
+				baseURL = parsed
+			}
+		}
+	}
 
 	var (
 		skipStack    []string
@@ -713,8 +735,8 @@ func extractHTML(raw string) (title, body string) {
 				}
 			case "a":
 				if inPreDepth == 0 && !tok.selfClosing {
-					href := strings.TrimSpace(parseHTMLAttr(tok.rawAttrs, "href"))
-					if isHTTPHref(href) {
+					href := resolveHTTPHref(parseHTMLAttr(tok.rawAttrs, "href"), baseURL)
+					if href != "" {
 						anchors = append(anchors, openAnchor{href: href, startPos: w.buf.Len()})
 					} else {
 						anchors = append(anchors, openAnchor{})
@@ -794,9 +816,38 @@ func extractHTML(raw string) (title, body string) {
 	return title, cleanupExtractedMarkdown(w.String())
 }
 
-func isHTTPHref(href string) bool {
-	lower := strings.ToLower(strings.TrimSpace(href))
-	return strings.HasPrefix(lower, "http://") || strings.HasPrefix(lower, "https://")
+func resolveHTTPHref(rawHref string, baseURL *url.URL) string {
+	href := strings.TrimSpace(rawHref)
+	if href == "" || strings.HasPrefix(href, "#") {
+		return ""
+	}
+	for _, r := range href {
+		if unicode.IsControl(r) {
+			return ""
+		}
+	}
+	ref, err := url.Parse(href)
+	if err != nil {
+		return ""
+	}
+	if ref.Scheme != "" {
+		scheme := strings.ToLower(ref.Scheme)
+		if (scheme != "http" && scheme != "https") || ref.Hostname() == "" || ref.User != nil {
+			return ""
+		}
+		ref.Scheme = scheme
+		return ref.String()
+	}
+	if baseURL == nil {
+		return ""
+	}
+	resolved := baseURL.ResolveReference(ref)
+	scheme := strings.ToLower(resolved.Scheme)
+	if (scheme != "http" && scheme != "https") || resolved.Hostname() == "" || resolved.User != nil {
+		return ""
+	}
+	resolved.Scheme = scheme
+	return resolved.String()
 }
 
 func cleanSingleLineHTMLText(raw string) string {

@@ -353,6 +353,41 @@ func filterAndTrimHits(hits []SearchHit, allowed, blocked []string, maxResults i
 	return out
 }
 
+const maxUpstreamSiteDomains = 3
+
+func applySiteOperators(query string, allowedDomains []string) string {
+	if len(allowedDomains) == 0 || len(allowedDomains) > maxUpstreamSiteDomains {
+		return query
+	}
+	if containsSiteOperator(query) {
+		return query
+	}
+	if len(allowedDomains) == 1 {
+		return query + " site:" + allowedDomains[0]
+	}
+	clauses := make([]string, len(allowedDomains))
+	for i, d := range allowedDomains {
+		clauses[i] = "site:" + d
+	}
+	return query + " (" + strings.Join(clauses, " OR ") + ")"
+}
+
+func containsSiteOperator(query string) bool {
+	lower := strings.ToLower(query)
+	idx := 0
+	for {
+		pos := strings.Index(lower[idx:], "site:")
+		if pos < 0 {
+			return false
+		}
+		abs := idx + pos
+		if abs == 0 || lower[abs-1] == ' ' || lower[abs-1] == '\t' || lower[abs-1] == '(' || lower[abs-1] == '-' {
+			return true
+		}
+		idx = abs + len("site:")
+	}
+}
+
 func buildSearchProvider(c *Client, sc SearchConfig) (SearchProvider, error) {
 	kind := SearchProviderKind(strings.ToLower(strings.TrimSpace(string(sc.Provider))))
 	if kind == SearchProviderAuto {
@@ -443,11 +478,11 @@ func (p *tavilySearchProvider) Search(ctx context.Context, req SearchRequest) ([
 	if err != nil {
 		return nil, fmt.Errorf("encode tavily search request: %w", err)
 	}
-	resp, err := p.client.doBoundedRequest(ctx, http.MethodPost, p.endpoint, bytes.NewReader(bodyBytes), map[string]string{
+	resp, err := p.client.doSearchRequest(ctx, http.MethodPost, p.endpoint, bytes.NewReader(bodyBytes), map[string]string{
 		"Content-Type":  "application/json",
 		"Accept":        "application/json",
 		"Authorization": "Bearer " + p.apiKey,
-	}, false)
+	})
 	if err != nil {
 		return nil, err
 	}
@@ -488,17 +523,17 @@ func (p *braveSearchProvider) Search(ctx context.Context, req SearchRequest) ([]
 		return nil, fmt.Errorf("%w: invalid brave search endpoint: %w", ErrInvalidURL, err)
 	}
 	q := u.Query()
-	q.Set("q", req.Query)
+	q.Set("q", applySiteOperators(req.Query, req.AllowedDomains))
 	q.Set("count", strconv.Itoa(req.MaxResults))
 	if freshness := recencyToBraveFreshness(req.Recency); freshness != "" {
 		q.Set("freshness", freshness)
 	}
 	u.RawQuery = q.Encode()
 
-	resp, err := p.client.doBoundedRequest(ctx, http.MethodGet, u.String(), nil, map[string]string{
+	resp, err := p.client.doSearchRequest(ctx, http.MethodGet, u.String(), nil, map[string]string{
 		"Accept":               "application/json",
 		"X-Subscription-Token": p.apiKey,
-	}, false)
+	})
 	if err != nil {
 		return nil, err
 	}
@@ -543,13 +578,14 @@ func (p *genericJSONSearchProvider) Search(ctx context.Context, req SearchReques
 		return nil, fmt.Errorf("%w: invalid %s search endpoint: %w", ErrInvalidURL, p.name, err)
 	}
 	q := u.Query()
-	q.Set("q", req.Query)
 	if p.isSearXNG {
+		q.Set("q", applySiteOperators(req.Query, req.AllowedDomains))
 		q.Set("format", "json")
 		if req.Recency != "" {
 			q.Set("time_range", req.Recency)
 		}
 	} else {
+		q.Set("q", req.Query)
 		q.Set("count", strconv.Itoa(req.MaxResults))
 		if req.Recency != "" {
 			q.Set("recency", req.Recency)
@@ -572,7 +608,7 @@ func (p *genericJSONSearchProvider) Search(ctx context.Context, req SearchReques
 		headers[headerName] = prefix + p.apiKey
 	}
 
-	resp, err := p.client.doBoundedRequest(ctx, http.MethodGet, u.String(), nil, headers, false)
+	resp, err := p.client.doSearchRequest(ctx, http.MethodGet, u.String(), nil, headers)
 	if err != nil {
 		return nil, err
 	}
@@ -672,19 +708,39 @@ func (p *duckDuckGoHTMLProvider) Search(ctx context.Context, req SearchRequest) 
 		return nil, fmt.Errorf("%w: invalid duckduckgo base URL: %w", ErrInvalidURL, err)
 	}
 	q := u.Query()
-	q.Set("q", req.Query)
+	q.Set("q", applySiteOperators(req.Query, req.AllowedDomains))
 	if df := recencyToDuckDuckGoDF(req.Recency); df != "" {
 		q.Set("df", df)
 	}
 	u.RawQuery = q.Encode()
 
-	resp, err := p.client.doBoundedRequest(ctx, http.MethodGet, u.String(), nil, map[string]string{
+	resp, err := p.client.doSearchRequest(ctx, http.MethodGet, u.String(), nil, map[string]string{
 		"Accept": "text/html,application/xhtml+xml;q=0.9,*/*;q=0.1",
-	}, false)
+	})
 	if err != nil {
 		return nil, err
 	}
-	return parseDuckDuckGoHTML(decodeTextBytes(resp.Body, "")), nil
+	if resp.StatusCode == http.StatusAccepted {
+		return nil, fmt.Errorf("%w: duckduckgo anti-bot challenge (%w)", ErrSearchUnavailable, &HTTPStatusError{
+			StatusCode: resp.StatusCode,
+			Status:     resp.Status,
+			URL:        resp.FinalURL,
+		})
+	}
+	htmlText := decodeTextBytes(resp.Body, "")
+	hits := parseDuckDuckGoHTML(htmlText)
+	if len(hits) == 0 && looksLikeDuckDuckGoChallenge(htmlText) {
+		return nil, fmt.Errorf("%w: duckduckgo anti-bot challenge detected at %s", ErrSearchUnavailable, resp.FinalURL)
+	}
+	return hits, nil
+}
+
+func looksLikeDuckDuckGoChallenge(rawHTML string) bool {
+	lower := strings.ToLower(rawHTML)
+	return strings.Contains(lower, "anomaly-modal") ||
+		strings.Contains(lower, "challenge-form") ||
+		strings.Contains(lower, "bots use duckduckgo too") ||
+		strings.Contains(lower, "cc=botnet")
 }
 
 func recencyToDuckDuckGoDF(recency string) string {
@@ -707,15 +763,16 @@ func recencyToDuckDuckGoDF(recency string) string {
 func parseDuckDuckGoHTML(rawHTML string) []SearchHit {
 	sc := newHTMLScanner(rawHTML)
 	var (
-		hits         []SearchHit
-		inTitle      bool
-		titleHref    string
-		titleDepth   int
-		titleBuf     strings.Builder
-		inSnippet    bool
-		snippetTag   string
-		snippetDepth int
-		snippetBuf   strings.Builder
+		hits            []SearchHit
+		lastHitAccepted bool
+		inTitle         bool
+		titleHref       string
+		titleDepth      int
+		titleBuf        strings.Builder
+		inSnippet       bool
+		snippetTag      string
+		snippetDepth    int
+		snippetBuf      strings.Builder
 	)
 
 	for {
@@ -742,6 +799,9 @@ func parseDuckDuckGoHTML(rawHTML string) []SearchHit {
 								Title: cleanSingleLineHTMLText(titleBuf.String()),
 								URL:   resolvedURL,
 							})
+							lastHitAccepted = true
+						} else {
+							lastHitAccepted = false
 						}
 						titleBuf.Reset()
 						titleHref = ""
@@ -764,7 +824,7 @@ func parseDuckDuckGoHTML(rawHTML string) []SearchHit {
 					snippetDepth--
 					if snippetDepth <= 0 {
 						inSnippet = false
-						if len(hits) > 0 && hits[len(hits)-1].Snippet == "" {
+						if lastHitAccepted && len(hits) > 0 && hits[len(hits)-1].Snippet == "" {
 							hits[len(hits)-1].Snippet = cleanSingleLineHTMLText(snippetBuf.String())
 						}
 						snippetBuf.Reset()

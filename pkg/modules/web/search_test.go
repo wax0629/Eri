@@ -486,6 +486,258 @@ func TestClient_ConcurrentSearchAndCustomProvider(t *testing.T) {
 	}
 }
 
+func TestClient_TrustedSelfHostedSearchEndpointPreservesReadPageAndRedirectSSRF(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+
+	otherLocalSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, `{"results":[{"title":"Leaked","url":"https://leaked.example"}]}`)
+	}))
+	t.Cleanup(otherLocalSrv.Close)
+
+	searxSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/search":
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = io.WriteString(w, `{"results":[{"title":"Local SearXNG","url":"https://go.dev/doc","content":"Self-hosted hit"}]}`)
+		case "/redir-same":
+			http.Redirect(w, r, "/search?q="+r.URL.Query().Get("q"), http.StatusFound)
+		case "/redir-other-port":
+			http.Redirect(w, r, otherLocalSrv.URL+"/secret", http.StatusFound)
+		case "/redir-metadata":
+			http.Redirect(w, r, "http://169.254.169.254/latest/meta-data/", http.StatusFound)
+		case "/page":
+			w.Header().Set("Content-Type", "text/html")
+			_, _ = io.WriteString(w, "<html><body>internal page</body></html>")
+		}
+	}))
+	t.Cleanup(searxSrv.Close)
+
+	// Production security config (NO WithAllowPrivateNetworksForTesting):
+	// Operator-configured SearchConfig.Endpoint works on loopback while ReadPage remains SSRF-blocked.
+	client, err := web.NewClient(web.WithSearchConfig(web.SearchConfig{
+		Provider: web.SearchProviderSearXNG,
+		Endpoint: searxSrv.URL + "/search",
+	}))
+	if err != nil {
+		t.Fatalf("NewClient(self-hosted searxng): %v", err)
+	}
+	t.Cleanup(func() { _ = client.Close(ctx) })
+
+	searchRes, err := client.Search(ctx, web.SearchRequest{Query: "golang"})
+	if err != nil || len(searchRes.Hits) != 1 || searchRes.Hits[0].Title != "Local SearXNG" {
+		t.Fatalf("production self-hosted SearXNG Search = (%+v, %v)", searchRes, err)
+	}
+	if _, err := client.ReadPage(ctx, web.ReadPageRequest{URL: searxSrv.URL + "/page"}); !errors.Is(err, web.ErrBlockedHost) {
+		t.Fatalf("ReadPage on same local host err = %v, want ErrBlockedHost", err)
+	}
+
+	// Same-origin redirect on the trusted search endpoint succeeds.
+	sameRedirClient, err := web.NewClient(web.WithSearchConfig(web.SearchConfig{
+		Provider: web.SearchProviderSearXNG,
+		Endpoint: searxSrv.URL + "/redir-same",
+	}))
+	if err != nil {
+		t.Fatalf("NewClient(same-origin redir): %v", err)
+	}
+	if res, err := sameRedirClient.Search(ctx, web.SearchRequest{Query: "go"}); err != nil || len(res.Hits) != 1 {
+		t.Fatalf("same-origin search redirect = (%+v, %v)", res, err)
+	}
+
+	// Cross-origin redirects from trusted search endpoint to another local port or metadata IP are blocked.
+	for _, path := range []string{"/redir-other-port", "/redir-metadata"} {
+		badRedirClient, err := web.NewClient(web.WithSearchConfig(web.SearchConfig{
+			Provider: web.SearchProviderSearXNG,
+			Endpoint: searxSrv.URL + path,
+		}))
+		if err != nil {
+			t.Fatalf("NewClient(%s): %v", path, err)
+		}
+		if _, err := badRedirClient.Search(ctx, web.SearchRequest{Query: "pivot"}); !errors.Is(err, web.ErrBlockedHost) {
+			t.Fatalf("cross-origin search redirect %s err = %v, want ErrBlockedHost", path, err)
+		}
+	}
+}
+
+func TestClient_SearchDDGEdgeCasesAndSiteOperatorForwarding(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+
+	// Unquoted trailing-slash href + snippetless result followed immediately by y.js ad with snippet.
+	const ddgEdgeFixture = `<!DOCTYPE html>
+<html>
+<body>
+  <div class=result>
+    <a class=result-link href=https://pkg.go.dev/>pkg.go.dev</a>
+  </div>
+  <div class="result result--ad">
+    <a class="result__a" href="https://duckduckgo.com/y.js?ad_domain=ads.example">Sponsored Ad</a>
+    <a class="result__snippet">Buy spam product now!</a>
+  </div>
+  <div class="result">
+    <a class="result__a" href="//duckduckgo.com/l/?uddg=https%3A%2F%2Fgo.dev%2Fdoc%2F">Go Docs</a>
+    <div class="result__snippet">Official Go documentation.</div>
+  </div>
+</body>
+</html>`
+
+	var (
+		mu         sync.Mutex
+		lastDDGQ   string
+		lastBraveQ string
+		lastSearxQ string
+		lastGenQ   string
+	)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/ddg-edge":
+			mu.Lock()
+			lastDDGQ = r.URL.Query().Get("q")
+			mu.Unlock()
+			w.Header().Set("Content-Type", "text/html; charset=utf-8")
+			_, _ = io.WriteString(w, ddgEdgeFixture)
+		case "/ddg-202":
+			w.Header().Set("Content-Type", "text/html; charset=utf-8")
+			w.WriteHeader(http.StatusAccepted)
+			_, _ = io.WriteString(w, `<html><body><div class="anomaly-modal">Verify you are human</div></body></html>`)
+		case "/ddg-challenge-200":
+			w.Header().Set("Content-Type", "text/html; charset=utf-8")
+			_, _ = io.WriteString(w, `<html><body><form id="challenge-form">Unfortunately, bots use DuckDuckGo too.</form></body></html>`)
+		case "/brave":
+			mu.Lock()
+			lastBraveQ = r.URL.Query().Get("q")
+			mu.Unlock()
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = io.WriteString(w, `{"web":{"results":[{"title":"Pkg","url":"https://pkg.go.dev/net/http"}]}}`)
+		case "/searx":
+			mu.Lock()
+			lastSearxQ = r.URL.Query().Get("q")
+			mu.Unlock()
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = io.WriteString(w, `{"results":[{"title":"Go","url":"https://go.dev/doc"},{"title":"Pkg","url":"https://pkg.go.dev/os"}]}`)
+		case "/json":
+			mu.Lock()
+			lastGenQ = r.URL.Query().Get("q")
+			mu.Unlock()
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = io.WriteString(w, `{"results":[{"title":"Go","url":"https://go.dev/doc"}]}`)
+		}
+	}))
+	t.Cleanup(srv.Close)
+
+	// 1) DDG minified unquoted trailing-slash href, ad snippet isolation, and single-domain site: forwarding.
+	ddgClient, err := web.NewClient(web.WithSearchConfig(web.SearchConfig{
+		Provider: web.SearchProviderDuckDuckGo,
+		Endpoint: srv.URL + "/ddg-edge",
+	}))
+	if err != nil {
+		t.Fatalf("ddgClient NewClient: %v", err)
+	}
+	res, err := ddgClient.Search(ctx, web.SearchRequest{
+		Query:          "context cancel",
+		AllowedDomains: []string{"pkg.go.dev", "go.dev"},
+	})
+	if err != nil {
+		t.Fatalf("ddg edge Search: %v", err)
+	}
+	if len(res.Hits) != 2 {
+		t.Fatalf("ddg edge hits = %+v, want 2 hits", res.Hits)
+	}
+	if res.Hits[0].URL != "https://pkg.go.dev/" || res.Hits[0].Snippet != "" {
+		t.Fatalf("hit[0] = %+v, want https://pkg.go.dev/ with empty snippet (no ad leakage)", res.Hits[0])
+	}
+	if res.Hits[1].URL != "https://go.dev/doc/" || res.Hits[1].Snippet != "Official Go documentation." {
+		t.Fatalf("hit[1] = %+v", res.Hits[1])
+	}
+	mu.Lock()
+	gotDDGQ := lastDDGQ
+	mu.Unlock()
+	if gotDDGQ != "context cancel (site:pkg.go.dev OR site:go.dev)" {
+		t.Fatalf("ddg forwarded query = %q, want site OR clause", gotDDGQ)
+	}
+
+	// Existing site: operator in query must not be duplicated, and >3 domains must not rewrite query.
+	if _, err := ddgClient.Search(ctx, web.SearchRequest{
+		Query:          "context site:pkg.go.dev",
+		AllowedDomains: []string{"pkg.go.dev"},
+	}); err != nil {
+		t.Fatalf("ddg existing site: search: %v", err)
+	}
+	mu.Lock()
+	if lastDDGQ != "context site:pkg.go.dev" {
+		t.Fatalf("ddg duplicated existing site: query = %q", lastDDGQ)
+	}
+	mu.Unlock()
+
+	if _, err := ddgClient.Search(ctx, web.SearchRequest{
+		Query:          "context",
+		AllowedDomains: []string{"a.example", "b.example", "c.example", "d.example"},
+	}); err != nil {
+		t.Fatalf("ddg >3 domains search: %v", err)
+	}
+	mu.Lock()
+	if lastDDGQ != "context" {
+		t.Fatalf("ddg >3 domains should not append site:, got %q", lastDDGQ)
+	}
+	mu.Unlock()
+
+	// 2) DDG HTTP 202 and challenge-form HTML must return ErrSearchUnavailable instead of silent 0 results.
+	ddg202Client, _ := web.NewClient(web.WithSearchConfig(web.SearchConfig{
+		Provider: web.SearchProviderDuckDuckGo,
+		Endpoint: srv.URL + "/ddg-202",
+	}))
+	_, err = ddg202Client.Search(ctx, web.SearchRequest{Query: "go"})
+	var statusErr *web.HTTPStatusError
+	if !errors.Is(err, web.ErrSearchUnavailable) || !errors.Is(err, web.ErrHTTPStatus) || !errors.As(err, &statusErr) || statusErr.StatusCode != http.StatusAccepted {
+		t.Fatalf("ddg 202 err = %v, want ErrSearchUnavailable wrapping HTTPStatusError(202)", err)
+	}
+
+	ddgChalClient, _ := web.NewClient(web.WithSearchConfig(web.SearchConfig{
+		Provider: web.SearchProviderDuckDuckGo,
+		Endpoint: srv.URL + "/ddg-challenge-200",
+	}))
+	if _, err := ddgChalClient.Search(ctx, web.SearchRequest{Query: "go"}); !errors.Is(err, web.ErrSearchUnavailable) {
+		t.Fatalf("ddg challenge HTML err = %v, want ErrSearchUnavailable", err)
+	}
+
+	// 3) Brave and SearXNG forward site: operators; generic SearchProviderJSON does not rewrite q.
+	braveClient, _ := web.NewClient(web.WithSearchConfig(web.SearchConfig{
+		Provider: web.SearchProviderBrave,
+		Endpoint: srv.URL + "/brave",
+		APIKey:   "token",
+	}))
+	if _, err := braveClient.Search(ctx, web.SearchRequest{Query: "http client", AllowedDomains: []string{"pkg.go.dev"}}); err != nil {
+		t.Fatalf("brave site: Search: %v", err)
+	}
+	searxClient, _ := web.NewClient(web.WithSearchConfig(web.SearchConfig{
+		Provider: web.SearchProviderSearXNG,
+		Endpoint: srv.URL + "/searx",
+	}))
+	if _, err := searxClient.Search(ctx, web.SearchRequest{Query: "os.Root", AllowedDomains: []string{"go.dev", "pkg.go.dev"}}); err != nil {
+		t.Fatalf("searx site: Search: %v", err)
+	}
+	genClient, _ := web.NewClient(web.WithSearchConfig(web.SearchConfig{
+		Provider: web.SearchProviderJSON,
+		Endpoint: srv.URL + "/json",
+	}))
+	if _, err := genClient.Search(ctx, web.SearchRequest{Query: "docs", AllowedDomains: []string{"go.dev"}}); err != nil {
+		t.Fatalf("generic json Search: %v", err)
+	}
+
+	mu.Lock()
+	defer mu.Unlock()
+	if lastBraveQ != "http client site:pkg.go.dev" {
+		t.Fatalf("brave forwarded q = %q, want single site: operator", lastBraveQ)
+	}
+	if lastSearxQ != "os.Root (site:go.dev OR site:pkg.go.dev)" {
+		t.Fatalf("searx forwarded q = %q, want OR site: operator", lastSearxQ)
+	}
+	if lastGenQ != "docs" {
+		t.Fatalf("generic JSON provider should not rewrite q, got %q", lastGenQ)
+	}
+}
+
 type stubSearchProvider struct {
 	name string
 	fn   func(ctx context.Context, req web.SearchRequest) ([]web.SearchHit, error)

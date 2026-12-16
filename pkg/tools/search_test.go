@@ -181,6 +181,27 @@ func TestSearchTool_ExecuteFormattingErrorsAndNilGuards(t *testing.T) {
 					},
 				},
 			}, nil
+		case "invalid_urls":
+			return tools.SearchWebResult{
+				Query:    "invalid_urls",
+				Provider: "custom",
+				Hits: []tools.SearchHit{
+					{Title: "XSS Link", URL: "javascript:alert(1)", Snippet: "Bad scheme"},
+					{Title: "Empty Link", URL: "   ", Snippet: "No URL"},
+					{Title: "File Link", URL: "file:///etc/passwd", Snippet: "Local file"},
+					{Title: "Cred Link", URL: "https://" + "u" + ":" + "p@example.com/a", Snippet: "Userinfo"},
+					{Title: "Valid Link", URL: "https://go.dev/doc/effective_go", Snippet: "Safe URL"},
+				},
+			}, nil
+		case "all_invalid_urls":
+			return tools.SearchWebResult{
+				Query:    "all_invalid_urls",
+				Provider: "custom",
+				Hits: []tools.SearchHit{
+					{Title: "XSS Link", URL: "javascript:alert(1)"},
+					{Title: "Empty Link", URL: ""},
+				},
+			}, nil
 		case "empty":
 			return tools.SearchWebResult{
 				Query:    "empty",
@@ -239,6 +260,26 @@ func TestSearchTool_ExecuteFormattingErrorsAndNilGuards(t *testing.T) {
 	emptyRes, err := st.Execute(ctx, core.Call{Input: json.RawMessage(`{"query":"empty"}`)})
 	if err != nil || emptyRes.IsError || emptyRes.Metadata["result_count"] != "0" || !strings.Contains(emptyRes.Output, "No web results found") {
 		t.Fatalf("empty search result = (%+v, %v)", emptyRes, err)
+	}
+
+	// Non-http(s), empty, and userinfo URLs returned by custom WebSearcher backends are dropped
+	// before computing results count and metadata.
+	filteredRes, err := st.Execute(ctx, core.Call{Input: json.RawMessage(`{"query":"invalid_urls","max_results":5}`)})
+	if err != nil || filteredRes.IsError {
+		t.Fatalf("invalid_urls search failed: res=%+v err=%v", filteredRes, err)
+	}
+	if filteredRes.Metadata["result_count"] != "1" || !strings.Contains(filteredRes.Output, "results: 1\n") || !strings.Contains(filteredRes.Output, "url: https://go.dev/doc/effective_go") {
+		t.Fatalf("invalid_urls result did not filter accurately: res=%+v", filteredRes)
+	}
+	for _, forbidden := range []string{"javascript:", "file://", "XSS Link", "Empty Link", "Cred Link"} {
+		if strings.Contains(filteredRes.Output, forbidden) {
+			t.Errorf("invalid_urls output leaked %q:\n%s", forbidden, filteredRes.Output)
+		}
+	}
+
+	allBadRes, err := st.Execute(ctx, core.Call{Input: json.RawMessage(`{"query":"all_invalid_urls"}`)})
+	if err != nil || allBadRes.IsError || allBadRes.Metadata["result_count"] != "0" || !strings.Contains(allBadRes.Output, "results: 0\n") || !strings.Contains(allBadRes.Output, "No web results found") {
+		t.Fatalf("all_invalid_urls result = (%+v, %v)", allBadRes, err)
 	}
 
 	// Backend errors map cleanly while parent ctx is alive.

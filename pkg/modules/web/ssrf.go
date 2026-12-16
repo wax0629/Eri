@@ -17,6 +17,7 @@ import (
 // extraBlockedPrefixes covers special-purpose IP ranges that are not flagged by IsPrivate or
 // !IsGlobalUnicast in all Go versions (e.g., CGNAT, TEST-NET, benchmarking, reserved, NAT64).
 var extraBlockedPrefixes = mustParsePrefixes([]string{
+	"0.0.0.0/8",       // "This host on this network" (RFC 1122 / RFC 6890)
 	"100.64.0.0/10",   // Shared Address Space / CGNAT (RFC 6598)
 	"192.0.0.0/24",    // IETF Protocol Assignments
 	"192.0.2.0/24",    // TEST-NET-1
@@ -24,11 +25,65 @@ var extraBlockedPrefixes = mustParsePrefixes([]string{
 	"198.51.100.0/24", // TEST-NET-2
 	"203.0.113.0/24",  // TEST-NET-3
 	"240.0.0.0/4",     // Reserved / Class E + limited broadcast
+	"::/96",           // Deprecated IPv4-compatible IPv6 addresses (RFC 4291)
+	"::ffff:0:0:0/96", // IPv4-translated / SIIT addresses (RFC 2765)
 	"100::/64",        // IPv6 Discard-Only (RFC 6666)
 	"2001:db8::/32",   // IPv6 Documentation (RFC 3849)
+	"2002::/16",       // 6to4 IPv6-to-IPv4 relay addresses (RFC 3056)
 	"64:ff9b::/96",    // NAT64 Well-Known Prefix (RFC 6052)
 	"64:ff9b:1::/48",  // NAT64 Local-Use Prefix (RFC 8215)
 })
+
+// trustedOrigin identifies a single operator-configured HTTP(S) origin (scheme + host + port)
+// allowed to reach private/loopback networks for search requests without relaxing ReadPage or
+// cross-origin redirects.
+type trustedOrigin struct {
+	scheme string
+	host   string
+	port   string
+}
+
+func normalizeHostname(hostname string) string {
+	return strings.ToLower(strings.TrimSuffix(strings.TrimSpace(hostname), "."))
+}
+
+func effectiveURLPort(u *url.URL) string {
+	if p := u.Port(); p != "" {
+		return p
+	}
+	if strings.EqualFold(u.Scheme, "https") {
+		return "443"
+	}
+	return "80"
+}
+
+func parseTrustedOrigin(rawURL string) (*trustedOrigin, error) {
+	parsed, _, err := validateHTTPURLWithTrust(rawURL, true, nil)
+	if err != nil {
+		return nil, err
+	}
+	return &trustedOrigin{
+		scheme: parsed.Scheme,
+		host:   normalizeHostname(parsed.Hostname()),
+		port:   effectiveURLPort(parsed),
+	}, nil
+}
+
+func (o *trustedOrigin) matchesURL(u *url.URL) bool {
+	if o == nil || u == nil {
+		return false
+	}
+	return strings.EqualFold(u.Scheme, o.scheme) &&
+		normalizeHostname(u.Hostname()) == o.host &&
+		effectiveURLPort(u) == o.port
+}
+
+func (o *trustedOrigin) matchesHostPort(host, port string) bool {
+	if o == nil {
+		return false
+	}
+	return normalizeHostname(host) == o.host && port == o.port
+}
 
 func mustParsePrefixes(raw []string) []netip.Prefix {
 	out := make([]netip.Prefix, 0, len(raw))
@@ -39,6 +94,10 @@ func mustParsePrefixes(raw []string) []netip.Prefix {
 }
 
 func validateHTTPURL(raw string, allowPrivate bool) (*url.URL, string, error) {
+	return validateHTTPURLWithTrust(raw, allowPrivate, nil)
+}
+
+func validateHTTPURLWithTrust(raw string, allowPrivate bool, trusted *trustedOrigin) (*url.URL, string, error) {
 	if !utf8.ValidString(raw) {
 		return nil, "", fmt.Errorf("%w: URL must be valid UTF-8", ErrInvalidURL)
 	}
@@ -59,14 +118,14 @@ func validateHTTPURL(raw string, allowPrivate bool) (*url.URL, string, error) {
 	if err != nil {
 		return nil, "", fmt.Errorf("%w: %w", ErrInvalidURL, err)
 	}
-	if err := validateParsedHTTPURL(parsed, allowPrivate); err != nil {
+	if err := validateParsedHTTPURL(parsed, allowPrivate, trusted); err != nil {
 		return nil, "", err
 	}
 	cacheKey := canonicalCacheURL(parsed)
 	return parsed, cacheKey, nil
 }
 
-func validateParsedHTTPURL(u *url.URL, allowPrivate bool) error {
+func validateParsedHTTPURL(u *url.URL, allowPrivate bool, trusted *trustedOrigin) error {
 	if u == nil {
 		return fmt.Errorf("%w: URL is nil", ErrInvalidURL)
 	}
@@ -89,7 +148,7 @@ func validateParsedHTTPURL(u *url.URL, allowPrivate bool) error {
 		}
 	}
 	u.Host = strings.ToLower(u.Host)
-	return checkHostAllowed(host, allowPrivate)
+	return checkHostAllowed(host, allowPrivate || trusted.matchesURL(u))
 }
 
 func canonicalCacheURL(u *url.URL) string {
@@ -146,11 +205,12 @@ func defaultLookupIP(ctx context.Context, host string) ([]netip.Addr, error) {
 	return net.DefaultResolver.LookupNetIP(ctx, "ip", host)
 }
 
-func newSafeDialContext(allowPrivate bool, dialTimeout time.Duration, lookup lookupIPFunc) func(ctx context.Context, network, addr string) (net.Conn, error) {
+func newSafeDialContext(allowPrivate bool, trusted *trustedOrigin, dialTimeout time.Duration, lookup lookupIPFunc) func(ctx context.Context, network, addr string) (net.Conn, error) {
 	dialer := &net.Dialer{
 		Timeout:   dialTimeout,
 		KeepAlive: 30 * time.Second,
 	}
+	customLookup := lookup
 	if lookup == nil {
 		lookup = defaultLookupIP
 	}
@@ -162,15 +222,32 @@ func newSafeDialContext(allowPrivate bool, dialTimeout time.Duration, lookup loo
 		if err != nil {
 			return nil, fmt.Errorf("%w: invalid address %q: %w", ErrInvalidURL, addr, err)
 		}
+
+		// Operator-configured trusted search origin: allow dialing its exact host:port on private/loopback
+		// networks without relaxing SSRF blocking for any other host/port (including cross-origin redirects).
+		if trusted.matchesHostPort(host, port) {
+			if ip, parseErr := netip.ParseAddr(host); parseErr == nil {
+				return dialer.DialContext(ctx, network, net.JoinHostPort(ip.Unmap().String(), port))
+			}
+			if customLookup == nil {
+				return dialer.DialContext(ctx, network, addr)
+			}
+			addrs, lookupErr := customLookup(ctx, host)
+			if lookupErr != nil {
+				return nil, lookupErr
+			}
+			if len(addrs) == 0 {
+				return nil, fmt.Errorf("%w: host %q resolved to no IP addresses", ErrUnreachable, host)
+			}
+			return dialFirstAddr(ctx, dialer, network, port, addrs)
+		}
+
 		if err := checkHostAllowed(host, false); err != nil {
 			return nil, err
 		}
 
-		// IP literal: dial the validated IP directly.
+		// IP literal: checkHostAllowed already validated isBlockedAddr(ip); dial directly.
 		if ip, parseErr := netip.ParseAddr(host); parseErr == nil {
-			if isBlockedAddr(ip) {
-				return nil, fmt.Errorf("%w: IP address %s is not publicly routable", ErrBlockedHost, ip.Unmap())
-			}
 			return dialer.DialContext(ctx, network, net.JoinHostPort(ip.Unmap().String(), port))
 		}
 
@@ -189,25 +266,28 @@ func newSafeDialContext(allowPrivate bool, dialTimeout time.Duration, lookup loo
 			}
 			validAddrs = append(validAddrs, a.Unmap())
 		}
-
-		var lastErr error
-		for _, ip := range validAddrs {
-			conn, dialErr := dialer.DialContext(ctx, network, net.JoinHostPort(ip.String(), port))
-			if dialErr == nil {
-				return conn, nil
-			}
-			lastErr = dialErr
-			if ctx.Err() != nil {
-				return nil, ctx.Err()
-			}
-		}
-		return nil, lastErr
+		return dialFirstAddr(ctx, dialer, network, port, validAddrs)
 	}
 }
 
-func makeCheckRedirect(maxRedirects int, allowPrivate bool) func(req *http.Request, via []*http.Request) error {
+func dialFirstAddr(ctx context.Context, dialer *net.Dialer, network, port string, addrs []netip.Addr) (net.Conn, error) {
+	var lastErr error
+	for _, ip := range addrs {
+		conn, dialErr := dialer.DialContext(ctx, network, net.JoinHostPort(ip.Unmap().String(), port))
+		if dialErr == nil {
+			return conn, nil
+		}
+		lastErr = dialErr
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+	}
+	return nil, lastErr
+}
+
+func makeCheckRedirect(maxRedirects int, allowPrivate bool, trusted *trustedOrigin) func(req *http.Request, via []*http.Request) error {
 	return func(req *http.Request, via []*http.Request) error {
-		if err := validateParsedHTTPURL(req.URL, allowPrivate); err != nil {
+		if err := validateParsedHTTPURL(req.URL, allowPrivate, trusted); err != nil {
 			return err
 		}
 		target := canonicalCacheURL(req.URL)

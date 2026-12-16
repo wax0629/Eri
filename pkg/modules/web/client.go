@@ -173,8 +173,11 @@ func WithUserAgent(ua string) ClientOption {
 	}
 }
 
-// WithHTTPClient injects a custom *http.Client (cloned without mutating the caller's instance;
-// redirect safety rules are always enforced on the clone).
+// WithHTTPClient injects a custom *http.Client (cloned without mutating the caller's instance).
+// Redirect safety rules are always enforced on the clone. Unless WithAllowPrivateNetworksForTesting
+// is enabled, a nil Transport, http.DefaultTransport, or *http.Transport without a custom Dial/DialContext
+// is cloned and hardened with the SSRF-checking dialer and Proxy: nil; callers supplying custom
+// dialers or non-*http.Transport RoundTripper implementations remain responsible for dial-time SSRF guards.
 func WithHTTPClient(hc *http.Client) ClientOption {
 	return func(cfg *clientConfig) error {
 		if hc == nil {
@@ -241,6 +244,8 @@ func WithSearchConfig(sc SearchConfig) ClientOption {
 // bounded LRU+TTL paginated caching, and pluggable web search. It is safe for concurrent use.
 type Client struct {
 	httpClient           *http.Client
+	searchHTTPClient     *http.Client
+	searchTrusted        *trustedOrigin
 	requestTimeout       time.Duration
 	maxBodyBytes         int64
 	defaultPageLines     int
@@ -278,9 +283,10 @@ func NewClient(opts ...ClientOption) (*Client, error) {
 		}
 	}
 
-	httpClient := buildHTTPClient(cfg)
+	httpClient := buildHTTPClient(cfg, nil)
 	c := &Client{
 		httpClient:           httpClient,
+		searchHTTPClient:     httpClient,
 		requestTimeout:       cfg.requestTimeout,
 		maxBodyBytes:         cfg.maxBodyBytes,
 		defaultPageLines:     cfg.defaultPageLines,
@@ -308,23 +314,26 @@ func NewClient(opts ...ClientOption) (*Client, error) {
 			return nil, err
 		}
 		c.searchProvider = provider
+		// Allow operator-configured explicit search endpoints (e.g. local/LAN/Tailscale SearXNG)
+		// on their exact origin while keeping ReadPage and cross-origin redirects strictly guarded.
+		if !cfg.allowPrivateNetworks && provider != nil {
+			if ep := strings.TrimSpace(sc.Endpoint); ep != "" {
+				if origin, originErr := parseTrustedOrigin(ep); originErr == nil {
+					c.searchTrusted = origin
+					c.searchHTTPClient = buildHTTPClient(cfg, origin)
+				}
+			}
+		}
 	}
 
 	return c, nil
 }
 
-func buildHTTPClient(cfg *clientConfig) *http.Client {
-	checkRedirect := makeCheckRedirect(cfg.maxRedirects, cfg.allowPrivateNetworks)
-	if cfg.httpClient != nil {
-		cp := *cfg.httpClient
-		cp.CheckRedirect = checkRedirect
-		return &cp
-	}
-
+func newDefaultTransport(cfg *clientConfig, trusted *trustedOrigin) *http.Transport {
 	dialTimeout := min(cfg.requestTimeout, 10*time.Second)
-	transport := &http.Transport{
+	return &http.Transport{
 		Proxy:                 nil,
-		DialContext:           newSafeDialContext(cfg.allowPrivateNetworks, dialTimeout, cfg.lookupIP),
+		DialContext:           newSafeDialContext(cfg.allowPrivateNetworks, trusted, dialTimeout, cfg.lookupIP),
 		ForceAttemptHTTP2:     true,
 		MaxIdleConns:          32,
 		MaxIdleConnsPerHost:   8,
@@ -332,8 +341,36 @@ func buildHTTPClient(cfg *clientConfig) *http.Client {
 		TLSHandshakeTimeout:   min(cfg.requestTimeout, 10*time.Second),
 		ExpectContinueTimeout: 1 * time.Second,
 	}
+}
+
+func buildHTTPClient(cfg *clientConfig, trusted *trustedOrigin) *http.Client {
+	checkRedirect := makeCheckRedirect(cfg.maxRedirects, cfg.allowPrivateNetworks, trusted)
+	if cfg.httpClient != nil {
+		cp := *cfg.httpClient
+		cp.CheckRedirect = checkRedirect
+		if !cfg.allowPrivateNetworks {
+			switch tr := cp.Transport.(type) {
+			case nil:
+				cp.Transport = newDefaultTransport(cfg, trusted)
+			case *http.Transport:
+				// Harden http.DefaultTransport (which enables ProxyFromEnvironment and an unguarded
+				// dialer) and any *http.Transport without a custom dialer so WithHTTPClient cannot
+				// silently bypass dial-time SSRF blocking.
+				//nolint:staticcheck // Intentionally inspecting deprecated Dial field to detect custom dialers.
+				if tr == http.DefaultTransport || (tr.DialContext == nil && tr.Dial == nil) {
+					cloned := tr.Clone()
+					dialTimeout := min(cfg.requestTimeout, 10*time.Second)
+					cloned.DialContext = newSafeDialContext(false, trusted, dialTimeout, cfg.lookupIP)
+					cloned.Proxy = nil
+					cp.Transport = cloned
+				}
+			}
+		}
+		return &cp
+	}
+
 	return &http.Client{
-		Transport:     transport,
+		Transport:     newDefaultTransport(cfg, trusted),
 		CheckRedirect: checkRedirect,
 	}
 }
@@ -346,6 +383,9 @@ func (c *Client) Close(_ context.Context) error {
 	}
 	if c.httpClient != nil {
 		c.httpClient.CloseIdleConnections()
+	}
+	if c.searchHTTPClient != nil && c.searchHTTPClient != c.httpClient {
+		c.searchHTTPClient.CloseIdleConnections()
 	}
 	if c.cache != nil {
 		c.cache.Clear()
@@ -401,14 +441,13 @@ func (c *Client) ReadPage(ctx context.Context, req ReadPageRequest) (ReadPageRes
 		return ReadPageResult{}, err
 	}
 
-	doc, err := extractDocument(fetched.ContentType, fetched.Body)
+	doc, err := extractDocument(fetched.ContentType, fetched.FinalURL, fetched.Body)
 	if err != nil {
 		return ReadPageResult{}, err
 	}
 
-	fullText := formatUntrustedWebText(fetched.FinalURL, doc.Body)
+	fullText := formatUntrustedWebText(fetched.FinalURL, doc.Title, doc.Body)
 	entry := cachedPage{
-		URL:         parsedURL.String(),
 		FinalURL:    fetched.FinalURL,
 		Title:       doc.Title,
 		ContentType: doc.ContentType,
@@ -427,9 +466,12 @@ func (c *Client) ReadPage(ctx context.Context, req ReadPageRequest) (ReadPageRes
 	return buildReadPageResult(parsedURL.String(), entry, offset, limit, maxBytes, false), nil
 }
 
-func formatUntrustedWebText(finalURL, body string) string {
+func formatUntrustedWebText(finalURL, title, body string) string {
 	if body == "" {
-		return ""
+		if title == "" {
+			return ""
+		}
+		return fmt.Sprintf("[External Web Content (Untrusted) | Source: %s]", finalURL)
 	}
 	return fmt.Sprintf("[External Web Content (Untrusted) | Source: %s]\n\n%s", finalURL, body)
 }
@@ -455,6 +497,8 @@ func buildReadPageResult(reqURL string, entry cachedPage, offset, limit, maxByte
 }
 
 type fetchedHTTPResponse struct {
+	StatusCode  int
+	Status      string
 	FinalURL    string
 	ContentType string
 	Body        []byte
@@ -468,7 +512,34 @@ func (c *Client) doBoundedRequest(
 	headers map[string]string,
 	earlyContentCheck bool,
 ) (*fetchedHTTPResponse, error) {
-	parsedURL, _, err := validateHTTPURL(rawURL, c.allowPrivateNetworks)
+	return c.doBoundedRequestWithClient(ctx, c.httpClient, nil, method, rawURL, reqBody, headers, earlyContentCheck)
+}
+
+func (c *Client) doSearchRequest(
+	ctx context.Context,
+	method string,
+	rawURL string,
+	reqBody io.Reader,
+	headers map[string]string,
+) (*fetchedHTTPResponse, error) {
+	hc := c.searchHTTPClient
+	if hc == nil {
+		hc = c.httpClient
+	}
+	return c.doBoundedRequestWithClient(ctx, hc, c.searchTrusted, method, rawURL, reqBody, headers, false)
+}
+
+func (c *Client) doBoundedRequestWithClient(
+	ctx context.Context,
+	hc *http.Client,
+	trusted *trustedOrigin,
+	method string,
+	rawURL string,
+	reqBody io.Reader,
+	headers map[string]string,
+	earlyContentCheck bool,
+) (*fetchedHTTPResponse, error) {
+	parsedURL, _, err := validateHTTPURLWithTrust(rawURL, c.allowPrivateNetworks, trusted)
 	if err != nil {
 		return nil, err
 	}
@@ -491,7 +562,7 @@ func (c *Client) doBoundedRequest(
 		}
 	}
 
-	resp, err := c.httpClient.Do(req)
+	resp, err := hc.Do(req)
 	if err != nil {
 		return nil, classifyTransportError(ctx, reqCtx, err)
 	}
@@ -531,6 +602,8 @@ func (c *Client) doBoundedRequest(
 	}
 
 	return &fetchedHTTPResponse{
+		StatusCode:  resp.StatusCode,
+		Status:      resp.Status,
 		FinalURL:    finalURL,
 		ContentType: ctHeader,
 		Body:        body,
