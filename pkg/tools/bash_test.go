@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 	"testing"
 	"unicode/utf8"
@@ -48,13 +49,16 @@ func TestBashTool_DefinitionSchemaAndClassifyCall(t *testing.T) {
 		Type                 string         `json:"type"`
 		Properties           map[string]any `json:"properties"`
 		Required             []string       `json:"required"`
-		AdditionalProperties bool           `json:"additionalProperties"`
+		AdditionalProperties *bool          `json:"additionalProperties"`
 	}
 	if err := json.Unmarshal(bt.Schema(), &parsedSchema); err != nil {
 		t.Fatalf("unmarshal bash schema: %v", err)
 	}
-	if parsedSchema.Type != "object" || parsedSchema.AdditionalProperties {
+	if parsedSchema.Type != "object" || parsedSchema.AdditionalProperties == nil || *parsedSchema.AdditionalProperties {
 		t.Fatalf("unexpected bash schema envelope: %+v", parsedSchema)
+	}
+	if !slices.Equal(parsedSchema.Required, []string{"command"}) {
+		t.Fatalf("bash schema required = %v, want [command]", parsedSchema.Required)
 	}
 	for _, field := range []string{"command", "cwd", "foreground_timeout_ms", "timeout_ms", "daemon"} {
 		if _, ok := parsedSchema.Properties[field]; !ok {
@@ -247,8 +251,43 @@ func TestBashTool_ExecuteForegroundOutcomes(t *testing.T) {
 				Output:       "chunk 1\n",
 				OutputOffset: 0,
 				NextOffset:   8,
+				TotalBytes:   64,
 				Truncated:    true,
 				DurationMs:   40,
+			}, nil
+		case "big task unknown total":
+			return tools.RunBashResult{
+				TaskID:       "tsk_trunc_legacy",
+				Status:       tools.TaskStatusExited,
+				ExitCode:     intPtr(0),
+				Output:       "chunk 1\n",
+				OutputOffset: 0,
+				NextOffset:   8,
+				Truncated:    true,
+				DurationMs:   35,
+			}, nil
+		case "evicted eof":
+			return tools.RunBashResult{
+				TaskID:       "tsk_evicted",
+				Status:       tools.TaskStatusExited,
+				ExitCode:     intPtr(0),
+				Output:       "tail output\n",
+				OutputOffset: 65536,
+				NextOffset:   70000,
+				TotalBytes:   70000,
+				Truncated:    true,
+				DurationMs:   125,
+			}, nil
+		case "evicted eof zero offset":
+			return tools.RunBashResult{
+				TaskID:     "tsk_evicted_zero",
+				Status:     tools.TaskStatusExited,
+				ExitCode:   intPtr(0),
+				Output:     "tail only\n",
+				NextOffset: 70000,
+				TotalBytes: 70000,
+				Truncated:  true,
+				DurationMs: 120,
 			}, nil
 		default:
 			return tools.RunBashResult{}, errors.New("unexpected command")
@@ -326,8 +365,26 @@ func TestBashTool_ExecuteForegroundOutcomes(t *testing.T) {
 		t.Fatalf("truncated blob result = (%+v, %v)", blobRes, err)
 	}
 	truncTaskRes, err := bt.Execute(ctx, core.Call{Input: json.RawMessage(`{"command":"big task"}`)})
-	if err != nil || truncTaskRes.IsError || truncTaskRes.Metadata["next_offset"] != "8" || !strings.Contains(truncTaskRes.Output, `task_id="tsk_trunc_1", offset=8`) {
+	if err != nil || truncTaskRes.IsError || truncTaskRes.Metadata["next_offset"] != "8" || truncTaskRes.Metadata["total_bytes"] != "64" || !strings.Contains(truncTaskRes.Output, `task_id="tsk_trunc_1", offset=8`) || !strings.Contains(truncTaskRes.Output, "total_bytes: 64") {
 		t.Fatalf("truncated task result = (%+v, %v)", truncTaskRes, err)
+	}
+	legacyTruncRes, err := bt.Execute(ctx, core.Call{Input: json.RawMessage(`{"command":"big task unknown total"}`)})
+	if err != nil || legacyTruncRes.IsError || !strings.Contains(legacyTruncRes.Output, `task_id="tsk_trunc_legacy", offset=8`) {
+		t.Fatalf("legacy truncated task result = (%+v, %v)", legacyTruncRes, err)
+	}
+	evictedEOFRes, err := bt.Execute(ctx, core.Call{Input: json.RawMessage(`{"command":"evicted eof"}`)})
+	if err != nil || evictedEOFRes.IsError {
+		t.Fatalf("evicted EOF result = (%+v, %v)", evictedEOFRes, err)
+	}
+	if evictedEOFRes.Metadata["truncated"] != "true" || evictedEOFRes.Metadata["output_offset"] != "65536" || evictedEOFRes.Metadata["next_offset"] != "70000" || evictedEOFRes.Metadata["total_bytes"] != "70000" {
+		t.Fatalf("evicted EOF metadata = %+v", evictedEOFRes.Metadata)
+	}
+	if !strings.Contains(evictedEOFRes.Output, "evicted from the ring buffer") || strings.Contains(evictedEOFRes.Output, "offset=70000") || strings.Contains(evictedEOFRes.Output, `action="output"`) {
+		t.Fatalf("evicted EOF output unexpectedly prompted continuation:\n%s", evictedEOFRes.Output)
+	}
+	evictedZeroRes, err := bt.Execute(ctx, core.Call{Input: json.RawMessage(`{"command":"evicted eof zero offset"}`)})
+	if err != nil || evictedZeroRes.IsError || !strings.Contains(evictedZeroRes.Output, "reached EOF") || strings.Contains(evictedZeroRes.Output, "offset=70000") {
+		t.Fatalf("evicted zero-offset EOF result = (%+v, %v)", evictedZeroRes, err)
 	}
 }
 
@@ -363,6 +420,7 @@ func TestBashTool_ExecuteBackgroundedAndDaemon(t *testing.T) {
 				Output:       "building packages...\n",
 				OutputOffset: 0,
 				NextOffset:   21,
+				TotalBytes:   128,
 				Truncated:    true,
 				DurationMs:   15000,
 				Cwd:          "/workspace/repo",
@@ -382,7 +440,7 @@ func TestBashTool_ExecuteBackgroundedAndDaemon(t *testing.T) {
 	if err != nil || bgRes.IsError {
 		t.Fatalf("backgrounded result = (%+v, %v), want non-error", bgRes, err)
 	}
-	if bgRes.Metadata["status"] != "running" || bgRes.Metadata["backgrounded"] != "true" || bgRes.Metadata["task_id"] != "tsk_build_1" || bgRes.Metadata["daemon"] != "false" || bgRes.Metadata["next_offset"] != "21" {
+	if bgRes.Metadata["status"] != "running" || bgRes.Metadata["backgrounded"] != "true" || bgRes.Metadata["task_id"] != "tsk_build_1" || bgRes.Metadata["daemon"] != "false" || bgRes.Metadata["next_offset"] != "21" || bgRes.Metadata["total_bytes"] != "128" {
 		t.Fatalf("unexpected backgrounded metadata: %+v", bgRes.Metadata)
 	}
 	for _, want := range []string{

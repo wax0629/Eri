@@ -123,7 +123,6 @@ type TaskInfo struct {
 // ListTasksRequest filters background tasks visible to a session.
 type ListTasksRequest struct {
 	SessionID       string `json:"session_id,omitempty"`
-	RunID           string `json:"run_id,omitempty"`
 	IncludeFinished bool   `json:"include_finished,omitempty"`
 }
 
@@ -139,6 +138,9 @@ type GetTaskRequest struct {
 }
 
 // ReadTaskOutputRequest requests an incremental byte-offset slice of a task's output.
+// When truncating a non-EOF chunk at LimitBytes, implementations should align the cut
+// to a UTF-8 rune boundary (advancing at least one complete rune when a single rune
+// exceeds LimitBytes) and compute NextOffset from the actual bytes returned.
 type ReadTaskOutputRequest struct {
 	SessionID  string `json:"session_id,omitempty"`
 	TaskID     string `json:"task_id"`
@@ -147,6 +149,8 @@ type ReadTaskOutputRequest struct {
 }
 
 // ReadTaskOutputResult returns an incremental output slice and continuation cursor.
+// Non-EOF chunks must be UTF-8 rune-boundary safe, with NextOffset equal to Offset
+// plus the actual byte length returned.
 type ReadTaskOutputResult struct {
 	TaskID     string     `json:"task_id"`
 	Status     TaskStatus `json:"status,omitempty"`
@@ -166,6 +170,8 @@ type WriteTaskInputRequest struct {
 }
 
 // WriteTaskInputResult reports bytes written to a task's stdin.
+// When WriteTaskInput returns err == nil, implementations must populate BytesWritten
+// with the actual number of bytes written; TaskTool reports it verbatim without fallback.
 type WriteTaskInputResult struct {
 	TaskID       string     `json:"task_id"`
 	Status       TaskStatus `json:"status,omitempty"`
@@ -532,9 +538,6 @@ func (t *TaskTool) execInput(ctx context.Context, call core.Call, in taskInput, 
 
 	taskID := cmp.Or(res.TaskID, in.TaskID)
 	written := res.BytesWritten
-	if written <= 0 {
-		written = len(payload)
-	}
 
 	meta := map[string]string{
 		"action":         string(TaskActionInput),

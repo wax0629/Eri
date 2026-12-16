@@ -60,6 +60,7 @@ type RunBashResult struct {
 	Output       string     `json:"output,omitempty"`
 	OutputOffset int64      `json:"output_offset,omitempty"`
 	NextOffset   int64      `json:"next_offset,omitempty"`
+	TotalBytes   int64      `json:"total_bytes,omitempty"`
 	Truncated    bool       `json:"truncated,omitempty"`
 	DurationMs   int64      `json:"duration_ms,omitempty"`
 	Cwd          string     `json:"cwd,omitempty"`
@@ -247,6 +248,9 @@ func formatBackgroundedBashResult(resolvedTarget string, status TaskStatus, daem
 	if res.NextOffset > 0 {
 		meta["next_offset"] = strconv.FormatInt(res.NextOffset, 10)
 	}
+	if res.TotalBytes > 0 {
+		meta["total_bytes"] = strconv.FormatInt(res.TotalBytes, 10)
+	}
 	if res.BlobActionID != "" {
 		meta["blob_action_id"] = res.BlobActionID
 	}
@@ -270,6 +274,9 @@ func formatBackgroundedBashResult(resolvedTarget string, status TaskStatus, daem
 	}
 	if res.NextOffset > 0 {
 		fmt.Fprintf(&b, "\nnext_offset: %d", res.NextOffset)
+	}
+	if res.TotalBytes > 0 {
+		fmt.Fprintf(&b, "\ntotal_bytes: %d", res.TotalBytes)
 	}
 	if res.Truncated {
 		b.WriteString("\ntruncated: true")
@@ -319,6 +326,9 @@ func formatForegroundBashResult(resolvedTarget string, status TaskStatus, daemon
 	if res.NextOffset > 0 {
 		meta["next_offset"] = strconv.FormatInt(res.NextOffset, 10)
 	}
+	if res.TotalBytes > 0 {
+		meta["total_bytes"] = strconv.FormatInt(res.TotalBytes, 10)
+	}
 	if res.BlobActionID != "" {
 		meta["blob_action_id"] = res.BlobActionID
 	}
@@ -348,6 +358,9 @@ func formatForegroundBashResult(resolvedTarget string, status TaskStatus, daemon
 	if res.NextOffset > 0 {
 		fmt.Fprintf(&b, "\nnext_offset: %d", res.NextOffset)
 	}
+	if res.TotalBytes > 0 {
+		fmt.Fprintf(&b, "\ntotal_bytes: %d", res.TotalBytes)
+	}
 	if res.Truncated {
 		b.WriteString("\ntruncated: true")
 	}
@@ -357,6 +370,12 @@ func formatForegroundBashResult(resolvedTarget string, status TaskStatus, daemon
 	switch {
 	case res.Truncated && res.BlobActionID != "":
 		fmt.Fprintf(&b, "\nhint: Output was truncated. Use read with path=\"blob://%s\" to inspect the full output.", res.BlobActionID)
+	case res.Truncated && res.TotalBytes > 0 && res.NextOffset >= res.TotalBytes:
+		if res.OutputOffset > 0 {
+			fmt.Fprintf(&b, "\nhint: Earlier output (bytes 0-%d) was evicted from the ring buffer; showing the retained tail through EOF.", res.OutputOffset)
+		} else {
+			b.WriteString("\nhint: Earlier output was truncated/evicted from the output buffer; output has reached EOF.")
+		}
 	case res.Truncated && res.TaskID != "" && res.NextOffset > 0:
 		fmt.Fprintf(&b, "\nhint: Output was truncated. Use the task tool with action=\"output\", task_id=%q, offset=%d to read remaining output.", res.TaskID, res.NextOffset)
 	}

@@ -70,21 +70,31 @@ func TestTaskTool_DefinitionSchemaEnumsAndClassifyCall(t *testing.T) {
 	}
 
 	var parsedSchema struct {
-		Type                 string         `json:"type"`
-		Properties           map[string]any `json:"properties"`
-		Required             []string       `json:"required"`
-		AdditionalProperties bool           `json:"additionalProperties"`
+		Type       string `json:"type"`
+		Properties map[string]struct {
+			Type string   `json:"type"`
+			Enum []string `json:"enum"`
+		} `json:"properties"`
+		Required             []string `json:"required"`
+		AdditionalProperties *bool    `json:"additionalProperties"`
 	}
 	if err := json.Unmarshal(tt.Schema(), &parsedSchema); err != nil {
 		t.Fatalf("unmarshal task schema: %v", err)
 	}
-	if parsedSchema.Type != "object" || parsedSchema.AdditionalProperties {
+	if parsedSchema.Type != "object" || parsedSchema.AdditionalProperties == nil || *parsedSchema.AdditionalProperties {
 		t.Fatalf("unexpected task schema envelope: %+v", parsedSchema)
+	}
+	if !slices.Equal(parsedSchema.Required, []string{"action"}) {
+		t.Fatalf("task schema required = %v, want [action]", parsedSchema.Required)
 	}
 	for _, field := range []string{"action", "task_id", "offset", "limit_bytes", "data", "append_newline", "include_finished"} {
 		if _, ok := parsedSchema.Properties[field]; !ok {
 			t.Errorf("task schema missing property %q", field)
 		}
+	}
+	wantActions := []string{"list", "status", "output", "input", "stop"}
+	if !slices.Equal(parsedSchema.Properties["action"].Enum, wantActions) {
+		t.Fatalf("task schema action.enum = %v, want %v", parsedSchema.Properties["action"].Enum, wantActions)
 	}
 
 	// Enum helpers.
@@ -408,7 +418,7 @@ func TestTaskTool_ExecuteAllFiveActions(t *testing.T) {
 		t.Fatalf("evicted EOF output = (%+v, %v)", evictedEOF, err)
 	}
 
-	// 4) input: default append_newline, already-terminated newline, empty Enter, explicit false, and fallback bytes_written.
+	// 4) input: default append_newline, already-terminated newline, empty Enter, explicit false, and truthful zero bytes_written.
 	inputCases := []struct {
 		input      string
 		wantData   string
@@ -419,7 +429,7 @@ func TestTaskTool_ExecuteAllFiveActions(t *testing.T) {
 		{`{"action":"input","task_id":"tsk_1","data":"yes\n"}`, "yes\n", "4", "true"},
 		{`{"action":"input","task_id":"tsk_1","data":""}`, "\n", "1", "true"},
 		{`{"action":"input","task_id":"tsk_1","data":"raw","append_newline":false}`, "raw", "3", "false"},
-		{`{"action":"input","task_id":"tsk_zero_bytes","data":"ok"}`, "ok\n", "3", "true"},
+		{`{"action":"input","task_id":"tsk_zero_bytes","data":"ok"}`, "ok\n", "0", "true"},
 	}
 	for i, tc := range inputCases {
 		r, err := tt.Execute(ctx, core.Call{SessionID: "sess_in", Input: json.RawMessage(tc.input)})
@@ -431,6 +441,9 @@ func TestTaskTool_ExecuteAllFiveActions(t *testing.T) {
 		}
 		if r.Metadata["bytes_written"] != tc.wantBytes || r.Metadata["append_newline"] != tc.wantAppend {
 			t.Fatalf("input[%d] metadata = %+v, want bytes=%s append=%s", i, r.Metadata, tc.wantBytes, tc.wantAppend)
+		}
+		if !strings.Contains(r.Output, "bytes_written: "+tc.wantBytes) {
+			t.Fatalf("input[%d] output missing bytes_written: %s:\n%s", i, tc.wantBytes, r.Output)
 		}
 	}
 
@@ -620,24 +633,48 @@ func TestInvariant_BashAndTaskProfilePolicyAndActionExecutor(t *testing.T) {
 	release := make(chan struct{})
 
 	tt := tools.NewTaskTool(stubTaskManager{
-		listFn: func(_ context.Context, _ tools.ListTasksRequest) (tools.ListTasksResult, error) {
+		listFn: func(c context.Context, _ tools.ListTasksRequest) (tools.ListTasksResult, error) {
 			if concurrentGate.Load() {
-				entered <- struct{}{}
-				<-release
+				select {
+				case entered <- struct{}{}:
+				case <-c.Done():
+					return tools.ListTasksResult{}, c.Err()
+				}
+				select {
+				case <-release:
+				case <-c.Done():
+					return tools.ListTasksResult{}, c.Err()
+				}
 			}
 			return tools.ListTasksResult{Tasks: []tools.TaskInfo{{TaskID: "tsk_1", Status: tools.TaskStatusRunning}}}, nil
 		},
-		getFn: func(_ context.Context, req tools.GetTaskRequest) (tools.TaskInfo, error) {
+		getFn: func(c context.Context, req tools.GetTaskRequest) (tools.TaskInfo, error) {
 			if concurrentGate.Load() {
-				entered <- struct{}{}
-				<-release
+				select {
+				case entered <- struct{}{}:
+				case <-c.Done():
+					return tools.TaskInfo{}, c.Err()
+				}
+				select {
+				case <-release:
+				case <-c.Done():
+					return tools.TaskInfo{}, c.Err()
+				}
 			}
 			return tools.TaskInfo{TaskID: req.TaskID, Status: tools.TaskStatusRunning}, nil
 		},
-		outputFn: func(_ context.Context, req tools.ReadTaskOutputRequest) (tools.ReadTaskOutputResult, error) {
+		outputFn: func(c context.Context, req tools.ReadTaskOutputRequest) (tools.ReadTaskOutputResult, error) {
 			if concurrentGate.Load() {
-				entered <- struct{}{}
-				<-release
+				select {
+				case entered <- struct{}{}:
+				case <-c.Done():
+					return tools.ReadTaskOutputResult{}, c.Err()
+				}
+				select {
+				case <-release:
+				case <-c.Done():
+					return tools.ReadTaskOutputResult{}, c.Err()
+				}
 			}
 			return tools.ReadTaskOutputResult{TaskID: req.TaskID, Status: tools.TaskStatusRunning, Output: "log\n", NextOffset: 4, TotalBytes: 4}, nil
 		},
@@ -821,28 +858,67 @@ func TestInvariant_BashAndTaskProfilePolicyAndActionExecutor(t *testing.T) {
 		t.Fatalf("CreateRun(full): %v", err)
 	}
 
+	stepCtx, cancelStep := context.WithTimeout(ctx, 5*time.Second)
+	var (
+		wg           sync.WaitGroup
+		enteredCount atomic.Int32
+		gateTimedOut atomic.Bool
+	)
+	defer func() {
+		cancelStep()
+		wg.Wait()
+	}()
+
 	concurrentGate.Store(true)
-	var wg sync.WaitGroup
 	wg.Add(1)
 	go func() {
 		defer wg.Done()
 		for range 3 {
-			<-entered
+			select {
+			case <-entered:
+				enteredCount.Add(1)
+			case <-stepCtx.Done():
+				gateTimedOut.Store(true)
+				close(release)
+				return
+			}
 		}
 		close(release)
 	}()
 
-	concResults := executeTestStep(ctx, t, st, exec, fullRun, 1, []model.ContentBlock{
+	concResults := executeTestStep(stepCtx, t, st, exec, fullRun, 1, []model.ContentBlock{
 		{Type: model.BlockTypeToolUse, ToolUseID: "u_c1", ToolName: "task", ToolInput: json.RawMessage(`{"action":"list"}`)},
 		{Type: model.BlockTypeToolUse, ToolUseID: "u_c2", ToolName: "task", ToolInput: json.RawMessage(`{"action":"status","task_id":"tsk_1"}`)},
 		{Type: model.BlockTypeToolUse, ToolUseID: "u_c3", ToolName: "task", ToolInput: json.RawMessage(`{"action":"output","task_id":"tsk_1"}`)},
 	})
 	wg.Wait()
+	cancelStep()
 	concurrentGate.Store(false)
+	if gateTimedOut.Load() || enteredCount.Load() != 3 {
+		t.Fatalf("read-only task actions failed to reach concurrent barrier before timeout: entered=%d/3 timedOut=%v results=%+v", enteredCount.Load(), gateTimedOut.Load(), concResults)
+	}
 	for i, blk := range concResults {
 		if blk.IsError {
 			t.Fatalf("concurrent task read-only result[%d] errored: %+v", i, blk)
 		}
+	}
+
+	// Verify the bounded barrier unblocks promptly on context deadline if concurrency were ever broken.
+	unreleased := make(chan struct{})
+	timeoutTT := tools.NewTaskTool(stubTaskManager{
+		listFn: func(c context.Context, _ tools.ListTasksRequest) (tools.ListTasksResult, error) {
+			select {
+			case <-unreleased:
+				return tools.ListTasksResult{}, nil
+			case <-c.Done():
+				return tools.ListTasksResult{}, c.Err()
+			}
+		},
+	})
+	shortCtx, cancelShort := context.WithTimeout(ctx, 20*time.Millisecond)
+	defer cancelShort()
+	if _, err := timeoutTT.Execute(shortCtx, core.Call{ToolName: tools.ToolNameTask, Input: json.RawMessage(`{"action":"list"}`)}); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("blocked read-only task call on expired context err = %v, want context.DeadlineExceeded", err)
 	}
 
 	// Step 2 under full profile: bash + task input + task stop all execute and persist SideEffect=true.
