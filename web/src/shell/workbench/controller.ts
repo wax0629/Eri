@@ -33,6 +33,7 @@ import {
   mergeLiveRun,
   mergeLiveSession,
   resolveModelLabel,
+  type DialogueMessageCache,
   type LiveAction,
   type LiveMessage,
   type LiveRun,
@@ -204,6 +205,13 @@ export class WorkbenchController {
   private projectMutationEpoch = 0;
   private activeRunIdBySession: Record<string, string> = {};
 
+  private dialogueMessageCache = new Map<string, DialogueMessageCache>();
+  private cachedActiveRawMessages: LiveMessage[] = [];
+  private cachedAllActions: LiveAction[] = [];
+  private streamEmitFrameId: number | null = null;
+  private streamEmitPending = false;
+  private streamEmitToken = 0;
+
   private cachedSnapshot: WorkbenchLiveSnapshot;
 
   constructor(options: WorkbenchControllerOptions = {}) {
@@ -226,7 +234,90 @@ export class WorkbenchController {
     this.onNotify?.(message);
   }
 
+  private getSessionMessageCache(sessionId: string): DialogueMessageCache {
+    let cache = this.dialogueMessageCache.get(sessionId);
+    if (!cache) {
+      cache = new Map();
+      this.dialogueMessageCache.set(sessionId, cache);
+    }
+    return cache;
+  }
+
+  private cancelScheduledStreamEmit() {
+    this.streamEmitToken += 1;
+    if (this.streamEmitFrameId !== null) {
+      if (typeof globalThis.cancelAnimationFrame === 'function') {
+        globalThis.cancelAnimationFrame(this.streamEmitFrameId);
+      }
+      this.streamEmitFrameId = null;
+    }
+    this.streamEmitPending = false;
+  }
+
+  private flushPendingStreamEmit() {
+    if (!this.streamEmitPending && this.streamEmitFrameId === null) {
+      return;
+    }
+    this.emitStreamDrafts();
+  }
+
+  private scheduleStreamEmit() {
+    if (typeof globalThis.requestAnimationFrame !== 'function') {
+      this.emitStreamDrafts();
+      return;
+    }
+    this.streamEmitPending = true;
+    if (this.streamEmitFrameId !== null) {
+      return;
+    }
+    const token = ++this.streamEmitToken;
+    const frameId = globalThis.requestAnimationFrame(() => {
+      if (token !== this.streamEmitToken) {
+        return;
+      }
+      this.streamEmitFrameId = null;
+      if (!this.streamEmitPending) {
+        return;
+      }
+      this.streamEmitPending = false;
+      this.emitStreamDrafts();
+    });
+    if (token === this.streamEmitToken && this.streamEmitPending) {
+      this.streamEmitFrameId = frameId;
+    }
+  }
+
+  private emitStreamDrafts() {
+    this.cancelScheduledStreamEmit();
+    const prev = this.cachedSnapshot;
+    const resolvedActiveId = prev.activeSessionId;
+    if (!resolvedActiveId) {
+      return;
+    }
+
+    const allDrafts = this.eventState ? [...this.eventState.drafts.values()] : [];
+    const nextActiveMessages = buildDialogueMessages(
+      resolvedActiveId,
+      this.cachedActiveRawMessages,
+      this.cachedAllActions,
+      allDrafts,
+      this.stepMeta,
+      prev.models,
+      this.getSessionMessageCache(resolvedActiveId)
+    );
+
+    this.cachedSnapshot = {
+      ...prev,
+      messagesBySession: { [resolvedActiveId]: nextActiveMessages },
+      activeMessages: nextActiveMessages,
+    };
+    for (const listener of this.listeners) {
+      listener();
+    }
+  }
+
   private emit() {
+    this.cancelScheduledStreamEmit();
     this.cachedSnapshot = this.computeSnapshot();
     for (const listener of this.listeners) {
       listener();
@@ -235,6 +326,7 @@ export class WorkbenchController {
 
   start(): () => void {
     this.stopStream?.();
+    this.flushPendingStreamEmit();
     this.stopStream = this.subscribeEvents<CoreSnapshot>({
       load: (snapApi) => this.loadSnapshot(snapApi),
       onSnapshot: (state, snap) => this.handleSnapshot(state, snap),
@@ -248,6 +340,7 @@ export class WorkbenchController {
     return () => {
       this.stopStream?.();
       this.stopStream = null;
+      this.flushPendingStreamEmit();
     };
   }
 
@@ -445,6 +538,7 @@ export class WorkbenchController {
     this.hydratedBySession.clear();
     this.hydratedSessionIds.clear();
     this.hydratingSessionIds.clear();
+    this.dialogueMessageCache.clear();
     if (snap.loadedSessionId) {
       this.hydratedSessionIds.add(snap.loadedSessionId);
     }
@@ -551,8 +645,26 @@ export class WorkbenchController {
   }
 
   private handleEvent(state: EventState, event: EriEvent) {
+    const wasConnected = this.runtimeConnected;
+    const prevDrafts = this.eventState?.drafts;
     this.eventState = state;
     this.runtimeConnected = true;
+
+    if (event.type === 'run.stream') {
+      if (!wasConnected) {
+        this.emit();
+        return;
+      }
+      if (event.session_id !== this.cachedSnapshot.activeSessionId || state.drafts === prevDrafts) {
+        return;
+      }
+      if (event.stream.type === 'error') {
+        this.emitStreamDrafts();
+        return;
+      }
+      this.scheduleStreamEmit();
+      return;
+    }
 
     switch (event.type) {
       case 'resync_required': {
@@ -636,6 +748,7 @@ export class WorkbenchController {
           this.hydratedBySession.delete(sid);
           this.hydratedSessionIds.delete(sid);
           this.hydratingSessionIds.delete(sid);
+          this.dialogueMessageCache.delete(sid);
           this.trackedSteers.delete(sid);
           this.pendingRetrySubmission.delete(sid);
           if (this.activeSessionId === sid) {
@@ -782,17 +895,23 @@ export class WorkbenchController {
 
     const allActions = [...mergedActions.values()];
     const allDrafts = this.eventState ? [...this.eventState.drafts.values()] : [];
+    this.cachedAllActions = allActions;
 
     const messagesBySession: Record<string, Message[]> = {};
     if (resolvedActiveId) {
+      const activeRawMessages = this.collectMergedMessagesForSession(resolvedActiveId);
+      this.cachedActiveRawMessages = activeRawMessages;
       messagesBySession[resolvedActiveId] = buildDialogueMessages(
         resolvedActiveId,
-        this.collectMergedMessagesForSession(resolvedActiveId),
+        activeRawMessages,
         allActions,
         allDrafts,
         this.stepMeta,
-        models
+        models,
+        this.getSessionMessageCache(resolvedActiveId)
       );
+    } else {
+      this.cachedActiveRawMessages = [];
     }
 
     const activeMessages = resolvedActiveId ? (messagesBySession[resolvedActiveId] ?? []) : [];
@@ -883,6 +1002,7 @@ export class WorkbenchController {
     }
     this.explicitDraft = false;
     if (sessionId === this.activeSessionId) {
+      this.flushPendingStreamEmit();
       if (
         this.hydratedSessionIds.has(sessionId) ||
         this.hydratingSessionIds.has(sessionId)
@@ -1177,6 +1297,7 @@ export class WorkbenchController {
       this.hydratedBySession.delete(sessionId);
       this.hydratedSessionIds.delete(sessionId);
       this.hydratingSessionIds.delete(sessionId);
+      this.dialogueMessageCache.delete(sessionId);
       this.trackedSteers.delete(sessionId);
       this.pendingRetrySubmission.delete(sessionId);
       if (this.activeSessionId === sessionId) {

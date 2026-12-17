@@ -1,6 +1,13 @@
-import { useEffect, useRef, type ReactNode } from 'react';
+import { memo, useCallback, useEffect, useMemo, useRef, type ReactNode } from 'react';
 import { AlertCircle, GitFork } from 'lucide-react';
-import { useWorkbench, type Message } from '../../types/eri';
+import {
+  useWorkbench,
+  type Message,
+  type PackDefinition,
+  type PackId,
+  type Session,
+  type ThemeMode,
+} from '../../types/eri';
 import { MarkdownContent } from './MarkdownContent';
 import { ThinkingBlock, TurnActionsList } from './ActionBlocks';
 import { ComposerBar } from './ComposerBar';
@@ -30,8 +37,27 @@ function renderUserInline(text: string): ReactNode[] {
   });
 }
 
-function MessageTurnView({ message }: { message: Message }) {
-  const { activeSession, forkSessionAtMessage, forkSessionFromStep } = useWorkbench();
+export interface MessageTurnViewProps {
+  message: Message;
+  canForkSession: boolean;
+  actionSession?: Session;
+  actionTheme?: ThemeMode;
+  actionPacks?: PackDefinition[];
+  actionEnabledPacks?: Record<PackId, boolean>;
+  forkSessionAtMessage?: (message: Message) => Promise<Session | null>;
+  forkSessionFromStep: (stepNumber: number) => Session | Promise<Session | null>;
+}
+
+export const MessageTurnView = memo(function MessageTurnView({
+  message,
+  canForkSession,
+  actionSession,
+  actionTheme,
+  actionPacks,
+  actionEnabledPacks,
+  forkSessionAtMessage,
+  forkSessionFromStep,
+}: MessageTurnViewProps) {
   const isUser = message.role === 'user';
 
   const handleFork = () => {
@@ -42,7 +68,7 @@ function MessageTurnView({ message }: { message: Message }) {
     }
   };
 
-  const canFork = !message.isStreaming && Boolean(activeSession.id);
+  const canFork = !message.isStreaming && canForkSession;
 
   const isSteer =
     isUser &&
@@ -158,8 +184,14 @@ function MessageTurnView({ message }: { message: Message }) {
           />
         )}
 
-        {message.actions && message.actions.length > 0 && (
-          <TurnActionsList actions={message.actions} session={activeSession} />
+        {message.actions && message.actions.length > 0 && actionSession && (
+          <TurnActionsList
+            actions={message.actions}
+            session={actionSession}
+            theme={actionTheme}
+            packs={actionPacks}
+            enabledPacks={actionEnabledPacks}
+          />
         )}
 
         {message.content && <MarkdownContent content={message.content} />}
@@ -211,7 +243,7 @@ function MessageTurnView({ message }: { message: Message }) {
       )}
     </article>
   );
-}
+});
 
 export function DialogueView() {
   const {
@@ -222,6 +254,10 @@ export function DialogueView() {
     draftProjectId,
     activeMessages,
     selectSession,
+    forkSessionAtMessage,
+    forkSessionFromStep,
+    packs,
+    enabledPacks,
     initialLoading,
     sessionLoading,
     resyncing,
@@ -236,6 +272,21 @@ export function DialogueView() {
   const scrollContainerRef = useRef<HTMLDivElement | null>(null);
   const scrollContentRef = useRef<HTMLDivElement | null>(null);
   const isNearBottomRef = useRef(true);
+  const lastScrollTopRef = useRef(0);
+  const streamScrollFrameRef = useRef<number | null>(null);
+
+  const codingEnabled = Boolean(enabledPacks?.coding);
+  const inspectorEnabled = Boolean(enabledPacks?.inspector);
+  const automationEnabled = Boolean(enabledPacks?.automation);
+  const stableEnabledPacks = useMemo<Record<PackId, boolean>>(
+    () => ({
+      coding: codingEnabled,
+      inspector: inspectorEnabled,
+      automation: automationEnabled,
+    }),
+    [codingEnabled, inspectorEnabled, automationEnabled]
+  );
+  const canForkSession = Boolean(activeSession.id);
 
   const hasStreamingDraft = activeMessages.some((m) => m.isStreaming);
   const lastMsg = activeMessages.at(-1);
@@ -243,17 +294,58 @@ export function DialogueView() {
     ? `${lastMsg.content.length}:${lastMsg.thinking?.content.length ?? 0}:${lastMsg.actions?.length ?? 0}:${(lastMsg.actions ?? []).reduce((sum, a) => sum + (a.outputPreview?.length ?? 0) + a.argsSummary.length, 0)}`
     : '';
 
+  const cancelScheduledStreamScroll = useCallback(() => {
+    if (streamScrollFrameRef.current !== null) {
+      if (typeof globalThis.cancelAnimationFrame === 'function') {
+        globalThis.cancelAnimationFrame(streamScrollFrameRef.current);
+      }
+      streamScrollFrameRef.current = null;
+    }
+  }, []);
+
+  const scheduleStreamScrollToBottom = useCallback(() => {
+    if (!isNearBottomRef.current) return;
+    if (typeof globalThis.requestAnimationFrame !== 'function') {
+      const el = scrollContainerRef.current;
+      if (el) {
+        el.scrollTop = el.scrollHeight;
+        lastScrollTopRef.current = el.scrollTop;
+      }
+      return;
+    }
+    if (streamScrollFrameRef.current !== null) return;
+    streamScrollFrameRef.current = globalThis.requestAnimationFrame(() => {
+      streamScrollFrameRef.current = null;
+      const el = scrollContainerRef.current;
+      if (el && isNearBottomRef.current) {
+        el.scrollTop = el.scrollHeight;
+        lastScrollTopRef.current = el.scrollTop;
+      }
+    });
+  }, []);
+
+  useEffect(() => cancelScheduledStreamScroll, [cancelScheduledStreamScroll]);
+
   const handleScroll = () => {
     const el = scrollContainerRef.current;
     if (!el) return;
-    isNearBottomRef.current = el.scrollHeight - el.scrollTop - el.clientHeight < 120;
+    const currentTop = el.scrollTop;
+    const scrolledUp = currentTop < lastScrollTopRef.current - 1;
+    lastScrollTopRef.current = currentTop;
+    const nearBottom = el.scrollHeight - currentTop - el.clientHeight < 120;
+    if (nearBottom) {
+      isNearBottomRef.current = true;
+    } else if (scrolledUp) {
+      isNearBottomRef.current = false;
+      cancelScheduledStreamScroll();
+    }
   };
 
   /*
    * 滚动跟随策略：
    * - 切入已有会话（含首次挂载打开已有会话或异步历史加载完成）时，自动直达底部查看最新消息；
    * - 同一会话追加新消息或运行启动时，平滑滚动到底部；
-   * - 流式增量与内容增高期间，仅在用户停留在底部附近时跟随，不打断向上翻看历史。
+   * - 流式增量与内容增高期间，合并至单次 requestAnimationFrame 跟随，避免逐 token 强制同步回流。
    */
   const prevSessionIdRef = useRef<string | null>(null);
   const prevMessageCountRef = useRef(activeMessages.length);
@@ -274,6 +366,7 @@ export function DialogueView() {
 
     if (sessionChanged) {
       pendingBottomScrollSessionRef.current = activeSession.id || null;
+      cancelScheduledStreamScroll();
     }
 
     if (!el) return;
@@ -287,19 +380,28 @@ export function DialogueView() {
         return;
       }
       pendingBottomScrollSessionRef.current = null;
+      cancelScheduledStreamScroll();
       el.scrollTop = el.scrollHeight;
+      lastScrollTopRef.current = el.scrollTop;
       isNearBottomRef.current = true;
       return;
     }
 
     if (sessionChanged) {
       el.scrollTop = 0;
+      lastScrollTopRef.current = 0;
       isNearBottomRef.current = true;
+    } else if (hasStreamingDraft && (messageAppended || runStarted)) {
+      isNearBottomRef.current = true;
+      scheduleStreamScrollToBottom();
     } else if (messageAppended || runStarted) {
+      cancelScheduledStreamScroll();
       isNearBottomRef.current = true;
       el.scrollTo({ top: el.scrollHeight, behavior: 'smooth' });
     } else if (hasStreamingDraft && isNearBottomRef.current) {
-      el.scrollTop = el.scrollHeight;
+      scheduleStreamScrollToBottom();
+    } else if (!hasStreamingDraft) {
+      cancelScheduledStreamScroll();
     }
   }, [
     activeMessages.length,
@@ -309,6 +411,8 @@ export function DialogueView() {
     activeSession.id,
     initialLoading,
     sessionLoading,
+    cancelScheduledStreamScroll,
+    scheduleStreamScrollToBottom,
   ]);
 
   useEffect(() => {
@@ -317,12 +421,15 @@ export function DialogueView() {
     if (!contentEl || !containerEl || typeof ResizeObserver === 'undefined') return;
     const observer = new ResizeObserver(() => {
       if (hasStreamingDraft && isNearBottomRef.current) {
-        containerEl.scrollTop = containerEl.scrollHeight;
+        scheduleStreamScrollToBottom();
       }
     });
     observer.observe(contentEl);
-    return () => observer.disconnect();
-  }, [hasStreamingDraft]);
+    return () => {
+      observer.disconnect();
+      cancelScheduledStreamScroll();
+    };
+  }, [hasStreamingDraft, scheduleStreamScrollToBottom, cancelScheduledStreamScroll]);
 
   const emptyMarkSrc =
     theme === 'dark' ? '/brand/svg/eri-icon-macos.svg' : '/brand/svg/eri-mark.svg';
@@ -539,9 +646,22 @@ export function DialogueView() {
               )
             ) : (
               <>
-                {activeMessages.map((msg) => (
-                  <MessageTurnView key={msg.renderKey ?? msg.id} message={msg} />
-                ))}
+                {activeMessages.map((msg) => {
+                  const hasActions = Boolean(msg.actions && msg.actions.length > 0);
+                  return (
+                    <MessageTurnView
+                      key={msg.renderKey ?? msg.id}
+                      message={msg}
+                      canForkSession={canForkSession}
+                      actionSession={hasActions ? activeSession : undefined}
+                      actionTheme={hasActions ? theme : undefined}
+                      actionPacks={hasActions ? packs : undefined}
+                      actionEnabledPacks={hasActions ? stableEnabledPacks : undefined}
+                      forkSessionAtMessage={forkSessionAtMessage}
+                      forkSessionFromStep={forkSessionFromStep}
+                    />
+                  );
+                })}
 
                 {isRunActive && !hasStreamingDraft && (
                   <article className="space-y-1.5" data-running-indicator="true">

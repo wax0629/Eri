@@ -1,7 +1,9 @@
-import { isValidElement, useState, type ReactNode } from 'react';
+import { isValidElement, memo, useState, type ReactNode } from 'react';
 import ReactMarkdown, { type Components } from 'react-markdown';
 import remarkGfm from 'remark-gfm';
 import { Check, Copy, ExternalLink, Image as ImageIcon } from 'lucide-react';
+
+const REMARK_PLUGINS = [remarkGfm];
 
 /* ============================================================================
  * 零闪烁轻量语法着色（完全遵循「冷瓷白 × 雾银灰 / 曜石黑 × 冷石墨」矿物语义色令牌）
@@ -133,7 +135,7 @@ interface CodeBlockProps {
   language: string;
 }
 
-export function EditorialCodeBlock({ code, language }: CodeBlockProps) {
+export const EditorialCodeBlock = memo(function EditorialCodeBlock({ code, language }: CodeBlockProps) {
   const [copied, setCopied] = useState(false);
   const normalized = code.replace(/\n$/, '');
   const lines = normalized.split('\n');
@@ -208,7 +210,7 @@ export function EditorialCodeBlock({ code, language }: CodeBlockProps) {
       </div>
     </div>
   );
-}
+});
 
 function extractTextFromChildren(node: ReactNode): string {
   if (typeof node === 'string' || typeof node === 'number') {
@@ -447,15 +449,15 @@ const markdownComponents: Components = {
  * 不再对正文设置 68ch 宽度上限：720px 主列下 15px 中文约 46 字/行，阅读舒适；
  * 段落、代码块、Diff 卡片、UNKNOWN 卡片与输入框共享同一条 720px 右边线。
  */
-export function MarkdownContent({ content }: { content: string }) {
+export const MarkdownContent = memo(function MarkdownContent({ content }: { content: string }) {
   return (
     <div className="w-full min-w-0 break-words">
-      <ReactMarkdown remarkPlugins={[remarkGfm]} components={markdownComponents}>
+      <ReactMarkdown remarkPlugins={REMARK_PLUGINS} components={markdownComponents}>
         {content}
       </ReactMarkdown>
     </div>
   );
-}
+});
 
 const thinkingMarkdownComponents: Components = {
   p: ({ children }) => (
@@ -560,12 +562,12 @@ const thinkingMarkdownComponents: Components = {
   ),
 };
 
-export function ThinkingMarkdown({ content }: { content: string }) {
+export const ThinkingMarkdown = memo(function ThinkingMarkdown({ content }: { content: string }) {
   return (
     <div className="w-full min-w-0 break-words">
-      <ReactMarkdown remarkPlugins={[remarkGfm]} components={thinkingMarkdownComponents}>
+      <ReactMarkdown remarkPlugins={REMARK_PLUGINS} components={thinkingMarkdownComponents}>
         {content}
       </ReactMarkdown>
     </div>
   );
-}
+});

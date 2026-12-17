@@ -1,6 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { EriEvent } from '../../api/sync';
 import type * as DTO from '../../api/types';
+import { buildDialogueMessages, type DialogueMessageCache } from './adapters';
 import { WorkbenchController } from './controller';
 
 class FakeEventSource extends EventTarget {
@@ -1759,5 +1760,468 @@ describe('WorkbenchController live integration', () => {
     });
     expect(controller.getSnapshot().activeSession.modelId).toBe('openai/o4-mini');
     expect(controller.getSnapshot().activeSession.thinkingLevel).toBe('low');
+  });
+
+  it('coalesces same-frame run.stream deltas via requestAnimationFrame, keeps history refs stable, and flushes immediately on boundaries, session switch, and teardown', async () => {
+    const sess1 = makeSession({ id: 'ses_long', title: '长会话流式压测' });
+    const sess2 = makeSession({ id: 'ses_other', title: '另一会话', updated_at: '2026-12-13T08:00:00Z' });
+    const historyMessages: DTO.Message[] = [];
+    for (let i = 1; i <= 42; i++) {
+      const isUser = i % 2 === 1;
+      historyMessages.push({
+        id: `msg_hist_${i}`,
+        session_id: 'ses_long',
+        seq: i,
+        run_id: `run_hist_${Math.ceil(i / 2)}`,
+        step_no: isUser ? 0 : 1,
+        role: isUser ? 'user' : 'assistant',
+        provider: isUser ? undefined : 'anthropic',
+        model: isUser ? undefined : 'claude-sonnet-4-5',
+        content: isUser
+          ? [{ type: 'text', text: `历史提问 #${i}` }]
+          : [{ type: 'text', text: `## 历史回答 #${i}\n\n- 要点 ${i}` }],
+        usage: null,
+        cost: { status: 'unknown', cost_usd: null },
+        metadata: {},
+        created_at: `2026-12-13T09:${String(Math.floor(i / 2)).padStart(2, '0')}:00Z`,
+      });
+    }
+
+    let nextRafId = 0;
+    const pendingRafs = new Map<number, FrameRequestCallback>();
+    const rafSpy = vi.fn((cb: FrameRequestCallback) => {
+      const id = ++nextRafId;
+      pendingRafs.set(id, cb);
+      return id;
+    });
+    const cancelRafSpy = vi.fn((id: number) => {
+      pendingRafs.delete(id);
+    });
+    vi.stubGlobal('requestAnimationFrame', rafSpy);
+    vi.stubGlobal('cancelAnimationFrame', cancelRafSpy);
+
+    const flushFrame = () => {
+      const batch = [...pendingRafs.entries()];
+      pendingRafs.clear();
+      for (const [, cb] of batch) {
+        cb(performance.now());
+      }
+    };
+
+    const emptyUsageTotal: DTO.UsageSummary = {
+      tokens: {
+        uncached_input_tokens: 0,
+        cache_read_tokens: 0,
+        cache_write_tokens: 0,
+        output_tokens: 0,
+        reasoning_tokens: 0,
+      },
+      cost: { status: 'unknown', cost_usd: null },
+      known_cost_usd: 0,
+      unknown_cost_count: 0,
+      main_cache_read_tokens: 0,
+      main_cache_input_tokens: 0,
+      main_cache_hit_rate: null,
+      call_count: 0,
+    };
+
+    const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url === '/api/capabilities') return jsonRes(CAPS, { seq: 50 });
+      if (url === '/api/models') return jsonRes(MODELS, { seq: 50 });
+      if (url.startsWith('/api/projects')) return jsonRes(pageBody([]), { seq: 50 });
+      if (url.startsWith('/api/sessions/ses_long/messages')) {
+        return jsonRes(pageBody(historyMessages), { seq: 50 });
+      }
+      if (url.startsWith('/api/sessions/ses_long/runs')) return jsonRes(pageBody([]), { seq: 50 });
+      if (url.startsWith('/api/runs/run_hist_') && url.endsWith('/actions')) {
+        return jsonRes({ run_id: 'run_hist', actions: [] }, { seq: 50 });
+      }
+      if (url.startsWith('/api/sessions/ses_other/messages')) {
+        return jsonRes(pageBody([]), { seq: 50 });
+      }
+      if (url.startsWith('/api/sessions/ses_other/runs')) return jsonRes(pageBody([]), { seq: 50 });
+      if (url.startsWith('/api/sessions')) return jsonRes(pageBody([sess1, sess2]), { seq: 50 });
+      throw new Error(`Unexpected: ${url}`);
+    });
+    vi.stubGlobal('fetch', fetchMock);
+
+    const controller = new WorkbenchController();
+    stop = controller.start();
+    const es = await waitForSSE(0);
+
+    const initialSnap = controller.getSnapshot();
+    expect(initialSnap.activeMessages).toHaveLength(42);
+    const baselineHistoryRefs = initialSnap.activeMessages.slice();
+
+    const listener = vi.fn();
+    const unsubscribe = controller.subscribe(listener);
+
+    // 1. Lifecycle boundary events flush immediately without scheduling rAF.
+    es.emit('run.started', 51, {
+      session_id: 'ses_long',
+      run_id: 'run_stream_1',
+      data: {
+        run_id: 'run_stream_1',
+        session_id: 'ses_long',
+        status: 'running',
+        current_step: 1,
+        epoch: 1,
+        usage_total: emptyUsageTotal,
+      },
+    });
+    es.emit('run.step.started', 52, {
+      session_id: 'ses_long',
+      run_id: 'run_stream_1',
+      step_no: 1,
+      data: {
+        session_id: 'ses_long',
+        run_id: 'run_stream_1',
+        step_no: 1,
+        provider: 'anthropic',
+        model: 'claude-sonnet-4-5',
+        wire_api: 'anthropic-messages',
+      },
+    });
+    expect(listener).toHaveBeenCalledTimes(2);
+    expect(pendingRafs.size).toBe(0);
+    const activeSessionBeforeStream = controller.getSnapshot().activeSession;
+
+    // 2. 24 consecutive run.stream deltas in one frame coalesce into a single rAF emit.
+    listener.mockClear();
+    rafSpy.mockClear();
+    let seq = 53;
+    for (let i = 0; i < 12; i++) {
+      es.emit('run.stream', seq++, {
+        session_id: 'ses_long',
+        run_id: 'run_stream_1',
+        step_no: 1,
+        stream: { type: 'thinking_delta', delta: `思${i}` },
+      });
+    }
+    for (let i = 0; i < 12; i++) {
+      es.emit('run.stream', seq++, {
+        session_id: 'ses_long',
+        run_id: 'run_stream_1',
+        step_no: 1,
+        stream: { type: 'text_delta', delta: `字${i}` },
+      });
+    }
+    // Background session run.stream does not schedule extra emissions either.
+    es.emit('run.stream', seq++, {
+      session_id: 'ses_other',
+      run_id: 'run_bg',
+      step_no: 1,
+      stream: { type: 'text_delta', delta: 'ignored' },
+    });
+
+    expect(listener).toHaveBeenCalledTimes(0);
+    expect(rafSpy).toHaveBeenCalledTimes(1);
+    expect(pendingRafs.size).toBe(1);
+
+    flushFrame();
+    expect(listener).toHaveBeenCalledTimes(1);
+    expect(pendingRafs.size).toBe(0);
+
+    const streamedSnap = controller.getSnapshot();
+    expect(streamedSnap.activeSession).toBe(activeSessionBeforeStream);
+    expect(streamedSnap.activeMessages).toHaveLength(43);
+    for (let i = 0; i < 42; i++) {
+      expect(streamedSnap.activeMessages[i]).toBe(baselineHistoryRefs[i]);
+    }
+    expect(streamedSnap.activeMessages[42].thinking?.content).toBe(
+      Array.from({ length: 12 }, (_, i) => `思${i}`).join('')
+    );
+    expect(streamedSnap.activeMessages[42].content).toBe(
+      Array.from({ length: 12 }, (_, i) => `字${i}`).join('')
+    );
+
+    // 3. Pending rAF is cancelled and immediately flushed on message.appended boundary.
+    listener.mockClear();
+    cancelRafSpy.mockClear();
+    es.emit('run.stream', seq++, {
+      session_id: 'ses_long',
+      run_id: 'run_stream_1',
+      step_no: 1,
+      stream: { type: 'text_delta', delta: '尾段' },
+    });
+    expect(pendingRafs.size).toBe(1);
+    expect(listener).toHaveBeenCalledTimes(0);
+
+    es.emit('message.appended', seq++, {
+      session_id: 'ses_long',
+      run_id: 'run_stream_1',
+      step_no: 1,
+      data: {
+        message_id: 'msg_committed_1',
+        session_id: 'ses_long',
+        seq: 43,
+        run_id: 'run_stream_1',
+        step_no: 1,
+        role: 'assistant',
+        provider: 'anthropic',
+        model: 'claude-sonnet-4-5',
+        stop_reason: 'stop',
+        content: [{ type: 'text', text: '完整落盘回答' }],
+        cost: { status: 'unknown', cost_usd: null },
+      },
+    });
+    expect(cancelRafSpy).toHaveBeenCalledTimes(1);
+    expect(pendingRafs.size).toBe(0);
+    expect(listener).toHaveBeenCalledTimes(1);
+    expect(controller.getSnapshot().activeMessages[42].id).toBe('msg_committed_1');
+    expect(controller.getSnapshot().activeMessages[42].isStreaming).toBeFalsy();
+    for (let i = 0; i < 42; i++) {
+      expect(controller.getSnapshot().activeMessages[i]).toBe(baselineHistoryRefs[i]);
+    }
+
+    // 4. Pending rAF is cancelled and immediately flushed on action.updated and run.finished.
+    es.emit('run.step.started', seq++, {
+      session_id: 'ses_long',
+      run_id: 'run_stream_1',
+      step_no: 2,
+      data: {
+        session_id: 'ses_long',
+        run_id: 'run_stream_1',
+        step_no: 2,
+        provider: 'anthropic',
+        model: 'claude-sonnet-4-5',
+        wire_api: 'anthropic-messages',
+      },
+    });
+    es.emit('run.stream', seq++, {
+      session_id: 'ses_long',
+      run_id: 'run_stream_1',
+      step_no: 2,
+      stream: { type: 'text_delta', delta: '第二轮前导' },
+    });
+    expect(pendingRafs.size).toBe(1);
+
+    es.emit('action.updated', seq++, {
+      session_id: 'ses_long',
+      run_id: 'run_stream_1',
+      step_no: 2,
+      data: {
+        action_id: 'act_step_2',
+        action_index: 0,
+        tool_use_id: 'tu_2',
+        tool_name: 'read',
+        side_effect: false,
+        state: 'running',
+      },
+    });
+    expect(pendingRafs.size).toBe(0);
+    expect(controller.getSnapshot().activeMessages[43].content).toBe('第二轮前导');
+
+    es.emit('run.stream', seq++, {
+      session_id: 'ses_long',
+      run_id: 'run_stream_1',
+      step_no: 2,
+      stream: { type: 'text_delta', delta: '待结束' },
+    });
+    expect(pendingRafs.size).toBe(1);
+
+    es.emit('run.finished', seq++, {
+      session_id: 'ses_long',
+      run_id: 'run_stream_1',
+      data: {
+        run_id: 'run_stream_1',
+        session_id: 'ses_long',
+        status: 'completed',
+        current_step: 2,
+        epoch: 1,
+        usage_total: emptyUsageTotal,
+      },
+    });
+    expect(pendingRafs.size).toBe(0);
+    expect(controller.getSnapshot().isRunActive).toBe(false);
+
+    // 5. Pending rAF is cancelled on session switch and flushed cleanly on teardown (zero rAF leak).
+    es.emit('run.started', seq++, {
+      session_id: 'ses_long',
+      run_id: 'run_stream_2',
+      data: {
+        run_id: 'run_stream_2',
+        session_id: 'ses_long',
+        status: 'running',
+        current_step: 1,
+        epoch: 1,
+        usage_total: emptyUsageTotal,
+      },
+    });
+    es.emit('run.step.started', seq++, {
+      session_id: 'ses_long',
+      run_id: 'run_stream_2',
+      step_no: 1,
+      data: {
+        session_id: 'ses_long',
+        run_id: 'run_stream_2',
+        step_no: 1,
+      },
+    });
+    es.emit('run.stream', seq++, {
+      session_id: 'ses_long',
+      run_id: 'run_stream_2',
+      step_no: 1,
+      stream: { type: 'text_delta', delta: '切会话前未刷帧' },
+    });
+    expect(pendingRafs.size).toBe(1);
+    controller.selectSession('ses_other');
+    expect(pendingRafs.size).toBe(0);
+    expect(controller.getSnapshot().activeSessionId).toBe('ses_other');
+
+    // Switch back and queue another stream frame, then stop() -> flushes and leaves zero pending rAFs.
+    controller.selectSession('ses_long');
+    es.emit('run.stream', seq++, {
+      session_id: 'ses_long',
+      run_id: 'run_stream_2',
+      step_no: 1,
+      stream: { type: 'text_delta', delta: '+销毁前尾帧' },
+    });
+    expect(pendingRafs.size).toBe(1);
+    stop();
+    stop = undefined;
+    expect(pendingRafs.size).toBe(0);
+    expect(controller.getSnapshot().activeMessages.at(-1)?.content).toBe('切会话前未刷帧+销毁前尾帧');
+    unsubscribe();
+  });
+
+  it('caches committed dialogue messages across draft changes and invalidates only when a message action, tool_result, or model label changes', () => {
+    const cache: DialogueMessageCache = new Map();
+    const rawUser: DTO.Message = {
+      id: 'm_u1',
+      session_id: 'ses_cache',
+      seq: 1,
+      run_id: 'run_1',
+      step_no: 0,
+      role: 'user',
+      content: [{ type: 'text', text: '查看文件' }],
+      usage: null,
+      cost: { status: 'unknown', cost_usd: null },
+      metadata: {},
+      created_at: '2026-12-13T10:00:00Z',
+    };
+    const rawAssistant: DTO.Message = {
+      id: 'm_a1',
+      session_id: 'ses_cache',
+      seq: 2,
+      run_id: 'run_1',
+      step_no: 1,
+      role: 'assistant',
+      provider: 'anthropic',
+      model: 'claude-sonnet-4-5',
+      content: [
+        { type: 'text', text: '正在读取' },
+        { type: 'tool_use', tool_use_id: 'tu_1', tool_name: 'read', tool_input: { path: 'a.go' } },
+      ],
+      usage: null,
+      cost: { status: 'unknown', cost_usd: null },
+      metadata: {},
+      created_at: '2026-12-13T10:00:01Z',
+    };
+    const rawActionRunning = {
+      id: 'act_1',
+      session_id: 'ses_cache',
+      run_id: 'run_1',
+      message_id: 'm_a1',
+      step_no: 1,
+      action_index: 0,
+      tool_use_id: 'tu_1',
+      tool_name: 'read',
+      side_effect: false,
+      state: 'running' as const,
+    };
+    const models = [
+      {
+        id: 'anthropic/claude-sonnet-4-5',
+        label: 'Claude Sonnet 4.5',
+        provider: 'anthropic',
+        wireProtocol: 'Anthropic Messages',
+        contextWindow: '200K',
+      },
+    ];
+
+    const pass1 = buildDialogueMessages(
+      'ses_cache',
+      [rawUser, rawAssistant],
+      [rawActionRunning],
+      [{ session_id: 'ses_cache', run_id: 'run_1', step_no: 2, content: [{ type: 'text', text: 'a' }] }],
+      {},
+      models,
+      cache
+    );
+    const pass2 = buildDialogueMessages(
+      'ses_cache',
+      [rawUser, rawAssistant],
+      [rawActionRunning],
+      [{ session_id: 'ses_cache', run_id: 'run_1', step_no: 2, content: [{ type: 'text', text: 'ab' }] }],
+      {},
+      models,
+      cache
+    );
+    // Draft change keeps committed user & assistant references identical.
+    expect(pass2[0]).toBe(pass1[0]);
+    expect(pass2[1]).toBe(pass1[1]);
+    expect(pass2[2]).not.toBe(pass1[2]);
+
+    // Updating the action invalidates only the assistant message, leaving user cached.
+    const rawActionAccepted = {
+      ...rawActionRunning,
+      state: 'ACCEPTED' as const,
+      result_summary: 'ok',
+    };
+    const pass3 = buildDialogueMessages(
+      'ses_cache',
+      [rawUser, rawAssistant],
+      [rawActionAccepted],
+      [],
+      {},
+      models,
+      cache
+    );
+    expect(pass3[0]).toBe(pass1[0]);
+    expect(pass3[1]).not.toBe(pass1[1]);
+    expect(pass3[1].actions?.[0].state).toBe('ACCEPTED');
+
+    // Appending a paired tool_result invalidates only the assistant message.
+    const rawToolResult: DTO.Message = {
+      id: 'm_tr1',
+      session_id: 'ses_cache',
+      seq: 3,
+      run_id: 'run_1',
+      step_no: 1,
+      role: 'tool_result',
+      content: [{ type: 'tool_result', tool_use_id: 'tu_1', tool_output: 'package main' }],
+      usage: null,
+      cost: { status: 'unknown', cost_usd: null },
+      metadata: {},
+      created_at: '2026-12-13T10:00:02Z',
+    };
+    const pass4 = buildDialogueMessages(
+      'ses_cache',
+      [rawUser, rawAssistant, rawToolResult],
+      [rawActionAccepted],
+      [],
+      {},
+      models,
+      cache
+    );
+    expect(pass4[0]).toBe(pass1[0]);
+    expect(pass4[1]).not.toBe(pass3[1]);
+
+    // Updating model display label invalidates only the assistant message.
+    const renamedModels = [{ ...models[0], label: 'Claude Sonnet 4.5 (Updated)' }];
+    const pass5 = buildDialogueMessages(
+      'ses_cache',
+      [rawUser, rawAssistant, rawToolResult],
+      [rawActionAccepted],
+      [],
+      {},
+      renamedModels,
+      cache
+    );
+    expect(pass5[0]).toBe(pass1[0]);
+    expect(pass5[1]).not.toBe(pass4[1]);
+    expect(pass5[1].modelLabel).toBe('Claude Sonnet 4.5 (Updated)');
   });
 });
