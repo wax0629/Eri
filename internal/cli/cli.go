@@ -119,7 +119,12 @@ func runServe(ctx context.Context, args []string, stdout, stderr io.Writer) (cod
 	}
 	rt := host.Runtime
 
-	srv, err := server.New(rt, server.WithWorkspace(host.Workspace))
+	srv, err := server.New(
+		rt,
+		server.WithWorkspace(host.Workspace),
+		server.WithProcesses(host.Processes),
+		server.WithGit(host.Git),
+	)
 	if err != nil {
 		_, _ = fmt.Fprintf(stderr, "init server failed: %v\n", err)
 		return 1

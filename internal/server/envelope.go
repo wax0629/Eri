@@ -50,6 +50,12 @@ const (
 	ErrCodeWorkspaceMissing          = "workspace_missing"
 	ErrCodeDedicatedWorkspaceMissing = "dedicated_workspace_missing"
 	ErrCodeFileTooLarge              = "file_too_large"
+	ErrCodeNotGitRepo                = "not_git_repo"
+	ErrCodeGitUnavailable            = "git_unavailable"
+	ErrCodeWorktreeDirty             = "worktree_dirty"
+	ErrCodeWorktreeExists            = "worktree_exists"
+	ErrCodeWorktreeNotManaged        = "worktree_not_managed"
+	ErrCodeTaskNotRunning            = "task_not_running"
 	ErrCodeRateLimited               = "rate_limited"
 	ErrCodeUpstreamError             = "upstream_error"
 	ErrCodeRuntimeClosed             = "runtime_closed"
@@ -108,9 +114,10 @@ type domainErrorRule struct {
 
 // domainErrorRules maps domain sentinel errors to HTTP statuses and client-safe messages.
 // Ordering is significant: store.ErrStaleEpoch must precede store.ErrConflict, local
-// credential errors must precede model.ErrDiscoveryAuth, workspace.ErrBindingNotFound must
-// precede store.ErrNotFound, workspace.ErrDedicatedWorkspaceMissing must precede
-// workspace.ErrWorkspaceMissing, and workspace.ErrFileTooLarge must precede workspace.ErrInvalidInput.
+// credential errors must precede model.ErrDiscoveryAuth, workspace.ErrBindingNotFound and
+// workspace.ErrTaskNotFound must precede store.ErrNotFound, workspace.ErrDedicatedWorkspaceMissing
+// must precede workspace.ErrWorkspaceMissing, and workspace.ErrFileTooLarge and
+// workspace.ErrCommandInvalid must precede workspace.ErrInvalidInput.
 var domainErrorRules = []domainErrorRule{
 	{store.ErrStaleEpoch, http.StatusConflict, ErrCodeStaleEpoch, "run lease epoch is stale"},
 	{store.ErrIncompleteStep, http.StatusConflict, ErrCodeConflict, "cannot fork an incomplete step boundary"},
@@ -119,6 +126,8 @@ var domainErrorRules = []domainErrorRule{
 	{core.ErrRuntimeClosed, http.StatusServiceUnavailable, ErrCodeRuntimeClosed, "runtime is closed"},
 	{core.ErrEventBusClosed, http.StatusServiceUnavailable, ErrCodeRuntimeClosed, "runtime is closed"},
 	{store.ErrClosed, http.StatusServiceUnavailable, ErrCodeRuntimeClosed, "runtime is closed"},
+	{workspace.ErrProcessManagerClosed, http.StatusServiceUnavailable, ErrCodeRuntimeClosed, "runtime is closed"},
+	{workspace.ErrGitUnavailable, http.StatusServiceUnavailable, ErrCodeGitUnavailable, "git executable is unavailable on this host"},
 
 	{model.ErrAuthNotConfigured, http.StatusUnprocessableEntity, ErrCodeAuthNotConfigured, "authentication credential is not configured"},
 	{model.ErrMissingEnvVar, http.StatusUnprocessableEntity, ErrCodeAuthNotConfigured, "required environment variable is not set"},
@@ -127,11 +136,14 @@ var domainErrorRules = []domainErrorRule{
 	{workspace.ErrWorkspaceMissing, http.StatusUnprocessableEntity, ErrCodeWorkspaceMissing, "bound workspace directory is missing or inaccessible"},
 	{workspace.ErrWorkspaceUnbound, http.StatusUnprocessableEntity, ErrCodeWorkspaceUnbound, "no local workspace directory is bound"},
 	{workspace.ErrFileTooLarge, http.StatusUnprocessableEntity, ErrCodeFileTooLarge, "workspace file exceeds size limit"},
+	{workspace.ErrNotGitRepo, http.StatusUnprocessableEntity, ErrCodeNotGitRepo, "workspace directory is not a git repository"},
+	{workspace.ErrWorktreeNotManaged, http.StatusUnprocessableEntity, ErrCodeWorktreeNotManaged, "session workspace is not a managed git worktree"},
 
 	{model.ErrInvalidCredential, http.StatusBadRequest, ErrCodeInvalidInput, "invalid authentication credential"},
 	{model.ErrInvalidEnvPlaceholder, http.StatusBadRequest, ErrCodeInvalidInput, "invalid environment variable placeholder"},
 
 	{workspace.ErrBindingNotFound, http.StatusNotFound, ErrCodeNotFound, "workspace binding not found"},
+	{workspace.ErrTaskNotFound, http.StatusNotFound, ErrCodeNotFound, "task not found"},
 	{workspace.ErrFileNotFound, http.StatusNotFound, ErrCodeNotFound, "workspace file or directory not found"},
 	{store.ErrNotFound, http.StatusNotFound, ErrCodeNotFound, "resource not found"},
 	{model.ErrProviderNotFound, http.StatusNotFound, ErrCodeNotFound, "provider not found"},
@@ -146,6 +158,10 @@ var domainErrorRules = []domainErrorRule{
 	{model.ErrDiscoveryNetwork, http.StatusBadGateway, ErrCodeUpstreamError, "upstream provider network error"},
 	{model.ErrDiscoveryInvalidResponse, http.StatusBadGateway, ErrCodeUpstreamError, "upstream provider returned an invalid response"},
 
+	{workspace.ErrWorktreeDirty, http.StatusConflict, ErrCodeWorktreeDirty, "git worktree has uncommitted or untracked changes"},
+	{workspace.ErrWorktreeExists, http.StatusConflict, ErrCodeWorktreeExists, "git worktree or branch already exists"},
+	{workspace.ErrSessionHasDedicatedWorkspace, http.StatusConflict, ErrCodeConflict, "session already has a dedicated workspace"},
+	{workspace.ErrTaskNotRunning, http.StatusConflict, ErrCodeTaskNotRunning, "task is not running"},
 	{store.ErrConflict, http.StatusConflict, ErrCodeConflict, "resource conflict"},
 	{model.ErrAmbiguousModel, http.StatusConflict, ErrCodeConflict, "ambiguous model reference across multiple providers"},
 	{model.ErrProviderModified, http.StatusConflict, ErrCodeConflict, "provider configuration changed concurrently"},
@@ -163,6 +179,7 @@ var domainErrorRules = []domainErrorRule{
 	{workspace.ErrIsDirectory, http.StatusBadRequest, ErrCodeInvalidInput, "target path is a directory"},
 	{workspace.ErrNotDirectory, http.StatusBadRequest, ErrCodeInvalidInput, "target path is not a directory"},
 	{workspace.ErrBinaryFile, http.StatusBadRequest, ErrCodeInvalidInput, "target file is binary"},
+	{workspace.ErrCommandInvalid, http.StatusBadRequest, ErrCodeInvalidInput, "invalid command request"},
 	{workspace.ErrInvalidInput, http.StatusBadRequest, ErrCodeInvalidInput, "invalid workspace input"},
 	{workspace.ErrInvalidConfig, http.StatusBadRequest, ErrCodeInvalidInput, "invalid workspace configuration"},
 }

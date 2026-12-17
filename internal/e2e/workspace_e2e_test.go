@@ -486,8 +486,9 @@ func TestE2EWorkspaceLifecycleToolsAndConflict(t *testing.T) {
 		for _, td := range req.Tools {
 			names = append(names, td.Name)
 		}
-		if !slices.Equal(names, []string{"edit", "read", "write"}) {
-			t.Fatalf("LLM request[%d] tools = %v, want [edit read write]", i, names)
+		wantTools := []string{"bash", "edit", "read", "search", "task", "write"}
+		if !slices.Equal(names, wantTools) {
+			t.Fatalf("LLM request[%d] tools = %v, want %v", i, names, wantTools)
 		}
 		encoded, _ := json.Marshal(req.Tools)
 		if i == 0 {

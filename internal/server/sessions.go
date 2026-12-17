@@ -2,6 +2,7 @@ package server
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -275,6 +276,9 @@ func (s *Server) handlePatchSession(w http.ResponseWriter, r *http.Request) {
 		writeAPIError(w, err)
 		return
 	}
+	if req.Archived.set && req.Archived.value && updated.ArchivedAt != nil {
+		s.reapSessionProcesses(r.Context(), sessionID)
+	}
 	s.publishSessionEvent("updated", updated)
 	writeJSON(w, http.StatusOK, toSessionResponse(updated))
 }
@@ -294,8 +298,24 @@ func (s *Server) handleDeleteSession(w http.ResponseWriter, r *http.Request) {
 		writeAPIError(w, err)
 		return
 	}
+	s.reapSessionProcesses(r.Context(), sessionID)
 	s.publishSessionDeletedEvent(sessionID)
 	w.WriteHeader(http.StatusNoContent)
+}
+
+const sessionReapTimeout = 10 * time.Second
+
+func (s *Server) reapSessionProcesses(reqCtx context.Context, sessionID string) {
+	if s == nil || s.processes == nil || sessionID == "" {
+		return
+	}
+	base := context.Background()
+	if reqCtx != nil {
+		base = context.WithoutCancel(reqCtx)
+	}
+	reapCtx, cancel := context.WithTimeout(base, sessionReapTimeout)
+	defer cancel()
+	_ = s.processes.ReapSession(reapCtx, sessionID)
 }
 
 func (s *Server) handleListSessionMessages(w http.ResponseWriter, r *http.Request) {

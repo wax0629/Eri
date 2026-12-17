@@ -37,10 +37,36 @@ func WithWorkspace(mgr *workspace.Manager) Option {
 	}
 }
 
+// WithProcesses injects a *workspace.ProcessManager to mount background task inspection
+// and control endpoints under /api/* and reap session process groups on session archive.
+func WithProcesses(pm *workspace.ProcessManager) Option {
+	return func(s *Server) error {
+		if pm == nil {
+			return fmt.Errorf("%w: process manager is nil", core.ErrInvalidConfig)
+		}
+		s.processes = pm
+		return nil
+	}
+}
+
+// WithGit injects a *workspace.GitService to mount read-only Git status/diff
+// and session-managed Git worktree endpoints under /api/*.
+func WithGit(gs *workspace.GitService) Option {
+	return func(s *Server) error {
+		if gs == nil {
+			return fmt.Errorf("%w: git service is nil", core.ErrInvalidConfig)
+		}
+		s.git = gs
+		return nil
+	}
+}
+
 // Server wraps the assembled HTTP handler for an Eri Runtime.
 type Server struct {
 	runtime      *core.Runtime
 	workspace    *workspace.Manager
+	processes    *workspace.ProcessManager
+	git          *workspace.GitService
 	webFS        fs.FS
 	webUIEmbed   bool
 	capabilities Capabilities
@@ -152,6 +178,12 @@ func (s *Server) registerCoreRoutes(mux *http.ServeMux) {
 	s.registerModelAndAuthRoutes(mux)
 	if s.workspace != nil {
 		s.registerWorkspaceRoutes(mux)
+	}
+	if s.git != nil {
+		s.registerGitRoutes(mux)
+	}
+	if s.processes != nil {
+		s.registerTaskRoutes(mux)
 	}
 }
 

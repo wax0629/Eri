@@ -9,7 +9,9 @@
 > - 本机目录绑定即直接可用（2E 自动加载已绑定目录的 `AGENTS.md` 与项目 Skill，解绑即停用）；
 > - `read`/`write`/`edit` 工具接受工作目录相对路径（允许 `..`）、绝对路径与 `~`/`~/...`，不设工作区栅栏；前端 `Files` 面板使用的只读 `/files*` HTTP 接口仍通过 `os.OpenRoot` 将查询约束在目标根目录内。
 >
-> **能力声明与向后兼容**：标准 `eri serve` 默认装配 `pkg/modules/workspace`，`GET /api/capabilities` 的 `modules` 包含 `"pkg/modules/workspace"`。当嵌入式宿主仅使用 `server.New(rt)` 而未注入 `server.WithWorkspace(mgr)` 时，以下路由不会挂载，对应请求统一走 `/api/*` 兜底返回 JSON `404 not_found`（同样附带水位线头与 `IsClosed()` 门控）。
+> **能力声明与向后兼容**：标准 `eri serve` 默认装配 `pkg/modules/workspace`（含文件、`ProcessManager`、`GitService`）与 `pkg/modules/web`，`GET /api/capabilities` 的 `modules` 包含 `"core"`、`"pkg/modules/web"` 与 `"pkg/modules/workspace"`。当嵌入式宿主仅使用 `server.New(rt)` 而未注入 `server.WithWorkspace(mgr)` 时，以下路由不会挂载，对应请求统一走 `/api/*` 兜底返回 JSON `404 not_found`（同样附带水位线头与 `IsClosed()` 门控）。
+>
+> **相关模块契约**：只读 Git 状态/Diff 与会话托管 Worktree（自动创建并绑定至 `source: "session", dedicated: true`）见 [git.md](./git.md)；后台命令任务管理与会话归档进程组回收见 [tasks.md](./tasks.md)。
 
 ---
 

@@ -11,6 +11,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strconv"
 	"strings"
@@ -22,6 +23,7 @@ import (
 	"github.com/wax0629/eri/pkg/core"
 	"github.com/wax0629/eri/pkg/core/model"
 	"github.com/wax0629/eri/pkg/core/store"
+	"github.com/wax0629/eri/pkg/modules/web"
 	"github.com/wax0629/eri/pkg/modules/workspace"
 	"github.com/wax0629/eri/pkg/tools"
 )
@@ -41,19 +43,30 @@ func TestNewHostRuntimeWiringAndInvariant5Layer1Stability(t *testing.T) {
 		}
 	})
 
-	// Shared *store.Store contract between core.Runtime and workspace.Manager.
+	// Shared *store.Store contract between core.Runtime and workspace.Manager, plus Processes/Git/Web exposed.
 	if host.Store == nil || host.Runtime.Store() != host.Store {
 		t.Fatalf("host.Runtime.Store() must be the exact same *store.Store instance as host.Store")
 	}
-
-	// Capabilities must include both core and pkg/modules/workspace.
-	caps := host.Runtime.Capabilities()
-	if !slices.Contains(caps.Modules, "core") || !slices.Contains(caps.Modules, workspace.CapabilityModule) {
-		t.Fatalf("Runtime.Capabilities().Modules = %v, want core and %s", caps.Modules, workspace.CapabilityModule)
+	if host.Workspace == nil || host.Processes == nil || host.Git == nil || host.Web == nil {
+		t.Fatalf("host modules must all be non-nil: ws=%v proc=%v git=%v web=%v", host.Workspace != nil, host.Processes != nil, host.Git != nil, host.Web != nil)
 	}
 
-	// Standard read/write/edit tools registered in lexicographical order (Layer 1 prefix stability).
-	wantTools := []string{tools.ToolNameEdit, tools.ToolNameRead, tools.ToolNameWrite}
+	// Capabilities must include core, pkg/modules/web, and pkg/modules/workspace.
+	caps := host.Runtime.Capabilities()
+	wantMods := []string{"core", web.CapabilityModule, workspace.CapabilityModule}
+	if !slices.Equal(caps.Modules, wantMods) {
+		t.Fatalf("Runtime.Capabilities().Modules = %v, want %v", caps.Modules, wantMods)
+	}
+
+	// Standard 6 tools registered in lexicographical order (Layer 1 prefix stability).
+	wantTools := []string{
+		tools.ToolNameBash,
+		tools.ToolNameEdit,
+		tools.ToolNameRead,
+		tools.ToolNameSearch,
+		tools.ToolNameTask,
+		tools.ToolNameWrite,
+	}
 	if got := host.Runtime.Tools().Names(); !slices.Equal(got, wantTools) {
 		t.Fatalf("registered tools = %v, want %v", got, wantTools)
 	}
@@ -89,7 +102,8 @@ func TestNewHostRuntimeWiringAndInvariant5Layer1Stability(t *testing.T) {
 	if req1.System != DefaultLayer1SystemPrompt || req1.System != req2.System {
 		t.Fatalf("Layer 1 system prompt drifted or mismatched: len1=%d len2=%d", len(req1.System), len(req2.System))
 	}
-	if !strings.Contains(req1.System, "Eri") || !strings.Contains(req1.System, "read") || !strings.Contains(req1.System, "write") || !strings.Contains(req1.System, "edit") {
+	if !strings.Contains(req1.System, "Eri") || !strings.Contains(req1.System, "read") || !strings.Contains(req1.System, "write") || !strings.Contains(req1.System, "edit") ||
+		!strings.Contains(req1.System, "bash") || !strings.Contains(req1.System, "task") || !strings.Contains(req1.System, "search") {
 		t.Fatalf("DefaultLayer1SystemPrompt missing core instructions: %q", req1.System)
 	}
 	tools1, _ := json.Marshal(req1.Tools)
@@ -474,10 +488,10 @@ func TestServeAndStandaloneRunShareHostWiring(t *testing.T) {
 		}
 		_ = json.NewDecoder(resp.Body).Decode(&caps)
 		_ = resp.Body.Close()
-		if !slices.Contains(caps.Modules, workspace.CapabilityModule) {
+		if !slices.Contains(caps.Modules, workspace.CapabilityModule) || !slices.Contains(caps.Modules, web.CapabilityModule) {
 			cancel()
 			<-doneCh
-			t.Fatalf("GET /api/capabilities modules = %v, want %s", caps.Modules, workspace.CapabilityModule)
+			t.Fatalf("GET /api/capabilities modules = %v, want %s and %s", caps.Modules, workspace.CapabilityModule, web.CapabilityModule)
 		}
 
 		// 2. Create project, bind workspace dir, read file over HTTP.
@@ -543,10 +557,11 @@ func TestServeAndStandaloneRunShareHostWiring(t *testing.T) {
 			<-doneCh
 			t.Fatalf("serve system prompt = %q, want DefaultLayer1SystemPrompt", gotSys)
 		}
-		if !slices.Equal(gotTools, []string{"edit", "read", "write"}) {
+		wantAllTools := []string{"bash", "edit", "read", "search", "task", "write"}
+		if !slices.Equal(gotTools, wantAllTools) {
 			cancel()
 			<-doneCh
-			t.Fatalf("serve tools = %v, want [edit read write]", gotTools)
+			t.Fatalf("serve tools = %v, want %v", gotTools, wantAllTools)
 		}
 
 		cancel()
@@ -642,8 +657,9 @@ func TestServeAndStandaloneRunShareHostWiring(t *testing.T) {
 		if seenSystem != DefaultLayer1SystemPrompt {
 			t.Fatalf("standalone system prompt = %q, want DefaultLayer1SystemPrompt", seenSystem)
 		}
-		if !slices.Equal(seenTools, []string{"edit", "read", "write"}) {
-			t.Fatalf("standalone tools = %v, want [edit read write]", seenTools)
+		wantAllTools := []string{"bash", "edit", "read", "search", "task", "write"}
+		if !slices.Equal(seenTools, wantAllTools) {
+			t.Fatalf("standalone tools = %v, want %v", seenTools, wantAllTools)
 		}
 		if !sawScratchOK {
 			t.Fatal("expected relative write in unbound standalone session to succeed in scratch dir")
@@ -721,8 +737,8 @@ func TestServeAndStandaloneRunShareHostWiring(t *testing.T) {
 		if err := json.Unmarshal(raw, &payload); err != nil {
 			t.Fatalf("unmarshal gemini wire payload: %v\nraw=%s", err, string(raw))
 		}
-		if len(payload.Tools) != 1 || len(payload.Tools[0].FunctionDeclarations) != 3 {
-			t.Fatalf("gemini tools = %+v, want 3 declarations (edit/read/write)", payload.Tools)
+		if len(payload.Tools) != 1 || len(payload.Tools[0].FunctionDeclarations) != 6 {
+			t.Fatalf("gemini tools = %+v, want 6 declarations (bash/edit/read/search/task/write)", payload.Tools)
 		}
 		var names []string
 		for _, decl := range payload.Tools[0].FunctionDeclarations {
@@ -734,8 +750,9 @@ func TestServeAndStandaloneRunShareHostWiring(t *testing.T) {
 				t.Fatalf("tool %q parametersJsonSchema.additionalProperties = %#v, want false", decl.Name, decl.ParametersJSONSchema["additionalProperties"])
 			}
 		}
-		if !slices.Equal(names, []string{"edit", "read", "write"}) {
-			t.Fatalf("tool names = %v, want [edit read write]", names)
+		wantGeminiTools := []string{"bash", "edit", "read", "search", "task", "write"}
+		if !slices.Equal(names, wantGeminiTools) {
+			t.Fatalf("tool names = %v, want %v", names, wantGeminiTools)
 		}
 	})
 }
@@ -956,5 +973,523 @@ func TestHostToolsReadPaginationInlineBudgetAndHomeParent(t *testing.T) {
 	}
 	if actions[0].BlobPath != "" {
 		t.Fatalf("80 KiB default read was unnecessarily externalized to blob %q; want inline read under 64 KiB cap", actions[0].BlobPath)
+	}
+}
+
+func hostTestLongCmd() string {
+	if runtime.GOOS == "windows" {
+		return "ping -n 30 127.0.0.1 >nul"
+	}
+	return "sleep 30"
+}
+
+func hostTestEchoLoopCmd() string {
+	if runtime.GOOS == "windows" {
+		return "set /p line= && echo ECHO:%line%"
+	}
+	return `printf 'START\n'; while IFS= read -r line; do printf 'ECHO:%s\n' "$line"; done`
+}
+
+func TestProcessToolsAdapterAndSessionIsolation(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+
+	// Nil adapter returns ErrCapabilityUnavailable on all methods.
+	nilAdapter := newProcessToolsAdapter(nil)
+	if _, err := nilAdapter.RunBash(ctx, tools.RunBashRequest{Command: "echo hi"}); !errors.Is(err, tools.ErrCapabilityUnavailable) {
+		t.Fatalf("nil RunBash err = %v, want ErrCapabilityUnavailable", err)
+	}
+	if _, err := nilAdapter.ListTasks(ctx, tools.ListTasksRequest{}); !errors.Is(err, tools.ErrCapabilityUnavailable) {
+		t.Fatalf("nil ListTasks err = %v, want ErrCapabilityUnavailable", err)
+	}
+	if _, err := nilAdapter.GetTask(ctx, tools.GetTaskRequest{TaskID: "tsk_1"}); !errors.Is(err, tools.ErrCapabilityUnavailable) {
+		t.Fatalf("nil GetTask err = %v, want ErrCapabilityUnavailable", err)
+	}
+	if _, err := nilAdapter.ReadTaskOutput(ctx, tools.ReadTaskOutputRequest{TaskID: "tsk_1"}); !errors.Is(err, tools.ErrCapabilityUnavailable) {
+		t.Fatalf("nil ReadTaskOutput err = %v, want ErrCapabilityUnavailable", err)
+	}
+	if _, err := nilAdapter.WriteTaskInput(ctx, tools.WriteTaskInputRequest{TaskID: "tsk_1", Data: "x"}); !errors.Is(err, tools.ErrCapabilityUnavailable) {
+		t.Fatalf("nil WriteTaskInput err = %v, want ErrCapabilityUnavailable", err)
+	}
+	if _, err := nilAdapter.StopTask(ctx, tools.StopTaskRequest{TaskID: "tsk_1"}); !errors.Is(err, tools.ErrCapabilityUnavailable) {
+		t.Fatalf("nil StopTask err = %v, want ErrCapabilityUnavailable", err)
+	}
+
+	home := filepath.Join(t.TempDir(), "proc-adapter-home")
+	host, err := NewHostRuntimeWithOptions(home, HostOptions{
+		ProcessOptions: []workspace.ProcessOption{
+			workspace.WithGracefulStopTimeout(250 * time.Millisecond),
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewHostRuntimeWithOptions: %v", err)
+	}
+	t.Cleanup(func() { _ = host.Close() })
+
+	sessA, err := host.Store.CreateSession(ctx, store.Session{Title: "SessA"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	sessB, err := host.Store.CreateSession(ctx, store.Session{Title: "SessB"})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	adapter := newProcessToolsAdapter(host.Processes)
+
+	// 1. Synchronous command succeeds.
+	syncRes, err := adapter.RunBash(ctx, tools.RunBashRequest{
+		SessionID:           sessA.ID,
+		Command:             "echo host-sync-ok",
+		ForegroundTimeoutMs: 3000,
+		TimeoutMs:           5000,
+	})
+	if err != nil || syncRes.Backgrounded || syncRes.Status != tools.TaskStatusExited || !strings.Contains(syncRes.Output, "host-sync-ok") {
+		t.Fatalf("sync RunBash = (%+v, %v)", syncRes, err)
+	}
+
+	// 2. Background interactive command -> list/get/input/output/stop + cross-session isolation.
+	bgRes, err := adapter.RunBash(ctx, tools.RunBashRequest{
+		SessionID:           sessA.ID,
+		Command:             hostTestEchoLoopCmd(),
+		ForegroundTimeoutMs: 100,
+	})
+	if err != nil || !bgRes.Backgrounded || bgRes.Status != tools.TaskStatusRunning || bgRes.TaskID == "" {
+		t.Fatalf("bg RunBash = (%+v, %v)", bgRes, err)
+	}
+
+	listA, err := adapter.ListTasks(ctx, tools.ListTasksRequest{SessionID: sessA.ID, IncludeFinished: true})
+	if err != nil || len(listA.Tasks) != 2 || listA.Tasks[0].Kind != hostTaskKindBash {
+		t.Fatalf("ListTasks(A) = (%+v, %v), want 2 tasks", listA, err)
+	}
+	listB, err := adapter.ListTasks(ctx, tools.ListTasksRequest{SessionID: sessB.ID, IncludeFinished: true})
+	if err != nil || len(listB.Tasks) != 0 {
+		t.Fatalf("ListTasks(B) = (%+v, %v), want 0 tasks", listB, err)
+	}
+
+	// Cross-session access to sessA's task from sessB must fail with tools.ErrTaskNotFound.
+	if _, err := adapter.GetTask(ctx, tools.GetTaskRequest{SessionID: sessB.ID, TaskID: bgRes.TaskID}); !errors.Is(err, tools.ErrTaskNotFound) {
+		t.Fatalf("cross-session GetTask err = %v, want tools.ErrTaskNotFound", err)
+	}
+	if _, err := adapter.ReadTaskOutput(ctx, tools.ReadTaskOutputRequest{SessionID: sessB.ID, TaskID: bgRes.TaskID}); !errors.Is(err, tools.ErrTaskNotFound) {
+		t.Fatalf("cross-session ReadTaskOutput err = %v, want tools.ErrTaskNotFound", err)
+	}
+	if _, err := adapter.WriteTaskInput(ctx, tools.WriteTaskInputRequest{SessionID: sessB.ID, TaskID: bgRes.TaskID, Data: "nope\n"}); !errors.Is(err, tools.ErrTaskNotFound) {
+		t.Fatalf("cross-session WriteTaskInput err = %v, want tools.ErrTaskNotFound", err)
+	}
+	if _, err := adapter.StopTask(ctx, tools.StopTaskRequest{SessionID: sessB.ID, TaskID: bgRes.TaskID}); !errors.Is(err, tools.ErrTaskNotFound) {
+		t.Fatalf("cross-session StopTask err = %v, want tools.ErrTaskNotFound", err)
+	}
+
+	// Same-session input, incremental output, and stop.
+	inRes, err := adapter.WriteTaskInput(ctx, tools.WriteTaskInputRequest{
+		SessionID: sessA.ID,
+		TaskID:    bgRes.TaskID,
+		Data:      "ping-proc\n",
+	})
+	if err != nil || inRes.BytesWritten != len("ping-proc\n") {
+		t.Fatalf("WriteTaskInput = (%+v, %v)", inRes, err)
+	}
+
+	var outBuf strings.Builder
+	var off int64
+	for deadline := time.Now().Add(3 * time.Second); time.Now().Before(deadline); {
+		chunk, rErr := adapter.ReadTaskOutput(ctx, tools.ReadTaskOutputRequest{
+			SessionID:  sessA.ID,
+			TaskID:     bgRes.TaskID,
+			Offset:     off,
+			LimitBytes: 128,
+		})
+		if rErr != nil {
+			t.Fatalf("ReadTaskOutput: %v", rErr)
+		}
+		outBuf.WriteString(chunk.Output)
+		off = chunk.NextOffset
+		if strings.Contains(outBuf.String(), "ECHO:ping-proc") {
+			break
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	if !strings.Contains(outBuf.String(), "ECHO:ping-proc") {
+		t.Fatalf("ReadTaskOutput accumulated = %q, want ECHO:ping-proc", outBuf.String())
+	}
+
+	stopped, err := adapter.StopTask(ctx, tools.StopTaskRequest{SessionID: sessA.ID, TaskID: bgRes.TaskID})
+	if err != nil || stopped.Status != tools.TaskStatusStopped {
+		t.Fatalf("StopTask = (%+v, %v), want stopped", stopped, err)
+	}
+	if _, err := adapter.WriteTaskInput(ctx, tools.WriteTaskInputRequest{SessionID: sessA.ID, TaskID: bgRes.TaskID, Data: "late\n"}); !errors.Is(err, tools.ErrTaskNotRunning) {
+		t.Fatalf("WriteTaskInput after stop err = %v, want tools.ErrTaskNotRunning", err)
+	}
+
+	// 3. Dedicated missing workspace maps to tools.ErrDedicatedWorkspaceMissing (#5 §3.2 #3).
+	dedDir := filepath.Join(t.TempDir(), "missing-wt")
+	if err := os.MkdirAll(dedDir, 0o750); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := host.Workspace.BindSessionDir(ctx, sessB.ID, dedDir); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.RemoveAll(dedDir); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := adapter.RunBash(ctx, tools.RunBashRequest{SessionID: sessB.ID, Command: "echo should-fail"}); !errors.Is(err, tools.ErrDedicatedWorkspaceMissing) {
+		t.Fatalf("RunBash missing dedicated dir err = %v, want tools.ErrDedicatedWorkspaceMissing", err)
+	}
+}
+
+func TestWebToolsAdapterAndErrorMapping(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+
+	// Nil adapter returns ErrCapabilityUnavailable.
+	nilAdapter := newWebToolsAdapter(nil)
+	if _, err := nilAdapter.ReadWeb(ctx, tools.ReadWebRequest{URL: "https://example.com"}); !errors.Is(err, tools.ErrCapabilityUnavailable) {
+		t.Fatalf("nil ReadWeb err = %v, want ErrCapabilityUnavailable", err)
+	}
+	if _, err := nilAdapter.SearchWeb(ctx, tools.SearchWebRequest{Query: "eri"}); !errors.Is(err, tools.ErrCapabilityUnavailable) {
+		t.Fatalf("nil SearchWeb err = %v, want ErrCapabilityUnavailable", err)
+	}
+
+	stub := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/search":
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = io.WriteString(w, `{"results":[{"title":"Doc","url":"http://example.test/page","snippet":"Hello web","published_at":"2026-12-01"}]}`)
+		case "/redir":
+			http.Redirect(w, r, "/final", http.StatusFound)
+		case "/final":
+			w.Header().Set("Content-Type", "text/html; charset=utf-8")
+			_, _ = io.WriteString(w, "<html><head><title>Final Page</title></head><body><main><p>Line One</p><p>Line Two</p></main></body></html>")
+		case "/missing":
+			http.NotFound(w, r)
+		case "/bin":
+			w.Header().Set("Content-Type", "application/octet-stream")
+			_, _ = w.Write([]byte{0x00, 0x01, 0x02, 0x03})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer stub.Close()
+
+	wc, err := web.NewClient(
+		web.WithAllowPrivateNetworksForTesting(),
+		web.WithSearchConfig(web.SearchConfig{
+			Provider: web.SearchProviderJSON,
+			Endpoint: stub.URL + "/search",
+		}),
+	)
+	if err != nil {
+		t.Fatalf("web.NewClient: %v", err)
+	}
+	defer func() { _ = wc.Close(ctx) }()
+
+	adapter := newWebToolsAdapter(wc)
+
+	searchRes, err := adapter.SearchWeb(ctx, tools.SearchWebRequest{Query: "eri", MaxResults: 3})
+	if err != nil || len(searchRes.Hits) != 1 || searchRes.Hits[0].Title != "Doc" || searchRes.Hits[0].URL != "http://example.test/page" {
+		t.Fatalf("SearchWeb = (%+v, %v)", searchRes, err)
+	}
+
+	pageRes, err := adapter.ReadWeb(ctx, tools.ReadWebRequest{URL: stub.URL + "/redir", Offset: 1, Limit: 20})
+	if err != nil || pageRes.FinalURL != stub.URL+"/final" || pageRes.Title != "Final Page" || !strings.Contains(pageRes.Content, "Line One") {
+		t.Fatalf("ReadWeb redirect = (%+v, %v)", pageRes, err)
+	}
+
+	if _, err := adapter.ReadWeb(ctx, tools.ReadWebRequest{URL: stub.URL + "/missing"}); !errors.Is(err, tools.ErrNotFound) {
+		t.Fatalf("ReadWeb 404 err = %v, want tools.ErrNotFound", err)
+	}
+	if _, err := adapter.ReadWeb(ctx, tools.ReadWebRequest{URL: stub.URL + "/bin"}); !errors.Is(err, tools.ErrBinaryFile) {
+		t.Fatalf("ReadWeb binary err = %v, want tools.ErrBinaryFile", err)
+	}
+
+	// Disabled search maps web.ErrSearchUnavailable -> tools.ErrCapabilityUnavailable.
+	disabledClient, err := web.NewClient(web.WithSearchConfig(web.SearchConfig{Provider: web.SearchProviderDisabled}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = disabledClient.Close(ctx) }()
+	if _, err := newWebToolsAdapter(disabledClient).SearchWeb(ctx, tools.SearchWebRequest{Query: "test"}); !errors.Is(err, tools.ErrCapabilityUnavailable) {
+		t.Fatalf("disabled SearchWeb err = %v, want tools.ErrCapabilityUnavailable", err)
+	}
+}
+
+func TestHostRuntimeReadOnlyProfileAllowsTaskInspectBlocksMutating(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+
+	home := filepath.Join(t.TempDir(), "readonly-profile-home")
+	reg, err := model.OpenModelRegistry(filepath.Join(home, "models.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := reg.UpsertProvider("replay", testkit.ProviderCfg("Replay", model.WireAPIOpenAICompletions, "http://replay.local/v1", testkit.ModelCfg("r1"))); err != nil {
+		t.Fatal(err)
+	}
+
+	var (
+		mu             sync.Mutex
+		observedTools  []string
+		observedBlocks int
+	)
+	replay := &cliScriptedProvider{
+		streamFn: func(_ context.Context, req *model.GenerateRequest) (<-chan model.StreamEvent, error) {
+			mu.Lock()
+			if len(observedTools) == 0 {
+				for _, td := range req.Tools {
+					observedTools = append(observedTools, td.Name)
+				}
+			}
+			observedBlocks++
+			turn := observedBlocks
+			mu.Unlock()
+
+			ch := make(chan model.StreamEvent, 12)
+			if turn == 1 {
+				// 1) task(list) -> allowed (read-only unknown allowlisted)
+				ch <- model.StreamEvent{Type: model.StreamEventToolUseStart, ToolUseID: "tc_task_list", ToolName: "task"}
+				ch <- model.StreamEvent{Type: model.StreamEventToolUseEnd, ToolUseID: "tc_task_list", ToolName: "task", ToolInput: json.RawMessage(`{"action":"list"}`)}
+				// 2) task(stop) -> BLOCKED (mutating under readonly)
+				ch <- model.StreamEvent{Type: model.StreamEventToolUseStart, ToolUseID: "tc_task_stop", ToolName: "task"}
+				ch <- model.StreamEvent{Type: model.StreamEventToolUseEnd, ToolUseID: "tc_task_stop", ToolName: "task", ToolInput: json.RawMessage(`{"action":"stop","task_id":"tsk_1"}`)}
+				// 3) task(input) -> BLOCKED (mutating under readonly)
+				ch <- model.StreamEvent{Type: model.StreamEventToolUseStart, ToolUseID: "tc_task_input", ToolName: "task"}
+				ch <- model.StreamEvent{Type: model.StreamEventToolUseEnd, ToolUseID: "tc_task_input", ToolName: "task", ToolInput: json.RawMessage(`{"action":"input","task_id":"tsk_1","data":"hi"}`)}
+				// 4) bash -> BLOCKED (mutating under readonly)
+				ch <- model.StreamEvent{Type: model.StreamEventToolUseStart, ToolUseID: "tc_bash", ToolName: "bash"}
+				ch <- model.StreamEvent{Type: model.StreamEventToolUseEnd, ToolUseID: "tc_bash", ToolName: "bash", ToolInput: json.RawMessage(`{"command":"echo nope"}`)}
+				ch <- model.StreamEvent{Type: model.StreamEventDone, StopReason: model.StopReasonToolUse}
+			} else {
+				ch <- model.StreamEvent{Type: model.StreamEventTextDelta, Delta: "readonly-verified"}
+				ch <- model.StreamEvent{Type: model.StreamEventDone, StopReason: model.StopReasonStop}
+			}
+			close(ch)
+			return ch, nil
+		},
+	}
+
+	host, err := NewHostRuntime(
+		home,
+		core.WithProvider("replay", replay),
+		core.WithDefaultToolProfile(core.ToolProfileReadOnly),
+		core.WithPollInterval(10*time.Millisecond),
+	)
+	if err != nil {
+		t.Fatalf("NewHostRuntime: %v", err)
+	}
+	t.Cleanup(func() { _ = host.Close() })
+	if err := host.Runtime.Start(ctx); err != nil {
+		t.Fatal(err)
+	}
+
+	sess, err := host.Store.CreateSession(ctx, store.Session{Title: "ReadOnlySess", ActiveModel: "replay/r1"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ev, _, err := host.Runtime.SendUserMessage(ctx, core.SendUserMessageRequest{
+		IdempotencyKey: "req-readonly-profile",
+		SessionID:      sess.ID,
+		Text:           "check readonly profile",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	var runID string
+	for deadline := time.Now().Add(5 * time.Second); time.Now().Before(deadline); {
+		if runID == "" {
+			if curEv, err := host.Store.GetEventByID(ctx, ev.ID); err == nil {
+				runID = curEv.RunID
+			}
+		}
+		if runID != "" {
+			if curRun, err := host.Store.GetRun(ctx, runID); err == nil && curRun.Status.IsTerminal() {
+				if curRun.Status != store.RunStatusCompleted {
+					t.Fatalf("run status = %q, want completed", curRun.Status)
+				}
+				break
+			}
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	if runID == "" {
+		t.Fatal("timed out waiting for readonly run")
+	}
+
+	mu.Lock()
+	gotTools := slices.Clone(observedTools)
+	mu.Unlock()
+	// Readonly profile exposes only read, search, task (never bash, edit, write).
+	if !slices.Equal(gotTools, []string{"read", "search", "task"}) {
+		t.Fatalf("readonly exposed tools = %v, want [read search task]", gotTools)
+	}
+
+	actions, err := host.Store.ListActionsByRun(ctx, runID)
+	if err != nil || len(actions) != 4 {
+		t.Fatalf("actions = (%+v, %v), want 4", actions, err)
+	}
+	wantStates := map[string]store.ActionState{
+		"tc_task_list":  store.ActionStateAccepted,
+		"tc_task_stop":  store.ActionStateBlocked,
+		"tc_task_input": store.ActionStateBlocked,
+		"tc_bash":       store.ActionStateBlocked,
+	}
+	for _, a := range actions {
+		want, ok := wantStates[a.ToolUseID]
+		if !ok || a.State != want {
+			t.Fatalf("action %s (%s) state = %q, want %q", a.ToolUseID, a.ToolName, a.State, want)
+		}
+	}
+}
+
+func TestHostRuntimeRunAbortReapsNonDaemonsAndShutdownReapsAll(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+
+	home := filepath.Join(t.TempDir(), "abort-reap-home")
+	reg, err := model.OpenModelRegistry(filepath.Join(home, "models.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := reg.UpsertProvider("replay", testkit.ProviderCfg("Replay", model.WireAPIOpenAICompletions, "http://replay.local/v1", testkit.ModelCfg("r1"))); err != nil {
+		t.Fatal(err)
+	}
+
+	turn2Entered := make(chan struct{})
+	var turnCount int
+	var mu sync.Mutex
+	prov := &cliScriptedProvider{
+		streamFn: func(sCtx context.Context, _ *model.GenerateRequest) (<-chan model.StreamEvent, error) {
+			mu.Lock()
+			turnCount++
+			cur := turnCount
+			mu.Unlock()
+
+			ch := make(chan model.StreamEvent, 8)
+			if cur == 1 {
+				nonDaemonArgs, _ := json.Marshal(map[string]any{
+					"command":               hostTestLongCmd(),
+					"foreground_timeout_ms": 80,
+					"daemon":                false,
+				})
+				daemonArgs, _ := json.Marshal(map[string]any{
+					"command":               hostTestLongCmd(),
+					"foreground_timeout_ms": 80,
+					"daemon":                true,
+				})
+				ch <- model.StreamEvent{Type: model.StreamEventToolUseStart, ToolUseID: "tc_bg_tmp", ToolName: "bash"}
+				ch <- model.StreamEvent{Type: model.StreamEventToolUseEnd, ToolUseID: "tc_bg_tmp", ToolName: "bash", ToolInput: nonDaemonArgs}
+				ch <- model.StreamEvent{Type: model.StreamEventToolUseStart, ToolUseID: "tc_bg_daemon", ToolName: "bash"}
+				ch <- model.StreamEvent{Type: model.StreamEventToolUseEnd, ToolUseID: "tc_bg_daemon", ToolName: "bash", ToolInput: daemonArgs}
+				ch <- model.StreamEvent{Type: model.StreamEventDone, StopReason: model.StopReasonToolUse}
+				close(ch)
+				return ch, nil
+			}
+			// Turn 2 blocks until the Run is aborted.
+			close(turn2Entered)
+			go func() {
+				defer close(ch)
+				<-sCtx.Done()
+			}()
+			return ch, nil
+		},
+	}
+
+	host, err := NewHostRuntimeWithOptions(
+		home,
+		HostOptions{
+			ProcessOptions: []workspace.ProcessOption{
+				workspace.WithGracefulStopTimeout(250 * time.Millisecond),
+			},
+		},
+		core.WithProvider("replay", prov),
+		core.WithPollInterval(10*time.Millisecond),
+	)
+	if err != nil {
+		t.Fatalf("NewHostRuntimeWithOptions: %v", err)
+	}
+	t.Cleanup(func() { _ = host.Close() })
+	if err := host.Runtime.Start(ctx); err != nil {
+		t.Fatal(err)
+	}
+
+	sess, err := host.Store.CreateSession(ctx, store.Session{Title: "AbortReapSess", ActiveModel: "replay/r1"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ev, _, err := host.Runtime.SendUserMessage(ctx, core.SendUserMessageRequest{
+		IdempotencyKey: "req-abort-reap",
+		SessionID:      sess.ID,
+		Text:           "start temp and daemon tasks",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	select {
+	case <-turn2Entered:
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for turn 2 to enter")
+	}
+
+	curEv, err := host.Store.GetEventByID(ctx, ev.ID)
+	if err != nil || curEv.RunID == "" {
+		t.Fatalf("GetEventByID = (%+v, %v)", curEv, err)
+	}
+	aborted, err := host.Runtime.AbortRun(ctx, curEv.RunID)
+	if err != nil || !aborted {
+		t.Fatalf("AbortRun = (%v, %v), want true", aborted, err)
+	}
+
+	// Wait for Run to reach aborted status.
+	for deadline := time.Now().Add(5 * time.Second); time.Now().Before(deadline); {
+		r, rErr := host.Store.GetRun(ctx, curEv.RunID)
+		if rErr == nil && r.Status == store.RunStatusAborted {
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+
+	// Non-daemon task must be reaped to stopped; daemon task must stay running!
+	var nonDaemonID, daemonID string
+	for _, snap := range host.Processes.ListTasks(workspace.TaskListFilter{SessionID: sess.ID, IncludeFinished: true}) {
+		if snap.Daemon {
+			daemonID = snap.TaskID
+		} else {
+			nonDaemonID = snap.TaskID
+		}
+	}
+	if nonDaemonID == "" || daemonID == "" {
+		t.Fatalf("expected both non-daemon and daemon tasks, got nonDaemon=%q daemon=%q", nonDaemonID, daemonID)
+	}
+
+	reaped := false
+	for deadline := time.Now().Add(3 * time.Second); time.Now().Before(deadline); {
+		ndSnap, gErr := host.Processes.GetTask(nonDaemonID)
+		if gErr == nil && ndSnap.Status == workspace.TaskStatusStopped {
+			reaped = true
+			break
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	if !reaped {
+		ndSnap, _ := host.Processes.GetTask(nonDaemonID)
+		t.Fatalf("non-daemon task %s was not reaped after Run abort: %+v", nonDaemonID, ndSnap)
+	}
+	dSnap, err := host.Processes.GetTask(daemonID)
+	if err != nil || dSnap.Status != workspace.TaskStatusRunning {
+		t.Fatalf("daemon task %s after Run abort = (%+v, %v), want still running", daemonID, dSnap, err)
+	}
+
+	// HostRuntime.Close triggers Runtime.Shutdown Step 2 ProcessReaper -> reaps daemon too, before closing Store!
+	if err := host.Close(); err != nil {
+		t.Fatalf("host.Close: %v", err)
+	}
+	dAfter, err := host.Processes.GetTask(daemonID)
+	if err != nil || dAfter.Status != workspace.TaskStatusStopped {
+		t.Fatalf("daemon task %s after host.Close = (%+v, %v), want stopped", daemonID, dAfter, err)
+	}
+	if host.Store.DB() != nil {
+		t.Fatal("host.Store should be closed after host.Close")
 	}
 }
