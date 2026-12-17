@@ -307,7 +307,7 @@ describe('ExecActionCard DOM rendering and online background task controls', () 
           execMeta: { tool: 'bash', command: 'npm test' },
         },
         expectedStatus: 'running',
-        expectedLabel: '运行中',
+        expectedLabel: '正在运行',
       },
       {
         name: 'exited 0',
@@ -332,7 +332,7 @@ describe('ExecActionCard DOM rendering and online background task controls', () 
           },
         },
         expectedStatus: 'exited',
-        expectedLabel: '已结束 · 退出码 0',
+        expectedLabel: '已在 320ms 内运行',
       },
       {
         name: 'non-zero failed',
@@ -414,11 +414,14 @@ describe('ExecActionCard DOM rendering and online background task controls', () 
       expect(container.querySelector('[data-testid="exec-action-details"]')).toBeNull();
     }
 
-    // Expand short exited card: should NOT duplicate short single-line command, and should hide one-shot task ID
+    // Expand exited card: shows single terminal box with cwd $ command, hides one-shot task ID, no duplicate command in trigger row
     renderCard({
       ...cases[1].action,
       execMeta: {
         ...cases[1].action.execMeta!,
+        command:
+          'pwd; echo "---"; ls -a | head -30; echo "--- git ---"; git -C . log --oneline -3 2>/dev/null',
+        cwd: '/Users/apple/Projects/repo/.runtime/dev/scratch/ses_6b1f5814fa7ddd85d103540e',
         taskId: 'tsk_oneshot_hidden',
       },
     });
@@ -427,8 +430,16 @@ describe('ExecActionCard DOM rendering and online background task controls', () 
       toggleBtn.click();
     });
     expect(container.querySelector('[data-testid="exec-action-details"]')).not.toBeNull();
-    expect(container.querySelector('[data-testid="exec-command-line"]')).toBeNull();
+    // Trigger row hides the command preview while expanded so command is never duplicated
+    expect(toggleBtn.textContent).not.toContain('git -C . log');
     expect(container.textContent).not.toContain('tsk_oneshot_hidden');
+    const cmdLine = container.querySelector('[data-testid="exec-command-line"]');
+    expect(cmdLine?.className).toContain('overflow-x-auto');
+    expect(cmdLine?.className).toContain('whitespace-nowrap');
+    expect(cmdLine?.textContent).toContain('git -C . log --oneline -3');
+    const cwdLine = container.querySelector('[data-testid="exec-cwd-line"]');
+    expect(cwdLine?.textContent).toContain('草稿目录');
+    expect(cwdLine?.getAttribute('title')).toContain('ses_6b1f5814fa7ddd85d103540e');
     const pre = container.querySelector('[data-testid="exec-output-pre"]');
     expect(pre?.className).toContain('max-h-64');
     expect(pre?.className).toContain('overflow-x-auto');
@@ -437,25 +448,9 @@ describe('ExecActionCard DOM rendering and online background task controls', () 
     const hint = container.querySelector('[data-testid="exec-truncation-hint"]');
     expect(hint?.textContent).toContain('blob://act_ok');
     expect(container.textContent).not.toContain('`blob://act_ok`');
-
-    // Long compound command renders single-line horizontally scrollable full command strip + compact scratch cwd
-    renderCard({
-      ...cases[1].action,
-      id: 'act_long_cmd',
-      execMeta: {
-        ...cases[1].action.execMeta!,
-        command:
-          'pwd; echo "---"; ls -a | head -30; echo "--- git ---"; git -C . log --oneline -3 2>/dev/null',
-        cwd: '/Users/apple/Projects/repo/.runtime/dev/scratch/ses_6b1f5814fa7ddd85d103540e',
-      },
-    });
-    const cmdLine = container.querySelector('[data-testid="exec-command-line"]');
-    expect(cmdLine?.className).toContain('overflow-x-auto');
-    expect(cmdLine?.className).toContain('whitespace-nowrap');
-    expect(cmdLine?.textContent).toContain('git -C . log --oneline -3');
-    const cwdLine = container.querySelector('[data-testid="exec-cwd-line"]');
-    expect(cwdLine?.textContent).toContain('草稿目录');
-    expect(cwdLine?.getAttribute('title')).toContain('ses_6b1f5814fa7ddd85d103540e');
+    expect(container.querySelector('[data-testid="exec-action-details"]')?.textContent).toContain(
+      '已结束 · 退出码 0'
+    );
   });
 
   it('renders consecutive task actions as dedicated ExecActionCards without collapsing into ReadOnlyActionGroup', () => {
@@ -641,7 +636,7 @@ describe('ExecActionCard DOM rendering and online background task controls', () 
     expect(card?.getAttribute('data-exec-status')).toBe('stopped');
     expect(
       container.querySelector('[data-testid="exec-status-label"]')?.textContent
-    ).toBe('已停止');
+    ).toContain('已停止');
     expect(findButton('停止任务')).toBeUndefined();
     expect(findButton('刷新输出')).toBeUndefined();
   });

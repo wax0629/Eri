@@ -1,13 +1,15 @@
-import { memo, useEffect, useRef, useState, type ReactNode } from 'react';
+import { memo, useCallback, useEffect, useRef, useState, type ReactNode } from 'react';
 import {
   AlertTriangle,
   Check,
-  ChevronRight,
+  ChevronDown,
   Clock,
+  Copy,
   Loader2,
   Radio,
   RefreshCw,
   Square,
+  Terminal,
 } from 'lucide-react';
 import {
   formatTaskApiError,
@@ -44,7 +46,6 @@ interface LiveTaskOverlay {
 }
 
 const MAX_DISPLAY_OUTPUT_CHARS = 262_144;
-const LONG_COMMAND_CHAR_THRESHOLD = 56;
 
 function formatDuration(ms?: number): string {
   if (ms === undefined || !Number.isFinite(ms) || ms < 0) return '';
@@ -53,20 +54,6 @@ function formatDuration(ms?: number): string {
   const mins = Math.floor(ms / 60_000);
   const secs = Math.round((ms % 60_000) / 1000);
   return `${mins}m ${secs}s`;
-}
-
-function formatBytes(bytes?: number): string {
-  if (bytes === undefined || !Number.isFinite(bytes) || bytes < 0) return '';
-  if (bytes < 1024) return `${bytes} B`;
-  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KiB`;
-  return `${(bytes / (1024 * 1024)).toFixed(2)} MiB`;
-}
-
-function countOutputLines(text: string): number {
-  if (!text) return 0;
-  const trimmed = text.endsWith('\n') ? text.slice(0, -1) : text;
-  if (!trimmed) return 0;
-  return trimmed.split('\n').length;
 }
 
 function collapseCommandLine(raw: string): string {
@@ -80,7 +67,7 @@ function formatCwdCompact(cwd: string): string {
   }
   const parts = normalized.split('/').filter(Boolean);
   if (parts.length <= 2) return normalized;
-  return `…/${parts.slice(-2).join('/')}`;
+  return `~/${parts.slice(-2).join('/')}`;
 }
 
 function deriveFallbackMeta(action: ActionItem): ExecActionMeta {
@@ -130,7 +117,7 @@ function formatTaskActionHeadline(
   taskCount: number | undefined,
   bytesWritten: number | undefined,
   command: string | undefined
-): { verb: string; detail: string } {
+): { verb: string; detail: string; boxHeader: string } {
   switch (taskAction) {
     case 'list':
       return {
@@ -141,6 +128,7 @@ function formatTaskActionHeadline(
               ? '当前无运行中任务'
               : `共 ${taskCount} 个任务`
             : '会话任务列表',
+        boxHeader: 'task list',
       };
     case 'status':
       return {
@@ -148,11 +136,13 @@ function formatTaskActionHeadline(
         detail: command
           ? `${taskId ?? ''} · ${collapseCommandLine(command)}`.replace(/^ · /, '')
           : (taskId ?? ''),
+        boxHeader: `task status${taskId ? ` ${taskId}` : ''}`,
       };
     case 'output':
       return {
         verb: '读取任务输出',
         detail: taskId ?? '',
+        boxHeader: `task output${taskId ? ` ${taskId}` : ''}`,
       };
     case 'input':
       return {
@@ -160,6 +150,7 @@ function formatTaskActionHeadline(
         detail: [taskId, bytesWritten !== undefined ? `${bytesWritten} B` : '']
           .filter(Boolean)
           .join(' · '),
+        boxHeader: `task input${taskId ? ` ${taskId}` : ''}`,
       };
     case 'stop':
       return {
@@ -167,11 +158,13 @@ function formatTaskActionHeadline(
         detail: command
           ? `${taskId ?? ''} · ${collapseCommandLine(command)}`.replace(/^ · /, '')
           : (taskId ?? ''),
+        boxHeader: `task stop${taskId ? ` ${taskId}` : ''}`,
       };
     default:
       return {
         verb: '后台任务',
         detail: taskId ?? '',
+        boxHeader: `task${taskId ? ` ${taskId}` : ''}`,
       };
   }
 }
@@ -184,31 +177,43 @@ function classifyDisplayStatus(params: {
   daemon: boolean;
   backgrounded: boolean;
   exitCode?: number;
+  durationLabel: string;
 }): {
   kind: ExecDisplayStatus;
-  label: string;
+  /** Quiet status phrasing for the borderless disclosure trigger */
+  triggerLabel: string;
+  /** Crisp status sign-off shown in the terminal footer */
+  footerLabel: string;
   color: string;
-  pillBg: string;
   icon: ReactNode;
 } {
-  const { actionState, isError, tool, status, daemon, backgrounded, exitCode } = params;
+  const {
+    actionState,
+    isError,
+    tool,
+    status,
+    daemon,
+    backgrounded,
+    exitCode,
+    durationLabel,
+  } = params;
 
   if (actionState === 'pending') {
     return {
       kind: 'running',
-      label: '等待执行',
-      color: 'var(--status-neutral-text)',
-      pillBg: 'var(--status-neutral-bg)',
-      icon: <Clock size={14} className="shrink-0" style={{ color: 'var(--text-secondary)' }} />,
+      triggerLabel: '等待执行',
+      footerLabel: '等待执行',
+      color: 'var(--text-muted)',
+      icon: <Clock size={14} className="shrink-0" style={{ color: 'var(--text-muted)' }} />,
     };
   }
 
   if (actionState === 'running') {
     return {
       kind: 'running',
-      label: '运行中',
+      triggerLabel: '正在运行',
+      footerLabel: '运行中',
       color: 'var(--status-info-text)',
-      pillBg: 'var(--status-info-bg)',
       icon: (
         <Loader2
           size={14}
@@ -223,9 +228,9 @@ function classifyDisplayStatus(params: {
     if (daemon) {
       return {
         kind: 'daemon_ready',
-        label: '后台服务就绪',
+        triggerLabel: '后台服务就绪 · daemon',
+        footerLabel: '后台服务就绪 · daemon',
         color: 'var(--status-info-text)',
-        pillBg: 'var(--status-info-bg)',
         icon: (
           <Radio
             size={14}
@@ -237,9 +242,9 @@ function classifyDisplayStatus(params: {
     }
     return {
       kind: 'running',
-      label: backgrounded ? '后台运行中' : '运行中',
+      triggerLabel: backgrounded ? '后台运行中' : '运行中',
+      footerLabel: backgrounded ? '后台运行中' : '运行中',
       color: 'var(--status-info-text)',
-      pillBg: 'var(--status-info-bg)',
       icon: (
         <Loader2
           size={14}
@@ -253,9 +258,9 @@ function classifyDisplayStatus(params: {
   if (status === 'stopped') {
     return {
       kind: 'stopped',
-      label: '已停止',
+      triggerLabel: durationLabel ? `已停止 · ${durationLabel}` : '已停止',
+      footerLabel: '已停止',
       color: 'var(--status-neutral-text)',
-      pillBg: 'var(--status-neutral-bg)',
       icon: (
         <Square
           size={12}
@@ -267,11 +272,12 @@ function classifyDisplayStatus(params: {
   }
 
   if (status === 'timed_out') {
+    const label = exitCode !== undefined ? `执行超时 · 退出码 ${exitCode}` : '执行超时';
     return {
       kind: 'failed',
-      label: exitCode !== undefined ? `执行超时 · 退出码 ${exitCode}` : '执行超时',
+      triggerLabel: label,
+      footerLabel: label,
       color: 'var(--status-danger-text)',
-      pillBg: 'var(--status-danger-bg)',
       icon: (
         <AlertTriangle
           size={14}
@@ -287,11 +293,12 @@ function classifyDisplayStatus(params: {
     (exitCode !== undefined && exitCode !== 0) ||
     isError
   ) {
+    const label = exitCode !== undefined ? `退出码 ${exitCode}` : '执行失败';
     return {
       kind: 'failed',
-      label: exitCode !== undefined ? `退出码 ${exitCode}` : '执行失败',
+      triggerLabel: durationLabel ? `${label} · ${durationLabel}` : label,
+      footerLabel: label,
       color: 'var(--status-danger-text)',
-      pillBg: 'var(--status-danger-bg)',
       icon: (
         <AlertTriangle
           size={14}
@@ -302,21 +309,18 @@ function classifyDisplayStatus(params: {
     };
   }
 
+  const bashTrigger = durationLabel ? `已在 ${durationLabel} 内运行` : '已运行命令';
   return {
     kind: 'exited',
-    label:
-      exitCode === 0
-        ? '已结束 · 退出码 0'
-        : tool === 'bash'
-          ? '已结束 · 退出码 0'
-          : '已结束',
+    triggerLabel: tool === 'bash' ? bashTrigger : '已结束',
+    footerLabel:
+      exitCode === 0 || tool === 'bash' ? '已结束 · 退出码 0' : '已结束',
     color: 'var(--status-success-text)',
-    pillBg: 'var(--status-success-bg)',
     icon: (
-      <Check
+      <Terminal
         size={14}
         className="shrink-0"
-        style={{ color: 'var(--status-success-text)' }}
+        style={{ color: 'var(--text-muted)' }}
       />
     ),
   };
@@ -340,20 +344,28 @@ export const ExecActionCard = memo(function ExecActionCard({
   const [refreshing, setRefreshing] = useState(false);
   const [stopping, setStopping] = useState(false);
   const [controlError, setControlError] = useState<string | null>(null);
+  const [copied, setCopied] = useState(false);
+  const [hasMoreBelow, setHasMoreBelow] = useState(false);
 
   const isMountedRef = useRef(true);
   const refreshAbortRef = useRef<AbortController | null>(null);
+  const copyTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const preRef = useRef<HTMLPreElement | null>(null);
   const activeKeyRef = useRef(overlayKey);
   activeKeyRef.current = overlayKey;
 
   // On unmount: NEVER send a stop request to the backend (closing/switching keeps tasks alive).
-  // Only abort any in-flight read-only output refresh request.
+  // Only abort any in-flight read-only output refresh request and clear local UI timers.
   useEffect(() => {
     isMountedRef.current = true;
     return () => {
       isMountedRef.current = false;
       refreshAbortRef.current?.abort();
       refreshAbortRef.current = null;
+      if (copyTimerRef.current) {
+        clearTimeout(copyTimerRef.current);
+        copyTimerRef.current = null;
+      }
     };
   }, []);
 
@@ -364,10 +376,10 @@ export const ExecActionCard = memo(function ExecActionCard({
   const effectiveExitCode = overlay?.exitCode ?? meta.exitCode;
   const effectiveDurationMs = overlay?.durationMs ?? action.durationMs ?? meta.durationMs;
   const effectiveOutput = overlay ? overlay.output : (meta.output ?? '');
-  const effectiveTotalBytes = overlay?.totalBytes ?? meta.totalBytes;
   const effectiveTruncated = overlay ? overlay.truncated : Boolean(meta.truncated);
   const effectiveEof = overlay ? overlay.eof : Boolean(meta.eof);
   const effectiveBlobRef = meta.blobRef;
+  const durationLabel = formatDuration(effectiveDurationMs);
 
   const display = classifyDisplayStatus({
     actionState: action.state,
@@ -377,6 +389,7 @@ export const ExecActionCard = memo(function ExecActionCard({
     daemon: effectiveDaemon,
     backgrounded: Boolean(meta.backgrounded),
     exitCode: effectiveExitCode,
+    durationLabel,
   });
 
   const isActiveTask =
@@ -389,6 +402,41 @@ export const ExecActionCard = memo(function ExecActionCard({
     Boolean(taskId) &&
     action.state === 'ACCEPTED' &&
     (isActiveTask || (!effectiveEof && effectiveTruncated));
+
+  const syncScrollFade = useCallback(() => {
+    const el = preRef.current;
+    if (!el) {
+      setHasMoreBelow(false);
+      return;
+    }
+    const overflow = el.scrollHeight - el.clientHeight > 4;
+    const atBottom = el.scrollTop + el.clientHeight >= el.scrollHeight - 4;
+    setHasMoreBelow(overflow && !atBottom);
+  }, []);
+
+  useEffect(() => {
+    if (!expanded) {
+      setHasMoreBelow(false);
+      return;
+    }
+    syncScrollFade();
+  }, [expanded, effectiveOutput, syncScrollFade]);
+
+  const handleCopyCommand = async () => {
+    const textToCopy = meta.command || taskHeadline?.boxHeader || '';
+    if (!textToCopy || typeof navigator === 'undefined' || !navigator.clipboard) return;
+    try {
+      await navigator.clipboard.writeText(textToCopy);
+      if (!isMountedRef.current) return;
+      setCopied(true);
+      if (copyTimerRef.current) clearTimeout(copyTimerRef.current);
+      copyTimerRef.current = setTimeout(() => {
+        if (isMountedRef.current) setCopied(false);
+      }, 1500);
+    } catch {
+      // Clipboard may be unavailable in restricted contexts; ignore silently.
+    }
+  };
 
   const handleRefreshOutput = async () => {
     if (!taskId || refreshing || stopping) return;
@@ -511,24 +559,8 @@ export const ExecActionCard = memo(function ExecActionCard({
         meta.command
       )
     : null;
-  const durationLabel = formatDuration(effectiveDurationMs);
-  const outputLines = countOutputLines(effectiveOutput);
-  const totalBytesLabel =
-    effectiveTotalBytes !== undefined && effectiveTotalBytes > 0
-      ? formatBytes(effectiveTotalBytes)
-      : '';
 
-  // Avoid duplicating short single-line commands inside the expanded area;
-  // only show the horizontally-scrollable full command strip when long, multiline, or on a task card.
-  const showFullCommandStrip =
-    Boolean(meta.command) &&
-    (!isBash ||
-      meta.command!.includes('\n') ||
-      compactCommand.length > LONG_COMMAND_CHAR_THRESHOLD);
-
-  // Hide internal tsk_* IDs on completed one-shot foreground bash commands;
-  // surface task_id only for background/daemon/stopped tasks or explicit task-tool cards.
-  const showTaskIdInContext =
+  const showTaskIdInFooter =
     Boolean(taskId) &&
     (!isBash ||
       Boolean(meta.backgrounded) ||
@@ -536,57 +568,10 @@ export const ExecActionCard = memo(function ExecActionCard({
       isActiveTask ||
       display.kind === 'stopped');
 
-  const compactResultSummary =
-    !canRefresh && !canStop
-      ? [
-          isBash && outputLines > 0 ? `${outputLines} 行` : '',
-          durationLabel,
-        ]
-          .filter(Boolean)
-          .join(' · ')
-      : '';
-
-  const outputSectionTitle =
-    display.kind === 'failed'
-      ? effectiveExitCode !== undefined
-        ? `错误输出 · 退出码 ${effectiveExitCode}`
-        : '错误输出'
-      : outputLines > 0
-        ? `输出 · ${outputLines} 行${totalBytesLabel ? ` · ${totalBytesLabel}` : ''}`
-        : '输出';
-
-  const contextItems: Array<{ key: string; label: string; title?: string; isPath?: boolean }> = [];
-  if (meta.cwd) {
-    contextItems.push({
-      key: 'cwd',
-      label: formatCwdCompact(meta.cwd),
-      title: meta.cwd,
-      isPath: true,
-    });
-  }
-  if (showTaskIdInContext && taskId) {
-    contextItems.push({
-      key: 'task',
-      label: taskId,
-      title: `后台任务 ID: ${taskId}`,
-    });
-  }
-  if (effectiveDaemon) {
-    contextItems.push({
-      key: 'daemon',
-      label: 'daemon 常驻服务',
-    });
-  }
-  if (meta.bytesWritten !== undefined) {
-    contextItems.push({
-      key: 'written',
-      label: `写入 ${meta.bytesWritten} B`,
-    });
-  }
-
-  const headerBg = theme === 'dark' ? 'var(--bg-subtle)' : 'var(--bg-canvas)';
-  const outputSurfaceBg = 'var(--bg-panel)';
-  const borderColor =
+  const compactCwd = meta.cwd ? formatCwdCompact(meta.cwd) : '';
+  const boxHeaderBg = theme === 'dark' ? 'var(--bg-subtle)' : 'var(--bg-panel)';
+  const boxBodyBg = theme === 'dark' ? 'var(--bg-panel)' : 'var(--bg-canvas)';
+  const boxBorderColor =
     display.kind === 'failed' ? 'var(--status-danger-border)' : 'var(--border-default)';
 
   const hasEmptyOutput = effectiveOutput.length === 0;
@@ -607,6 +592,13 @@ export const ExecActionCard = memo(function ExecActionCard({
               ? '命令超过总执行时限被终止，未产生标准输出'
               : '无标准输出';
 
+  const triggerTextColor =
+    display.kind === 'failed'
+      ? 'var(--status-danger-text)'
+      : display.kind === 'running' || display.kind === 'daemon_ready'
+        ? 'var(--status-info-text)'
+        : undefined;
+
   return (
     <div
       data-testid="exec-action-card"
@@ -615,206 +607,192 @@ export const ExecActionCard = memo(function ExecActionCard({
       data-tool={action.toolName}
       data-exec-status={display.kind}
       data-task-id={taskId || undefined}
-      className="my-2 w-full min-w-0 overflow-hidden rounded-lg"
-      style={{
-        backgroundColor: headerBg,
-        border: `1px solid ${borderColor}`,
-      }}
+      className="my-1.5 w-full min-w-0"
     >
-      {/* 极简终端头：高对比表面（白底 / 暗石墨）+ 清晰语义状态胶囊 + 同层在线控制 */}
-      <div
-        className="flex min-w-0 items-center justify-between gap-2.5 px-3 py-2"
-        style={{ backgroundColor: headerBg }}
-      >
+      {/* 1. 无边框单行披露头（对齐 Codex / AGY / Eri 思考过程：折叠安静退后，展开不重复命令） */}
+      <div className="flex min-w-0 items-center justify-between gap-2 py-0.5">
         <button
           type="button"
           onClick={() => setExpanded((v) => !v)}
           aria-expanded={expanded}
-          className="eri-disclosure-trigger group flex min-w-0 flex-1 items-center gap-1.5 py-0.5 text-left text-[13px] focus:outline-none focus-visible:ring-1 focus-visible:ring-[var(--border-focus)]"
+          className="eri-disclosure-trigger group flex min-w-0 flex-1 items-center gap-1.5 py-0.5 text-left text-[13.5px] focus:outline-none focus-visible:ring-1 focus-visible:ring-[var(--border-focus)]"
           title={meta.command || taskHeadline?.detail || action.targetPath || action.title}
         >
-          <ChevronRight
-            size={14}
-            className="eri-chevron shrink-0"
-            style={{
-              color: 'var(--text-secondary)',
-              transform: expanded ? 'rotate(90deg)' : 'rotate(0deg)',
-            }}
-          />
           {display.icon}
 
           {isBash ? (
-            <span className="flex min-w-0 flex-1 items-baseline gap-1.5">
+            <span className="flex min-w-0 items-baseline gap-1.5">
               <span
-                className="shrink-0 font-mono text-[12.5px] font-semibold"
-                style={{ color: 'var(--text-secondary)' }}
+                data-testid="exec-status-label"
+                className="shrink-0 whitespace-nowrap tabular-nums"
+                style={triggerTextColor ? { color: triggerTextColor } : undefined}
               >
-                $
+                {display.triggerLabel}
               </span>
-              <span
-                className="min-w-0 truncate font-mono text-[13px] font-medium"
-                style={{ color: 'var(--text-primary)' }}
-              >
-                {compactCommand || action.targetPath || action.title}
-              </span>
+              {!expanded && (compactCommand || action.targetPath || action.title) && (
+                <span
+                  className="min-w-0 truncate font-mono text-[12.5px]"
+                  style={{ color: 'var(--text-muted)' }}
+                >
+                  {compactCommand || action.targetPath || action.title}
+                </span>
+              )}
             </span>
           ) : (
-            <span className="flex min-w-0 flex-1 items-baseline gap-1.5">
+            <span className="flex min-w-0 items-baseline gap-1.5">
               <span
-                className="shrink-0 whitespace-nowrap font-medium"
-                style={{ color: 'var(--text-primary)' }}
+                className="shrink-0 whitespace-nowrap"
+                style={triggerTextColor ? { color: triggerTextColor } : undefined}
               >
                 {taskHeadline?.verb}
               </span>
-              {taskHeadline?.detail && (
+              {display.kind !== 'exited' && (
+                <span
+                  data-testid="exec-status-label"
+                  className="shrink-0 whitespace-nowrap text-[12.5px] tabular-nums"
+                  style={{ color: display.color }}
+                >
+                  {display.triggerLabel}
+                </span>
+              )}
+              {display.kind === 'exited' && (
+                <span data-testid="exec-status-label" className="sr-only">
+                  {display.footerLabel}
+                </span>
+              )}
+              {!expanded && taskHeadline?.detail && (
                 <span
                   className="min-w-0 truncate font-mono text-[12.5px]"
-                  style={{ color: 'var(--text-secondary)' }}
+                  style={{ color: 'var(--text-muted)' }}
                 >
                   {taskHeadline.detail}
                 </span>
               )}
             </span>
           )}
+
+          <ChevronDown
+            size={14}
+            className="eri-chevron shrink-0 opacity-65 group-hover:opacity-100"
+            style={{
+              transform: expanded ? 'rotate(180deg)' : 'rotate(0deg)',
+            }}
+          />
         </button>
 
-        <div className="flex shrink-0 items-center gap-2">
-          {compactResultSummary && (
-            <span
-              className="whitespace-nowrap font-mono text-[11.5px] tabular-nums"
-              style={{ color: 'var(--text-secondary)' }}
-            >
-              {compactResultSummary}
-            </span>
-          )}
-
-          <span
-            data-testid="exec-status-label"
-            className="inline-flex items-center gap-1 whitespace-nowrap rounded-md px-1.5 py-0.5 text-[11.5px] font-medium tabular-nums"
-            style={{
-              backgroundColor: display.pillBg,
-              color: display.color,
-            }}
-          >
-            <span>{display.label}</span>
-            {effectiveDaemon && display.kind === 'daemon_ready' && (
-              <span className="font-mono opacity-85">· daemon</span>
+        {(canRefresh || canStop) && (
+          <div className="flex shrink-0 items-center gap-1.5">
+            {canRefresh && (
+              <button
+                type="button"
+                onClick={() => void handleRefreshOutput()}
+                disabled={refreshing || stopping}
+                aria-busy={refreshing}
+                className="eri-pressable inline-flex min-h-6 items-center gap-1 rounded-md border border-[var(--border-default)] px-2 py-1 text-[12px] font-medium text-[var(--text-primary)] hover:bg-[var(--bg-hover)]"
+              >
+                <RefreshCw
+                  size={12}
+                  className={refreshing ? 'shrink-0 animate-spin' : 'shrink-0'}
+                />
+                <span className="leading-none whitespace-nowrap">
+                  {refreshing ? '刷新中' : '刷新输出'}
+                </span>
+              </button>
             )}
-          </span>
 
-          {canRefresh && (
-            <button
-              type="button"
-              onClick={() => void handleRefreshOutput()}
-              disabled={refreshing || stopping}
-              aria-busy={refreshing}
-              className="eri-pressable inline-flex min-h-6 items-center gap-1 rounded-md border border-[var(--border-default)] px-2 py-1 text-[12px] font-medium text-[var(--text-primary)] hover:bg-[var(--bg-hover)]"
-            >
-              <RefreshCw
-                size={12}
-                className={refreshing ? 'shrink-0 animate-spin' : 'shrink-0'}
-              />
-              <span className="leading-none whitespace-nowrap">
-                {refreshing ? '刷新中' : '刷新输出'}
-              </span>
-            </button>
-          )}
-
-          {canStop && (
-            <button
-              type="button"
-              onClick={() => void handleStopTask()}
-              disabled={stopping}
-              aria-busy={stopping}
-              className="eri-pressable eri-text-action-danger inline-flex min-h-6 items-center gap-1 rounded-md border border-[var(--status-danger-border)] px-2 py-1 text-[12px] font-medium"
-            >
-              <Square size={12} className="shrink-0" />
-              <span className="leading-none whitespace-nowrap">
-                {stopping ? '停止中' : '停止任务'}
-              </span>
-            </button>
-          )}
-        </div>
+            {canStop && (
+              <button
+                type="button"
+                onClick={() => void handleStopTask()}
+                disabled={stopping}
+                aria-busy={stopping}
+                className="eri-pressable eri-text-action-danger inline-flex min-h-6 items-center gap-1 rounded-md border border-[var(--status-danger-border)] px-2 py-1 text-[12px] font-medium"
+              >
+                <Square size={12} className="shrink-0" />
+                <span className="leading-none whitespace-nowrap">
+                  {stopping ? '停止中' : '停止任务'}
+                </span>
+              </button>
+            )}
+          </div>
+        )}
       </div>
 
-      {/* 按需展开区：高对比分层（可选完整命令条 + 独立底色输出区），去冗余不重复 */}
+      {/* 2. 按需展开的单一终端框（AGY 顶栏 cwd $ cmd + 纯净高对比输出区 + Codex 右下角轻量落款） */}
       {expanded && (
         <div
           data-testid="exec-action-details"
-          className="eri-disclosure-enter"
-          style={{ borderTop: '1px solid var(--border-default)' }}
+          className="eri-disclosure-enter mt-1.5 w-full min-w-0 overflow-hidden rounded-xl"
+          style={{
+            backgroundColor: boxBodyBg,
+            border: `1px solid ${boxBorderColor}`,
+          }}
         >
-          {showFullCommandStrip && meta.command && (
-            <div
-              className="flex min-w-0 items-baseline gap-2 px-3 py-2"
-              style={{
-                backgroundColor: headerBg,
-                borderBottom: '1px solid var(--border-subtle)',
-              }}
-            >
-              <span
-                className="shrink-0 text-[11.5px] font-medium"
-                style={{ color: 'var(--text-muted)' }}
-              >
-                命令
-              </span>
-              <div
-                data-testid="exec-command-line"
-                className="min-w-0 flex-1 overflow-x-auto whitespace-nowrap font-mono text-[12.5px] leading-[1.6]"
-                style={{ color: 'var(--text-primary)' }}
-              >
-                $ {meta.command}
-              </div>
-            </div>
-          )}
-
+          {/* 顶栏：唯一一行呈现 目录 + $ + 完整单行可滚命令 + 复制按钮 */}
           <div
-            className="space-y-2 px-3 py-2.5"
-            style={{ backgroundColor: outputSurfaceBg }}
+            className="flex min-w-0 items-center justify-between gap-2 px-3.5 py-2.5"
+            style={{
+              backgroundColor: boxHeaderBg,
+              borderBottom: '1px solid var(--border-subtle)',
+            }}
           >
-            {/* 紧凑结果标题与最小必要上下文（不重复耗时/退出码，隐藏短命内部 ID） */}
-            <div className="flex min-w-0 items-center justify-between gap-3 text-[11.5px]">
-              <span
-                className="shrink-0 font-medium tabular-nums"
-                style={{
-                  color:
-                    display.kind === 'failed'
-                      ? 'var(--status-danger-text)'
-                      : 'var(--text-secondary)',
-                }}
-              >
-                {outputSectionTitle}
-              </span>
-
-              {contextItems.length > 0 && (
-                <div
-                  className="flex min-w-0 items-center gap-1.5 overflow-x-auto whitespace-nowrap font-mono tabular-nums"
-                  style={{ color: 'var(--text-muted)' }}
-                >
-                  {contextItems.map((item, idx) => (
+            <div
+              data-testid="exec-command-line"
+              className="min-w-0 flex-1 overflow-x-auto whitespace-nowrap font-mono text-[12.5px] leading-[1.6]"
+            >
+              {isBash ? (
+                <>
+                  {compactCwd && (
                     <span
-                      key={item.key}
-                      data-testid={item.isPath ? 'exec-cwd-line' : undefined}
-                      className="inline-flex shrink-0 items-center gap-1.5"
-                      title={item.title}
+                      data-testid="exec-cwd-line"
+                      className="mr-1.5"
+                      style={{ color: 'var(--text-muted)' }}
+                      title={meta.cwd}
                     >
-                      {idx > 0 && (
-                        <span aria-hidden="true" style={{ color: 'var(--text-faint)' }}>
-                          ·
-                        </span>
-                      )}
-                      <span>{item.label}</span>
+                      {compactCwd}
                     </span>
-                  ))}
-                </div>
+                  )}
+                  <span className="mr-1.5" style={{ color: 'var(--text-muted)' }}>
+                    $
+                  </span>
+                  <span style={{ color: 'var(--text-primary)' }}>
+                    {meta.command || action.targetPath || action.title}
+                  </span>
+                </>
+              ) : (
+                <>
+                  <span style={{ color: 'var(--text-primary)' }}>
+                    {taskHeadline?.boxHeader}
+                  </span>
+                  {meta.command && (
+                    <span className="ml-2" style={{ color: 'var(--text-secondary)' }}>
+                      $ {meta.command}
+                    </span>
+                  )}
+                </>
               )}
             </div>
 
+            {(meta.command || taskHeadline?.boxHeader) && (
+              <button
+                type="button"
+                onClick={() => void handleCopyCommand()}
+                aria-label={copied ? '已复制命令' : '复制命令'}
+                title={copied ? '已复制' : '复制命令'}
+                className="eri-pressable-icon inline-flex h-6 w-6 shrink-0 items-center justify-center rounded-md text-[var(--text-muted)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+              >
+                {copied ? <Check size={14} /> : <Copy size={14} />}
+              </button>
+            )}
+          </div>
+
+          {/* 输出正文区：纯净高对比底 + 充足留白 + 可滚底部柔化渐隐 */}
+          <div className="px-3.5 pt-3 pb-2.5">
             {controlError && (
               <div
                 role="alert"
                 data-testid="exec-control-error"
-                className="rounded-md px-2.5 py-1.5 text-[12px] leading-[1.55]"
+                className="mb-2.5 rounded-md px-2.5 py-1.5 text-[12px] leading-[1.55]"
                 style={{
                   backgroundColor: 'var(--status-danger-bg)',
                   color: 'var(--status-danger-text)',
@@ -827,33 +805,46 @@ export const ExecActionCard = memo(function ExecActionCard({
             {hasEmptyOutput ? (
               <div
                 data-testid="exec-empty-output"
-                className="py-0.5 text-[12.5px] leading-[1.6]"
+                className="py-0.5 text-[12.5px] leading-[1.65]"
                 style={{
                   color:
                     display.kind === 'failed' && meta.errorMessage
                       ? 'var(--status-danger-text)'
-                      : 'var(--text-secondary)',
+                      : 'var(--text-muted)',
                 }}
               >
                 {emptyOutputText}
               </div>
             ) : (
-              <pre
-                data-testid="exec-output-pre"
-                className="m-0 max-h-64 overflow-x-auto overflow-y-auto whitespace-pre font-mono text-[12.5px] leading-[1.6]"
-                style={{ color: 'var(--text-primary)' }}
-              >
-                {effectiveOutput}
-              </pre>
+              <div className="relative">
+                <pre
+                  ref={preRef}
+                  onScroll={syncScrollFade}
+                  data-testid="exec-output-pre"
+                  className="m-0 max-h-64 overflow-x-auto overflow-y-auto whitespace-pre font-mono text-[12.5px] leading-[1.65]"
+                  style={{ color: 'var(--text-primary)' }}
+                >
+                  {effectiveOutput}
+                </pre>
+                {hasMoreBelow && (
+                  <div
+                    aria-hidden="true"
+                    className="pointer-events-none absolute inset-x-0 bottom-0 h-7"
+                    style={{
+                      background: `linear-gradient(to bottom, transparent, ${boxBodyBg})`,
+                    }}
+                  />
+                )}
+              </div>
             )}
 
             {(effectiveBlobRef || effectiveTruncated) && (
               <div
                 data-testid="exec-truncation-hint"
-                className="flex flex-wrap items-baseline gap-x-1.5 gap-y-1 pt-2 text-[12px] leading-[1.55]"
+                className="mt-2.5 flex flex-wrap items-baseline gap-x-1.5 gap-y-1 pt-2 text-[12px] leading-[1.55]"
                 style={{
                   borderTop: '1px solid var(--border-subtle)',
-                  color: 'var(--text-secondary)',
+                  color: 'var(--text-muted)',
                 }}
               >
                 {effectiveBlobRef ? (
@@ -877,11 +868,38 @@ export const ExecActionCard = memo(function ExecActionCard({
               </div>
             )}
 
-            {overlay?.lastRefreshedEmpty && !hasEmptyOutput && (
-              <div className="text-[12px]" style={{ color: 'var(--text-secondary)' }}>
-                已核对最新游标，暂无新增输出。
+            {/* 底部极轻状态落款（Codex 风格：左留必要上下文，右落克制状态） */}
+            <div className="mt-2.5 flex flex-wrap items-center justify-between gap-2 text-[12px]">
+              <div
+                className="flex min-w-0 items-center gap-2 font-mono"
+                style={{ color: 'var(--text-muted)' }}
+              >
+                {showTaskIdInFooter && taskId && (
+                  <span className="truncate" title={`后台任务 ID: ${taskId}`}>
+                    {taskId}
+                  </span>
+                )}
+                {overlay?.lastRefreshedEmpty && !hasEmptyOutput && (
+                  <span className="font-sans">暂无新增输出</span>
+                )}
               </div>
-            )}
+
+              <div
+                className="ml-auto inline-flex shrink-0 items-center gap-1.5 tabular-nums"
+                style={{ color: display.color }}
+              >
+                {display.kind === 'exited' && <Check size={12} className="shrink-0" />}
+                <span>{display.footerLabel}</span>
+                {durationLabel && (
+                  <span
+                    className="font-mono text-[11.5px]"
+                    style={{ color: 'var(--text-muted)' }}
+                  >
+                    · {durationLabel}
+                  </span>
+                )}
+              </div>
+            </div>
           </div>
         </div>
       )}
