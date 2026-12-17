@@ -5,6 +5,9 @@ import type {
   ActionDiff,
   ActionItem,
   ActionState,
+  ExecActionMeta,
+  ExecTaskOperation,
+  ExecTaskStatus,
   Message,
   MessageForkTarget,
   ModelOption,
@@ -397,6 +400,11 @@ function extractTargetFromArgs(args: Record<string, unknown>): string | undefine
     const val = args[key];
     if (typeof val === 'string' && val.trim()) return val.trim();
   }
+  const taskAction = parseExecTaskOperation(args.action);
+  if (taskAction) {
+    const taskId = typeof args.task_id === 'string' ? args.task_id.trim() : '';
+    return taskId ? `task:${taskId}:${taskAction}` : `task:${taskAction}`;
+  }
   return undefined;
 }
 
@@ -559,6 +567,273 @@ function parseOptionalInt(value?: string): number | undefined {
   if (!value) return undefined;
   const n = Number.parseInt(value, 10);
   return Number.isFinite(n) ? n : undefined;
+}
+
+function parseOptionalBool(value?: string): boolean | undefined {
+  if (value === 'true') return true;
+  if (value === 'false') return false;
+  return undefined;
+}
+
+function parseExecTaskStatus(value?: string): ExecTaskStatus | undefined {
+  switch (value) {
+    case 'running':
+    case 'exited':
+    case 'failed':
+    case 'stopped':
+    case 'timed_out':
+      return value;
+    default:
+      return undefined;
+  }
+}
+
+function parseExecTaskOperation(value: unknown): ExecTaskOperation | undefined {
+  switch (value) {
+    case 'list':
+    case 'status':
+    case 'output':
+    case 'input':
+    case 'stop':
+      return value;
+    default:
+      return undefined;
+  }
+}
+
+function stripBashTargetPrefix(raw?: string): { command: string; daemon: boolean } {
+  if (!raw) return { command: '', daemon: false };
+  if (raw.startsWith('bash:daemon:')) {
+    return { command: raw.slice('bash:daemon:'.length), daemon: true };
+  }
+  if (raw.startsWith('bash:')) {
+    return { command: raw.slice('bash:'.length), daemon: false };
+  }
+  return { command: raw, daemon: false };
+}
+
+function parseTaskTargetString(raw?: string): {
+  taskAction?: ExecTaskOperation;
+  taskId?: string;
+} {
+  if (!raw || !raw.startsWith('task:')) return {};
+  const rest = raw.slice('task:'.length);
+  if (rest === 'list') {
+    return { taskAction: 'list' };
+  }
+  const lastColon = rest.lastIndexOf(':');
+  if (lastColon <= 0) {
+    const op = parseExecTaskOperation(rest);
+    return op ? { taskAction: op } : {};
+  }
+  const taskId = rest.slice(0, lastColon).trim();
+  const taskAction = parseExecTaskOperation(rest.slice(lastColon + 1).trim());
+  return {
+    taskId: taskId || undefined,
+    taskAction,
+  };
+}
+
+function parseExecOutputBlock(raw?: string): ParsedToolOutput {
+  if (!raw) return { headers: {}, body: '', hasSeparator: false };
+  const normalized = raw.replace(/\r\n/g, '\n');
+
+  const sepIdx = normalized.indexOf('\n---\n');
+  if (sepIdx >= 0 || normalized.endsWith('\n---')) {
+    const headerSection = sepIdx >= 0 ? normalized.slice(0, sepIdx) : normalized.slice(0, -4);
+    const body = sepIdx >= 0 ? normalized.slice(sepIdx + 5) : '';
+    const lines = headerSection.split('\n');
+    if (lines.length > 0 && /^(status|action|target|task_id):\s*/.test(lines[0])) {
+      const headers: Record<string, string> = {};
+      let valid = true;
+      for (const line of lines) {
+        const match = /^([a-z_]+):\s*(.*)$/.exec(line);
+        if (!match) {
+          valid = false;
+          break;
+        }
+        headers[match[1]] = match[2].trim();
+      }
+      if (valid) {
+        return { headers, body, hasSeparator: true };
+      }
+    }
+    return { headers: {}, body: raw, hasSeparator: false };
+  }
+
+  const lines = normalized.split('\n');
+  if (lines.length === 0 || !/^(status|action|target|task_id):\s*/.test(lines[0])) {
+    return { headers: {}, body: raw, hasSeparator: false };
+  }
+
+  const headers: Record<string, string> = {};
+  let bodyStart = lines.length;
+  for (let i = 0; i < lines.length; i++) {
+    const match = /^([a-z_]+):\s*(.*)$/.exec(lines[i]);
+    if (!match) {
+      bodyStart = i;
+      break;
+    }
+    headers[match[1]] = match[2].trim();
+  }
+  const body = bodyStart < lines.length ? lines.slice(bodyStart).join('\n') : '';
+  return { headers, body, hasSeparator: false };
+}
+
+function resolveExecBlobRef(
+  meta: Record<string, string> | undefined,
+  headers: Record<string, string>,
+  blobPath?: string
+): string | undefined {
+  const blobActionId = meta?.blob_action_id || headers.blob_action_id;
+  if (blobActionId) {
+    return blobActionId.startsWith('blob://') ? blobActionId : `blob://${blobActionId}`;
+  }
+  if (headers.hint) {
+    const match = /(blob:\/\/[^\s"']+)/.exec(headers.hint);
+    if (match?.[1]) return match[1];
+  }
+  if (blobPath && blobPath.startsWith('blob://')) {
+    return blobPath;
+  }
+  return undefined;
+}
+
+function buildExecMeta(
+  toolName: 'bash' | 'task',
+  argsJson: Record<string, unknown>,
+  action: LiveAction | undefined,
+  rawOutput: string,
+  state: ActionState,
+  isError: boolean
+): ExecActionMeta {
+  const meta = action?.result_metadata;
+  const parsed = parseExecOutputBlock(rawOutput);
+  const headers = parsed.headers;
+  const hasHeaders = Object.keys(headers).length > 0;
+
+  const targetHint = meta?.target || headers.target || action?.resolved_target;
+  const strippedBash = stripBashTargetPrefix(targetHint);
+  const parsedTaskTarget = parseTaskTargetString(targetHint);
+
+  const argCommand =
+    typeof argsJson.command === 'string' && argsJson.command.trim()
+      ? argsJson.command.trim()
+      : typeof argsJson.cmd === 'string' && argsJson.cmd.trim()
+        ? argsJson.cmd.trim()
+        : undefined;
+
+  const command =
+    toolName === 'bash'
+      ? argCommand || strippedBash.command || undefined
+      : headers.command || undefined;
+
+  const taskAction =
+    toolName === 'task'
+      ? parseExecTaskOperation(meta?.action) ??
+        parseExecTaskOperation(headers.action) ??
+        parseExecTaskOperation(argsJson.action) ??
+        parsedTaskTarget.taskAction
+      : undefined;
+
+  const argTaskId =
+    typeof argsJson.task_id === 'string' && argsJson.task_id.trim()
+      ? argsJson.task_id.trim()
+      : undefined;
+  const taskId =
+    meta?.task_id || headers.task_id || argTaskId || parsedTaskTarget.taskId || undefined;
+
+  const status = parseExecTaskStatus(meta?.status) ?? parseExecTaskStatus(headers.status);
+  const exitCode = parseOptionalInt(meta?.exit_code ?? headers.exit_code);
+  const daemon =
+    parseOptionalBool(meta?.daemon) ??
+    parseOptionalBool(headers.daemon) ??
+    (argsJson.daemon === true ? true : undefined) ??
+    (strippedBash.daemon ? true : undefined);
+  const backgrounded =
+    parseOptionalBool(meta?.backgrounded) ??
+    parseOptionalBool(headers.backgrounded) ??
+    (toolName === 'bash' && status === 'running' && state === 'ACCEPTED' ? true : undefined);
+
+  const argCwd =
+    typeof argsJson.cwd === 'string' && argsJson.cwd.trim() ? argsJson.cwd.trim() : undefined;
+  const cwd = meta?.cwd || headers.cwd || argCwd || undefined;
+  const durationMs = parseOptionalInt(meta?.duration_ms ?? headers.duration_ms);
+
+  let outputOffset = parseOptionalInt(
+    meta?.output_offset ?? meta?.offset ?? headers.output_offset ?? headers.offset
+  );
+  let nextOffset = parseOptionalInt(meta?.next_offset ?? headers.next_offset);
+  let totalBytes = parseOptionalInt(
+    meta?.total_bytes ?? meta?.output_bytes ?? headers.total_bytes ?? headers.output_bytes
+  );
+  let eof = parseOptionalBool(meta?.eof);
+  let truncated = parseOptionalBool(meta?.truncated) ?? parseOptionalBool(headers.truncated);
+
+  if (headers.bytes) {
+    const bytesMatch = /^(\d+)-(\d+)\s*\/\s*(\d+)/.exec(headers.bytes);
+    if (bytesMatch) {
+      outputOffset ??= Number.parseInt(bytesMatch[1], 10);
+      nextOffset ??= Number.parseInt(bytesMatch[2], 10);
+      totalBytes ??= Number.parseInt(bytesMatch[3], 10);
+    }
+    if (/\beof\b/.test(headers.bytes)) {
+      eof ??= true;
+    }
+    if (/\btruncated\b/.test(headers.bytes)) {
+      truncated ??= true;
+    }
+  }
+
+  const taskCount = parseOptionalInt(meta?.count ?? headers.count);
+  const includeFinished =
+    parseOptionalBool(meta?.include_finished) ??
+    parseOptionalBool(headers.include_finished) ??
+    (typeof argsJson.include_finished === 'boolean' ? argsJson.include_finished : undefined);
+  const bytesWritten = parseOptionalInt(meta?.bytes_written ?? headers.bytes_written);
+  const blobRef = resolveExecBlobRef(meta, headers, action?.blob_path);
+  const errorCode = meta?.error_code || undefined;
+
+  let output: string | undefined;
+  if (parsed.hasSeparator) {
+    output = parsed.body;
+  } else if (hasHeaders) {
+    output = parsed.body || undefined;
+  } else if (rawOutput) {
+    output = rawOutput;
+  }
+
+  const errorMessage =
+    meta?.error ||
+    headers.error ||
+    (isError && !hasHeaders && rawOutput ? rawOutput : undefined) ||
+    (state !== 'UNKNOWN' && action?.error_message ? action.error_message : undefined);
+
+  return {
+    tool: toolName,
+    command,
+    taskAction,
+    taskId,
+    status,
+    daemon,
+    backgrounded,
+    exitCode,
+    cwd,
+    durationMs,
+    outputOffset,
+    nextOffset,
+    totalBytes,
+    eof,
+    truncated,
+    taskCount,
+    includeFinished,
+    bytesWritten,
+    blobRef,
+    errorCode,
+    errorMessage,
+    hint: headers.hint || undefined,
+    output,
+  };
 }
 
 function parseDiffSummaryCounts(summary?: string): { addedLines: number; removedLines: number } | null {
@@ -855,6 +1130,11 @@ function buildActionItem(
       ? buildReadMeta(targetPath ?? '', action?.result_metadata, parsedOutput)
       : undefined;
 
+  const execMeta =
+    toolName === 'bash' || toolName === 'task'
+      ? buildExecMeta(toolName, argsJson, action, rawOutput, state, isError)
+      : undefined;
+
   const diff =
     (toolName === 'write' || toolName === 'edit') && state === 'ACCEPTED' && !isError
       ? buildFileActionDiff(
@@ -875,7 +1155,11 @@ function buildActionItem(
     (state !== 'UNKNOWN' ? action?.error_message : undefined) ||
     undefined;
 
-  const defaultSideEffect = toolName === 'write' || toolName === 'edit' || toolName === 'bash';
+  const defaultSideEffect =
+    toolName === 'write' ||
+    toolName === 'edit' ||
+    toolName === 'bash' ||
+    (toolName === 'task' && (execMeta?.taskAction === 'input' || execMeta?.taskAction === 'stop'));
 
   return {
     id: itemId,
@@ -888,7 +1172,7 @@ function buildActionItem(
     argsSummary: summarizeArgs(argsJson, targetPath),
     argsJson,
     outputPreview,
-    durationMs: computeDurationMs(action?.started_at, action?.finished_at),
+    durationMs: computeDurationMs(action?.started_at, action?.finished_at) ?? execMeta?.durationMs,
     policyReason:
       state === 'BLOCKED'
         ? action?.error_message || action?.result_summary || '已被策略拦截'
@@ -899,8 +1183,9 @@ function buildActionItem(
           '进程在 side_effect 执行期间中断，内核不会自动重跑；请核对实际状态后再决定后续操作。'
         : undefined,
     readMeta,
+    execMeta,
     diff,
-    blobRef: action?.blob_path || undefined,
+    blobRef: action?.blob_path || execMeta?.blobRef || undefined,
   };
 }
 
