@@ -1,4 +1,4 @@
-import { useState, type ReactNode } from 'react';
+import { memo, useMemo, useState, type ReactNode } from 'react';
 import {
   AlertTriangle,
   Check,
@@ -10,8 +10,11 @@ import {
 import {
   useWorkbench,
   type ActionItem,
+  type PackDefinition,
+  type PackId,
   type ReadActionMeta,
   type Session,
+  type ThemeMode,
 } from '../../types/eri';
 import { ThinkingMarkdown } from './MarkdownContent';
 
@@ -25,7 +28,7 @@ interface ThinkingBlockProps {
   isStreaming?: boolean;
 }
 
-export function ThinkingBlock({
+export const ThinkingBlock = memo(function ThinkingBlock({
   durationSec,
   content,
   isStreaming = false,
@@ -77,7 +80,7 @@ export function ThinkingBlock({
       )}
     </div>
   );
-}
+});
 
 /* ============================================================================
  * 2. 连续只读工具自动折叠组（如：已读取 2 个文件，搜索 1 处符号）
@@ -192,7 +195,7 @@ function formatReadSegmentSummary(meta: ReadActionMeta): string {
   return parts.join(' · ');
 }
 
-export function ReadOnlyActionGroup({ items }: { items: ActionItem[] }) {
+export const ReadOnlyActionGroup = memo(function ReadOnlyActionGroup({ items }: { items: ActionItem[] }) {
   const [expanded, setExpanded] = useState(false);
   const { headline, totalDurationMs } = summarizeReadOnlyGroup(items);
 
@@ -281,7 +284,7 @@ export function ReadOnlyActionGroup({ items }: { items: ActionItem[] }) {
       )}
     </div>
   );
-}
+});
 
 /* ============================================================================
  * 3. 工具动作展示（5 态语义化精简呈现 + message-renderer 插槽无耦合回退）
@@ -341,13 +344,13 @@ function formatQuietActionLabel(action: ActionItem): string {
   return action.title;
 }
 
-export function GenericActionCard({
+const GenericActionCardInner = memo(function GenericActionCardInner({
   action,
+  theme = 'light',
 }: {
   action: ActionItem;
-  session: Session;
+  theme?: ThemeMode;
 }) {
-  const { theme } = useWorkbench();
   const [expanded, setExpanded] = useState<boolean>(false);
   const [showUnknownArgs, setShowUnknownArgs] = useState<boolean>(false);
   const argsJson = action.argsJson ?? {};
@@ -658,21 +661,35 @@ export function GenericActionCard({
       )}
     </div>
   );
+});
+
+export function GenericActionCard({
+  action,
+}: {
+  action: ActionItem;
+  session: Session;
+}) {
+  const { theme } = useWorkbench();
+  return <GenericActionCardInner action={action} theme={theme} />;
 }
 
 /* ============================================================================
  * 4. message-renderer 插槽分发器（扩展包开启时委托渲染，关闭时平滑退回内核披露行）
  * ============================================================================ */
 
-export function ActionSlotDispatcher({
+const ActionSlotDispatcherInner = memo(function ActionSlotDispatcherInner({
   action,
   session,
+  packs,
+  enabledPacks,
+  theme,
 }: {
   action: ActionItem;
   session: Session;
+  packs: PackDefinition[];
+  enabledPacks: Record<PackId, boolean>;
+  theme?: ThemeMode;
 }) {
-  const { packs, enabledPacks } = useWorkbench();
-
   let activeRenderer:
     | ((props: { action: ActionItem; session: Session }) => ReactNode)
     | undefined;
@@ -710,17 +727,43 @@ export function ActionSlotDispatcher({
     }
   }
 
-  return <GenericActionCard action={action} session={session} />;
+  return <GenericActionCardInner action={action} theme={theme} />;
+});
+
+export function ActionSlotDispatcher({
+  action,
+  session,
+}: {
+  action: ActionItem;
+  session: Session;
+}) {
+  const { packs, enabledPacks, theme } = useWorkbench();
+  return (
+    <ActionSlotDispatcherInner
+      action={action}
+      session={session}
+      packs={packs}
+      enabledPacks={enabledPacks}
+      theme={theme}
+    />
+  );
 }
 
-export function TurnActionsList({
+export const TurnActionsList = memo(function TurnActionsList({
   actions,
   session,
+  packs,
+  enabledPacks,
+  theme,
 }: {
   actions: ActionItem[];
   session: Session;
+  packs?: PackDefinition[];
+  enabledPacks?: Record<PackId, boolean>;
+  theme?: ThemeMode;
 }) {
-  const grouped = groupConsecutiveActions(actions);
+  const grouped = useMemo(() => groupConsecutiveActions(actions), [actions]);
+  const useDirectContext = packs !== undefined && enabledPacks !== undefined;
 
   return (
     <div className="my-2 space-y-1">
@@ -730,6 +773,18 @@ export function TurnActionsList({
             <ReadOnlyActionGroup
               key={entry.items.map((i) => i.id).join('-')}
               items={entry.items}
+            />
+          );
+        }
+        if (useDirectContext) {
+          return (
+            <ActionSlotDispatcherInner
+              key={entry.item.id}
+              action={entry.item}
+              session={session}
+              packs={packs}
+              enabledPacks={enabledPacks}
+              theme={theme}
             />
           );
         }
@@ -743,4 +798,4 @@ export function TurnActionsList({
       })}
     </div>
   );
-}
+});

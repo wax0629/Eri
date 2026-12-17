@@ -231,6 +231,7 @@ export function mergeLiveAction(
 ): LiveAction | undefined {
   if (!a) return b;
   if (!b) return a;
+  if (a === b) return a;
   const ra = ACTION_STATE_RANK[a.state];
   const rb = ACTION_STATE_RANK[b.state];
   // Keep richer HTTP fields (args_json, result_content, result_metadata, timestamps) while never regressing state.
@@ -903,13 +904,100 @@ function buildActionItem(
   };
 }
 
+interface ScopedToolResultEntry {
+  useId: string;
+  seq: number;
+  block: DTO.ContentBlock;
+}
+
+export interface CommittedMessageCacheEntry {
+  kind: 'user' | 'assistant';
+  rawMessage: LiveMessage;
+  modelLabel?: string;
+  scopedActions?: LiveAction[];
+  scopedToolResults?: ScopedToolResultEntry[];
+  adapted: Message;
+}
+
+export type DialogueMessageCache = Map<string, CommittedMessageCacheEntry>;
+
+const EMPTY_LIVE_ACTIONS: LiveAction[] = [];
+const EMPTY_SCOPED_TOOL_RESULTS: ScopedToolResultEntry[] = [];
+
+function sameStringRecord(
+  a?: Record<string, string>,
+  b?: Record<string, string>
+): boolean {
+  if (a === b) return true;
+  if (!a || !b) return false;
+  const keysA = Object.keys(a);
+  const keysB = Object.keys(b);
+  if (keysA.length !== keysB.length) return false;
+  for (const key of keysA) {
+    if (a[key] !== b[key]) return false;
+  }
+  return true;
+}
+
+function sameLiveAction(a: LiveAction, b: LiveAction): boolean {
+  if (a === b) return true;
+  return (
+    a.id === b.id &&
+    a.session_id === b.session_id &&
+    a.run_id === b.run_id &&
+    a.message_id === b.message_id &&
+    a.step_no === b.step_no &&
+    a.action_index === b.action_index &&
+    a.tool_use_id === b.tool_use_id &&
+    a.tool_name === b.tool_name &&
+    a.resolved_target === b.resolved_target &&
+    a.args_json === b.args_json &&
+    a.side_effect === b.side_effect &&
+    a.state === b.state &&
+    a.result_summary === b.result_summary &&
+    a.error_message === b.error_message &&
+    a.result_content === b.result_content &&
+    a.result_is_error === b.result_is_error &&
+    a.blob_path === b.blob_path &&
+    a.edit_diff_ref === b.edit_diff_ref &&
+    a.started_at === b.started_at &&
+    a.finished_at === b.finished_at &&
+    a.created_at === b.created_at &&
+    sameStringRecord(a.result_metadata, b.result_metadata)
+  );
+}
+
+function sameLiveActionList(a: LiveAction[] | undefined, b: LiveAction[]): boolean {
+  if (a === b) return true;
+  if (!a || a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i++) {
+    if (!sameLiveAction(a[i], b[i])) return false;
+  }
+  return true;
+}
+
+function sameScopedToolResultList(
+  a: ScopedToolResultEntry[] | undefined,
+  b: ScopedToolResultEntry[]
+): boolean {
+  if (a === b) return true;
+  if (!a || a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i++) {
+    if (a[i].useId !== b[i].useId || a[i].seq !== b[i].seq || a[i].block !== b[i].block) {
+      return false;
+    }
+  }
+  return true;
+}
+
 export function buildDialogueMessages(
   sessionId: string,
   rawMessages: LiveMessage[],
   rawActions: LiveAction[],
   drafts: Draft[],
   stepMeta: Record<string, StepMeta>,
-  models: ModelOption[]
+  models: ModelOption[],
+  cache?: DialogueMessageCache
 ): Message[] {
   const sessionMessages = rawMessages
     .filter((m) => m.session_id === sessionId)
@@ -955,13 +1043,25 @@ export function buildDialogueMessages(
 
   const output: Message[] = [];
   const committedSteps = new Set<string>();
+  const seenCacheKeys = cache ? new Set<string>() : undefined;
+  const cachePrefix = `${sessionId}\0`;
 
   for (let idx = 0; idx < sessionMessages.length; idx++) {
     const msg = sessionMessages[idx];
     if (msg.role === 'tool_result') continue;
 
+    const cacheKey = cache ? `${cachePrefix}${msg.id}` : '';
+    if (seenCacheKeys) {
+      seenCacheKeys.add(cacheKey);
+    }
+
     if (msg.role === 'user') {
-      output.push({
+      const cached = cache?.get(cacheKey);
+      if (cached && cached.kind === 'user' && cached.rawMessage === msg) {
+        output.push(cached.adapted);
+        continue;
+      }
+      const adapted: Message = {
         id: msg.id,
         renderKey: msg.id,
         sessionId,
@@ -972,7 +1072,9 @@ export function buildDialogueMessages(
         timestamp: formatShortTimestamp(msg.created_at),
         content: extractUserText(msg.content ?? []),
         forkTarget: { up_to_seq: msg.seq },
-      });
+      };
+      cache?.set(cacheKey, { kind: 'user', rawMessage: msg, adapted });
+      output.push(adapted);
       continue;
     }
 
@@ -1018,18 +1120,49 @@ export function buildDialogueMessages(
     }
 
     // Scope Action pairing strictly to this message (message_id first, then same (run_id, step_no)).
-    const scopedActionsMap = new Map<string, LiveAction>();
-    for (const act of actionsByMessageId.get(msg.id) ?? []) {
-      scopedActionsMap.set(act.id, act);
-    }
-    if (msgStepKey) {
-      for (const act of actionsByStepKey.get(msgStepKey) ?? []) {
+    const byMsgActions = actionsByMessageId.get(msg.id);
+    const byStepActions = msgStepKey ? actionsByStepKey.get(msgStepKey) : undefined;
+    let msgScopedActions: LiveAction[];
+    if (!byMsgActions?.length && !byStepActions?.length) {
+      msgScopedActions = EMPTY_LIVE_ACTIONS;
+    } else {
+      const scopedActionsMap = new Map<string, LiveAction>();
+      for (const act of byMsgActions ?? []) {
+        scopedActionsMap.set(act.id, act);
+      }
+      for (const act of byStepActions ?? []) {
         if (!scopedActionsMap.has(act.id)) {
           scopedActionsMap.set(act.id, act);
         }
       }
+      msgScopedActions = sortActions([...scopedActionsMap.values()]);
     }
-    const msgScopedActions = sortActions([...scopedActionsMap.values()]);
+
+    const scopedToolResultList: ScopedToolResultEntry[] =
+      scopedToolResults.size === 0
+        ? EMPTY_SCOPED_TOOL_RESULTS
+        : [...scopedToolResults.entries()].map(([useId, entry]) => ({
+            useId,
+            seq: entry.seq,
+            block: entry.block,
+          }));
+
+    const modelRef = msg.provider && msg.model ? `${msg.provider}/${msg.model}` : msg.model;
+    const modelLabel = resolveModelLabel(modelRef, models) || undefined;
+
+    const cached = cache?.get(cacheKey);
+    if (
+      cached &&
+      cached.kind === 'assistant' &&
+      cached.rawMessage === msg &&
+      cached.modelLabel === modelLabel &&
+      sameLiveActionList(cached.scopedActions, msgScopedActions) &&
+      sameScopedToolResultList(cached.scopedToolResults, scopedToolResultList)
+    ) {
+      output.push(cached.adapted);
+      continue;
+    }
+
     const scopedActionByToolUseId = new Map<string, LiveAction>();
     for (const act of msgScopedActions) {
       if (!act.tool_use_id) continue;
@@ -1087,7 +1220,6 @@ export function buildDialogueMessages(
       ? msg.usage.output_tokens + msg.usage.reasoning_tokens
       : undefined;
 
-    const modelRef = msg.provider && msg.model ? `${msg.provider}/${msg.model}` : msg.model;
     const forkTarget: MessageForkTarget =
       msg.run_id && msg.step_no > 0
         ? { run_id: msg.run_id, step_no: msg.step_no }
@@ -1096,7 +1228,7 @@ export function buildDialogueMessages(
     const renderKey =
       msg.run_id && msg.step_no > 0 ? `assistant:${msg.run_id}:${msg.step_no}` : msg.id;
 
-    output.push({
+    const adapted: Message = {
       id: msg.id,
       renderKey,
       sessionId,
@@ -1105,7 +1237,7 @@ export function buildDialogueMessages(
       seq: msg.seq,
       runId: msg.run_id,
       timestamp: formatShortTimestamp(msg.created_at),
-      modelLabel: resolveModelLabel(modelRef, models) || undefined,
+      modelLabel,
       provider: msg.provider,
       stopReason: msg.stop_reason,
       errorMessage: msg.error_message,
@@ -1128,7 +1260,24 @@ export function buildDialogueMessages(
               costUsd: null,
               costStatus: 'unknown',
             },
+    };
+    cache?.set(cacheKey, {
+      kind: 'assistant',
+      rawMessage: msg,
+      modelLabel,
+      scopedActions: msgScopedActions,
+      scopedToolResults: scopedToolResultList,
+      adapted,
     });
+    output.push(adapted);
+  }
+
+  if (cache && seenCacheKeys && cache.size > seenCacheKeys.size) {
+    for (const key of cache.keys()) {
+      if (key.startsWith(cachePrefix) && !seenCacheKeys.has(key)) {
+        cache.delete(key);
+      }
+    }
   }
 
   const sessionDrafts = drafts
