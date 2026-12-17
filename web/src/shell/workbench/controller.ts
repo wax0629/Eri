@@ -94,6 +94,18 @@ function createIdempotencyKey(prefix: string): string {
   return `${prefix}-${randomUuid}`;
 }
 
+function isSameSessionSnapshot(a: Session, b: Session): boolean {
+  if (a === b) return true;
+  const keys = new Set<keyof Session>([
+    ...(Object.keys(a) as Array<keyof Session>),
+    ...(Object.keys(b) as Array<keyof Session>),
+  ]);
+  for (const key of keys) {
+    if (!Object.is(a[key], b[key])) return false;
+  }
+  return true;
+}
+
 function deriveInitialTitle(text: string): string {
   const firstLine = text.split(/\r?\n/, 1)[0]?.trim() ?? '';
   if (!firstLine) return '';
@@ -882,7 +894,9 @@ export class WorkbenchController {
       ? deriveSessionWorkspaceFields(this.projectWorkspaces.get(resolvedDraftProjectId))
       : undefined;
 
-    const activeSession: Session = foundActive
+    const prevActiveSession = (this.cachedSnapshot as WorkbenchLiveSnapshot | undefined)
+      ?.activeSession;
+    const rawActiveSession: Session = foundActive
       ? foundActive
       : {
           ...EMPTY_DRAFT_SESSION,
@@ -891,6 +905,16 @@ export class WorkbenchController {
           modelId: this.draftModelId || models[0]?.id || '',
           thinkingLevel: this.draftThinkingLevel,
         };
+    const activeSession: Session =
+      prevActiveSession && isSameSessionSnapshot(prevActiveSession, rawActiveSession)
+        ? prevActiveSession
+        : rawActiveSession;
+    if (foundActive && activeSession !== foundActive) {
+      const activeIdx = sessions.indexOf(foundActive);
+      if (activeIdx >= 0) {
+        sessions[activeIdx] = activeSession;
+      }
+    }
     const resolvedActiveId = foundActive ? foundActive.id : '';
 
     const allActions = [...mergedActions.values()];

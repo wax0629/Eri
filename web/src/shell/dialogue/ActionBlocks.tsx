@@ -1,4 +1,4 @@
-import { memo, useState, type ReactNode } from 'react';
+import { memo, useMemo, useState, type ReactNode } from 'react';
 import {
   AlertTriangle,
   Check,
@@ -762,7 +762,7 @@ export const TurnActionsList = memo(function TurnActionsList({
   enabledPacks?: Record<PackId, boolean>;
   theme?: ThemeMode;
 }) {
-  const grouped = groupConsecutiveActions(actions);
+  const grouped = useMemo(() => groupConsecutiveActions(actions), [actions]);
   const useDirectContext = packs !== undefined && enabledPacks !== undefined;
 
   return (

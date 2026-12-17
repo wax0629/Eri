@@ -275,24 +275,32 @@ export function DialogueView() {
   const lastScrollTopRef = useRef(0);
   const streamScrollFrameRef = useRef<number | null>(null);
 
-  const codingEnabled = Boolean(enabledPacks?.coding);
-  const inspectorEnabled = Boolean(enabledPacks?.inspector);
-  const automationEnabled = Boolean(enabledPacks?.automation);
-  const stableEnabledPacks = useMemo<Record<PackId, boolean>>(
-    () => ({
-      coding: codingEnabled,
-      inspector: inspectorEnabled,
-      automation: automationEnabled,
-    }),
-    [codingEnabled, inspectorEnabled, automationEnabled]
-  );
+  const stableEnabledPacksRef = useRef<Record<PackId, boolean> | undefined>(undefined);
+  const stableEnabledPacks = useMemo<Record<PackId, boolean>>(() => {
+    const next = (enabledPacks ?? {}) as Record<PackId, boolean>;
+    const prev = stableEnabledPacksRef.current;
+    if (prev) {
+      const prevKeys = Object.keys(prev) as PackId[];
+      const nextKeys = Object.keys(next) as PackId[];
+      if (
+        prevKeys.length === nextKeys.length &&
+        nextKeys.every((key) => Boolean(prev[key]) === Boolean(next[key]))
+      ) {
+        return prev;
+      }
+    }
+    const cloned = { ...next };
+    stableEnabledPacksRef.current = cloned;
+    return cloned;
+  }, [enabledPacks]);
   const canForkSession = Boolean(activeSession.id);
 
   const hasStreamingDraft = activeMessages.some((m) => m.isStreaming);
+  const hasStreamingDraftRef = useRef(hasStreamingDraft);
+  useEffect(() => {
+    hasStreamingDraftRef.current = hasStreamingDraft;
+  }, [hasStreamingDraft]);
   const lastMsg = activeMessages.at(-1);
-  const streamSignature = lastMsg
-    ? `${lastMsg.content.length}:${lastMsg.thinking?.content.length ?? 0}:${lastMsg.actions?.length ?? 0}:${(lastMsg.actions ?? []).reduce((sum, a) => sum + (a.outputPreview?.length ?? 0) + a.argsSummary.length, 0)}`
-    : '';
 
   const cancelScheduledStreamScroll = useCallback(() => {
     if (streamScrollFrameRef.current !== null) {
@@ -330,14 +338,20 @@ export function DialogueView() {
     const el = scrollContainerRef.current;
     if (!el) return;
     const currentTop = el.scrollTop;
-    const scrolledUp = currentTop < lastScrollTopRef.current - 1;
+    const prevTop = lastScrollTopRef.current;
+    const scrolledUp = currentTop < prevTop - 1;
+    const scrolledDown = currentTop > prevTop + 1;
     lastScrollTopRef.current = currentTop;
-    const nearBottom = el.scrollHeight - currentTop - el.clientHeight < 120;
-    if (nearBottom) {
-      isNearBottomRef.current = true;
-    } else if (scrolledUp) {
+    const distanceFromBottom = el.scrollHeight - currentTop - el.clientHeight;
+    if (scrolledUp && distanceFromBottom > 2) {
       isNearBottomRef.current = false;
       cancelScheduledStreamScroll();
+    } else if (
+      !scrolledUp &&
+      distanceFromBottom < 120 &&
+      (isNearBottomRef.current || scrolledDown || distanceFromBottom <= 2)
+    ) {
+      isNearBottomRef.current = true;
     }
   };
 
@@ -345,11 +359,13 @@ export function DialogueView() {
    * 滚动跟随策略：
    * - 切入已有会话（含首次挂载打开已有会话或异步历史加载完成）时，自动直达底部查看最新消息；
    * - 同一会话追加新消息或运行启动时，平滑滚动到底部；
-   * - 流式增量与内容增高期间，合并至单次 requestAnimationFrame 跟随，避免逐 token 强制同步回流。
+   * - 流式增量、流式收敛落盘、末尾消息更新及内容增高期间，合并至单次 requestAnimationFrame 跟随，避免逐 token 强制同步回流。
    */
   const prevSessionIdRef = useRef<string | null>(null);
   const prevMessageCountRef = useRef(activeMessages.length);
   const prevRunActiveRef = useRef(isRunActive);
+  const prevHasStreamingDraftRef = useRef(hasStreamingDraft);
+  const prevLastMsgRef = useRef<Message | undefined>(lastMsg);
   const pendingBottomScrollSessionRef = useRef<string | null>(activeSession.id || null);
 
   useEffect(() => {
@@ -359,10 +375,23 @@ export function DialogueView() {
     const messageAppended =
       !isInitialMount && !sessionChanged && activeMessages.length > prevMessageCountRef.current;
     const runStarted = !prevRunActiveRef.current && isRunActive;
+    const streamConverged =
+      !isInitialMount &&
+      !sessionChanged &&
+      prevHasStreamingDraftRef.current &&
+      !hasStreamingDraft &&
+      activeMessages.length >= prevMessageCountRef.current;
+    const lastMsgUpdated =
+      !isInitialMount &&
+      !sessionChanged &&
+      lastMsg !== undefined &&
+      lastMsg !== prevLastMsgRef.current;
 
     prevSessionIdRef.current = activeSession.id;
     prevMessageCountRef.current = activeMessages.length;
     prevRunActiveRef.current = isRunActive;
+    prevHasStreamingDraftRef.current = hasStreamingDraft;
+    prevLastMsgRef.current = lastMsg;
 
     if (sessionChanged) {
       pendingBottomScrollSessionRef.current = activeSession.id || null;
@@ -398,14 +427,12 @@ export function DialogueView() {
       cancelScheduledStreamScroll();
       isNearBottomRef.current = true;
       el.scrollTo({ top: el.scrollHeight, behavior: 'smooth' });
-    } else if (hasStreamingDraft && isNearBottomRef.current) {
+    } else if ((hasStreamingDraft || streamConverged || lastMsgUpdated) && isNearBottomRef.current) {
       scheduleStreamScrollToBottom();
-    } else if (!hasStreamingDraft) {
-      cancelScheduledStreamScroll();
     }
   }, [
     activeMessages.length,
-    streamSignature,
+    lastMsg,
     hasStreamingDraft,
     isRunActive,
     activeSession.id,
@@ -420,7 +447,7 @@ export function DialogueView() {
     const containerEl = scrollContainerRef.current;
     if (!contentEl || !containerEl || typeof ResizeObserver === 'undefined') return;
     const observer = new ResizeObserver(() => {
-      if (hasStreamingDraft && isNearBottomRef.current) {
+      if (hasStreamingDraftRef.current && isNearBottomRef.current) {
         scheduleStreamScrollToBottom();
       }
     });
@@ -429,7 +456,7 @@ export function DialogueView() {
       observer.disconnect();
       cancelScheduledStreamScroll();
     };
-  }, [hasStreamingDraft, scheduleStreamScrollToBottom, cancelScheduledStreamScroll]);
+  }, [scheduleStreamScrollToBottom, cancelScheduledStreamScroll]);
 
   const emptyMarkSrc =
     theme === 'dark' ? '/brand/svg/eri-icon-macos.svg' : '/brand/svg/eri-mark.svg';

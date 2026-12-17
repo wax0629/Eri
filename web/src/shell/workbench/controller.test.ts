@@ -1989,6 +1989,7 @@ describe('WorkbenchController live integration', () => {
         wire_api: 'anthropic-messages',
       },
     });
+    const sessionBeforeStep2 = controller.getSnapshot().activeSession;
     es.emit('run.stream', seq++, {
       session_id: 'ses_long',
       run_id: 'run_stream_1',
@@ -2012,6 +2013,8 @@ describe('WorkbenchController live integration', () => {
     });
     expect(pendingRafs.size).toBe(0);
     expect(controller.getSnapshot().activeMessages[43].content).toBe('第二轮前导');
+    // Unchanged activeSession fields during intermediate tool/step lifecycle keep identical reference (P1-3).
+    expect(controller.getSnapshot().activeSession).toBe(sessionBeforeStep2);
 
     es.emit('run.stream', seq++, {
       session_id: 'ses_long',
@@ -2035,6 +2038,8 @@ describe('WorkbenchController live integration', () => {
     });
     expect(pendingRafs.size).toBe(0);
     expect(controller.getSnapshot().isRunActive).toBe(false);
+    expect(controller.getSnapshot().activeSession).not.toBe(sessionBeforeStep2);
+    expect(controller.getSnapshot().activeSession.status).toBe('idle');
 
     // 5. Pending rAF is cancelled on session switch and flushed cleanly on teardown (zero rAF leak).
     es.emit('run.started', seq++, {

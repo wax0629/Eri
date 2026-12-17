@@ -24,7 +24,9 @@ vi.mock('react-markdown', async (importOriginal) => {
   };
 });
 
+import { ReadOnlyActionGroup } from './ActionBlocks';
 import { DialogueView, MessageTurnView, type MessageTurnViewProps } from './DialogueView';
+import type { ActionItem } from '../../types/eri';
 
 let instanceSeq = 0;
 
@@ -763,5 +765,731 @@ describe('Long-session streaming render isolation and rAF scroll coalescing (#16
     });
     expect(raf.pending.size).toBe(0);
     expect(raf.cancelAnimationFrame).toHaveBeenCalled();
+  });
+
+  it('completes final bottom scroll when streaming draft converges via message.appended + run.finished (P1-1)', async () => {
+    const instanceId = `eb_conv_${++instanceSeq}`;
+    const sessionId = 'ses_conv';
+    const history = createLongHistory(sessionId, 4);
+    const raf = createManualRafController();
+
+    vi.stubGlobal('fetch', createFetchStub(instanceId, sessionId, history));
+    vi.stubGlobal('EventSource', FakeEventSource);
+    vi.stubGlobal('requestAnimationFrame', raf.requestAnimationFrame);
+    vi.stubGlobal('cancelAnimationFrame', raf.cancelAnimationFrame);
+
+    await act(async () => {
+      root.render(
+        <WorkbenchProvider>
+          <DialogueView />
+        </WorkbenchProvider>
+      );
+      await flushMicrotasks();
+    });
+
+    const scrollContainer = container.querySelector('.overflow-y-auto.flex-1') as HTMLDivElement;
+    let scrollHeightValue = 1200;
+    let scrollTopValue = 900;
+    const scrollTopSetter = vi.fn((val: number) => {
+      scrollTopValue = Math.min(val, Math.max(0, scrollHeightValue - 300));
+    });
+    Object.defineProperty(scrollContainer, 'clientHeight', { configurable: true, get: () => 300 });
+    Object.defineProperty(scrollContainer, 'scrollHeight', {
+      configurable: true,
+      get: () => scrollHeightValue,
+    });
+    Object.defineProperty(scrollContainer, 'scrollTop', {
+      configurable: true,
+      get: () => scrollTopValue,
+      set: scrollTopSetter,
+    });
+    scrollContainer.scrollTo = vi.fn();
+
+    const es = FakeEventSource.instances.at(-1)!;
+    let seq = 101;
+    await act(async () => {
+      es.emit('run.started', {
+        type: 'run.started',
+        seq: seq++,
+        instance_id: instanceId,
+        timestamp: '2026-12-17T10:31:00Z',
+        session_id: sessionId,
+        run_id: 'run_conv_1',
+        data: {
+          run_id: 'run_conv_1',
+          session_id: sessionId,
+          status: 'running',
+          current_step: 1,
+          epoch: 1,
+          usage_total: EMPTY_USAGE_TOTAL,
+        },
+      });
+      es.emit('run.step.started', {
+        type: 'run.step.started',
+        seq: seq++,
+        instance_id: instanceId,
+        timestamp: '2026-12-17T10:31:00Z',
+        session_id: sessionId,
+        run_id: 'run_conv_1',
+        step_no: 1,
+        data: { session_id: sessionId, run_id: 'run_conv_1', step_no: 1 },
+      });
+    });
+    raf.flushNextFrame();
+
+    // Frame k: emit text_delta and flush controller rAF -> DialogueView queues frame k+1 scroll rAF (NOT yet run)
+    scrollHeightValue = 1600;
+    await act(async () => {
+      es.emit('run.stream', {
+        type: 'run.stream',
+        seq: seq++,
+        instance_id: instanceId,
+        timestamp: '2026-12-17T10:31:01Z',
+        session_id: sessionId,
+        run_id: 'run_conv_1',
+        step_no: 1,
+        stream: { type: 'text_delta', delta: '流式前半段正文' },
+      });
+      raf.flushNextFrame();
+    });
+    expect(raf.pending.size).toBe(1);
+
+    // Before frame k+1 scroll rAF executes, tail delta + message.appended + run.finished arrive in the same frame
+    // and footer + tail content expand scrollHeight to 1950.
+    scrollHeightValue = 1950;
+    await act(async () => {
+      es.emit('run.stream', {
+        type: 'run.stream',
+        seq: seq++,
+        instance_id: instanceId,
+        timestamp: '2026-12-17T10:31:02Z',
+        session_id: sessionId,
+        run_id: 'run_conv_1',
+        step_no: 1,
+        stream: { type: 'text_delta', delta: '，以及收敛前的最后一行。' },
+      });
+      es.emit('message.appended', {
+        type: 'message.appended',
+        seq: seq++,
+        instance_id: instanceId,
+        timestamp: '2026-12-17T10:31:02Z',
+        session_id: sessionId,
+        run_id: 'run_conv_1',
+        step_no: 1,
+        data: {
+          id: 'msg_conv_1',
+          session_id: sessionId,
+          seq: seq,
+          run_id: 'run_conv_1',
+          step_no: 1,
+          role: 'assistant',
+          provider: 'deepseek',
+          model: 'deepseek-flash',
+          stop_reason: 'stop',
+          content: [{ type: 'text', text: '流式前半段正文，以及收敛前的最后一行。' }],
+          usage: null,
+          cost: { status: 'unknown', cost_usd: null },
+          metadata: {},
+          created_at: '2026-12-17T10:31:02Z',
+        },
+      });
+      es.emit('run.finished', {
+        type: 'run.finished',
+        seq: seq++,
+        instance_id: instanceId,
+        timestamp: '2026-12-17T10:31:02Z',
+        session_id: sessionId,
+        run_id: 'run_conv_1',
+        data: {
+          run_id: 'run_conv_1',
+          session_id: sessionId,
+          status: 'completed',
+          current_step: 1,
+          epoch: 1,
+          usage_total: EMPTY_USAGE_TOTAL,
+        },
+      });
+    });
+
+    // Pending scroll rAF must survive message.appended + run.finished and snap to latest 1950 (clamped max 1650).
+    expect(raf.pending.size).toBe(1);
+    await act(async () => {
+      raf.flushNextFrame();
+    });
+    expect(scrollTopSetter).toHaveBeenLastCalledWith(1950);
+    expect(scrollTopValue).toBe(1650);
+
+    // Second run: user scrolls up before convergence -> convergence must NOT pull scrollTop back down.
+    await act(async () => {
+      es.emit('run.started', {
+        type: 'run.started',
+        seq: seq++,
+        instance_id: instanceId,
+        timestamp: '2026-12-17T10:32:00Z',
+        session_id: sessionId,
+        run_id: 'run_conv_2',
+        data: {
+          run_id: 'run_conv_2',
+          session_id: sessionId,
+          status: 'running',
+          current_step: 1,
+          epoch: 1,
+          usage_total: EMPTY_USAGE_TOTAL,
+        },
+      });
+      es.emit('run.step.started', {
+        type: 'run.step.started',
+        seq: seq++,
+        instance_id: instanceId,
+        timestamp: '2026-12-17T10:32:00Z',
+        session_id: sessionId,
+        run_id: 'run_conv_2',
+        step_no: 1,
+        data: { session_id: sessionId, run_id: 'run_conv_2', step_no: 1 },
+      });
+    });
+    raf.flushNextFrame();
+
+    // User scrolls up to read earlier history while streaming
+    scrollHeightValue = 2200;
+    scrollTopValue = 1100;
+    scrollContainer.dispatchEvent(new Event('scroll'));
+    scrollTopSetter.mockClear();
+
+    scrollHeightValue = 2400;
+    await act(async () => {
+      es.emit('message.appended', {
+        type: 'message.appended',
+        seq: seq++,
+        instance_id: instanceId,
+        timestamp: '2026-12-17T10:32:02Z',
+        session_id: sessionId,
+        run_id: 'run_conv_2',
+        step_no: 1,
+        data: {
+          id: 'msg_conv_2',
+          session_id: sessionId,
+          seq: seq,
+          run_id: 'run_conv_2',
+          step_no: 1,
+          role: 'assistant',
+          provider: 'deepseek',
+          model: 'deepseek-flash',
+          stop_reason: 'stop',
+          content: [{ type: 'text', text: '用户已上滚时的收敛回复' }],
+          usage: null,
+          cost: { status: 'unknown', cost_usd: null },
+          metadata: {},
+          created_at: '2026-12-17T10:32:02Z',
+        },
+      });
+      es.emit('run.finished', {
+        type: 'run.finished',
+        seq: seq++,
+        instance_id: instanceId,
+        timestamp: '2026-12-17T10:32:02Z',
+        session_id: sessionId,
+        run_id: 'run_conv_2',
+        data: {
+          run_id: 'run_conv_2',
+          session_id: sessionId,
+          status: 'completed',
+          current_step: 1,
+          epoch: 1,
+          usage_total: EMPTY_USAGE_TOTAL,
+        },
+      });
+      raf.flushNextFrame();
+    });
+    expect(scrollTopSetter).not.toHaveBeenCalled();
+    expect(scrollTopValue).toBe(1100);
+  });
+
+  it('unlocks auto-follow on small upward scroll inside bottom 120px zone and re-locks when scrolling back down (P1-2)', async () => {
+    const instanceId = `eb_up120_${++instanceSeq}`;
+    const sessionId = 'ses_up120';
+    const history = createLongHistory(sessionId, 4);
+    const raf = createManualRafController();
+
+    vi.stubGlobal('fetch', createFetchStub(instanceId, sessionId, history));
+    vi.stubGlobal('EventSource', FakeEventSource);
+    vi.stubGlobal('requestAnimationFrame', raf.requestAnimationFrame);
+    vi.stubGlobal('cancelAnimationFrame', raf.cancelAnimationFrame);
+
+    await act(async () => {
+      root.render(
+        <WorkbenchProvider>
+          <DialogueView />
+        </WorkbenchProvider>
+      );
+      await flushMicrotasks();
+    });
+
+    const scrollContainer = container.querySelector('.overflow-y-auto.flex-1') as HTMLDivElement;
+    let scrollHeightValue = 1850;
+    let scrollTopValue = 1550; // exact bottom: 1850 - 300 = 1550
+    const scrollTopSetter = vi.fn((val: number) => {
+      scrollTopValue = Math.min(val, Math.max(0, scrollHeightValue - 300));
+    });
+    Object.defineProperty(scrollContainer, 'clientHeight', { configurable: true, get: () => 300 });
+    Object.defineProperty(scrollContainer, 'scrollHeight', {
+      configurable: true,
+      get: () => scrollHeightValue,
+    });
+    Object.defineProperty(scrollContainer, 'scrollTop', {
+      configurable: true,
+      get: () => scrollTopValue,
+      set: scrollTopSetter,
+    });
+    scrollContainer.scrollTo = vi.fn();
+
+    const es = FakeEventSource.instances.at(-1)!;
+    let seq = 101;
+    await act(async () => {
+      es.emit('run.started', {
+        type: 'run.started',
+        seq: seq++,
+        instance_id: instanceId,
+        timestamp: '2026-12-17T10:31:00Z',
+        session_id: sessionId,
+        run_id: 'run_up120',
+        data: {
+          run_id: 'run_up120',
+          session_id: sessionId,
+          status: 'running',
+          current_step: 1,
+          epoch: 1,
+          usage_total: EMPTY_USAGE_TOTAL,
+        },
+      });
+      es.emit('run.step.started', {
+        type: 'run.step.started',
+        seq: seq++,
+        instance_id: instanceId,
+        timestamp: '2026-12-17T10:31:00Z',
+        session_id: sessionId,
+        run_id: 'run_up120',
+        step_no: 1,
+        data: { session_id: sessionId, run_id: 'run_up120', step_no: 1 },
+      });
+    });
+    // Snap to exact bottom so lastScrollTopRef === 1550
+    raf.flushNextFrame();
+    expect(scrollTopValue).toBe(1550);
+
+    // Queue a pending streaming scroll rAF before the user nudges trackpad up by 50px
+    await act(async () => {
+      es.emit('run.stream', {
+        type: 'run.stream',
+        seq: seq++,
+        instance_id: instanceId,
+        timestamp: '2026-12-17T10:31:01Z',
+        session_id: sessionId,
+        run_id: 'run_up120',
+        step_no: 1,
+        stream: { type: 'text_delta', delta: '流式增量 1' },
+      });
+      raf.flushNextFrame();
+    });
+    expect(raf.pending.size).toBe(1);
+    scrollTopSetter.mockClear();
+    raf.cancelAnimationFrame.mockClear();
+
+    // Small upward trackpad scroll: -50px (distanceFromBottom = 50px < 120px)
+    scrollTopValue = 1500;
+    scrollContainer.dispatchEvent(new Event('scroll'));
+    expect(raf.cancelAnimationFrame).toHaveBeenCalled();
+    expect(raf.pending.size).toBe(0);
+
+    // Subsequent streaming delta + ResizeObserver must NOT pull user back down
+    scrollHeightValue = 2000;
+    await act(async () => {
+      es.emit('run.stream', {
+        type: 'run.stream',
+        seq: seq++,
+        instance_id: instanceId,
+        timestamp: '2026-12-17T10:31:02Z',
+        session_id: sessionId,
+        run_id: 'run_up120',
+        step_no: 1,
+        stream: { type: 'text_delta', delta: ' 流式增量 2' },
+      });
+      raf.flushNextFrame();
+    });
+    for (const cb of resizeCallbacks) {
+      cb([], {} as ResizeObserver);
+    }
+    expect(raf.pending.size).toBe(0);
+    await act(async () => {
+      raf.flushNextFrame();
+    });
+    expect(scrollTopSetter).not.toHaveBeenCalled();
+    expect(scrollTopValue).toBe(1500);
+
+    // User scrolls back down into bottom 120px zone (distanceFromBottom = 2000 - 1620 - 300 = 80px)
+    scrollTopValue = 1620;
+    scrollContainer.dispatchEvent(new Event('scroll'));
+
+    // Next streaming frame resumes auto-follow cleanly
+    scrollHeightValue = 2150;
+    await act(async () => {
+      es.emit('run.stream', {
+        type: 'run.stream',
+        seq: seq++,
+        instance_id: instanceId,
+        timestamp: '2026-12-17T10:31:03Z',
+        session_id: sessionId,
+        run_id: 'run_up120',
+        step_no: 1,
+        stream: { type: 'text_delta', delta: ' 流式增量 3' },
+      });
+      raf.flushNextFrame();
+    });
+    expect(raf.pending.size).toBe(1);
+    await act(async () => {
+      raf.flushNextFrame();
+    });
+    expect(scrollTopSetter).toHaveBeenLastCalledWith(2150);
+    expect(scrollTopValue).toBe(1850);
+  });
+
+  it('keeps historical action turns and ReadOnlyActionGroup at zero re-renders across multi-step tool loops (P1-3)', async () => {
+    const instanceId = `eb_tools_${++instanceSeq}`;
+    const sessionId = 'ses_tools';
+    const history = createLongHistory(sessionId, 22);
+
+    // Augment turn 5 with a second consecutive read-only tool so ReadOnlyActionGroup is rendered in history
+    const turn5Msg = history.messages.find((m) => m.id === 'msg_a_5')!;
+    turn5Msg.content = [
+      turn5Msg.content[0],
+      turn5Msg.content[1],
+      {
+        type: 'tool_use',
+        tool_use_id: 'tu_hist_5_b',
+        tool_name: 'grep_search',
+        tool_input: { pattern: 'handleTurn5' },
+      },
+      turn5Msg.content[2],
+    ];
+    history.actions.push({
+      id: 'act_hist_5_b',
+      session_id: sessionId,
+      run_id: 'run_hist_5',
+      message_id: 'msg_a_5',
+      step_no: 1,
+      action_index: 1,
+      tool_use_id: 'tu_hist_5_b',
+      tool_name: 'grep_search',
+      resolved_target: 'handleTurn5',
+      args_json: { pattern: 'handleTurn5' },
+      side_effect: false,
+      state: 'ACCEPTED',
+      result_summary: 'found 1 match',
+      error_message: '',
+      result_content: 'pkg/turn_5.go:1:func handleTurn5() int { return 5 }',
+      result_is_error: false,
+      result_media: null,
+      result_metadata: {},
+      blob_path: '',
+      edit_diff_ref: '',
+      started_at: '2026-12-17T10:00:02Z',
+      finished_at: '2026-12-17T10:00:03Z',
+      created_at: '2026-12-17T10:00:02Z',
+      updated_at: '2026-12-17T10:00:03Z',
+    });
+
+    const raf = createManualRafController();
+    vi.stubGlobal('fetch', createFetchStub(instanceId, sessionId, history));
+    vi.stubGlobal('EventSource', FakeEventSource);
+    vi.stubGlobal('requestAnimationFrame', raf.requestAnimationFrame);
+    vi.stubGlobal('cancelAnimationFrame', raf.cancelAnimationFrame);
+
+    const turnRenderCounts = new Map<string, number>();
+    const memoTurn = MessageTurnView as unknown as {
+      type: (props: MessageTurnViewProps) => React.ReactElement;
+    };
+    const originalTurnFn = memoTurn.type;
+    memoTurn.type = function TrackedMessageTurnView(props: MessageTurnViewProps) {
+      const key = props.message.renderKey ?? props.message.id;
+      turnRenderCounts.set(key, (turnRenderCounts.get(key) ?? 0) + 1);
+      return originalTurnFn(props);
+    };
+
+    const readOnlyGroupRenderCounts = new Map<string, number>();
+    const memoGroup = ReadOnlyActionGroup as unknown as {
+      type: (props: { items: ActionItem[] }) => React.ReactElement;
+    };
+    const originalGroupFn = memoGroup.type;
+    memoGroup.type = function TrackedReadOnlyActionGroup(props: { items: ActionItem[] }) {
+      const key = props.items.map((item) => item.id).join('-');
+      readOnlyGroupRenderCounts.set(key, (readOnlyGroupRenderCounts.get(key) ?? 0) + 1);
+      return originalGroupFn(props);
+    };
+
+    try {
+      await act(async () => {
+        root.render(
+          <WorkbenchProvider>
+            <DialogueView />
+          </WorkbenchProvider>
+        );
+        await flushMicrotasks();
+      });
+
+      const es = FakeEventSource.instances.at(-1)!;
+      const historyRenderKeys = [...turnRenderCounts.keys()];
+      expect(historyRenderKeys).toHaveLength(44);
+      const histGroupKey = 'act_hist_5-act_hist_5_b';
+      expect(readOnlyGroupRenderCounts.get(histGroupKey)).toBe(1);
+
+      let seq = 101;
+      await act(async () => {
+        es.emit('run.started', {
+          type: 'run.started',
+          seq: seq++,
+          instance_id: instanceId,
+          timestamp: '2026-12-17T10:31:00Z',
+          session_id: sessionId,
+          run_id: 'run_multi',
+          data: {
+            run_id: 'run_multi',
+            session_id: sessionId,
+            status: 'running',
+            current_step: 1,
+            epoch: 1,
+            usage_total: EMPTY_USAGE_TOTAL,
+          },
+        });
+      });
+
+      // Capture baseline immediately after run.started (before step 1, actions, tool_result, step 2).
+      const countsAfterRunStarted = new Map(turnRenderCounts);
+
+      // Step 1: stream + action running -> ACCEPTED + assistant & tool_result appended
+      await act(async () => {
+        es.emit('run.step.started', {
+          type: 'run.step.started',
+          seq: seq++,
+          instance_id: instanceId,
+          timestamp: '2026-12-17T10:31:01Z',
+          session_id: sessionId,
+          run_id: 'run_multi',
+          step_no: 1,
+          data: {
+            session_id: sessionId,
+            run_id: 'run_multi',
+            step_no: 1,
+            provider: 'deepseek',
+            model: 'deepseek-flash',
+          },
+        });
+        es.emit('run.stream', {
+          type: 'run.stream',
+          seq: seq++,
+          instance_id: instanceId,
+          timestamp: '2026-12-17T10:31:01Z',
+          session_id: sessionId,
+          run_id: 'run_multi',
+          step_no: 1,
+          stream: { type: 'text_delta', delta: '先读取目标文件。' },
+        });
+        raf.flushNextFrame();
+      });
+
+      await act(async () => {
+        es.emit('action.updated', {
+          type: 'action.updated',
+          seq: seq++,
+          instance_id: instanceId,
+          timestamp: '2026-12-17T10:31:02Z',
+          session_id: sessionId,
+          run_id: 'run_multi',
+          step_no: 1,
+          data: {
+            action_id: 'act_live_1',
+            session_id: sessionId,
+            run_id: 'run_multi',
+            step_no: 1,
+            action_index: 0,
+            tool_use_id: 'tu_live_1',
+            tool_name: 'read',
+            resolved_target: 'workspace:pkg/live.go',
+            side_effect: false,
+            state: 'running',
+            result_summary: '',
+            error_message: '',
+          },
+        });
+        es.emit('action.updated', {
+          type: 'action.updated',
+          seq: seq++,
+          instance_id: instanceId,
+          timestamp: '2026-12-17T10:31:03Z',
+          session_id: sessionId,
+          run_id: 'run_multi',
+          step_no: 1,
+          data: {
+            action_id: 'act_live_1',
+            session_id: sessionId,
+            run_id: 'run_multi',
+            step_no: 1,
+            action_index: 0,
+            tool_use_id: 'tu_live_1',
+            tool_name: 'read',
+            resolved_target: 'workspace:pkg/live.go',
+            side_effect: false,
+            state: 'ACCEPTED',
+            result_summary: 'read pkg/live.go',
+            error_message: '',
+          },
+        });
+        es.emit('message.appended', {
+          type: 'message.appended',
+          seq: seq++,
+          instance_id: instanceId,
+          timestamp: '2026-12-17T10:31:03Z',
+          session_id: sessionId,
+          run_id: 'run_multi',
+          step_no: 1,
+          data: {
+            id: 'msg_live_step1',
+            session_id: sessionId,
+            seq: seq,
+            run_id: 'run_multi',
+            step_no: 1,
+            role: 'assistant',
+            provider: 'deepseek',
+            model: 'deepseek-flash',
+            stop_reason: 'tool_use',
+            content: [
+              { type: 'text', text: '先读取目标文件。' },
+              {
+                type: 'tool_use',
+                tool_use_id: 'tu_live_1',
+                tool_name: 'read',
+                tool_input: { path: 'pkg/live.go' },
+              },
+            ],
+            usage: null,
+            cost: { status: 'unknown', cost_usd: null },
+            metadata: {},
+            created_at: '2026-12-17T10:31:03Z',
+          },
+        });
+        es.emit('message.appended', {
+          type: 'message.appended',
+          seq: seq++,
+          instance_id: instanceId,
+          timestamp: '2026-12-17T10:31:03Z',
+          session_id: sessionId,
+          run_id: 'run_multi',
+          step_no: 1,
+          data: {
+            id: 'msg_live_tr1',
+            session_id: sessionId,
+            seq: seq,
+            run_id: 'run_multi',
+            step_no: 1,
+            role: 'tool_result',
+            content: [{ type: 'tool_result', tool_use_id: 'tu_live_1', tool_output: 'package live' }],
+            usage: null,
+            cost: { status: 'unknown', cost_usd: null },
+            metadata: {},
+            created_at: '2026-12-17T10:31:03Z',
+          },
+        });
+      });
+
+      // Step 2: stream final answer + append final message
+      await act(async () => {
+        es.emit('run.step.started', {
+          type: 'run.step.started',
+          seq: seq++,
+          instance_id: instanceId,
+          timestamp: '2026-12-17T10:31:04Z',
+          session_id: sessionId,
+          run_id: 'run_multi',
+          step_no: 2,
+          data: {
+            session_id: sessionId,
+            run_id: 'run_multi',
+            step_no: 2,
+            provider: 'deepseek',
+            model: 'deepseek-flash',
+          },
+        });
+        es.emit('run.stream', {
+          type: 'run.stream',
+          seq: seq++,
+          instance_id: instanceId,
+          timestamp: '2026-12-17T10:31:04Z',
+          session_id: sessionId,
+          run_id: 'run_multi',
+          step_no: 2,
+          stream: { type: 'text_delta', delta: '读取完成，一切正常。' },
+        });
+        raf.flushNextFrame();
+        es.emit('message.appended', {
+          type: 'message.appended',
+          seq: seq++,
+          instance_id: instanceId,
+          timestamp: '2026-12-17T10:31:05Z',
+          session_id: sessionId,
+          run_id: 'run_multi',
+          step_no: 2,
+          data: {
+            id: 'msg_live_step2',
+            session_id: sessionId,
+            seq: seq,
+            run_id: 'run_multi',
+            step_no: 2,
+            role: 'assistant',
+            provider: 'deepseek',
+            model: 'deepseek-flash',
+            stop_reason: 'stop',
+            content: [{ type: 'text', text: '读取完成，一切正常。' }],
+            usage: null,
+            cost: { status: 'unknown', cost_usd: null },
+            metadata: {},
+            created_at: '2026-12-17T10:31:05Z',
+          },
+        });
+      });
+
+      // Across all intermediate step/action/message events, ALL 44 historical turns (including action turns 5/10/15/20)
+      // must have ZERO re-renders!
+      for (const key of historyRenderKeys) {
+        expect(turnRenderCounts.get(key)).toBe(countsAfterRunStarted.get(key));
+      }
+
+      // Finish run
+      await act(async () => {
+        es.emit('run.finished', {
+          type: 'run.finished',
+          seq: seq++,
+          instance_id: instanceId,
+          timestamp: '2026-12-17T10:31:06Z',
+          session_id: sessionId,
+          run_id: 'run_multi',
+          data: {
+            run_id: 'run_multi',
+            session_id: sessionId,
+            status: 'completed',
+            current_step: 2,
+            epoch: 1,
+            usage_total: EMPTY_USAGE_TOTAL,
+          },
+        });
+      });
+
+      // Historical ReadOnlyActionGroup must have ZERO re-renders across the ENTIRE run lifecycle (including run.started/run.finished).
+      expect(readOnlyGroupRenderCounts.get(histGroupKey)).toBe(1);
+      // Text-only historical turns stayed at strictly 1 render from initial mount through run.finished.
+      expect(turnRenderCounts.get('msg_u_1')).toBe(1);
+      expect(turnRenderCounts.get('assistant:run_hist_1:1')).toBe(1);
+    } finally {
+      memoTurn.type = originalTurnFn;
+      memoGroup.type = originalGroupFn;
+    }
   });
 });
