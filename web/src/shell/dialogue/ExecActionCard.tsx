@@ -13,6 +13,7 @@ import {
 } from 'lucide-react';
 import {
   formatTaskApiError,
+  getTask,
   readTaskOutput,
   stopTask,
   type TaskStatus,
@@ -42,6 +43,7 @@ interface LiveTaskOverlay {
   daemon?: boolean;
   exitCode?: number;
   durationMs?: number;
+  errorMessage?: string;
   lastRefreshedEmpty?: boolean;
 }
 
@@ -310,11 +312,11 @@ function classifyDisplayStatus(params: {
   }
 
   const bashTrigger = durationLabel ? `已在 ${durationLabel} 内运行` : '已运行命令';
+  const knownZeroExit = exitCode === 0 || (tool === 'bash' && status === 'exited');
   return {
     kind: 'exited',
     triggerLabel: tool === 'bash' ? bashTrigger : '已结束',
-    footerLabel:
-      exitCode === 0 || tool === 'bash' ? '已结束 · 退出码 0' : '已结束',
+    footerLabel: knownZeroExit ? '已结束 · 退出码 0' : '已结束',
     color: 'var(--status-success-text)',
     icon: (
       <Terminal
@@ -376,10 +378,15 @@ export const ExecActionCard = memo(function ExecActionCard({
   const effectiveExitCode = overlay?.exitCode ?? meta.exitCode;
   const effectiveDurationMs = overlay?.durationMs ?? action.durationMs ?? meta.durationMs;
   const effectiveOutput = overlay ? overlay.output : (meta.output ?? '');
+  const effectiveNextOffset = overlay ? overlay.nextOffset : (meta.nextOffset ?? 0);
+  const effectiveTotalBytes = overlay?.totalBytes ?? meta.totalBytes;
   const effectiveTruncated = overlay ? overlay.truncated : Boolean(meta.truncated);
   const effectiveEof = overlay ? overlay.eof : Boolean(meta.eof);
+  const effectiveErrorMessage = overlay?.errorMessage ?? meta.errorMessage;
   const effectiveBlobRef = meta.blobRef;
   const durationLabel = formatDuration(effectiveDurationMs);
+  const hasUnreadOutput =
+    effectiveTotalBytes !== undefined && effectiveNextOffset < effectiveTotalBytes;
 
   const display = classifyDisplayStatus({
     actionState: action.state,
@@ -401,7 +408,7 @@ export const ExecActionCard = memo(function ExecActionCard({
   const canRefresh =
     Boolean(taskId) &&
     action.state === 'ACCEPTED' &&
-    (isActiveTask || (!effectiveEof && effectiveTruncated));
+    (isActiveTask || (!effectiveEof && (effectiveTruncated || hasUnreadOutput)));
 
   const syncScrollFade = useCallback(() => {
     const el = preRef.current;
@@ -481,17 +488,35 @@ export const ExecActionCard = memo(function ExecActionCard({
         trimmedByUi = true;
       }
 
+      const snap =
+        chunk.status !== 'running'
+          ? await getTask(taskId, abortController.signal).catch(() => null)
+          : null;
+      if (!isMountedRef.current || activeKeyRef.current !== requestKey) return;
+
+      const resolvedTotalBytes =
+        snap?.output_bytes !== undefined
+          ? Math.max(chunk.total_bytes, snap.output_bytes)
+          : chunk.total_bytes;
+
       setLiveState({
         key: requestKey,
-        status: chunk.status,
+        status: snap?.status ?? chunk.status,
         output: nextOutput,
         nextOffset: chunk.next_offset,
-        totalBytes: chunk.total_bytes,
+        totalBytes: resolvedTotalBytes,
         eof: chunk.eof,
         truncated: chunk.truncated || trimmedByUi,
-        daemon: overlay?.daemon ?? meta.daemon,
-        exitCode: overlay?.exitCode ?? meta.exitCode,
-        durationMs: overlay?.durationMs ?? meta.durationMs,
+        daemon: snap?.daemon ?? overlay?.daemon ?? meta.daemon,
+        exitCode:
+          snap?.exit_code !== undefined
+            ? snap.exit_code
+            : (overlay?.exitCode ?? meta.exitCode),
+        durationMs:
+          snap?.duration_ms !== undefined
+            ? snap.duration_ms
+            : (overlay?.durationMs ?? meta.durationMs),
+        errorMessage: snap?.error || overlay?.errorMessage || meta.errorMessage,
         lastRefreshedEmpty: chunk.output.length === 0 && chunk.status === 'running',
       });
     } catch (error) {
@@ -536,10 +561,12 @@ export const ExecActionCard = memo(function ExecActionCard({
         daemon: snap.daemon,
         exitCode: snap.exit_code,
         durationMs: snap.duration_ms,
+        errorMessage: snap.error || overlay?.errorMessage || meta.errorMessage,
         lastRefreshedEmpty: false,
       });
     } catch (error) {
       if (!isMountedRef.current || activeKeyRef.current !== requestKey) return;
+      setExpanded(true);
       setControlError(formatTaskApiError(error, '停止任务失败'));
     } finally {
       if (isMountedRef.current && activeKeyRef.current === requestKey) {
@@ -575,9 +602,16 @@ export const ExecActionCard = memo(function ExecActionCard({
     display.kind === 'failed' ? 'var(--status-danger-border)' : 'var(--border-default)';
 
   const hasEmptyOutput = effectiveOutput.length === 0;
-  const emptyOutputText =
-    meta.errorMessage && !effectiveOutput
-      ? meta.errorMessage
+  const showUnreadGuidance = hasEmptyOutput && !isActiveTask && canRefresh;
+  const showInlineErrorMessage =
+    Boolean(effectiveErrorMessage) &&
+    (showUnreadGuidance || (!hasEmptyOutput && effectiveErrorMessage !== effectiveOutput));
+  const emptyOutputText = showUnreadGuidance
+    ? effectiveTotalBytes !== undefined && effectiveTotalBytes > 0
+      ? `任务已有 ${effectiveTotalBytes} B 输出，点击「刷新输出」可拉取日志`
+      : '任务仍有未读输出，点击「刷新输出」可拉取日志'
+    : effectiveErrorMessage && hasEmptyOutput
+      ? effectiveErrorMessage
       : meta.tool === 'task' && meta.taskAction === 'input'
         ? meta.bytesWritten !== undefined
           ? `已向任务标准输入写入 ${meta.bytesWritten} 字节`
@@ -808,7 +842,7 @@ export const ExecActionCard = memo(function ExecActionCard({
                 className="py-0.5 text-[12.5px] leading-[1.65]"
                 style={{
                   color:
-                    display.kind === 'failed' && meta.errorMessage
+                    !showUnreadGuidance && display.kind === 'failed' && effectiveErrorMessage
                       ? 'var(--status-danger-text)'
                       : 'var(--text-muted)',
                 }}
@@ -835,6 +869,19 @@ export const ExecActionCard = memo(function ExecActionCard({
                     }}
                   />
                 )}
+              </div>
+            )}
+
+            {showInlineErrorMessage && (
+              <div
+                data-testid="exec-error-message"
+                className="mt-2 pt-2 text-[12px] leading-[1.55]"
+                style={{
+                  borderTop: '1px solid var(--border-subtle)',
+                  color: 'var(--status-danger-text)',
+                }}
+              >
+                {effectiveErrorMessage}
               </div>
             )}
 

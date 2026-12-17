@@ -4,7 +4,7 @@ import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type * as DTO from '../../api/types';
 import type { ActionItem, Session } from '../../types/eri';
-import { buildDialogueMessages } from '../workbench/adapters';
+import { buildDialogueMessages, type DialogueMessageCache } from '../workbench/adapters';
 import { TurnActionsList } from './ActionBlocks';
 import { ExecActionCard } from './ExecActionCard';
 
@@ -245,7 +245,6 @@ describe('adapters execMeta parsing for bash and task', () => {
       tool: 'task',
       taskAction: 'list',
       taskCount: 0,
-      includeFinished: false,
       output: '(no running tasks; pass include_finished=true to include completed tasks)',
     });
     expect(outItem?.execMeta).toMatchObject({
@@ -253,13 +252,174 @@ describe('adapters execMeta parsing for bash and task', () => {
       taskAction: 'output',
       taskId: 'tsk_42',
       status: 'running',
-      outputOffset: 0,
       nextOffset: 12,
       totalBytes: 12,
       eof: false,
       truncated: false,
       output: 'server boot\n',
     });
+  });
+
+  it('falls back to prefix header parsing when body without top separator contains ---', () => {
+    const msg = makeAssistantMessage('msg_hdr', 'tu_hdr', 'task', { action: 'list' });
+    const actions: DTO.Action[] = [
+      makeLiveAction({
+        id: 'act_hdr',
+        message_id: 'msg_hdr',
+        tool_use_id: 'tu_hdr',
+        tool_name: 'task',
+        resolved_target: 'task:list',
+        args_json: { action: 'list' },
+        side_effect: false,
+        result_content: [
+          'action: list',
+          'target: task:list',
+          'count: 1',
+          '- task_id=tsk_md status=running command="cat <<EOF',
+          '---',
+          'title: demo',
+          'EOF"',
+        ].join('\n'),
+        result_metadata: {},
+      }),
+    ];
+
+    const adapted = buildDialogueMessages('ses_exec', [msg], actions, [], {}, []);
+    const item = adapted[0]?.actions?.[0];
+    expect(item?.execMeta).toMatchObject({
+      tool: 'task',
+      taskAction: 'list',
+      taskCount: 1,
+    });
+    expect(item?.execMeta?.output).not.toContain('action: list');
+    expect(item?.execMeta?.output).toContain('task_id=tsk_md');
+  });
+
+  it('converges earlier running bash cards when a later task step observes terminal status (with cache)', () => {
+    const cache: DialogueMessageCache = new Map();
+    const step1Msg = makeAssistantMessage('msg_step1', 'tu_bash', 'bash', {
+      command: 'go test -v ./...',
+    });
+    const step1Action = makeLiveAction({
+      id: 'act_step1',
+      message_id: 'msg_step1',
+      step_no: 1,
+      tool_use_id: 'tu_bash',
+      tool_name: 'bash',
+      resolved_target: 'bash:go test -v ./...',
+      args_json: { command: 'go test -v ./...' },
+      result_content: [
+        'status: running',
+        'backgrounded: true',
+        'task_id: tsk_42',
+        'daemon: false',
+        'next_offset: 12',
+        'total_bytes: 12',
+        '---',
+        'running...\n',
+      ].join('\n'),
+      result_metadata: {
+        status: 'running',
+        backgrounded: 'true',
+        task_id: 'tsk_42',
+        daemon: 'false',
+        next_offset: '12',
+        total_bytes: '12',
+      },
+    });
+
+    const firstPass = buildDialogueMessages('ses_exec', [step1Msg], [step1Action], [], {}, [], cache);
+    expect(firstPass[0]?.actions?.[0]?.execMeta?.status).toBe('running');
+
+    const step2Msg: DTO.Message = {
+      ...makeAssistantMessage('msg_step2', 'tu_task', 'task', {
+        action: 'status',
+        task_id: 'tsk_42',
+      }),
+      seq: 2,
+      step_no: 2,
+    };
+    const step2Action = makeLiveAction({
+      id: 'act_step2',
+      message_id: 'msg_step2',
+      step_no: 2,
+      tool_use_id: 'tu_task',
+      tool_name: 'task',
+      resolved_target: 'task:tsk_42:status',
+      args_json: { action: 'status', task_id: 'tsk_42' },
+      side_effect: false,
+      result_content: [
+        'action: status',
+        'target: task:tsk_42:status',
+        'task_id: tsk_42',
+        'status: failed',
+        'exit_code: 1',
+        'duration_ms: 4200',
+        'output_bytes: 64',
+        'error: exit status 1',
+      ].join('\n'),
+      result_metadata: {
+        action: 'status',
+        task_id: 'tsk_42',
+        status: 'failed',
+        exit_code: '1',
+        duration_ms: '4200',
+        output_bytes: '64',
+        error: 'exit status 1',
+      },
+    });
+
+    const secondPass = buildDialogueMessages(
+      'ses_exec',
+      [step1Msg, step2Msg],
+      [step1Action, step2Action],
+      [],
+      {},
+      [],
+      cache
+    );
+    const convergedStep1 = secondPass[0]?.actions?.[0];
+    expect(convergedStep1?.execMeta).toMatchObject({
+      taskId: 'tsk_42',
+      status: 'failed',
+      exitCode: 1,
+      durationMs: 4200,
+      totalBytes: 64,
+      errorMessage: 'exit status 1',
+    });
+
+    // Repeated call with same terminal observation preserves object identity for memoized rendering
+    const thirdPass = buildDialogueMessages(
+      'ses_exec',
+      [step1Msg, step2Msg],
+      [step1Action, step2Action],
+      [],
+      {},
+      [],
+      cache
+    );
+    expect(thirdPass[0]).toBe(secondPass[0]);
+
+    // Rendered converged card no longer spins or exposes "停止任务"
+    const host = document.createElement('div');
+    document.body.appendChild(host);
+    const testRoot = createRoot(host);
+    try {
+      act(() => {
+        testRoot.render(<ExecActionCard action={convergedStep1!} theme="light" />);
+      });
+      const card = host.querySelector('[data-testid="exec-action-card"]');
+      expect(card?.getAttribute('data-exec-status')).toBe('failed');
+      expect(host.querySelector('[data-testid="exec-status-label"]')?.textContent).toContain(
+        '退出码 1'
+      );
+      expect(host.textContent).not.toContain('停止任务');
+    } finally {
+      act(() => {
+        testRoot.unmount();
+      });
+      host.remove();
+    }
   });
 });
 
@@ -283,7 +443,7 @@ describe('ExecActionCard DOM rendering and online background task controls', () 
 
   function renderCard(action: ActionItem) {
     act(() => {
-      root.render(<ExecActionCard action={action} theme="light" />);
+      root.render(<ExecActionCard key={action.id} action={action} theme="light" />);
     });
   }
 
@@ -682,6 +842,26 @@ describe('ExecActionCard DOM rendering and online background task controls', () 
           200,
           3
         )
+      )
+      .mockResolvedValueOnce(
+        jsonResponse(
+          {
+            task_id: 'tsk_evict',
+            kind: 'bash',
+            session_id: 'ses_exec',
+            command: 'demo',
+            cwd: '/workspace/demo',
+            status: 'exited',
+            exit_code: 0,
+            daemon: false,
+            output_bytes: 2070,
+            duration_ms: 1500,
+            started_at: '2026-12-17T10:00:00Z',
+            finished_at: '2026-12-17T10:00:01Z',
+          },
+          200,
+          4
+        )
       );
     vi.stubGlobal('fetch', fetchMock);
 
@@ -818,5 +998,275 @@ describe('ExecActionCard DOM rendering and online background task controls', () 
     expect(container.querySelector('[data-testid="exec-action-card"]')).toBeNull();
     expect(container.querySelector('[data-action-state="UNKNOWN"]')).not.toBeNull();
     expect(container.querySelector('[data-action-state="BLOCKED"]')).not.toBeNull();
+  });
+
+  it('auto-expands alert on collapsed stop failure and keeps unread tail refreshable after stop', async () => {
+    const fetchMock = vi
+      .fn()
+      .mockResolvedValueOnce(
+        jsonResponse(
+          { error: { code: 'runtime_closed', message: 'runtime shutting down' } },
+          503,
+          1
+        )
+      )
+      .mockResolvedValueOnce(
+        jsonResponse(
+          {
+            task_id: 'tsk_bg',
+            kind: 'bash',
+            session_id: 'ses_exec',
+            command: 'long-runner',
+            cwd: '/workspace/demo',
+            status: 'stopped',
+            daemon: false,
+            output_bytes: 40,
+            duration_ms: 2100,
+            started_at: '2026-12-17T10:00:00Z',
+            finished_at: '2026-12-17T10:00:02Z',
+          },
+          200,
+          2
+        )
+      )
+      .mockResolvedValueOnce(
+        jsonResponse(
+          {
+            task_id: 'tsk_bg',
+            status: 'stopped',
+            output: 'graceful shutdown\n',
+            offset: 16,
+            next_offset: 40,
+            total_bytes: 40,
+            eof: true,
+            truncated: false,
+          },
+          200,
+          3
+        )
+      )
+      .mockResolvedValueOnce(
+        jsonResponse(
+          {
+            task_id: 'tsk_bg',
+            kind: 'bash',
+            session_id: 'ses_exec',
+            command: 'long-runner',
+            cwd: '/workspace/demo',
+            status: 'stopped',
+            daemon: false,
+            output_bytes: 40,
+            duration_ms: 2100,
+            started_at: '2026-12-17T10:00:00Z',
+            finished_at: '2026-12-17T10:00:02Z',
+          },
+          200,
+          4
+        )
+      );
+    vi.stubGlobal('fetch', fetchMock);
+
+    renderCard({
+      id: 'act_stop_tail',
+      toolName: 'bash',
+      category: 'side_effect',
+      state: 'ACCEPTED',
+      title: 'bash · long-runner',
+      argsSummary: 'long-runner',
+      argsJson: { command: 'long-runner' },
+      execMeta: {
+        tool: 'bash',
+        command: 'long-runner',
+        taskId: 'tsk_bg',
+        status: 'running',
+        backgrounded: true,
+        nextOffset: 16,
+        totalBytes: 16,
+        truncated: false,
+        output: 'boot\n',
+      },
+    });
+
+    const findButton = (label: string) =>
+      Array.from(container.querySelectorAll('button')).find((b) =>
+        b.textContent?.includes(label)
+      ) as HTMLButtonElement | undefined;
+
+    // Collapsed by default
+    expect(container.querySelector('[data-testid="exec-action-details"]')).toBeNull();
+
+    // 1st click on "停止任务" fails -> card auto-expands and shows inline error alert
+    await act(async () => {
+      findButton('停止任务')!.click();
+    });
+    expect(container.querySelector('[data-testid="exec-action-details"]')).not.toBeNull();
+    expect(container.querySelector('[data-testid="exec-control-error"]')?.textContent).toContain(
+      'Runtime'
+    );
+
+    // 2nd click on "停止任务" succeeds with unread bytes (16 < 40) -> hides stop, keeps refresh
+    await act(async () => {
+      findButton('停止任务')!.click();
+    });
+    expect(container.querySelector('[data-testid="exec-control-error"]')).toBeNull();
+    expect(
+      container.querySelector('[data-testid="exec-action-card"]')?.getAttribute('data-exec-status')
+    ).toBe('stopped');
+    expect(findButton('停止任务')).toBeUndefined();
+    expect(findButton('刷新输出')).toBeTruthy();
+
+    // Click "刷新输出" pulls remaining tail -> appends output and hides refresh at EOF
+    await act(async () => {
+      findButton('刷新输出')!.click();
+    });
+    expect(container.querySelector('[data-testid="exec-output-pre"]')?.textContent).toBe(
+      'boot\ngraceful shutdown\n'
+    );
+    expect(findButton('刷新输出')).toBeUndefined();
+
+    // Finished task(status) card with unread output_bytes guides refresh instead of claiming empty output
+    renderCard({
+      id: 'act_status_unread',
+      toolName: 'task',
+      category: 'read_only',
+      state: 'ACCEPTED',
+      title: 'task · task:tsk_done:status',
+      argsSummary: 'task:tsk_done:status',
+      argsJson: { action: 'status', task_id: 'tsk_done' },
+      execMeta: {
+        tool: 'task',
+        taskAction: 'status',
+        taskId: 'tsk_done',
+        status: 'exited',
+        exitCode: 0,
+        totalBytes: 500,
+      },
+    });
+    expect(findButton('刷新输出')).toBeTruthy();
+    const expandBtn = container.querySelector('button[aria-expanded="false"]') as HTMLButtonElement;
+    act(() => {
+      expandBtn.click();
+    });
+    expect(container.querySelector('[data-testid="exec-empty-output"]')?.textContent).toContain(
+      '500 B'
+    );
+    expect(container.querySelector('[data-testid="exec-empty-output"]')?.textContent).not.toContain(
+      '无标准输出'
+    );
+  });
+
+  it('backfills non-zero exit code, duration, and inline error on refresh and avoids false exit code 0 during SSE', async () => {
+    const fetchMock = vi
+      .fn()
+      .mockResolvedValueOnce(
+        jsonResponse(
+          {
+            task_id: 'tsk_fail',
+            status: 'failed',
+            output: 'FAIL\n',
+            offset: 0,
+            next_offset: 5,
+            total_bytes: 5,
+            eof: true,
+            truncated: false,
+          },
+          200,
+          1
+        )
+      )
+      .mockResolvedValueOnce(
+        jsonResponse(
+          {
+            task_id: 'tsk_fail',
+            kind: 'bash',
+            session_id: 'ses_exec',
+            command: 'make check',
+            cwd: '/workspace/demo',
+            status: 'failed',
+            exit_code: 2,
+            daemon: false,
+            output_bytes: 5,
+            duration_ms: 3800,
+            error: 'command exited with status 2',
+            started_at: '2026-12-17T10:00:00Z',
+            finished_at: '2026-12-17T10:00:03Z',
+          },
+          200,
+          2
+        )
+      );
+    vi.stubGlobal('fetch', fetchMock);
+
+    renderCard({
+      id: 'act_bg_fail',
+      toolName: 'bash',
+      category: 'side_effect',
+      state: 'ACCEPTED',
+      title: 'bash · make check',
+      argsSummary: 'make check',
+      argsJson: { command: 'make check' },
+      execMeta: {
+        tool: 'bash',
+        command: 'make check',
+        taskId: 'tsk_fail',
+        status: 'running',
+        backgrounded: true,
+        nextOffset: 0,
+      },
+    });
+
+    const refreshBtn = Array.from(container.querySelectorAll('button')).find((b) =>
+      b.textContent?.includes('刷新输出')
+    ) as HTMLButtonElement;
+
+    await act(async () => {
+      refreshBtn.click();
+    });
+
+    expect(fetchMock).toHaveBeenNthCalledWith(
+      1,
+      '/api/tasks/tsk_fail/output?offset=0',
+      expect.objectContaining({ method: 'GET' })
+    );
+    expect(fetchMock).toHaveBeenNthCalledWith(
+      2,
+      '/api/tasks/tsk_fail',
+      expect.objectContaining({ method: 'GET' })
+    );
+    expect(
+      container.querySelector('[data-testid="exec-action-card"]')?.getAttribute('data-exec-status')
+    ).toBe('failed');
+    expect(container.querySelector('[data-testid="exec-status-label"]')?.textContent).toContain(
+      '退出码 2'
+    );
+    expect(container.querySelector('[data-testid="exec-action-details"]')?.textContent).toContain(
+      '3.8s'
+    );
+    expect(container.querySelector('[data-testid="exec-output-pre"]')?.textContent).toBe('FAIL\n');
+    expect(container.querySelector('[data-testid="exec-error-message"]')?.textContent).toContain(
+      'command exited with status 2'
+    );
+
+    // Mid-step SSE bash action (ACCEPTED without tool_result status/exitCode) must not falsely claim exit code 0
+    renderCard({
+      id: 'act_sse_pending_result',
+      toolName: 'bash',
+      category: 'side_effect',
+      state: 'ACCEPTED',
+      title: 'bash · ls',
+      argsSummary: 'ls',
+      argsJson: { command: 'ls' },
+      execMeta: {
+        tool: 'bash',
+        command: 'ls',
+      },
+    });
+    const expandBtn = container.querySelector('button[aria-expanded="false"]') as HTMLButtonElement;
+    act(() => {
+      expandBtn.click();
+    });
+    const detailsText = container.querySelector('[data-testid="exec-action-details"]')?.textContent ?? '';
+    expect(detailsText).toContain('已结束');
+    expect(detailsText).not.toContain('退出码 0');
   });
 });

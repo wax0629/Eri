@@ -175,23 +175,18 @@ export interface ExecActionMeta {
   /** Execution duration reported by tool metadata/output (ms) */
   durationMs?: number;
   /** Incremental byte cursor fields */
-  outputOffset?: number;
   nextOffset?: number;
   totalBytes?: number;
   eof?: boolean;
   truncated?: boolean;
   /** Task list metadata for task action=list */
   taskCount?: number;
-  includeFinished?: boolean;
   /** Bytes written for task action=input */
   bytesWritten?: number;
   /** Blob reference (e.g. blob://act_...) when large output was persisted */
   blobRef?: string;
-  /** Structured error code or message from tool metadata/output */
-  errorCode?: string;
+  /** Structured error message from tool metadata/output */
   errorMessage?: string;
-  /** Parsed hint text from tool output header */
-  hint?: string;
   /** Clean output body (headers stripped) for bounded display */
   output?: string;
 }

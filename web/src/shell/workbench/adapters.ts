@@ -658,7 +658,6 @@ function parseExecOutputBlock(raw?: string): ParsedToolOutput {
         return { headers, body, hasSeparator: true };
       }
     }
-    return { headers: {}, body: raw, hasSeparator: false };
   }
 
   const lines = normalized.split('\n');
@@ -760,9 +759,6 @@ function buildExecMeta(
   const cwd = meta?.cwd || headers.cwd || argCwd || undefined;
   const durationMs = parseOptionalInt(meta?.duration_ms ?? headers.duration_ms);
 
-  let outputOffset = parseOptionalInt(
-    meta?.output_offset ?? meta?.offset ?? headers.output_offset ?? headers.offset
-  );
   let nextOffset = parseOptionalInt(meta?.next_offset ?? headers.next_offset);
   let totalBytes = parseOptionalInt(
     meta?.total_bytes ?? meta?.output_bytes ?? headers.total_bytes ?? headers.output_bytes
@@ -773,7 +769,6 @@ function buildExecMeta(
   if (headers.bytes) {
     const bytesMatch = /^(\d+)-(\d+)\s*\/\s*(\d+)/.exec(headers.bytes);
     if (bytesMatch) {
-      outputOffset ??= Number.parseInt(bytesMatch[1], 10);
       nextOffset ??= Number.parseInt(bytesMatch[2], 10);
       totalBytes ??= Number.parseInt(bytesMatch[3], 10);
     }
@@ -786,13 +781,8 @@ function buildExecMeta(
   }
 
   const taskCount = parseOptionalInt(meta?.count ?? headers.count);
-  const includeFinished =
-    parseOptionalBool(meta?.include_finished) ??
-    parseOptionalBool(headers.include_finished) ??
-    (typeof argsJson.include_finished === 'boolean' ? argsJson.include_finished : undefined);
   const bytesWritten = parseOptionalInt(meta?.bytes_written ?? headers.bytes_written);
   const blobRef = resolveExecBlobRef(meta, headers, action?.blob_path);
-  const errorCode = meta?.error_code || undefined;
 
   let output: string | undefined;
   if (parsed.hasSeparator) {
@@ -820,18 +810,14 @@ function buildExecMeta(
     exitCode,
     cwd,
     durationMs,
-    outputOffset,
     nextOffset,
     totalBytes,
     eof,
     truncated,
     taskCount,
-    includeFinished,
     bytesWritten,
     blobRef,
-    errorCode,
     errorMessage,
-    hint: headers.hint || undefined,
     output,
   };
 }
@@ -1202,6 +1188,123 @@ export interface CommittedMessageCacheEntry {
   scopedActions?: LiveAction[];
   scopedToolResults?: ScopedToolResultEntry[];
   adapted: Message;
+  convergedKey?: string;
+  convergedAdapted?: Message;
+}
+
+interface TerminalTaskObservation {
+  status: Exclude<ExecTaskStatus, 'running'>;
+  exitCode?: number;
+  durationMs?: number;
+  totalBytes?: number;
+  daemon?: boolean;
+  errorMessage?: string;
+}
+
+function serializeTerminalTaskObservation(taskId: string, obs: TerminalTaskObservation): string {
+  return `${taskId}:${obs.status}:${obs.exitCode ?? ''}:${obs.durationMs ?? ''}:${obs.totalBytes ?? ''}:${obs.daemon ?? ''}:${obs.errorMessage ?? ''}`;
+}
+
+function convergeSessionBackgroundTasks(
+  output: Message[],
+  cachePrefix: string,
+  cache?: DialogueMessageCache
+): Message[] {
+  const terminalByTaskId = new Map<string, TerminalTaskObservation>();
+
+  for (const msg of output) {
+    if (!msg.actions?.length) continue;
+    for (const act of msg.actions) {
+      const em = act.execMeta;
+      if (!em?.taskId || !em.status || em.status === 'running') continue;
+      const prev = terminalByTaskId.get(em.taskId);
+      const mergedTotalBytes =
+        em.totalBytes !== undefined
+          ? prev?.totalBytes !== undefined
+            ? Math.max(prev.totalBytes, em.totalBytes)
+            : em.totalBytes
+          : prev?.totalBytes;
+      terminalByTaskId.set(em.taskId, {
+        status: em.status,
+        exitCode: em.exitCode ?? prev?.exitCode,
+        durationMs: em.durationMs ?? prev?.durationMs,
+        totalBytes: mergedTotalBytes,
+        daemon: em.daemon ?? prev?.daemon,
+        errorMessage: em.errorMessage ?? prev?.errorMessage,
+      });
+    }
+  }
+
+  if (terminalByTaskId.size === 0) {
+    return output;
+  }
+
+  for (let i = 0; i < output.length; i++) {
+    const msg = output[i];
+    if (!msg.actions?.length) continue;
+
+    let hasConvergentAction = false;
+    const sigParts: string[] = [];
+    for (const act of msg.actions) {
+      const em = act.execMeta;
+      if (!em?.taskId || em.status !== 'running') continue;
+      const obs = terminalByTaskId.get(em.taskId);
+      if (!obs) continue;
+      hasConvergentAction = true;
+      sigParts.push(serializeTerminalTaskObservation(em.taskId, obs));
+    }
+    if (!hasConvergentAction) continue;
+
+    const sig = sigParts.join('|');
+    const cacheEntry = cache?.get(`${cachePrefix}${msg.id}`);
+    if (
+      cacheEntry &&
+      cacheEntry.adapted === msg &&
+      cacheEntry.convergedKey === sig &&
+      cacheEntry.convergedAdapted
+    ) {
+      output[i] = cacheEntry.convergedAdapted;
+      continue;
+    }
+
+    const nextActions = msg.actions.map((act) => {
+      const em = act.execMeta;
+      if (!em?.taskId || em.status !== 'running') return act;
+      const obs = terminalByTaskId.get(em.taskId);
+      if (!obs) return act;
+      const mergedTotalBytes =
+        obs.totalBytes !== undefined
+          ? em.totalBytes !== undefined
+            ? Math.max(em.totalBytes, obs.totalBytes)
+            : obs.totalBytes
+          : em.totalBytes;
+      return {
+        ...act,
+        durationMs: obs.durationMs ?? act.durationMs,
+        execMeta: {
+          ...em,
+          status: obs.status,
+          exitCode: em.exitCode ?? obs.exitCode,
+          durationMs: obs.durationMs ?? em.durationMs,
+          totalBytes: mergedTotalBytes,
+          daemon: obs.daemon ?? em.daemon,
+          errorMessage: em.errorMessage ?? obs.errorMessage,
+        },
+      };
+    });
+
+    const convergedMsg: Message = {
+      ...msg,
+      actions: nextActions,
+    };
+    if (cacheEntry && cacheEntry.adapted === msg) {
+      cacheEntry.convergedKey = sig;
+      cacheEntry.convergedAdapted = convergedMsg;
+    }
+    output[i] = convergedMsg;
+  }
+
+  return output;
 }
 
 export type DialogueMessageCache = Map<string, CommittedMessageCacheEntry>;
@@ -1625,7 +1728,7 @@ export function buildDialogueMessages(
     });
   }
 
-  return output;
+  return convergeSessionBackgroundTasks(output, cachePrefix, cache);
 }
 
 export function formatApiError(error: unknown, fallback: string): string {
