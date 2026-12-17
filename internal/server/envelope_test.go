@@ -113,8 +113,18 @@ func TestWriteAPIErrorDomainMapping(t *testing.T) {
 		{"workspace.ErrIsDirectory", wrap(workspace.ErrIsDirectory), http.StatusBadRequest, ErrCodeInvalidInput},
 		{"workspace.ErrNotDirectory", wrap(workspace.ErrNotDirectory), http.StatusBadRequest, ErrCodeInvalidInput},
 		{"workspace.ErrBinaryFile", wrap(workspace.ErrBinaryFile), http.StatusBadRequest, ErrCodeInvalidInput},
+		{"workspace.ErrCommandInvalid precedes ErrInvalidInput", wrap(workspace.ErrCommandInvalid), http.StatusBadRequest, ErrCodeInvalidInput},
 		{"workspace.ErrInvalidInput", wrap(workspace.ErrInvalidInput), http.StatusBadRequest, ErrCodeInvalidInput},
 		{"workspace.ErrInvalidConfig", wrap(workspace.ErrInvalidConfig), http.StatusBadRequest, ErrCodeInvalidInput},
+		{"workspace.ErrNotGitRepo", wrap(workspace.ErrNotGitRepo), http.StatusUnprocessableEntity, ErrCodeNotGitRepo},
+		{"workspace.ErrGitUnavailable", wrap(workspace.ErrGitUnavailable), http.StatusServiceUnavailable, ErrCodeGitUnavailable},
+		{"workspace.ErrWorktreeDirty", wrap(workspace.ErrWorktreeDirty), http.StatusConflict, ErrCodeWorktreeDirty},
+		{"workspace.ErrWorktreeExists", wrap(workspace.ErrWorktreeExists), http.StatusConflict, ErrCodeWorktreeExists},
+		{"workspace.ErrWorktreeNotManaged", wrap(workspace.ErrWorktreeNotManaged), http.StatusUnprocessableEntity, ErrCodeWorktreeNotManaged},
+		{"workspace.ErrSessionHasDedicatedWorkspace", wrap(workspace.ErrSessionHasDedicatedWorkspace), http.StatusConflict, ErrCodeConflict},
+		{"workspace.ErrTaskNotFound precedes store.ErrNotFound", wrap(workspace.ErrTaskNotFound), http.StatusNotFound, ErrCodeNotFound},
+		{"workspace.ErrTaskNotRunning", wrap(workspace.ErrTaskNotRunning), http.StatusConflict, ErrCodeTaskNotRunning},
+		{"workspace.ErrProcessManagerClosed", wrap(workspace.ErrProcessManagerClosed), http.StatusServiceUnavailable, ErrCodeRuntimeClosed},
 
 		{"unknown error", errors.New("sqlite internal stack trace"), http.StatusInternalServerError, ErrCodeInternalError},
 		{"nil error", nil, http.StatusInternalServerError, ErrCodeInternalError},
@@ -140,6 +150,12 @@ func TestWriteAPIErrorRedactsSecretsAndInternalDetails(t *testing.T) {
 		fmt.Errorf("%w: %s", model.ErrInvalidCredential, secret),
 		fmt.Errorf("%w: %s", model.ErrInvalidEnvPlaceholder, secret),
 		&model.DiscoveryError{Kind: model.DiscoveryErrorAuth, StatusCode: 401, Message: "rejected " + secret},
+		fmt.Errorf("%w: /home/user/private-repo/%s", workspace.ErrNotGitRepo, secret),
+		fmt.Errorf("%w: /home/user/.eri/worktrees/sess/wt-%s", workspace.ErrWorktreeDirty, secret),
+		fmt.Errorf("%w: /home/user/.eri/worktrees/sess/wt-%s", workspace.ErrWorktreeNotManaged, secret),
+		fmt.Errorf("%w: /home/user/.eri/worktrees/sess/wt-%s", workspace.ErrWorktreeExists, secret),
+		fmt.Errorf("%w: /home/user/secret-task-%s", workspace.ErrTaskNotFound, secret),
+		fmt.Errorf("%w: /home/user/secret-task-%s", workspace.ErrTaskNotRunning, secret),
 	}
 
 	for i, err := range errs {
