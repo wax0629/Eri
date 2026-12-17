@@ -3,8 +3,11 @@ package store_test
 import (
 	"context"
 	"encoding/json"
+	"errors"
+	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/wax0629/eri/internal/testkit"
 	"github.com/wax0629/eri/pkg/core/model"
@@ -369,5 +372,308 @@ func TestCommitStepActionsAtomicityAndActionStateMachineInvariant2(t *testing.T)
 	// Immutable snapshot trigger rejects mutating tool_name/side_effect via raw SQL.
 	if _, err := st.DB().Exec(`UPDATE actions SET side_effect = 0 WHERE id = ?`, seResolved.ID); err == nil {
 		t.Fatal("mutating action immutable snapshot succeeded, want trigger error")
+	}
+}
+
+func TestStoreResolveUnknownAction(t *testing.T) {
+	t.Parallel()
+
+	st := openTestStore(t)
+	ctx := context.Background()
+	_, sess := seedProjectSession(t, st)
+	run, err := st.CreateRun(ctx, store.Run{SessionID: sess.ID, Status: store.RunStatusRunning})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	toolUses := []model.ContentBlock{
+		testkit.ToolUseBlock("call_acc", "write_file", `{"path":"a.txt"}`),
+		testkit.ToolUseBlock("call_disc", "write_file", `{"path":"b.txt"}`),
+		testkit.ToolUseBlock("call_def", "write_file", `{"path":"c.txt"}`),
+		testkit.ToolUseBlock("call_pend", "write_file", `{"path":"d.txt"}`),
+		testkit.ToolUseBlock("call_run", "read_file", `{"path":"e.txt"}`),
+	}
+	_, acts, err := st.CommitAssistantStepActions(ctx, store.CommitStepActionsParams{
+		RunID: run.ID, ExpectedEpoch: run.Epoch, StepNo: 1,
+		Message: store.StoredMessage{
+			Role: model.RoleAssistant, StopReason: model.StopReasonToolUse, Content: toolUses,
+		},
+		Actions: []store.Action{
+			{ToolUseID: "call_acc", ToolName: "write_file", ResolvedTarget: "a.txt", ArgsJSON: json.RawMessage(`{"path":"a.txt"}`), SideEffect: true},
+			{ToolUseID: "call_disc", ToolName: "write_file", ResolvedTarget: "b.txt", ArgsJSON: json.RawMessage(`{"path":"b.txt"}`), SideEffect: true},
+			{ToolUseID: "call_def", ToolName: "write_file", ResolvedTarget: "c.txt", ArgsJSON: json.RawMessage(`{"path":"c.txt"}`), SideEffect: true},
+			{ToolUseID: "call_pend", ToolName: "write_file", ResolvedTarget: "d.txt", ArgsJSON: json.RawMessage(`{"path":"d.txt"}`), SideEffect: true},
+			{ToolUseID: "call_run", ToolName: "read_file", ResolvedTarget: "e.txt", ArgsJSON: json.RawMessage(`{"path":"e.txt"}`), SideEffect: false},
+		},
+	})
+	if err != nil || len(acts) != 5 {
+		t.Fatalf("CommitAssistantStepActions = (len=%d, %v)", len(acts), err)
+	}
+
+	// Move acts[0..2] -> running -> UNKNOWN; leave acts[3] pending; move acts[4] -> running.
+	for i := range 3 {
+		if _, err := st.TransitionActionState(ctx, store.TransitionActionParams{
+			ActionID: acts[i].ID, ExpectedEpoch: run.Epoch, ToState: store.ActionStateRunning,
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := st.TransitionActionState(ctx, store.TransitionActionParams{
+			ActionID: acts[i].ID, ExpectedEpoch: run.Epoch, ToState: store.ActionStateUnknown,
+			ErrorMessage: "crashed mid-call", ResultContent: "crashed mid-call", ResultIsError: true,
+			ResultMetadata: map[string]string{"origin": "crash_recovery"},
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := st.TransitionActionState(ctx, store.TransitionActionParams{
+		ActionID: acts[4].ID, ExpectedEpoch: run.Epoch, ToState: store.ActionStateRunning,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Validation & error paths.
+	if store.UnknownActionDecision("invalid").IsValid() {
+		t.Fatal("invalid decision reported IsValid=true")
+	}
+	if !store.UnknownActionDecisionAccepted.IsValid() || !store.UnknownActionDecisionDiscarded.IsValid() {
+		t.Fatal("valid decisions reported IsValid=false")
+	}
+	_, err = st.ResolveUnknownAction(ctx, store.ResolveUnknownActionParams{ActionID: "", Decision: store.UnknownActionDecisionAccepted})
+	assertErrIs(t, err, store.ErrInvalidInput)
+	_, err = st.ResolveUnknownAction(ctx, store.ResolveUnknownActionParams{ActionID: acts[0].ID, Decision: "retry"})
+	assertErrIs(t, err, store.ErrInvalidInput)
+	_, err = st.ResolveUnknownAction(ctx, store.ResolveUnknownActionParams{ActionID: "act_missing", Decision: store.UnknownActionDecisionAccepted})
+	assertErrIs(t, err, store.ErrNotFound)
+
+	// Non-UNKNOWN states (pending, running) must reject with ErrInvalidTransition.
+	_, err = st.ResolveUnknownAction(ctx, store.ResolveUnknownActionParams{ActionID: acts[3].ID, Decision: store.UnknownActionDecisionAccepted})
+	assertErrIs(t, err, store.ErrInvalidTransition)
+	_, err = st.ResolveUnknownAction(ctx, store.ResolveUnknownActionParams{ActionID: acts[4].ID, Decision: store.UnknownActionDecisionDiscarded})
+	assertErrIs(t, err, store.ErrInvalidTransition)
+
+	// Transition pending/running to BLOCKED and finalize run as failed with paired tool_result
+	// so we can also assert ForkSession unblocking after resolving UNKNOWN actions.
+	for _, idx := range []int{3, 4} {
+		if _, err := st.TransitionActionState(ctx, store.TransitionActionParams{
+			ActionID: acts[idx].ID, ExpectedEpoch: run.Epoch, ToState: store.ActionStateBlocked,
+			ErrorMessage: "halted", ResultContent: "halted", ResultIsError: true,
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	step1 := 1
+	if _, err := st.CommitRunStep(ctx, store.CommitRunStepParams{
+		RunID: run.ID, ExpectedEpoch: run.Epoch, StepNo: &step1,
+		Messages: []store.StoredMessage{{
+			StepNo: 1, Role: model.RoleToolResult,
+			Content: []model.ContentBlock{
+				testkit.ToolResultBlock("call_acc", "write_file", "unknown"),
+				testkit.ToolResultBlock("call_disc", "write_file", "unknown"),
+				testkit.ToolResultBlock("call_def", "write_file", "unknown"),
+				testkit.ToolResultBlock("call_pend", "write_file", "halted"),
+				testkit.ToolResultBlock("call_run", "read_file", "halted"),
+			},
+		}},
+		ToStatus: store.RunStatusFailed, StopReason: model.StopReasonError, ErrorMessage: "crashed",
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// While UNKNOWN actions remain, ForkSession at step 1 is blocked.
+	if _, err := st.ForkSession(ctx, store.ForkSessionParams{
+		SourceSessionID: sess.ID, RunID: run.ID, StepNo: 1,
+	}); !errors.Is(err, store.ErrIncompleteStep) {
+		t.Fatalf("ForkSession with UNKNOWN actions = %v, want ErrIncompleteStep", err)
+	}
+
+	// Path 1: Decision="accepted" with long Note (> 512 bytes) -> ACCEPTED, preserves existing metadata, records timestamps.
+	longNote := strings.Repeat("ok-", 220) + "verified"
+	accepted, err := st.ResolveUnknownAction(ctx, store.ResolveUnknownActionParams{
+		ActionID: acts[0].ID,
+		Decision: store.UnknownActionDecisionAccepted,
+		Note:     "  " + longNote + "  ",
+	})
+	if err != nil {
+		t.Fatalf("ResolveUnknownAction(accepted): %v", err)
+	}
+	if accepted.State != store.ActionStateAccepted || accepted.ResultIsError || accepted.ErrorMessage != "" || accepted.FinishedAt == nil {
+		t.Fatalf("accepted action = %+v", accepted)
+	}
+	if accepted.ResultContent != longNote || !strings.HasSuffix(accepted.ResultSummary, "...") || len(accepted.ResultSummary) > 512 {
+		t.Fatalf("accepted summary/content mismatch: summaryLen=%d contentLen=%d", len(accepted.ResultSummary), len(accepted.ResultContent))
+	}
+	if accepted.ResultMetadata["origin"] != "crash_recovery" ||
+		accepted.ResultMetadata["resolution_decision"] != "accepted" ||
+		accepted.ResultMetadata["resolution_note"] != longNote {
+		t.Fatalf("accepted metadata = %+v", accepted.ResultMetadata)
+	}
+	if _, err := time.Parse(time.RFC3339Nano, accepted.ResultMetadata["resolved_at"]); err != nil {
+		t.Fatalf("invalid resolved_at timestamp %q: %v", accepted.ResultMetadata["resolved_at"], err)
+	}
+
+	// Re-resolving ACCEPTED must fail with ErrInvalidTransition.
+	_, err = st.ResolveUnknownAction(ctx, store.ResolveUnknownActionParams{
+		ActionID: acts[0].ID, Decision: store.UnknownActionDecisionDiscarded,
+	})
+	assertErrIs(t, err, store.ErrInvalidTransition)
+
+	// Path 2: Decision="discarded" with Note -> BLOCKED.
+	discarded, err := st.ResolveUnknownAction(ctx, store.ResolveUnknownActionParams{
+		ActionID: acts[1].ID,
+		Decision: store.UnknownActionDecisionDiscarded,
+		Note:     "file not written; skip",
+	})
+	if err != nil {
+		t.Fatalf("ResolveUnknownAction(discarded): %v", err)
+	}
+	if discarded.State != store.ActionStateBlocked || !discarded.ResultIsError ||
+		discarded.ResultSummary != "" || discarded.ErrorMessage != "file not written; skip" ||
+		discarded.ResultContent != "file not written; skip" || discarded.FinishedAt == nil {
+		t.Fatalf("discarded action = %+v", discarded)
+	}
+	if discarded.ResultMetadata["resolution_decision"] != "discarded" ||
+		discarded.ResultMetadata["resolution_note"] != "file not written; skip" {
+		t.Fatalf("discarded metadata = %+v", discarded.ResultMetadata)
+	}
+	if _, err := time.Parse(time.RFC3339Nano, discarded.ResultMetadata["resolved_at"]); err != nil {
+		t.Fatalf("invalid resolved_at timestamp %q: %v", discarded.ResultMetadata["resolved_at"], err)
+	}
+
+	// Re-resolving BLOCKED must fail with ErrInvalidTransition.
+	_, err = st.ResolveUnknownAction(ctx, store.ResolveUnknownActionParams{
+		ActionID: acts[1].ID, Decision: store.UnknownActionDecisionAccepted,
+	})
+	assertErrIs(t, err, store.ErrInvalidTransition)
+
+	// Path 3: Concurrent resolution race on acts[2] without Note — exactly one winner.
+	var (
+		wg       sync.WaitGroup
+		mu       sync.Mutex
+		wins     int
+		invTrans int
+	)
+	for i := range 4 {
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			dec := store.UnknownActionDecisionAccepted
+			if idx%2 == 1 {
+				dec = store.UnknownActionDecisionDiscarded
+			}
+			_, rerr := st.ResolveUnknownAction(ctx, store.ResolveUnknownActionParams{
+				ActionID: acts[2].ID, Decision: dec,
+			})
+			mu.Lock()
+			defer mu.Unlock()
+			switch {
+			case rerr == nil:
+				wins++
+			case errors.Is(rerr, store.ErrInvalidTransition):
+				invTrans++
+			default:
+				t.Errorf("unexpected concurrent resolve error: %v", rerr)
+			}
+		}(i)
+	}
+	wg.Wait()
+	if wins != 1 || invTrans != 3 {
+		t.Fatalf("concurrent resolve results: wins=%d invalidTransition=%d, want (1, 3)", wins, invTrans)
+	}
+	resolvedDefault, err := st.GetAction(ctx, acts[2].ID)
+	if err != nil || !resolvedDefault.State.IsTerminal() {
+		t.Fatalf("acts[2] after concurrent resolve = (%+v, %v)", resolvedDefault, err)
+	}
+	if _, hasNote := resolvedDefault.ResultMetadata["resolution_note"]; hasNote {
+		t.Fatalf("empty note should omit resolution_note key: %+v", resolvedDefault.ResultMetadata)
+	}
+
+	// Once all UNKNOWN actions are resolved, ForkSession at step 1 succeeds!
+	forked, err := st.ForkSession(ctx, store.ForkSessionParams{
+		SourceSessionID: sess.ID, RunID: run.ID, StepNo: 1,
+	})
+	if err != nil || forked.ParentSessionID != sess.ID {
+		t.Fatalf("ForkSession after resolving all UNKNOWN actions = (%+v, %v), want success", forked, err)
+	}
+}
+
+func TestStoreListClaimedEventsByRun(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	st := openTestStore(t)
+
+	if _, err := st.ListClaimedEventsByRun(ctx, "", "run_1"); !errors.Is(err, store.ErrInvalidInput) {
+		t.Fatalf("missing session_id err = %v, want ErrInvalidInput", err)
+	}
+	if _, err := st.ListClaimedEventsByRun(ctx, "sess_1", ""); !errors.Is(err, store.ErrInvalidInput) {
+		t.Fatalf("missing run_id err = %v, want ErrInvalidInput", err)
+	}
+
+	_, sess := seedProjectSession(t, st)
+	ev1, _, err := st.EnqueueEvent(ctx, store.InboxEvent{
+		IdempotencyKey: "k-init",
+		SessionID:      sess.ID,
+		Type:           "user_message",
+		Payload:        json.RawMessage(`{"text":"hello","thinking_level":"low"}`),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	batch1, err := st.ClaimNextRunnableSessionBatch(ctx, store.ClaimSessionBatchParams{
+		SessionID: sess.ID, CoalesceLimit: 1,
+	})
+	if err != nil || batch1 == nil {
+		t.Fatalf("ClaimNextRunnableSessionBatch(1) = (%+v, %v)", batch1, err)
+	}
+	run1 := batch1.Run
+
+	// Enqueue and consume a steer onto run1; enqueue another steer that remains pending, plus a discarded steer.
+	steerClaimed, _, err := st.EnqueueEvent(ctx, store.InboxEvent{
+		IdempotencyKey: "k-steer-claimed",
+		SessionID:      sess.ID,
+		Type:           "steer",
+		RunID:          run1.ID,
+		Payload:        json.RawMessage(`{"text":"go deeper","thinking_level":"high"}`),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	steerPending, _, err := st.EnqueueEvent(ctx, store.InboxEvent{
+		IdempotencyKey: "k-steer-pending",
+		SessionID:      sess.ID,
+		Type:           "steer",
+		RunID:          run1.ID,
+		Payload:        json.RawMessage(`{"text":"still pending"}`),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	steerDiscarded, _, err := st.EnqueueEvent(ctx, store.InboxEvent{
+		IdempotencyKey: "k-steer-discarded",
+		SessionID:      sess.ID,
+		Type:           "steer",
+		RunID:          run1.ID,
+		Payload:        json.RawMessage(`{"text":"cancel me"}`),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, canceled, err := st.CancelInboxEvent(ctx, steerDiscarded.ID); err != nil || !canceled {
+		t.Fatalf("CancelInboxEvent = (%v, %v)", canceled, err)
+	}
+	if _, err := st.CommitRunStep(ctx, store.CommitRunStepParams{
+		RunID:           run1.ID,
+		ExpectedEpoch:   run1.Epoch,
+		ConsumeEventIDs: []string{steerClaimed.ID},
+	}); err != nil {
+		t.Fatalf("CommitRunStep(consume steer): %v", err)
+	}
+
+	got, err := st.ListClaimedEventsByRun(ctx, sess.ID, run1.ID)
+	if err != nil {
+		t.Fatalf("ListClaimedEventsByRun: %v", err)
+	}
+	if len(got) != 2 || got[0].ID != ev1.ID || got[1].ID != steerClaimed.ID {
+		t.Fatalf("ListClaimedEventsByRun = %+v, want [%s, %s] (excluding pending %s and discarded %s)",
+			got, ev1.ID, steerClaimed.ID, steerPending.ID, steerDiscarded.ID)
 	}
 }
