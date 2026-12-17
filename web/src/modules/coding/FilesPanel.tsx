@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { Suspense, lazy, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { prepareFileTreeInput } from '@pierre/trees';
 import { FileTree, useFileTree, useFileTreeSelector } from '@pierre/trees/react';
 import { File as PierreFile, MultiFileDiff } from '@pierre/diffs/react';
@@ -20,7 +20,8 @@ import {
   type WorkspaceFileContent,
   type WorkspaceFiles,
 } from '../../api/client';
-import { PanelEmpty } from '../PanelState';
+import { gitApi as defaultGitApi, type GitApi } from '../../api/git';
+import { PanelEmpty, PanelSkeleton } from '../PanelState';
 import { useWorkbench, type ActionDiff } from '../../types/eri';
 import { formatCompactPath } from '../../shell/WorkspaceControls';
 import { formatApiError } from '../../shell/workbench/adapters';
@@ -43,6 +44,10 @@ type FilesSubMode = 'tree-editor' | 'git-changes' | 'action-diffs';
 
 const LIST_MAX_ENTRIES = 2000;
 const READ_PAGE_LINES = 500;
+
+const LazyGitChangesView = lazy(() =>
+  import('./GitChangesView').then((m) => ({ default: m.GitChangesView }))
+);
 
 export type FilesWorkspaceApi = Pick<
   ApiClient,
@@ -72,17 +77,27 @@ const selectSearchValue = (m: FileTreeModel): string => m.getSearchValue();
 
 export interface FilesPanelProps {
   workspaceApi?: FilesWorkspaceApi;
+  gitApi?: GitApi;
 }
 
-export function FilesPanel({ workspaceApi = api }: FilesPanelProps = {}) {
+export function FilesPanel({
+  workspaceApi = api,
+  gitApi = defaultGitApi,
+}: FilesPanelProps = {}) {
   const { activeSession, draftProjectId } = useWorkbench();
   const scopeKey = activeSession.id
     ? `session:${activeSession.id}`
     : `draft:${draftProjectId || activeSession.projectId || 'none'}`;
-  return <SessionFiles key={scopeKey} workspaceApi={workspaceApi} />;
+  return <SessionFiles key={scopeKey} workspaceApi={workspaceApi} gitApi={gitApi} />;
 }
 
-function SessionFiles({ workspaceApi }: { workspaceApi: FilesWorkspaceApi }) {
+function SessionFiles({
+  workspaceApi,
+  gitApi,
+}: {
+  workspaceApi: FilesWorkspaceApi;
+  gitApi: GitApi;
+}) {
   const {
     theme,
     activeSession,
@@ -133,6 +148,7 @@ function SessionFiles({ workspaceApi }: { workspaceApi: FilesWorkspaceApi }) {
 
   const [diffStyle, setDiffStyle] = useState<'unified' | 'split'>('unified');
   const [wrapLines, setWrapLines] = useState<boolean>(false);
+  const [gitCanToggleDiffStyle, setGitCanToggleDiffStyle] = useState(false);
 
   const actionDiffs = useMemo<ActionDiff[]>(() => {
     const byId = new Map<string, ActionDiff>();
@@ -435,6 +451,22 @@ function SessionFiles({ workspaceApi }: { workspaceApi: FilesWorkspaceApi }) {
     [treeModel, treeIndex.filesByPath]
   );
 
+  const handleOpenGitFileInTree = useCallback(
+    (rawPath: string) => {
+      const path = normalizeFileLookupPath(rawPath);
+      if (!path) return;
+      setSelectedFilePath(path);
+      const handle = treeModel.getItem(path);
+      if (handle && !handle.isDirectory()) {
+        handle.select();
+        treeModel.scrollToPath(path, { offset: 'nearest', focus: false });
+      }
+      setSubMode('tree-editor');
+      setFocusedDiffActionId?.(null);
+    },
+    [treeModel, setFocusedDiffActionId]
+  );
+
   const treeHostStyle = useMemo(() => getPierreTreeHostStyle(theme), [theme]);
   const diffHostStyle = useMemo(
     () => getPierreDiffHostStyle(theme, { compact: false, surface: 'code' }),
@@ -571,7 +603,8 @@ function SessionFiles({ workspaceApi }: { workspaceApi: FilesWorkspaceApi }) {
         </div>
 
         <div className="flex items-center gap-2.5 font-mono text-[11.5px]">
-          {subMode === 'action-diffs' && activeActionDiff && !actionDiffUsesSilentFile && (
+          {((subMode === 'action-diffs' && activeActionDiff && !actionDiffUsesSilentFile) ||
+            (subMode === 'git-changes' && gitCanToggleDiffStyle)) && (
             <button
               type="button"
               onClick={() =>
@@ -582,16 +615,14 @@ function SessionFiles({ workspaceApi }: { workspaceApi: FilesWorkspaceApi }) {
               {diffStyle === 'unified' ? 'Split' : 'Unified'}
             </button>
           )}
-          {(subMode === 'tree-editor' || subMode === 'action-diffs') && (
-            <button
-              type="button"
-              onClick={() => setWrapLines((v) => !v)}
-              className="eri-text-action"
-              style={wrapLines ? { color: 'var(--accent-text)' } : undefined}
-            >
-              Wrap
-            </button>
-          )}
+          <button
+            type="button"
+            onClick={() => setWrapLines((v) => !v)}
+            className="eri-text-action"
+            style={wrapLines ? { color: 'var(--accent-text)' } : undefined}
+          >
+            Wrap
+          </button>
         </div>
       </div>
 
@@ -930,12 +961,23 @@ function SessionFiles({ workspaceApi }: { workspaceApi: FilesWorkspaceApi }) {
         )}
 
       {/* ====================================================================
-       * 子视图 2：Git 变更（留待 Slice 2B 接入，诚实空态，绝不回填假数据）
+       * 子视图 2：Git 变更（只读分组状态列表 + 懒加载 Diff / 新文件预览）
        * ==================================================================== */}
       {subMode === 'git-changes' && (
-        <PanelEmpty>
-          Git 状态与工作区 Diff 面板将在 Slice 2B 接入，当前保持只读空态
-        </PanelEmpty>
+        <Suspense fallback={<PanelSkeleton />}>
+          <LazyGitChangesView
+            browseTarget={browseTarget}
+            theme={theme}
+            diffStyle={diffStyle}
+            wrapLines={wrapLines}
+            workspaceRevision={workspaceRevision}
+            gitApi={gitApi}
+            refreshActiveWorkspace={refreshActiveWorkspace}
+            onOpenBindDialog={openWorkspaceBinding ? handleOpenBindDialog : undefined}
+            onOpenFileInTree={handleOpenGitFileInTree}
+            onCanToggleDiffStyleChange={setGitCanToggleDiffStyle}
+          />
+        </Suspense>
       )}
 
       {/* ====================================================================
