@@ -151,6 +151,46 @@ export interface ReadActionMeta {
   contentPreview?: string;
 }
 
+export type ExecTaskStatus = 'running' | 'exited' | 'failed' | 'stopped' | 'timed_out';
+export type ExecTaskOperation = 'list' | 'status' | 'output' | 'input' | 'stop';
+
+export interface ExecActionMeta {
+  tool: 'bash' | 'task';
+  /** Full command string for bash or command reported by task status/stop */
+  command?: string;
+  /** Task action kind for task tool (list/status/output/input/stop) */
+  taskAction?: ExecTaskOperation;
+  /** Associated background task identifier (tsk_...) */
+  taskId?: string;
+  /** Process lifecycle status reported by tool output or metadata */
+  status?: ExecTaskStatus;
+  /** True when daemon=true was requested or reported */
+  daemon?: boolean;
+  /** True when bash auto-backgrounded or returned an active background task */
+  backgrounded?: boolean;
+  /** Process exit code when finished */
+  exitCode?: number;
+  /** Effective working directory reported by tool or requested in args */
+  cwd?: string;
+  /** Execution duration reported by tool metadata/output (ms) */
+  durationMs?: number;
+  /** Incremental byte cursor fields */
+  nextOffset?: number;
+  totalBytes?: number;
+  eof?: boolean;
+  truncated?: boolean;
+  /** Task list metadata for task action=list */
+  taskCount?: number;
+  /** Bytes written for task action=input */
+  bytesWritten?: number;
+  /** Blob reference (e.g. blob://act_...) when large output was persisted */
+  blobRef?: string;
+  /** Structured error message from tool metadata/output */
+  errorMessage?: string;
+  /** Clean output body (headers stripped) for bounded display */
+  output?: string;
+}
+
 export interface ActionItem {
   id: string;
   toolName: string;
@@ -169,6 +209,8 @@ export interface ActionItem {
   recoveryHint?: string;
   /** Structured read summary populated for read / read_file actions */
   readMeta?: ReadActionMeta;
+  /** Structured execution summary populated for bash / task actions */
+  execMeta?: ExecActionMeta;
   /** Populated for edit / write file mutations */
   diff?: ActionDiff;
   /** Optional Layer-3 observation-masked blob reference */

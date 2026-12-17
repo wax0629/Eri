@@ -17,6 +17,7 @@ import {
   type ThemeMode,
 } from '../../types/eri';
 import { ThinkingMarkdown } from './MarkdownContent';
+import { ExecActionCard } from './ExecActionCard';
 
 /* ============================================================================
  * 1. 可折叠思考过程（安静无边框单行披露：已思考 2.4 秒）
@@ -104,7 +105,13 @@ export function groupConsecutiveActions(actions: ActionItem[]): GroupedActionEnt
   };
 
   for (const act of actions) {
-    if (act.category === 'read_only' && act.state === 'ACCEPTED' && !act.isError) {
+    const isDedicatedExec = act.toolName === 'bash' || act.toolName === 'task';
+    if (
+      !isDedicatedExec &&
+      act.category === 'read_only' &&
+      act.state === 'ACCEPTED' &&
+      !act.isError
+    ) {
       roBuffer.push(act);
     } else {
       flushBuffer();
@@ -670,6 +677,14 @@ export function GenericActionCard({
   session: Session;
 }) {
   const { theme } = useWorkbench();
+  if (
+    (action.toolName === 'bash' || action.toolName === 'task') &&
+    action.state !== 'UNKNOWN' &&
+    action.state !== 'BLOCKED'
+  ) {
+    return <ExecActionCard action={action} theme={theme} />;
+  }
+
   return <GenericActionCardInner action={action} theme={theme} />;
 }
 
@@ -725,6 +740,14 @@ const ActionSlotDispatcherInner = memo(function ActionSlotDispatcherInner({
         </div>
       );
     }
+  }
+
+  if (
+    (action.toolName === 'bash' || action.toolName === 'task') &&
+    action.state !== 'UNKNOWN' &&
+    action.state !== 'BLOCKED'
+  ) {
+    return <ExecActionCard action={action} theme={theme} />;
   }
 
   return <GenericActionCardInner action={action} theme={theme} />;
