@@ -117,7 +117,8 @@ type WriteFileResult struct {
 	Diff            DiffSummary `json:"diff"`
 }
 
-// EditFileRequest configures a sandboxed exact-match text edit with optimistic version locking.
+// EditFileRequest configures a sandboxed text edit with optimistic version locking.
+// Matching runs strict byte-exact lookup first and falls back to CRLF/LF normalization only on 0 matches.
 type EditFileRequest struct {
 	SessionID       string
 	ProjectID       string
@@ -130,12 +131,13 @@ type EditFileRequest struct {
 
 // EditFileResult returns the updated version, replacement count, and unified diff summary for EditFile.
 type EditFileResult struct {
-	RelPath         string      `json:"rel_path"`
-	ResolvedTarget  string      `json:"resolved_target"`
-	PreviousVersion string      `json:"previous_version"`
-	Version         string      `json:"version"`
-	Replacements    int         `json:"replacements"`
-	Diff            DiffSummary `json:"diff"`
+	RelPath              string      `json:"rel_path"`
+	ResolvedTarget       string      `json:"resolved_target"`
+	PreviousVersion      string      `json:"previous_version"`
+	Version              string      `json:"version"`
+	Replacements         int         `json:"replacements"`
+	Diff                 DiffSummary `json:"diff"`
+	LineEndingNormalized bool        `json:"line_ending_normalized,omitempty"`
 }
 
 // NormalizeRelPath validates and canonicalizes a workspace-relative file path using forward slashes.
@@ -735,52 +737,30 @@ func (m *Manager) editTarget(t fileTarget, req EditFileRequest) (EditFileResult,
 		}
 
 		oldContent := string(oldBytes)
-		firstIdx := strings.Index(oldContent, req.OldText)
-		if firstIdx < 0 {
-			return fmt.Errorf("%w: %s", ErrEditTargetNotFound, display)
-		}
-
-		var (
-			newContent   string
-			replacements int
-		)
-		if req.ReplaceAll {
-			matchCount := strings.Count(oldContent, req.OldText)
-			if err := checkReplacedSizeLimit(len(oldContent), len(req.OldText), len(req.NewText), matchCount, m.maxWriteBytes); err != nil {
-				return err
-			}
-			newContent = strings.ReplaceAll(oldContent, req.OldText, req.NewText)
-			replacements = matchCount
-		} else {
-			// Detect overlapping matches (e.g., OldText "aa" in "aaa") as ambiguous for single edits.
-			if strings.Contains(oldContent[firstIdx+1:], req.OldText) {
-				return fmt.Errorf("%w: %s (multiple matches)", ErrEditTargetAmbiguous, display)
-			}
-			if err := checkReplacedSizeLimit(len(oldContent), len(req.OldText), len(req.NewText), 1, m.maxWriteBytes); err != nil {
-				return err
-			}
-			newContent = oldContent[:firstIdx] + req.NewText + oldContent[firstIdx+len(req.OldText):]
-			replacements = 1
+		outcome, err := applyEditReplacement(oldContent, req.OldText, req.NewText, req.ReplaceAll, m.maxWriteBytes, display)
+		if err != nil {
+			return err
 		}
 
 		perm := defaultFilePerm
 		if modePerm := statInfo.Mode().Perm(); modePerm != 0 {
 			perm = modePerm
 		}
-		newBytes := []byte(newContent)
+		newBytes := []byte(outcome.newContent)
 		if err := atomicWriteSyncedInRoot(h.root, h.realRoot, resolved.CanonicalRel, newBytes, perm); err != nil {
 			return err
 		}
 
 		newVersion := ContentVersion(newBytes)
-		diff := BuildUnifiedDiff(display, oldContent, newContent, false)
+		diff := BuildUnifiedDiff(display, oldContent, outcome.newContent, false)
 		result = EditFileResult{
-			RelPath:         display,
-			ResolvedTarget:  t.resolvedTarget,
-			PreviousVersion: currentVersion,
-			Version:         newVersion,
-			Replacements:    replacements,
-			Diff:            diff,
+			RelPath:              display,
+			ResolvedTarget:       t.resolvedTarget,
+			PreviousVersion:      currentVersion,
+			Version:              newVersion,
+			Replacements:         outcome.replacements,
+			Diff:                 diff,
+			LineEndingNormalized: outcome.lineEndingNormalized,
 		}
 		return nil
 	})
@@ -788,25 +768,6 @@ func (m *Manager) editTarget(t fileTarget, req EditFileRequest) (EditFileResult,
 		return EditFileResult{}, err
 	}
 	return result, nil
-}
-
-// checkReplacedSizeLimit verifies that replacing count occurrences of oldLen with newLen
-// in a string of baseLen bytes does not exceed maxWriteBytes, without risking integer overflow.
-func checkReplacedSizeLimit(baseLen, oldLen, newLen, count int, maxWriteBytes int64) error {
-	base := int64(baseLen)
-	delta := int64(newLen) - int64(oldLen)
-	if delta > 0 {
-		avail := maxWriteBytes - base
-		if avail < 0 || int64(count) > avail/delta {
-			return fmt.Errorf("%w: edited content exceeds limit (%d bytes)", ErrFileTooLarge, maxWriteBytes)
-		}
-		return nil
-	}
-	finalLen := base + int64(count)*delta
-	if finalLen > maxWriteBytes {
-		return fmt.Errorf("%w: edited content (%d bytes) exceeds limit (%d bytes)", ErrFileTooLarge, finalLen, maxWriteBytes)
-	}
-	return nil
 }
 
 // withWriteLock acquires the process-wide canonical path write lock, re-validating symlink
