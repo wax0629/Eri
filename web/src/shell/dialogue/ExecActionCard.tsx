@@ -44,6 +44,7 @@ interface LiveTaskOverlay {
 }
 
 const MAX_DISPLAY_OUTPUT_CHARS = 262_144;
+const LONG_COMMAND_CHAR_THRESHOLD = 56;
 
 function formatDuration(ms?: number): string {
   if (ms === undefined || !Number.isFinite(ms) || ms < 0) return '';
@@ -61,8 +62,25 @@ function formatBytes(bytes?: number): string {
   return `${(bytes / (1024 * 1024)).toFixed(2)} MiB`;
 }
 
+function countOutputLines(text: string): number {
+  if (!text) return 0;
+  const trimmed = text.endsWith('\n') ? text.slice(0, -1) : text;
+  if (!trimmed) return 0;
+  return trimmed.split('\n').length;
+}
+
 function collapseCommandLine(raw: string): string {
   return raw.replace(/\s+/g, ' ').trim();
+}
+
+function formatCwdCompact(cwd: string): string {
+  const normalized = cwd.replace(/\/+$/, '');
+  if (/(?:^|\/)scratch\/ses_[A-Za-z0-9_-]+$/.test(normalized)) {
+    return '草稿目录';
+  }
+  const parts = normalized.split('/').filter(Boolean);
+  if (parts.length <= 2) return normalized;
+  return `…/${parts.slice(-2).join('/')}`;
 }
 
 function deriveFallbackMeta(action: ActionItem): ExecActionMeta {
@@ -127,7 +145,9 @@ function formatTaskActionHeadline(
     case 'status':
       return {
         verb: '查询任务状态',
-        detail: command ? `${taskId ?? ''} · ${collapseCommandLine(command)}`.replace(/^ · /, '') : (taskId ?? ''),
+        detail: command
+          ? `${taskId ?? ''} · ${collapseCommandLine(command)}`.replace(/^ · /, '')
+          : (taskId ?? ''),
       };
     case 'output':
       return {
@@ -144,7 +164,9 @@ function formatTaskActionHeadline(
     case 'stop':
       return {
         verb: '停止后台任务',
-        detail: command ? `${taskId ?? ''} · ${collapseCommandLine(command)}`.replace(/^ · /, '') : (taskId ?? ''),
+        detail: command
+          ? `${taskId ?? ''} · ${collapseCommandLine(command)}`.replace(/^ · /, '')
+          : (taskId ?? ''),
       };
     default:
       return {
@@ -166,6 +188,7 @@ function classifyDisplayStatus(params: {
   kind: ExecDisplayStatus;
   label: string;
   color: string;
+  pillBg: string;
   icon: ReactNode;
 } {
   const { actionState, isError, tool, status, daemon, backgrounded, exitCode } = params;
@@ -174,8 +197,9 @@ function classifyDisplayStatus(params: {
     return {
       kind: 'running',
       label: '等待执行',
-      color: 'var(--text-muted)',
-      icon: <Clock size={14} className="shrink-0" style={{ color: 'var(--text-muted)' }} />,
+      color: 'var(--status-neutral-text)',
+      pillBg: 'var(--status-neutral-bg)',
+      icon: <Clock size={14} className="shrink-0" style={{ color: 'var(--text-secondary)' }} />,
     };
   }
 
@@ -183,12 +207,13 @@ function classifyDisplayStatus(params: {
     return {
       kind: 'running',
       label: '运行中',
-      color: 'var(--accent-text)',
+      color: 'var(--status-info-text)',
+      pillBg: 'var(--status-info-bg)',
       icon: (
         <Loader2
           size={14}
           className="shrink-0 animate-spin"
-          style={{ color: 'var(--accent-primary)' }}
+          style={{ color: 'var(--status-info-text)' }}
         />
       ),
     };
@@ -200,6 +225,7 @@ function classifyDisplayStatus(params: {
         kind: 'daemon_ready',
         label: '后台服务就绪',
         color: 'var(--status-info-text)',
+        pillBg: 'var(--status-info-bg)',
         icon: (
           <Radio
             size={14}
@@ -212,12 +238,13 @@ function classifyDisplayStatus(params: {
     return {
       kind: 'running',
       label: backgrounded ? '后台运行中' : '运行中',
-      color: 'var(--accent-text)',
+      color: 'var(--status-info-text)',
+      pillBg: 'var(--status-info-bg)',
       icon: (
         <Loader2
           size={14}
           className="shrink-0 animate-spin"
-          style={{ color: 'var(--accent-primary)' }}
+          style={{ color: 'var(--status-info-text)' }}
         />
       ),
     };
@@ -228,6 +255,7 @@ function classifyDisplayStatus(params: {
       kind: 'stopped',
       label: '已停止',
       color: 'var(--status-neutral-text)',
+      pillBg: 'var(--status-neutral-bg)',
       icon: (
         <Square
           size={12}
@@ -243,6 +271,7 @@ function classifyDisplayStatus(params: {
       kind: 'failed',
       label: exitCode !== undefined ? `执行超时 · 退出码 ${exitCode}` : '执行超时',
       color: 'var(--status-danger-text)',
+      pillBg: 'var(--status-danger-bg)',
       icon: (
         <AlertTriangle
           size={14}
@@ -262,6 +291,7 @@ function classifyDisplayStatus(params: {
       kind: 'failed',
       label: exitCode !== undefined ? `退出码 ${exitCode}` : '执行失败',
       color: 'var(--status-danger-text)',
+      pillBg: 'var(--status-danger-bg)',
       icon: (
         <AlertTriangle
           size={14}
@@ -281,6 +311,7 @@ function classifyDisplayStatus(params: {
           ? '已结束 · 退出码 0'
           : '已结束',
     color: 'var(--status-success-text)',
+    pillBg: 'var(--status-success-bg)',
     icon: (
       <Check
         size={14}
@@ -298,6 +329,7 @@ export interface ExecActionCardProps {
 
 export const ExecActionCard = memo(function ExecActionCard({
   action,
+  theme = 'light',
 }: ExecActionCardProps) {
   const meta = action.execMeta ?? deriveFallbackMeta(action);
   const taskId = meta.taskId;
@@ -480,19 +512,80 @@ export const ExecActionCard = memo(function ExecActionCard({
       )
     : null;
   const durationLabel = formatDuration(effectiveDurationMs);
+  const outputLines = countOutputLines(effectiveOutput);
   const totalBytesLabel =
     effectiveTotalBytes !== undefined && effectiveTotalBytes > 0
       ? formatBytes(effectiveTotalBytes)
       : '';
 
-  const metaParts: string[] = [];
-  if (taskId) metaParts.push(`任务 ${taskId}`);
-  if (effectiveDaemon) metaParts.push('daemon 常驻服务');
-  if (effectiveExitCode !== undefined) metaParts.push(`退出码 ${effectiveExitCode}`);
-  if (durationLabel) metaParts.push(`耗时 ${durationLabel}`);
-  if (totalBytesLabel) metaParts.push(`输出 ${totalBytesLabel}`);
-  if (meta.bytesWritten !== undefined) metaParts.push(`写入 ${meta.bytesWritten} B`);
+  // Avoid duplicating short single-line commands inside the expanded area;
+  // only show the horizontally-scrollable full command strip when long, multiline, or on a task card.
+  const showFullCommandStrip =
+    Boolean(meta.command) &&
+    (!isBash ||
+      meta.command!.includes('\n') ||
+      compactCommand.length > LONG_COMMAND_CHAR_THRESHOLD);
 
+  // Hide internal tsk_* IDs on completed one-shot foreground bash commands;
+  // surface task_id only for background/daemon/stopped tasks or explicit task-tool cards.
+  const showTaskIdInContext =
+    Boolean(taskId) &&
+    (!isBash ||
+      Boolean(meta.backgrounded) ||
+      effectiveDaemon ||
+      isActiveTask ||
+      display.kind === 'stopped');
+
+  const compactResultSummary =
+    !canRefresh && !canStop
+      ? [
+          isBash && outputLines > 0 ? `${outputLines} 行` : '',
+          durationLabel,
+        ]
+          .filter(Boolean)
+          .join(' · ')
+      : '';
+
+  const outputSectionTitle =
+    display.kind === 'failed'
+      ? effectiveExitCode !== undefined
+        ? `错误输出 · 退出码 ${effectiveExitCode}`
+        : '错误输出'
+      : outputLines > 0
+        ? `输出 · ${outputLines} 行${totalBytesLabel ? ` · ${totalBytesLabel}` : ''}`
+        : '输出';
+
+  const contextItems: Array<{ key: string; label: string; title?: string; isPath?: boolean }> = [];
+  if (meta.cwd) {
+    contextItems.push({
+      key: 'cwd',
+      label: formatCwdCompact(meta.cwd),
+      title: meta.cwd,
+      isPath: true,
+    });
+  }
+  if (showTaskIdInContext && taskId) {
+    contextItems.push({
+      key: 'task',
+      label: taskId,
+      title: `后台任务 ID: ${taskId}`,
+    });
+  }
+  if (effectiveDaemon) {
+    contextItems.push({
+      key: 'daemon',
+      label: 'daemon 常驻服务',
+    });
+  }
+  if (meta.bytesWritten !== undefined) {
+    contextItems.push({
+      key: 'written',
+      label: `写入 ${meta.bytesWritten} B`,
+    });
+  }
+
+  const headerBg = theme === 'dark' ? 'var(--bg-subtle)' : 'var(--bg-canvas)';
+  const outputSurfaceBg = 'var(--bg-panel)';
   const borderColor =
     display.kind === 'failed' ? 'var(--status-danger-border)' : 'var(--border-default)';
 
@@ -508,11 +601,11 @@ export const ExecActionCard = memo(function ExecActionCard({
           ? overlay?.lastRefreshedEmpty
             ? '暂无新增输出，后台任务仍在运行'
             : '后台任务运行中，点击「刷新输出」可拉取增量日志'
-        : action.state === 'running' || action.state === 'pending'
-          ? '命令执行中，等待输出结果'
-          : effectiveStatus === 'timed_out'
-            ? '命令超过总执行时限被终止，未产生标准输出'
-            : '无标准输出';
+          : action.state === 'running' || action.state === 'pending'
+            ? '命令执行中，等待输出结果'
+            : effectiveStatus === 'timed_out'
+              ? '命令超过总执行时限被终止，未产生标准输出'
+              : '无标准输出';
 
   return (
     <div
@@ -522,18 +615,16 @@ export const ExecActionCard = memo(function ExecActionCard({
       data-tool={action.toolName}
       data-exec-status={display.kind}
       data-task-id={taskId || undefined}
-      className="my-1.5 w-full min-w-0 overflow-hidden rounded-lg"
+      className="my-2 w-full min-w-0 overflow-hidden rounded-lg"
       style={{
-        backgroundColor: 'var(--bg-code)',
+        backgroundColor: headerBg,
         border: `1px solid ${borderColor}`,
       }}
     >
-      {/* 紧凑单行头部：左侧披露按钮 + 右侧状态与在线控制（同层兄弟按钮，无嵌套） */}
+      {/* 极简终端头：高对比表面（白底 / 暗石墨）+ 清晰语义状态胶囊 + 同层在线控制 */}
       <div
-        className="flex min-w-0 items-center justify-between gap-2 px-3 py-2"
-        style={{
-          backgroundColor: expanded ? 'var(--bg-panel)' : 'var(--bg-code)',
-        }}
+        className="flex min-w-0 items-center justify-between gap-2.5 px-3 py-2"
+        style={{ backgroundColor: headerBg }}
       >
         <button
           type="button"
@@ -544,8 +635,9 @@ export const ExecActionCard = memo(function ExecActionCard({
         >
           <ChevronRight
             size={14}
-            className="eri-chevron shrink-0 opacity-70 group-hover:opacity-100"
+            className="eri-chevron shrink-0"
             style={{
+              color: 'var(--text-secondary)',
               transform: expanded ? 'rotate(90deg)' : 'rotate(0deg)',
             }}
           />
@@ -554,13 +646,13 @@ export const ExecActionCard = memo(function ExecActionCard({
           {isBash ? (
             <span className="flex min-w-0 flex-1 items-baseline gap-1.5">
               <span
-                className="shrink-0 font-mono text-[12px]"
-                style={{ color: 'var(--text-muted)' }}
+                className="shrink-0 font-mono text-[12.5px] font-semibold"
+                style={{ color: 'var(--text-secondary)' }}
               >
                 $
               </span>
               <span
-                className="min-w-0 truncate font-mono text-[12.5px] font-medium"
+                className="min-w-0 truncate font-mono text-[13px] font-medium"
                 style={{ color: 'var(--text-primary)' }}
               >
                 {compactCommand || action.targetPath || action.title}
@@ -576,7 +668,7 @@ export const ExecActionCard = memo(function ExecActionCard({
               </span>
               {taskHeadline?.detail && (
                 <span
-                  className="min-w-0 truncate font-mono text-[12px]"
+                  className="min-w-0 truncate font-mono text-[12.5px]"
                   style={{ color: 'var(--text-secondary)' }}
                 >
                   {taskHeadline.detail}
@@ -587,31 +679,28 @@ export const ExecActionCard = memo(function ExecActionCard({
         </button>
 
         <div className="flex shrink-0 items-center gap-2">
-          <span
-            data-testid="exec-status-label"
-            className="whitespace-nowrap text-[12px] font-medium tabular-nums"
-            style={{ color: display.color }}
-          >
-            {display.label}
-          </span>
-
-          {effectiveDaemon && display.kind === 'daemon_ready' && (
-            <span
-              className="whitespace-nowrap font-mono text-[11.5px]"
-              style={{ color: 'var(--text-muted)' }}
-            >
-              daemon
-            </span>
-          )}
-
-          {durationLabel && !canRefresh && !canStop && (
+          {compactResultSummary && (
             <span
               className="whitespace-nowrap font-mono text-[11.5px] tabular-nums"
-              style={{ color: 'var(--text-muted)' }}
+              style={{ color: 'var(--text-secondary)' }}
             >
-              {durationLabel}
+              {compactResultSummary}
             </span>
           )}
+
+          <span
+            data-testid="exec-status-label"
+            className="inline-flex items-center gap-1 whitespace-nowrap rounded-md px-1.5 py-0.5 text-[11.5px] font-medium tabular-nums"
+            style={{
+              backgroundColor: display.pillBg,
+              color: display.color,
+            }}
+          >
+            <span>{display.label}</span>
+            {effectiveDaemon && display.kind === 'daemon_ready' && (
+              <span className="font-mono opacity-85">· daemon</span>
+            )}
+          </span>
 
           {canRefresh && (
             <button
@@ -619,7 +708,7 @@ export const ExecActionCard = memo(function ExecActionCard({
               onClick={() => void handleRefreshOutput()}
               disabled={refreshing || stopping}
               aria-busy={refreshing}
-              className="eri-pressable eri-text-action inline-flex min-h-6 items-center gap-1 rounded-md px-2 py-1 text-[12px] hover:bg-[var(--bg-hover)]"
+              className="eri-pressable inline-flex min-h-6 items-center gap-1 rounded-md border border-[var(--border-default)] px-2 py-1 text-[12px] font-medium text-[var(--text-primary)] hover:bg-[var(--bg-hover)]"
             >
               <RefreshCw
                 size={12}
@@ -637,7 +726,7 @@ export const ExecActionCard = memo(function ExecActionCard({
               onClick={() => void handleStopTask()}
               disabled={stopping}
               aria-busy={stopping}
-              className="eri-pressable eri-text-action-danger inline-flex min-h-6 items-center gap-1 rounded-md px-2 py-1 text-[12px]"
+              className="eri-pressable eri-text-action-danger inline-flex min-h-6 items-center gap-1 rounded-md border border-[var(--status-danger-border)] px-2 py-1 text-[12px] font-medium"
             >
               <Square size={12} className="shrink-0" />
               <span className="leading-none whitespace-nowrap">
@@ -648,91 +737,102 @@ export const ExecActionCard = memo(function ExecActionCard({
         </div>
       </div>
 
-      {/* 按需展开的扁平内容区：单行横向可滚命令/路径 + 纵向有界输出区（无嵌套子卡片） */}
+      {/* 按需展开区：高对比分层（可选完整命令条 + 独立底色输出区），去冗余不重复 */}
       {expanded && (
         <div
           data-testid="exec-action-details"
-          className="eri-disclosure-enter space-y-2 px-3 py-2.5"
-          style={{
-            borderTop: '1px solid var(--border-subtle)',
-            backgroundColor: 'var(--bg-code)',
-          }}
+          className="eri-disclosure-enter"
+          style={{ borderTop: '1px solid var(--border-default)' }}
         >
-          {meta.command && (
-            <div className="flex min-w-0 items-baseline gap-2">
+          {showFullCommandStrip && meta.command && (
+            <div
+              className="flex min-w-0 items-baseline gap-2 px-3 py-2"
+              style={{
+                backgroundColor: headerBg,
+                borderBottom: '1px solid var(--border-subtle)',
+              }}
+            >
               <span
-                className="shrink-0 font-mono text-[12px]"
+                className="shrink-0 text-[11.5px] font-medium"
                 style={{ color: 'var(--text-muted)' }}
               >
-                $
+                命令
               </span>
               <div
                 data-testid="exec-command-line"
                 className="min-w-0 flex-1 overflow-x-auto whitespace-nowrap font-mono text-[12.5px] leading-[1.6]"
                 style={{ color: 'var(--text-primary)' }}
               >
-                {meta.command}
+                $ {meta.command}
               </div>
             </div>
           )}
 
-          {(meta.cwd || metaParts.length > 0) && (
-            <div className="space-y-1 text-[12px]" style={{ color: 'var(--text-muted)' }}>
-              {meta.cwd && (
-                <div className="flex min-w-0 items-baseline gap-1.5">
-                  <span className="shrink-0">目录</span>
-                  <span
-                    data-testid="exec-cwd-line"
-                    className="min-w-0 flex-1 overflow-x-auto whitespace-nowrap font-mono text-[12px]"
-                    style={{ color: 'var(--text-secondary)' }}
-                    title={meta.cwd}
-                  >
-                    {meta.cwd}
-                  </span>
-                </div>
-              )}
+          <div
+            className="space-y-2 px-3 py-2.5"
+            style={{ backgroundColor: outputSurfaceBg }}
+          >
+            {/* 紧凑结果标题与最小必要上下文（不重复耗时/退出码，隐藏短命内部 ID） */}
+            <div className="flex min-w-0 items-center justify-between gap-3 text-[11.5px]">
+              <span
+                className="shrink-0 font-medium tabular-nums"
+                style={{
+                  color:
+                    display.kind === 'failed'
+                      ? 'var(--status-danger-text)'
+                      : 'var(--text-secondary)',
+                }}
+              >
+                {outputSectionTitle}
+              </span>
 
-              {metaParts.length > 0 && (
-                <div className="flex flex-wrap items-center gap-x-1.5 gap-y-0.5 tabular-nums">
-                  {metaParts.map((part, idx) => (
-                    <span key={part} className="inline-flex items-center gap-1.5">
+              {contextItems.length > 0 && (
+                <div
+                  className="flex min-w-0 items-center gap-1.5 overflow-x-auto whitespace-nowrap font-mono tabular-nums"
+                  style={{ color: 'var(--text-muted)' }}
+                >
+                  {contextItems.map((item, idx) => (
+                    <span
+                      key={item.key}
+                      data-testid={item.isPath ? 'exec-cwd-line' : undefined}
+                      className="inline-flex shrink-0 items-center gap-1.5"
+                      title={item.title}
+                    >
                       {idx > 0 && (
                         <span aria-hidden="true" style={{ color: 'var(--text-faint)' }}>
                           ·
                         </span>
                       )}
-                      <span>{part}</span>
+                      <span>{item.label}</span>
                     </span>
                   ))}
                 </div>
               )}
             </div>
-          )}
 
-          {controlError && (
-            <div
-              role="alert"
-              data-testid="exec-control-error"
-              className="text-[12px] leading-[1.55]"
-              style={{ color: 'var(--status-danger-text)' }}
-            >
-              {controlError}
-            </div>
-          )}
+            {controlError && (
+              <div
+                role="alert"
+                data-testid="exec-control-error"
+                className="rounded-md px-2.5 py-1.5 text-[12px] leading-[1.55]"
+                style={{
+                  backgroundColor: 'var(--status-danger-bg)',
+                  color: 'var(--status-danger-text)',
+                }}
+              >
+                {controlError}
+              </div>
+            )}
 
-          <div
-            className="pt-2"
-            style={{ borderTop: '1px solid var(--border-subtle)' }}
-          >
             {hasEmptyOutput ? (
               <div
                 data-testid="exec-empty-output"
-                className="text-[12px] leading-[1.6]"
+                className="py-0.5 text-[12.5px] leading-[1.6]"
                 style={{
                   color:
                     display.kind === 'failed' && meta.errorMessage
                       ? 'var(--status-danger-text)'
-                      : 'var(--text-muted)',
+                      : 'var(--text-secondary)',
                 }}
               >
                 {emptyOutputText}
@@ -740,54 +840,49 @@ export const ExecActionCard = memo(function ExecActionCard({
             ) : (
               <pre
                 data-testid="exec-output-pre"
-                className="m-0 max-h-64 overflow-x-auto overflow-y-auto whitespace-pre font-mono text-[12px] leading-[1.6]"
-                style={{
-                  color:
-                    display.kind === 'failed'
-                      ? 'var(--text-primary)'
-                      : 'var(--text-secondary)',
-                }}
+                className="m-0 max-h-64 overflow-x-auto overflow-y-auto whitespace-pre font-mono text-[12.5px] leading-[1.6]"
+                style={{ color: 'var(--text-primary)' }}
               >
                 {effectiveOutput}
               </pre>
             )}
+
+            {(effectiveBlobRef || effectiveTruncated) && (
+              <div
+                data-testid="exec-truncation-hint"
+                className="flex flex-wrap items-baseline gap-x-1.5 gap-y-1 pt-2 text-[12px] leading-[1.55]"
+                style={{
+                  borderTop: '1px solid var(--border-subtle)',
+                  color: 'var(--text-secondary)',
+                }}
+              >
+                {effectiveBlobRef ? (
+                  <>
+                    <span>输出已截断，完整日志可通过</span>
+                    <code
+                      className="overflow-x-auto whitespace-nowrap font-mono text-[12px] font-medium"
+                      style={{ color: 'var(--text-primary)' }}
+                    >
+                      {effectiveBlobRef}
+                    </code>
+                    <span>按需回读。</span>
+                  </>
+                ) : (
+                  <span>
+                    {canRefresh
+                      ? '输出已截断，可点击「刷新输出」继续拉取后续增量内容。'
+                      : '早期或超长输出已截断，当前仅展示有界片段。'}
+                  </span>
+                )}
+              </div>
+            )}
+
+            {overlay?.lastRefreshedEmpty && !hasEmptyOutput && (
+              <div className="text-[12px]" style={{ color: 'var(--text-secondary)' }}>
+                已核对最新游标，暂无新增输出。
+              </div>
+            )}
           </div>
-
-          {(effectiveBlobRef || effectiveTruncated) && (
-            <div
-              data-testid="exec-truncation-hint"
-              className="flex flex-wrap items-baseline gap-x-1.5 gap-y-1 pt-1.5 text-[12px] leading-[1.55]"
-              style={{
-                borderTop: '1px solid var(--border-subtle)',
-                color: 'var(--text-muted)',
-              }}
-            >
-              {effectiveBlobRef ? (
-                <>
-                  <span>输出已截断，完整日志可通过</span>
-                  <code
-                    className="overflow-x-auto whitespace-nowrap font-mono text-[12px]"
-                    style={{ color: 'var(--text-primary)' }}
-                  >
-                    {effectiveBlobRef}
-                  </code>
-                  <span>按需回读。</span>
-                </>
-              ) : (
-                <span>
-                  {canRefresh
-                    ? '输出已截断，可点击「刷新输出」继续拉取后续增量内容。'
-                    : '早期或超长输出已截断，当前仅展示有界片段。'}
-                </span>
-              )}
-            </div>
-          )}
-
-          {overlay?.lastRefreshedEmpty && !hasEmptyOutput && (
-            <div className="text-[12px]" style={{ color: 'var(--text-muted)' }}>
-              已核对最新游标，暂无新增输出。
-            </div>
-          )}
         </div>
       )}
     </div>

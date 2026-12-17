@@ -414,19 +414,21 @@ describe('ExecActionCard DOM rendering and online background task controls', () 
       expect(container.querySelector('[data-testid="exec-action-details"]')).toBeNull();
     }
 
-    // Expand the exited card with blob:// truncation hint and check single-line scrollable classes
-    renderCard(cases[1].action);
+    // Expand short exited card: should NOT duplicate short single-line command, and should hide one-shot task ID
+    renderCard({
+      ...cases[1].action,
+      execMeta: {
+        ...cases[1].action.execMeta!,
+        taskId: 'tsk_oneshot_hidden',
+      },
+    });
     const toggleBtn = container.querySelector('button[aria-expanded="false"]') as HTMLButtonElement;
     act(() => {
       toggleBtn.click();
     });
     expect(container.querySelector('[data-testid="exec-action-details"]')).not.toBeNull();
-    const cmdLine = container.querySelector('[data-testid="exec-command-line"]');
-    expect(cmdLine?.className).toContain('overflow-x-auto');
-    expect(cmdLine?.className).toContain('whitespace-nowrap');
-    const cwdLine = container.querySelector('[data-testid="exec-cwd-line"]');
-    expect(cwdLine?.className).toContain('overflow-x-auto');
-    expect(cwdLine?.className).toContain('whitespace-nowrap');
+    expect(container.querySelector('[data-testid="exec-command-line"]')).toBeNull();
+    expect(container.textContent).not.toContain('tsk_oneshot_hidden');
     const pre = container.querySelector('[data-testid="exec-output-pre"]');
     expect(pre?.className).toContain('max-h-64');
     expect(pre?.className).toContain('overflow-x-auto');
@@ -435,6 +437,25 @@ describe('ExecActionCard DOM rendering and online background task controls', () 
     const hint = container.querySelector('[data-testid="exec-truncation-hint"]');
     expect(hint?.textContent).toContain('blob://act_ok');
     expect(container.textContent).not.toContain('`blob://act_ok`');
+
+    // Long compound command renders single-line horizontally scrollable full command strip + compact scratch cwd
+    renderCard({
+      ...cases[1].action,
+      id: 'act_long_cmd',
+      execMeta: {
+        ...cases[1].action.execMeta!,
+        command:
+          'pwd; echo "---"; ls -a | head -30; echo "--- git ---"; git -C . log --oneline -3 2>/dev/null',
+        cwd: '/Users/apple/Projects/repo/.runtime/dev/scratch/ses_6b1f5814fa7ddd85d103540e',
+      },
+    });
+    const cmdLine = container.querySelector('[data-testid="exec-command-line"]');
+    expect(cmdLine?.className).toContain('overflow-x-auto');
+    expect(cmdLine?.className).toContain('whitespace-nowrap');
+    expect(cmdLine?.textContent).toContain('git -C . log --oneline -3');
+    const cwdLine = container.querySelector('[data-testid="exec-cwd-line"]');
+    expect(cwdLine?.textContent).toContain('草稿目录');
+    expect(cwdLine?.getAttribute('title')).toContain('ses_6b1f5814fa7ddd85d103540e');
   });
 
   it('renders consecutive task actions as dedicated ExecActionCards without collapsing into ReadOnlyActionGroup', () => {
