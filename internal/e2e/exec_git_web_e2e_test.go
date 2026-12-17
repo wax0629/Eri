@@ -20,6 +20,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -108,7 +109,7 @@ func e2eLongSleepCmd() string {
 
 func e2eInteractiveEchoCmd() string {
 	if runtime.GOOS == "windows" {
-		return "set /p line= && echo REPLY:%line%"
+		return `cmd /d /v:on /c "echo BOOT:READY& for /l %i in (1,0,2) do @(set line=& set /p line=& if errorlevel 1 (exit /b 0) else echo REPLY:!line!)"`
 	}
 	return `printf 'BOOT:READY\n'; while IFS= read -r line; do printf 'REPLY:%s\n' "$line"; done`
 }
@@ -133,6 +134,38 @@ func isUnixPIDAliveE2E(pid int) bool {
 		return false
 	}
 	return exec.Command("kill", "-0", strconv.Itoa(pid)).Run() == nil
+}
+
+func waitE2ERunTerminalWithTimeout(t *testing.T, api *e2eAPIClient, sessionID, eventID string, timeout time.Duration) (string, store.RunStatus) {
+	t.Helper()
+	type inboxDTO struct {
+		RunID string `json:"run_id"`
+	}
+	type runDTO struct {
+		ID     string          `json:"id"`
+		Status store.RunStatus `json:"status"`
+	}
+
+	deadline := time.Now().Add(timeout)
+	var runID string
+	for time.Now().Before(deadline) {
+		if runID == "" {
+			raw, _ := api.doJSON(t, http.MethodGet, "/api/inbox/"+eventID, nil, http.StatusOK)
+			if ev := mustDecodeJSON[inboxDTO](t, raw); ev.RunID != "" {
+				runID = ev.RunID
+			}
+		}
+		if runID != "" {
+			raw, _ := api.doJSON(t, http.MethodGet, "/api/runs/"+runID, nil, http.StatusOK)
+			r := mustDecodeJSON[runDTO](t, raw)
+			if r.Status.IsTerminal() {
+				return r.ID, r.Status
+			}
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	t.Fatalf("timed out waiting %s for session %s event %s (run=%q) to reach terminal status", timeout, sessionID, eventID, runID)
+	return "", ""
 }
 
 // TestE2EPreview2CodingLoopWorktreeBashGit exercises the complete Preview 2 offline $0 coding loop:
@@ -230,7 +263,10 @@ func TestE2EPreview2CodingLoopWorktreeBashGit(t *testing.T) {
 			{
 				Events: []model.StreamEvent{
 					{Type: model.StreamEventToolUseStart, ToolUseID: "tu_b_fail", ToolName: "bash"},
-					{Type: model.StreamEventToolUseEnd, ToolUseID: "tu_b_fail", ToolName: "bash", ToolInput: e2eJSONRaw(t, map[string]any{"command": "go test ./..."})},
+					{Type: model.StreamEventToolUseEnd, ToolUseID: "tu_b_fail", ToolName: "bash", ToolInput: e2eJSONRaw(t, map[string]any{
+						"command":               "go test ./...",
+						"foreground_timeout_ms": 30000,
+					})},
 					{Type: model.StreamEventDone, StopReason: model.StopReasonToolUse},
 				},
 			},
@@ -251,7 +287,10 @@ func TestE2EPreview2CodingLoopWorktreeBashGit(t *testing.T) {
 			{
 				Events: []model.StreamEvent{
 					{Type: model.StreamEventToolUseStart, ToolUseID: "tu_b_pass", ToolName: "bash"},
-					{Type: model.StreamEventToolUseEnd, ToolUseID: "tu_b_pass", ToolName: "bash", ToolInput: e2eJSONRaw(t, map[string]any{"command": "go test ./..."})},
+					{Type: model.StreamEventToolUseEnd, ToolUseID: "tu_b_pass", ToolName: "bash", ToolInput: e2eJSONRaw(t, map[string]any{
+						"command":               "go test ./...",
+						"foreground_timeout_ms": 30000,
+					})},
 					{Type: model.StreamEventDone, StopReason: model.StopReasonToolUse},
 				},
 			},
@@ -364,7 +403,8 @@ func TestE2EPreview2CodingLoopWorktreeBashGit(t *testing.T) {
 	sent1 := mustDecodeJSON[struct {
 		EventID string `json:"event_id"`
 	}](t, rawSend1)
-	run1ID, run1Status := waitE2ERunTerminal(t, api, sess.ID, sent1.EventID)
+	// Run 1 executes two real `go test ./...` compiles; allow generous headroom under parallel -race CI load.
+	run1ID, run1Status := waitE2ERunTerminalWithTimeout(t, api, sess.ID, sent1.EventID, 45*time.Second)
 	if run1Status != store.RunStatusCompleted {
 		t.Fatalf("Run 1 status = %q, want completed", run1Status)
 	}
@@ -517,6 +557,7 @@ func TestE2EBackgroundProcessLifecycleAndReaping(t *testing.T) {
 		mu             sync.Mutex
 		stepIdx        int
 		interactiveTID string
+		host           *cli.HostRuntime
 	)
 
 	prov := &dynamicE2EProvider{
@@ -566,12 +607,29 @@ func TestE2EBackgroundProcessLifecycleAndReaping(t *testing.T) {
 				close(ch)
 				return ch, nil
 
-			// Run 1 Step 3: wait briefly for echo flush, read output, check status, then stop interactive task.
+			// Run 1 Step 3: poll until echo flushes to output buffer, read output, then stop interactive task.
 			case 3:
-				time.Sleep(100 * time.Millisecond)
 				mu.Lock()
 				tid := interactiveTID
 				mu.Unlock()
+				if host != nil && host.Processes != nil && tid != "" {
+					deadline := time.Now().Add(3 * time.Second)
+					for time.Now().Before(deadline) {
+						out, outErr := host.Processes.ReadTaskOutput(workspace.TaskOutputRequest{
+							TaskID: tid,
+							Offset: 0,
+						})
+						if outErr == nil && strings.Contains(out.Output, "REPLY:e2e-ping") {
+							break
+						}
+						select {
+						case <-ctx.Done():
+							close(ch)
+							return ch, ctx.Err()
+						case <-time.After(15 * time.Millisecond):
+						}
+					}
+				}
 				ch <- model.StreamEvent{Type: model.StreamEventToolUseStart, ToolUseID: "tu_task_out", ToolName: "task"}
 				ch <- model.StreamEvent{Type: model.StreamEventToolUseEnd, ToolUseID: "tu_task_out", ToolName: "task", ToolInput: e2eJSONRaw(t, map[string]any{
 					"action":  "output",
@@ -641,7 +699,8 @@ func TestE2EBackgroundProcessLifecycleAndReaping(t *testing.T) {
 		},
 	}
 
-	host, err := cli.NewHostRuntimeWithOptions(
+	var err error
+	host, err = cli.NewHostRuntimeWithOptions(
 		home,
 		cli.HostOptions{
 			ProcessOptions: []workspace.ProcessOption{
@@ -1122,5 +1181,237 @@ func TestE2EWebSearchAndReadOfflineResearchLoop(t *testing.T) {
 	errBin := acts.Actions[5]
 	if !errBin.ResultIsError || errBin.ResultMetadata["error_code"] != "binary_file" || !strings.Contains(strings.ToLower(errBin.ResultContent), "unsupported content type") {
 		t.Fatalf("web binary action = %+v, want error_code=binary_file", errBin)
+	}
+}
+
+// TestE2EInFlightRunArchiveAndDeleteReapProcesses verifies full HTTP + HostRuntime process
+// convergence when a session is archived or deleted while a Run is actively in flight:
+//  1. Session A: PATCH archived=true while Run is blocked -> release Run to spawn a daemon=true
+//     task and complete normally -> post-archive daemon converges to stopped and exits;
+//  2. Session B: DELETE while Run is blocked -> active Run context is canceled immediately (no
+//     subsequent turns) and tasks converge to stopped and exit.
+func TestE2EInFlightRunArchiveAndDeleteReapProcesses(t *testing.T) {
+	t.Parallel()
+
+	home := filepath.Join(t.TempDir(), "inflight-archive-delete-e2e")
+	sessAStep1Entered := make(chan struct{})
+	sessAReleaseStep1 := make(chan struct{})
+	sessBStep2Entered := make(chan struct{})
+	sessBCanceled := make(chan struct{})
+
+	var (
+		mu             sync.Mutex
+		sessASteps     int
+		sessBSteps     int
+		sessBCallCount atomic.Int32
+	)
+
+	prov := &dynamicE2EProvider{
+		name: "replay",
+		streamFn: func(ctx context.Context, req *model.GenerateRequest) (<-chan model.StreamEvent, error) {
+			// Identify session via initial user prompt text.
+			isSessB := len(req.Messages) > 0 && len(req.Messages[0].Content) > 0 &&
+				strings.Contains(req.Messages[0].Content[0].Text, "session-b-delete")
+
+			ch := make(chan model.StreamEvent, 8)
+			if !isSessB {
+				mu.Lock()
+				sessASteps++
+				cur := sessASteps
+				mu.Unlock()
+				if cur == 1 {
+					close(sessAStep1Entered)
+					select {
+					case <-sessAReleaseStep1:
+					case <-ctx.Done():
+						close(ch)
+						return ch, ctx.Err()
+					}
+					ch <- model.StreamEvent{Type: model.StreamEventToolUseStart, ToolUseID: "tu_arch_daemon", ToolName: "bash"}
+					ch <- model.StreamEvent{Type: model.StreamEventToolUseEnd, ToolUseID: "tu_arch_daemon", ToolName: "bash", ToolInput: e2eJSONRaw(t, map[string]any{
+						"command":               e2eLongSleepCmd(),
+						"foreground_timeout_ms": 80,
+						"daemon":                true,
+					})}
+					ch <- model.StreamEvent{Type: model.StreamEventDone, StopReason: model.StopReasonToolUse}
+					close(ch)
+					return ch, nil
+				}
+				ch <- model.StreamEvent{Type: model.StreamEventTextDelta, Delta: "sess-a-done"}
+				ch <- model.StreamEvent{Type: model.StreamEventDone, StopReason: model.StopReasonStop}
+				close(ch)
+				return ch, nil
+			}
+
+			sessBCallCount.Add(1)
+			mu.Lock()
+			sessBSteps++
+			cur := sessBSteps
+			mu.Unlock()
+			if cur == 1 {
+				ch <- model.StreamEvent{Type: model.StreamEventToolUseStart, ToolUseID: "tu_del_daemon", ToolName: "bash"}
+				ch <- model.StreamEvent{Type: model.StreamEventToolUseEnd, ToolUseID: "tu_del_daemon", ToolName: "bash", ToolInput: e2eJSONRaw(t, map[string]any{
+					"command":               e2eLongSleepCmd(),
+					"foreground_timeout_ms": 80,
+					"daemon":                true,
+				})}
+				ch <- model.StreamEvent{Type: model.StreamEventDone, StopReason: model.StopReasonToolUse}
+				close(ch)
+				return ch, nil
+			}
+			close(sessBStep2Entered)
+			go func() {
+				defer close(ch)
+				<-ctx.Done()
+				close(sessBCanceled)
+			}()
+			return ch, nil
+		},
+	}
+
+	host, err := cli.NewHostRuntimeWithOptions(
+		home,
+		cli.HostOptions{
+			ProcessOptions: []workspace.ProcessOption{
+				workspace.WithGracefulStopTimeout(250 * time.Millisecond),
+			},
+		},
+		core.WithDefaultModel("replay/r1"),
+		core.WithProvider("replay", prov),
+		core.WithWorkerCount(2),
+		core.WithPollInterval(10*time.Millisecond),
+	)
+	if err != nil {
+		t.Fatalf("NewHostRuntimeWithOptions: %v", err)
+	}
+	if err := host.Runtime.Models().UpsertProvider("replay", testkit.ProviderCfg(
+		"Replay", model.WireAPIOpenAICompletions, "https://replay.local/v1", testkit.ModelCfg("r1"),
+	)); err != nil {
+		_ = host.Close()
+		t.Fatal(err)
+	}
+	if err := host.Runtime.Start(context.Background()); err != nil {
+		_ = host.Close()
+		t.Fatal(err)
+	}
+	srv, err := server.New(
+		host.Runtime,
+		server.WithWorkspace(host.Workspace),
+		server.WithProcesses(host.Processes),
+		server.WithGit(host.Git),
+	)
+	if err != nil {
+		_ = host.Close()
+		t.Fatal(err)
+	}
+	ts := httptest.NewServer(srv.Handler())
+	t.Cleanup(func() {
+		srv.Close()
+		ts.Close()
+		if err := host.Close(); err != nil {
+			t.Errorf("host.Close: %v", err)
+		}
+	})
+
+	api := newE2EAPIClient(ts.URL)
+	rawSessA, _ := api.doJSON(t, http.MethodPost, "/api/sessions", map[string]any{"title": "InFlightArchA", "active_model": "replay/r1"}, http.StatusCreated)
+	sessA := mustDecodeJSON[struct {
+		ID      string `json:"id"`
+		Version int64  `json:"version"`
+	}](t, rawSessA)
+	rawSessB, _ := api.doJSON(t, http.MethodPost, "/api/sessions", map[string]any{"title": "InFlightDelB", "active_model": "replay/r1"}, http.StatusCreated)
+	sessB := mustDecodeJSON[struct {
+		ID string `json:"id"`
+	}](t, rawSessB)
+
+	// --- Case 1: Session A archived while Run is in flight; post-archive daemon must still be reaped ---
+	rawSendA, _ := api.doJSON(t, http.MethodPost, "/api/sessions/"+sessA.ID+"/messages", map[string]any{
+		"idempotency_key": "e2e-inflight-arch-a",
+		"text":            "session-a-archive",
+	}, http.StatusAccepted)
+	sentA := mustDecodeJSON[struct {
+		EventID string `json:"event_id"`
+	}](t, rawSendA)
+
+	select {
+	case <-sessAStep1Entered:
+	case <-time.After(slice1WaitTimeout):
+		t.Fatal("timed out waiting for Session A step 1")
+	}
+
+	api.doJSON(t, http.MethodPatch, "/api/sessions/"+sessA.ID, map[string]any{
+		"version":  sessA.Version,
+		"archived": true,
+	}, http.StatusOK)
+	close(sessAReleaseStep1)
+
+	if _, statusA := waitE2ERunTerminal(t, api, sessA.ID, sentA.EventID); statusA != store.RunStatusCompleted {
+		t.Fatalf("Session A Run status = %q, want completed", statusA)
+	}
+
+	var archDaemonPID int
+	archReaped := false
+	for deadline := time.Now().Add(4 * time.Second); time.Now().Before(deadline); {
+		tasks := host.Processes.ListTasks(workspace.TaskListFilter{SessionID: sessA.ID, IncludeFinished: true})
+		if len(tasks) == 1 && tasks[0].Daemon && tasks[0].Status == workspace.TaskStatusStopped {
+			archDaemonPID = tasks[0].PID
+			archReaped = true
+			break
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	if !archReaped {
+		t.Fatalf("Session A post-archive daemon not reaped: %+v",
+			host.Processes.ListTasks(workspace.TaskListFilter{SessionID: sessA.ID, IncludeFinished: true}))
+	}
+	if runtime.GOOS != "windows" && archDaemonPID > 0 {
+		for deadline := time.Now().Add(2 * time.Second); time.Now().Before(deadline); {
+			if !isUnixPIDAliveE2E(archDaemonPID) {
+				break
+			}
+			time.Sleep(20 * time.Millisecond)
+		}
+		if isUnixPIDAliveE2E(archDaemonPID) {
+			t.Fatalf("Session A post-archive daemon PID %d still alive", archDaemonPID)
+		}
+	}
+
+	// --- Case 2: Session B deleted while Run is in flight; Run canceled immediately & daemon reaped ---
+	api.doJSON(t, http.MethodPost, "/api/sessions/"+sessB.ID+"/messages", map[string]any{
+		"idempotency_key": "e2e-inflight-del-b",
+		"text":            "session-b-delete",
+	}, http.StatusAccepted)
+
+	select {
+	case <-sessBStep2Entered:
+	case <-time.After(slice1WaitTimeout):
+		t.Fatal("timed out waiting for Session B step 2")
+	}
+
+	api.doJSON(t, http.MethodDelete, "/api/sessions/"+sessB.ID, nil, http.StatusNoContent)
+
+	select {
+	case <-sessBCanceled:
+	case <-time.After(3 * time.Second):
+		t.Fatal("Session B active Run context was not canceled on DELETE /api/sessions/{id}")
+	}
+	if calls := sessBCallCount.Load(); calls != 2 {
+		t.Fatalf("Session B provider call count = %d, want 2 (no further turns after DELETE)", calls)
+	}
+
+	tasksB := host.Processes.ListTasks(workspace.TaskListFilter{SessionID: sessB.ID, IncludeFinished: true})
+	if len(tasksB) != 1 || tasksB[0].Status != workspace.TaskStatusStopped {
+		t.Fatalf("Session B tasks after DELETE = %+v, want 1 stopped task", tasksB)
+	}
+	if runtime.GOOS != "windows" && tasksB[0].PID > 0 {
+		for deadline := time.Now().Add(2 * time.Second); time.Now().Before(deadline); {
+			if !isUnixPIDAliveE2E(tasksB[0].PID) {
+				break
+			}
+			time.Sleep(20 * time.Millisecond)
+		}
+		if isUnixPIDAliveE2E(tasksB[0].PID) {
+			t.Fatalf("Session B daemon PID %d still alive after DELETE", tasksB[0].PID)
+		}
 	}
 }

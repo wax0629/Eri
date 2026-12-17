@@ -9,11 +9,14 @@ import (
 	"runtime"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/wax0629/eri/internal/server"
+	"github.com/wax0629/eri/internal/testkit"
 	"github.com/wax0629/eri/pkg/core"
+	"github.com/wax0629/eri/pkg/core/model"
 	"github.com/wax0629/eri/pkg/core/store"
 	"github.com/wax0629/eri/pkg/modules/workspace"
 )
@@ -131,7 +134,7 @@ func serverLongRunningCmd() string {
 
 func serverEchoLineCmd() string {
 	if runtime.GOOS == "windows" {
-		return "set /p line= && echo GOT:%line%"
+		return `cmd /d /v:on /c "echo READY& for /l %i in (1,0,2) do @(set line=& set /p line=& if errorlevel 1 (exit /b 0) else echo GOT:!line!)"`
 	}
 	return `printf 'READY\n'; while IFS= read -r line; do printf 'GOT:%s\n' "$line"; done`
 }
@@ -383,5 +386,183 @@ func TestServerSessionArchiveAndDeleteReapSessionProcesses(t *testing.T) {
 	snapB, err = env.pm.GetTask(daemonB.TaskID)
 	if err != nil || snapB.Status != workspace.TaskStatusStopped {
 		t.Fatalf("SessB daemon after DELETE = (%+v, %v), want stopped", snapB, err)
+	}
+}
+
+func TestServerTasksEmptyQueryValuesRejected(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+
+	env := newTasksTestEnv(t)
+	sess, err := env.store.CreateSession(ctx, store.Session{Title: "TaskQuerySess"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	res, err := env.pm.RunCommand(ctx, workspace.CommandRequest{
+		SessionID:         sess.ID,
+		Command:           serverLongRunningCmd(),
+		ForegroundTimeout: 80 * time.Millisecond,
+	})
+	if err != nil || !res.Backgrounded {
+		t.Fatalf("start task = (%+v, %v)", res, err)
+	}
+
+	cases := []struct {
+		path  string
+		field string
+	}{
+		{"/api/sessions/" + sess.ID + "/tasks?include_finished", "include_finished"},
+		{"/api/sessions/" + sess.ID + "/tasks?include_finished=", "include_finished"},
+		{"/api/tasks/" + res.TaskID + "/output?offset=&limit_bytes=", "offset"},
+		{"/api/tasks/" + res.TaskID + "/output?offset=", "offset"},
+		{"/api/tasks/" + res.TaskID + "/output?limit_bytes=", "limit_bytes"},
+	}
+	for _, tc := range cases {
+		rec := doWorkspaceReq(t, env.handler, http.MethodGet, tc.path, nil)
+		errEnv := assertWorkspaceError(t, rec, http.StatusBadRequest, server.ErrCodeInvalidInput)
+		if got := errEnv.Error.Details["field"]; got != tc.field {
+			t.Fatalf("GET %s details.field = %v, want %q", tc.path, got, tc.field)
+		}
+	}
+}
+
+type tasksBlockingProvider struct {
+	entered  chan struct{}
+	canceled chan struct{}
+	calls    *atomic.Int32
+}
+
+func (p *tasksBlockingProvider) Name() string { return "replay" }
+
+func (p *tasksBlockingProvider) Stream(ctx context.Context, _ *model.GenerateRequest) (<-chan model.StreamEvent, error) {
+	if p.calls.Add(1) == 1 {
+		close(p.entered)
+	}
+	ch := make(chan model.StreamEvent)
+	go func() {
+		defer close(ch)
+		<-ctx.Done()
+		close(p.canceled)
+	}()
+	return ch, nil
+}
+
+func TestServerDeleteSessionAbortsActiveRunAndReapsTasks(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+
+	home := t.TempDir()
+	st, err := store.Open(filepath.Join(home, "state.db"))
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	mgr, err := workspace.NewManager(st, workspace.WithScratchRoot(filepath.Join(home, "scratch")))
+	if err != nil {
+		_ = st.Close()
+		t.Fatalf("workspace.NewManager: %v", err)
+	}
+	pm, err := workspace.NewProcessManager(mgr, workspace.WithGracefulStopTimeout(250*time.Millisecond))
+	if err != nil {
+		_ = st.Close()
+		t.Fatalf("workspace.NewProcessManager: %v", err)
+	}
+
+	runEntered := make(chan struct{})
+	runCanceled := make(chan struct{})
+	var callCount atomic.Int32
+	prov := &tasksBlockingProvider{
+		entered:  runEntered,
+		canceled: runCanceled,
+		calls:    &callCount,
+	}
+
+	rt, err := core.New(
+		core.WithHome(home),
+		core.WithStore(st),
+		core.WithDefaultModel("replay/r1"),
+		core.WithProvider("replay", prov),
+		core.WithWorkerCount(1),
+		core.WithPollInterval(10*time.Millisecond),
+		workspace.ModuleOption(mgr),
+		workspace.ProcessReaperOption(pm),
+	)
+	if err != nil {
+		_ = pm.Close(ctx)
+		_ = st.Close()
+		t.Fatalf("core.New: %v", err)
+	}
+	if err := rt.Models().UpsertProvider("replay", testkit.ProviderCfg(
+		"Replay", model.WireAPIOpenAICompletions, "http://replay.local/v1", testkit.ModelCfg("r1"),
+	)); err != nil {
+		_ = rt.Close()
+		_ = st.Close()
+		t.Fatal(err)
+	}
+	if err := rt.Start(ctx); err != nil {
+		_ = rt.Close()
+		_ = st.Close()
+		t.Fatal(err)
+	}
+	srv, err := server.New(rt, server.WithWorkspace(mgr), server.WithProcesses(pm))
+	if err != nil {
+		_ = rt.Close()
+		_ = st.Close()
+		t.Fatalf("server.New: %v", err)
+	}
+	t.Cleanup(func() {
+		srv.Close()
+		if err := rt.Close(); err != nil {
+			t.Errorf("rt.Close: %v", err)
+		}
+		if err := st.Close(); err != nil {
+			t.Errorf("st.Close: %v", err)
+		}
+	})
+
+	sess, err := st.CreateSession(ctx, store.Session{Title: "DeleteActiveRun", ActiveModel: "replay/r1"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	bgTask, err := pm.RunCommand(ctx, workspace.CommandRequest{
+		SessionID:         sess.ID,
+		Command:           serverLongRunningCmd(),
+		ForegroundTimeout: 80 * time.Millisecond,
+		Daemon:            true,
+	})
+	if err != nil || !bgTask.Backgrounded {
+		t.Fatalf("start bgTask = (%+v, %v)", bgTask, err)
+	}
+
+	if _, _, err := rt.SendUserMessage(ctx, core.SendUserMessageRequest{
+		IdempotencyKey: "req-delete-active-run",
+		SessionID:      sess.ID,
+		Text:           "stay blocked until session deleted",
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	select {
+	case <-runEntered:
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for active Run to enter provider")
+	}
+
+	rec := doWorkspaceReq(t, srv.Handler(), http.MethodDelete, "/api/sessions/"+sess.ID, nil)
+	if rec.Code != http.StatusNoContent {
+		t.Fatalf("DELETE active session status = %d, want 204 (body=%s)", rec.Code, rec.Body.String())
+	}
+
+	select {
+	case <-runCanceled:
+	case <-time.After(3 * time.Second):
+		t.Fatal("active Run context was not canceled after DELETE /api/sessions/{id}")
+	}
+	if calls := callCount.Load(); calls != 1 {
+		t.Fatalf("provider call count = %d, want 1 (Run should not advance after DELETE)", calls)
+	}
+
+	snap, err := pm.GetTask(bgTask.TaskID)
+	if err != nil || snap.Status != workspace.TaskStatusStopped {
+		t.Fatalf("task after DELETE active session = (%+v, %v), want stopped", snap, err)
 	}
 }

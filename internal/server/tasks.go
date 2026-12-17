@@ -248,7 +248,7 @@ func parseTaskOutputQuery(r *http.Request) (taskOutputQuery, error) {
 	}
 	if val, ok, err := singleQueryValue(q, "offset"); err != nil {
 		return taskOutputQuery{}, err
-	} else if ok && val != "" {
+	} else if ok {
 		n, parseErr := strconv.ParseInt(val, 10, 64)
 		if parseErr != nil || n < 0 {
 			return taskOutputQuery{}, newAPIError(
@@ -262,7 +262,7 @@ func parseTaskOutputQuery(r *http.Request) (taskOutputQuery, error) {
 	}
 	if val, ok, err := singleQueryValue(q, "limit_bytes"); err != nil {
 		return taskOutputQuery{}, err
-	} else if ok && val != "" {
+	} else if ok {
 		n, parseErr := strconv.Atoi(val)
 		if parseErr != nil || n < 1 || n > maxTaskOutputLimitBytes {
 			return taskOutputQuery{}, newAPIError(

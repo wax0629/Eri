@@ -63,7 +63,7 @@
 | `status` | `string` | 生命周期状态：`"running"`、`"exited"`、`"failed"`、`"stopped"` 或 `"timed_out"`。 |
 | `daemon` | `boolean` | 是否为跨 Run 存活的常驻服务进程。 |
 | `pid` | `int` | 进程组主进程 PID（可选）。 |
-| `exit_code` | `int \| null` | 进程退出码；运行中或无法获取退出码时省略。 |
+| `exit_code` | `int` | 进程退出码（可选；运行中或无法获取退出码时省略）。 |
 | `output_bytes` | `int64` | 累计捕获的逻辑输出总字节数（单调递增，不受环形缓冲淘汰回退影响）。 |
 | `duration_ms` | `int64` | 运行耗时毫秒数（运行中实时计算，终态冻结）。 |
 | `started_at` | `string` | 启动时间（RFC 3339 UTC）。 |

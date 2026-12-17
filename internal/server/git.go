@@ -325,7 +325,7 @@ func parseOptionalBoolQuery(r *http.Request, name string) (bool, error) {
 
 func parseBoolQueryValue(q url.Values, name string) (bool, error) {
 	val, ok, err := singleQueryValue(q, name)
-	if err != nil || !ok || val == "" {
+	if err != nil || !ok {
 		return false, err
 	}
 	switch val {

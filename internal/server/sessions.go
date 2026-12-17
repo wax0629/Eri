@@ -298,6 +298,11 @@ func (s *Server) handleDeleteSession(w http.ResponseWriter, r *http.Request) {
 		writeAPIError(w, err)
 		return
 	}
+	if s.runtime != nil {
+		abortCtx, cancel := context.WithTimeout(context.WithoutCancel(r.Context()), sessionReapTimeout)
+		_, _ = s.runtime.AbortSession(abortCtx, sessionID)
+		cancel()
+	}
 	s.reapSessionProcesses(r.Context(), sessionID)
 	s.publishSessionDeletedEvent(sessionID)
 	w.WriteHeader(http.StatusNoContent)

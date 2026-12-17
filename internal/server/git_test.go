@@ -435,3 +435,41 @@ func TestServerSessionWorktreeLifecycleDirtyForceAndInvariant3(t *testing.T) {
 	rec = doWorkspaceReq(t, env.handler, http.MethodGet, "/api/sessions/"+sess.ID+"/git/status", nil)
 	assertWorkspaceError(t, rec, http.StatusServiceUnavailable, server.ErrCodeRuntimeClosed)
 }
+
+func TestServerGitEmptyQueryValuesRejected(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+
+	env := newGitTestEnv(t)
+	repoDir := initServerTestGitRepo(t)
+	proj, err := env.store.CreateProject(ctx, store.Project{Name: "GitQueryProj"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := env.mgr.BindProjectDir(ctx, proj.ID, repoDir); err != nil {
+		t.Fatal(err)
+	}
+	sess, err := env.store.CreateSession(ctx, store.Session{ProjectID: proj.ID, Title: "GitQuerySess"})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	cases := []struct {
+		method string
+		path   string
+		field  string
+	}{
+		{http.MethodGet, "/api/sessions/" + sess.ID + "/git/diff?path=main.go&staged", "staged"},
+		{http.MethodGet, "/api/sessions/" + sess.ID + "/git/diff?path=main.go&staged=", "staged"},
+		{http.MethodGet, "/api/projects/" + proj.ID + "/git/diff?path=main.go&staged", "staged"},
+		{http.MethodDelete, "/api/sessions/" + sess.ID + "/worktree?force", "force"},
+		{http.MethodDelete, "/api/sessions/" + sess.ID + "/worktree?force=", "force"},
+	}
+	for _, tc := range cases {
+		rec := doWorkspaceReq(t, env.handler, tc.method, tc.path, nil)
+		errEnv := assertWorkspaceError(t, rec, http.StatusBadRequest, server.ErrCodeInvalidInput)
+		if got := errEnv.Error.Details["field"]; got != tc.field {
+			t.Fatalf("%s %s details.field = %v, want %q", tc.method, tc.path, got, tc.field)
+		}
+	}
+}

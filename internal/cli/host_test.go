@@ -985,7 +985,7 @@ func hostTestLongCmd() string {
 
 func hostTestEchoLoopCmd() string {
 	if runtime.GOOS == "windows" {
-		return "set /p line= && echo ECHO:%line%"
+		return `cmd /d /v:on /c "echo START& for /l %i in (1,0,2) do @(set line=& set /p line=& if errorlevel 1 (exit /b 0) else echo ECHO:!line!)"`
 	}
 	return `printf 'START\n'; while IFS= read -r line; do printf 'ECHO:%s\n' "$line"; done`
 }
@@ -1491,5 +1491,330 @@ func TestHostRuntimeRunAbortReapsNonDaemonsAndShutdownReapsAll(t *testing.T) {
 	}
 	if host.Store.DB() != nil {
 		t.Fatal("host.Store should be closed after host.Close")
+	}
+}
+
+func TestHostRuntimeInFlightRunArchiveFallbackAndDeletedSessionBashGuard(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+
+	home := filepath.Join(t.TempDir(), "archive-fallback-home")
+	reg, err := model.OpenModelRegistry(filepath.Join(home, "models.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := reg.UpsertProvider("replay", testkit.ProviderCfg("Replay", model.WireAPIOpenAICompletions, "http://replay.local/v1", testkit.ModelCfg("r1"))); err != nil {
+		t.Fatal(err)
+	}
+
+	step1Entered := make(chan struct{})
+	releaseStep1 := make(chan struct{})
+	var mu sync.Mutex
+	var stepCount int
+	prov := &cliScriptedProvider{
+		streamFn: func(sCtx context.Context, _ *model.GenerateRequest) (<-chan model.StreamEvent, error) {
+			mu.Lock()
+			stepCount++
+			cur := stepCount
+			mu.Unlock()
+
+			ch := make(chan model.StreamEvent, 8)
+			if cur == 1 {
+				close(step1Entered)
+				select {
+				case <-releaseStep1:
+				case <-sCtx.Done():
+					close(ch)
+					return ch, sCtx.Err()
+				}
+				daemonArgs, _ := json.Marshal(map[string]any{
+					"command":               hostTestLongCmd(),
+					"foreground_timeout_ms": 80,
+					"daemon":                true,
+				})
+				ch <- model.StreamEvent{Type: model.StreamEventToolUseStart, ToolUseID: "tc_post_archive_daemon", ToolName: "bash"}
+				ch <- model.StreamEvent{Type: model.StreamEventToolUseEnd, ToolUseID: "tc_post_archive_daemon", ToolName: "bash", ToolInput: daemonArgs}
+				ch <- model.StreamEvent{Type: model.StreamEventDone, StopReason: model.StopReasonToolUse}
+				close(ch)
+				return ch, nil
+			}
+			ch <- model.StreamEvent{Type: model.StreamEventTextDelta, Delta: "finished-after-archive"}
+			ch <- model.StreamEvent{Type: model.StreamEventDone, StopReason: model.StopReasonStop}
+			close(ch)
+			return ch, nil
+		},
+	}
+
+	host, err := NewHostRuntimeWithOptions(
+		home,
+		HostOptions{
+			ProcessOptions: []workspace.ProcessOption{
+				workspace.WithGracefulStopTimeout(250 * time.Millisecond),
+			},
+		},
+		core.WithProvider("replay", prov),
+		core.WithPollInterval(10*time.Millisecond),
+	)
+	if err != nil {
+		t.Fatalf("NewHostRuntimeWithOptions: %v", err)
+	}
+	t.Cleanup(func() { _ = host.Close() })
+	if err := host.Runtime.Start(ctx); err != nil {
+		t.Fatal(err)
+	}
+
+	sess, err := host.Store.CreateSession(ctx, store.Session{Title: "ArchiveInFlight", ActiveModel: "replay/r1"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ev, _, err := host.Runtime.SendUserMessage(ctx, core.SendUserMessageRequest{
+		IdempotencyKey: "req-archive-inflight",
+		SessionID:      sess.ID,
+		Text:           "spawn daemon after archive",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	select {
+	case <-step1Entered:
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for step 1")
+	}
+
+	// Archive the session while the Run is still in flight; then release the Run so it spawns a
+	// daemon=true task and completes normally (status=completed).
+	now := time.Now().UTC()
+	sess.ArchivedAt = &now
+	if _, err := host.Store.UpdateSession(ctx, sess); err != nil {
+		t.Fatalf("UpdateSession(archive): %v", err)
+	}
+	close(releaseStep1)
+
+	var runID string
+	for deadline := time.Now().Add(5 * time.Second); time.Now().Before(deadline); {
+		curEv, gErr := host.Store.GetEventByID(ctx, ev.ID)
+		if gErr == nil && curEv.RunID != "" {
+			runID = curEv.RunID
+			r, rErr := host.Store.GetRun(ctx, runID)
+			if rErr == nil && r.Status == store.RunStatusCompleted {
+				break
+			}
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	if runID == "" {
+		t.Fatal("runID was not assigned")
+	}
+
+	// runAbortReaper must catch the terminal EventRunFinished on the archived session and reap the
+	// daemon spawned after archiving.
+	reaped := false
+	for deadline := time.Now().Add(3 * time.Second); time.Now().Before(deadline); {
+		tasks := host.Processes.ListTasks(workspace.TaskListFilter{SessionID: sess.ID, IncludeFinished: true})
+		if len(tasks) == 1 && tasks[0].Daemon && tasks[0].Status == workspace.TaskStatusStopped {
+			reaped = true
+			break
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	if !reaped {
+		t.Fatalf("post-archive daemon was not reaped after Run completed: %+v",
+			host.Processes.ListTasks(workspace.TaskListFilter{SessionID: sess.ID, IncludeFinished: true}))
+	}
+
+	// Also verify processToolsAdapter.RunBash stops a newly backgrounded task if the session is
+	// deleted concurrently before RunBash returns. Use WithOnTaskChange so DeleteSession executes
+	// deterministically after procStartTask registers the task and strictly before fgTimer fires.
+	sessDel, err := host.Store.CreateSession(ctx, store.Session{Title: "DeletedMidBash"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var deleteOnce sync.Once
+	delPM, err := workspace.NewProcessManager(
+		host.Workspace,
+		workspace.WithGracefulStopTimeout(250*time.Millisecond),
+		workspace.WithOnTaskChange(func(snap workspace.TaskSnapshot) {
+			if snap.SessionID == sessDel.ID && snap.Status == workspace.TaskStatusRunning {
+				deleteOnce.Do(func() {
+					_ = host.Store.DeleteSession(context.Background(), sessDel.ID)
+				})
+			}
+		}),
+	)
+	if err != nil {
+		t.Fatalf("NewProcessManager(delPM): %v", err)
+	}
+	t.Cleanup(func() { _ = delPM.Close(context.Background()) })
+
+	adapter := newProcessToolsAdapter(delPM, host.Store)
+	_, bashErr := adapter.RunBash(ctx, tools.RunBashRequest{
+		SessionID:           sessDel.ID,
+		Command:             hostTestLongCmd(),
+		ForegroundTimeoutMs: 80,
+		Daemon:              true,
+	})
+	if !errors.Is(bashErr, tools.ErrNotFound) {
+		t.Fatalf("RunBash on concurrently deleted session err = %v, want tools.ErrNotFound", bashErr)
+	}
+	if running := delPM.ListTasks(workspace.TaskListFilter{SessionID: sessDel.ID, IncludeFinished: false}); len(running) != 0 {
+		t.Fatalf("deleted session left running tasks: %+v", running)
+	}
+}
+
+func TestHostRuntimeSlowConsumerResyncReconcilesAbortedAndArchivedTasks(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+
+	home := filepath.Join(t.TempDir(), "slow-consumer-reconcile-home")
+	host, err := NewHostRuntimeWithOptions(
+		home,
+		HostOptions{
+			ProcessOptions: []workspace.ProcessOption{
+				workspace.WithGracefulStopTimeout(250 * time.Millisecond),
+			},
+		},
+	)
+	if err != nil {
+		t.Fatalf("NewHostRuntimeWithOptions: %v", err)
+	}
+	t.Cleanup(func() { _ = host.Close() })
+
+	// Session 1: active Run in store that will transition directly to aborted in SQLite without
+	// publishing EventRunFinished (simulating a dropped event during a slow_consumer gap).
+	sessActive, err := host.Store.CreateSession(ctx, store.Session{Title: "SlowConsumerActive"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	run, err := host.Store.CreateRun(ctx, store.Run{
+		SessionID:   sessActive.ID,
+		Status:      store.RunStatusQueued,
+		ToolProfile: string(core.ToolProfileFull),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	run, err = host.Store.TransitionRunStatus(ctx, store.TransitionRunParams{
+		RunID:         run.ID,
+		ExpectedEpoch: run.Epoch,
+		ToStatus:      store.RunStatusRunning,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	nonDaemonRes, err := host.Processes.RunCommand(ctx, workspace.CommandRequest{
+		SessionID:         sessActive.ID,
+		RunID:             run.ID,
+		Command:           hostTestLongCmd(),
+		ForegroundTimeout: 80 * time.Millisecond,
+		Daemon:            false,
+	})
+	if err != nil || !nonDaemonRes.Backgrounded {
+		t.Fatalf("start non-daemon = (%+v, %v)", nonDaemonRes, err)
+	}
+	daemonRes, err := host.Processes.RunCommand(ctx, workspace.CommandRequest{
+		SessionID:         sessActive.ID,
+		RunID:             run.ID,
+		Command:           hostTestLongCmd(),
+		ForegroundTimeout: 80 * time.Millisecond,
+		Daemon:            true,
+	})
+	if err != nil || !daemonRes.Backgrounded {
+		t.Fatalf("start daemon = (%+v, %v)", daemonRes, err)
+	}
+
+	// Session 2: archived in SQLite while a daemon task is still running (simulating a missed event).
+	sessArch, err := host.Store.CreateSession(ctx, store.Session{Title: "SlowConsumerArchived"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	archDaemonRes, err := host.Processes.RunCommand(ctx, workspace.CommandRequest{
+		SessionID:         sessArch.ID,
+		Command:           hostTestLongCmd(),
+		ForegroundTimeout: 80 * time.Millisecond,
+		Daemon:            true,
+	})
+	if err != nil || !archDaemonRes.Backgrounded {
+		t.Fatalf("start archived session daemon = (%+v, %v)", archDaemonRes, err)
+	}
+
+	// Mark run aborted and sessArch archived directly in SQLite (bypassing EventBus).
+	if _, err := host.Store.TransitionRunStatus(ctx, store.TransitionRunParams{
+		RunID:         run.ID,
+		ExpectedEpoch: run.Epoch,
+		ToStatus:      store.RunStatusAborted,
+		StopReason:    model.StopReasonAborted,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now().UTC()
+	sessArch.ArchivedAt = &now
+	if _, err := host.Store.UpdateSession(ctx, sessArch); err != nil {
+		t.Fatal(err)
+	}
+
+	// Start a dedicated watcher with BufferSize=2 and a deterministic stall gate on the first
+	// event so publishing 3+ frames deterministically triggers EventResyncRequired(slow_consumer).
+	firstEventEntered := make(chan struct{})
+	releaseFirstEvent := make(chan struct{})
+	var firstOnce sync.Once
+	reaper := newRunAbortReaper(host.Processes)
+	reaper.bufferSize = 2
+	reaper.onEvent = func(ev core.Event) {
+		if ev.Type == core.EventStreamEvent {
+			firstOnce.Do(func() {
+				close(firstEventEntered)
+				<-releaseFirstEvent
+			})
+		}
+	}
+	if err := reaper.Start(host.Runtime); err != nil {
+		t.Fatalf("reaper.Start: %v", err)
+	}
+	t.Cleanup(func() { _ = reaper.Stop(context.Background()) })
+
+	// Flood while the watcher is stalled on event #1 to force slow_consumer on its subscription.
+	floodPayload := json.RawMessage(`{"delta":"x"}`)
+	_, _ = host.Runtime.Events().Publish(core.Event{
+		Type:      core.EventStreamEvent,
+		SessionID: "sess_noise",
+		Data:      floodPayload,
+	})
+	select {
+	case <-firstEventEntered:
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for watcher to enter stall gate")
+	}
+	for range 8 {
+		_, _ = host.Runtime.Events().Publish(core.Event{
+			Type:      core.EventStreamEvent,
+			SessionID: "sess_noise",
+			Data:      floodPayload,
+		})
+	}
+	close(releaseFirstEvent)
+
+	// Wait for post-resync reconciliation to reap non-daemon of aborted run and daemon of archived session.
+	reconciled := false
+	for deadline := time.Now().Add(4 * time.Second); time.Now().Before(deadline); {
+		ndSnap, _ := host.Processes.GetTask(nonDaemonRes.TaskID)
+		arSnap, _ := host.Processes.GetTask(archDaemonRes.TaskID)
+		if ndSnap.Status == workspace.TaskStatusStopped && arSnap.Status == workspace.TaskStatusStopped {
+			reconciled = true
+			break
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	if !reconciled {
+		ndSnap, _ := host.Processes.GetTask(nonDaemonRes.TaskID)
+		arSnap, _ := host.Processes.GetTask(archDaemonRes.TaskID)
+		t.Fatalf("post-resync reconciliation missed tasks: nonDaemon=%+v archivedDaemon=%+v", ndSnap, arSnap)
+	}
+
+	// Same-Run daemon on the still-active session must remain running!
+	dSnap, err := host.Processes.GetTask(daemonRes.TaskID)
+	if err != nil || dSnap.Status != workspace.TaskStatusRunning {
+		t.Fatalf("active session daemon after resync = (%+v, %v), want running", dSnap, err)
 	}
 }

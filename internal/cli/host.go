@@ -150,7 +150,7 @@ func NewHostRuntimeWithOptions(homeDir string, hostOpts HostOptions, extraOpts .
 	}
 
 	wsAdapter := newWorkspaceToolsAdapter(wsMgr)
-	procAdapter := newProcessToolsAdapter(procMgr)
+	procAdapter := newProcessToolsAdapter(procMgr, st)
 	webAdapter := newWebToolsAdapter(webClient)
 	blobsReader := tools.NewFSBlobReader(filepath.Join(absHome, "blobs"))
 	abortReaper := newRunAbortReaper(procMgr)
@@ -290,14 +290,19 @@ func shutdownRuntimeAndStore(rt *core.Runtime, closeStore func() error, lock *co
 	return errors.Join(err, closeStoreSafe(), lock.Release())
 }
 
-// runAbortReaper observes EventRunFinished(status=aborted) on the runtime EventBus and reaps
-// non-daemon background processes belonging to the aborted Run while preserving daemon=true
-// services (#5 §2.3 M5). Reaping runs asynchronously in tracked goroutines so the watcher never
-// stalls the EventBus delivery queue, and Stop waits for both the event loop and in-flight reaps.
+// runAbortReaper observes terminal EventRunFinished and EventResyncRequired frames on the runtime
+// EventBus to reap:
+//   - all running tasks (including daemon=true) when a session has been archived or deleted;
+//   - non-daemon running tasks when a Run finishes with status=aborted (#5 §2.3 M5).
+//
+// Reaping and post-resync reconciliation run asynchronously in tracked goroutines so the watcher
+// never stalls EventBus delivery, and Stop waits for both the event loop and in-flight reaps.
 type runAbortReaper struct {
-	procMgr *workspace.ProcessManager
-	ctx     context.Context
-	cancel  context.CancelFunc
+	procMgr    *workspace.ProcessManager
+	bufferSize int
+	onEvent    func(core.Event) // optional test hook invoked before processing each event
+	ctx        context.Context
+	cancel     context.CancelFunc
 
 	mu      sync.Mutex
 	stopped bool
@@ -310,10 +315,18 @@ type runAbortReaper struct {
 func newRunAbortReaper(procMgr *workspace.ProcessManager) *runAbortReaper {
 	ctx, cancel := context.WithCancel(context.Background())
 	return &runAbortReaper{
-		procMgr: procMgr,
-		ctx:     ctx,
-		cancel:  cancel,
+		procMgr:    procMgr,
+		bufferSize: abortWatcherBufferSize,
+		ctx:        ctx,
+		cancel:     cancel,
 	}
+}
+
+func (w *runAbortReaper) subBufferSize() int {
+	if w != nil && w.bufferSize > 0 {
+		return w.bufferSize
+	}
+	return abortWatcherBufferSize
 }
 
 func (w *runAbortReaper) Start(rt *core.Runtime) error {
@@ -321,7 +334,7 @@ func (w *runAbortReaper) Start(rt *core.Runtime) error {
 		return nil
 	}
 	sub, err := rt.Events().Subscribe(w.ctx, core.SubscribeOptions{
-		BufferSize: abortWatcherBufferSize,
+		BufferSize: w.subBufferSize(),
 	})
 	if err != nil {
 		if errors.Is(err, core.ErrEventBusClosed) {
@@ -346,8 +359,13 @@ func (w *runAbortReaper) Start(rt *core.Runtime) error {
 func (w *runAbortReaper) loop(rt *core.Runtime, sub *core.Subscription) {
 	defer w.loopWG.Done()
 	for {
+		needReconcile := false
 		for ev := range sub.Events() {
+			if w.onEvent != nil {
+				w.onEvent(ev)
+			}
 			if ev.Type == core.EventResyncRequired {
+				needReconcile = true
 				break
 			}
 			if ev.Type != core.EventRunFinished {
@@ -357,20 +375,20 @@ func (w *runAbortReaper) loop(rt *core.Runtime, sub *core.Subscription) {
 			if err := json.Unmarshal(ev.Data, &data); err != nil {
 				continue
 			}
-			if data.Status != store.RunStatusAborted {
+			sessionID := cmp.Or(ev.SessionID, data.SessionID)
+			runID := cmp.Or(ev.RunID, data.RunID)
+			if sessionID == "" && (data.Status != store.RunStatusAborted || runID == "") {
 				continue
 			}
-			runID := cmp.Or(ev.RunID, data.RunID)
-			if runID == "" {
+			// Fast path: skip spawning a goroutine or hitting SQLite when no active tasks exist.
+			if !w.hasRunningTasks(sessionID, runID) {
 				continue
 			}
 			w.reapWG.Add(1)
-			go func(id string) {
+			go func(sessID, rID string, status store.RunStatus) {
 				defer w.reapWG.Done()
-				reapCtx, cancel := context.WithTimeout(w.ctx, runAbortReapTimeout)
-				defer cancel()
-				_ = w.procMgr.ReapRunNonDaemons(reapCtx, id)
-			}(runID)
+				w.reapOnRunFinished(rt, sessID, rID, status)
+			}(sessionID, runID, data.Status)
 		}
 		_ = sub.Close()
 
@@ -378,7 +396,7 @@ func (w *runAbortReaper) loop(rt *core.Runtime, sub *core.Subscription) {
 			return
 		}
 		nextSub, err := rt.Events().Subscribe(w.ctx, core.SubscribeOptions{
-			BufferSize: abortWatcherBufferSize,
+			BufferSize: w.subBufferSize(),
 		})
 		if err != nil {
 			return
@@ -392,6 +410,102 @@ func (w *runAbortReaper) loop(rt *core.Runtime, sub *core.Subscription) {
 		w.sub = nextSub
 		w.mu.Unlock()
 		sub = nextSub
+
+		// Reconcile after establishing nextSub so events lost during the slow_consumer gap are
+		// caught without opening a second gap before nextSub starts receiving.
+		if needReconcile {
+			w.reapWG.Add(1)
+			go func() {
+				defer w.reapWG.Done()
+				w.reconcileRunningTasks(rt)
+			}()
+		}
+	}
+}
+
+func (w *runAbortReaper) hasRunningTasks(sessionID, runID string) bool {
+	if w == nil || w.procMgr == nil {
+		return false
+	}
+	if sessionID != "" {
+		return len(w.procMgr.ListTasks(workspace.TaskListFilter{
+			SessionID:       sessionID,
+			IncludeFinished: false,
+		})) > 0
+	}
+	if runID != "" {
+		return len(w.procMgr.ListTasks(workspace.TaskListFilter{
+			RunID:           runID,
+			IncludeFinished: false,
+		})) > 0
+	}
+	return false
+}
+
+func (w *runAbortReaper) reapOnRunFinished(rt *core.Runtime, sessionID, runID string, status store.RunStatus) {
+	reapCtx, cancel := context.WithTimeout(w.ctx, runAbortReapTimeout)
+	defer cancel()
+
+	if sessionID != "" && rt != nil && rt.Store() != nil {
+		sess, err := rt.Store().GetSession(reapCtx, sessionID)
+		if errors.Is(err, store.ErrNotFound) || (err == nil && sess.ArchivedAt != nil) {
+			_ = w.procMgr.ReapSession(reapCtx, sessionID)
+			return
+		}
+	}
+	if status == store.RunStatusAborted && runID != "" {
+		_ = w.procMgr.ReapRunNonDaemons(reapCtx, runID)
+	}
+}
+
+func (w *runAbortReaper) reconcileRunningTasks(rt *core.Runtime) {
+	if w == nil || w.procMgr == nil || rt == nil || rt.Store() == nil {
+		return
+	}
+	running := w.procMgr.ListTasks(workspace.TaskListFilter{IncludeFinished: false})
+	if len(running) == 0 {
+		return
+	}
+
+	reapCtx, cancel := context.WithTimeout(w.ctx, runAbortReapTimeout)
+	defer cancel()
+
+	st := rt.Store()
+	sessions := make(map[string]struct{}, len(running))
+	nonDaemonRuns := make(map[string]string, len(running))
+	for i := range running {
+		snap := running[i]
+		if snap.SessionID != "" {
+			sessions[snap.SessionID] = struct{}{}
+		}
+		if !snap.Daemon && snap.RunID != "" {
+			nonDaemonRuns[snap.RunID] = snap.SessionID
+		}
+	}
+
+	reapedSessions := make(map[string]struct{}, len(sessions))
+	for sessID := range sessions {
+		if reapCtx.Err() != nil {
+			return
+		}
+		sess, err := st.GetSession(reapCtx, sessID)
+		if errors.Is(err, store.ErrNotFound) || (err == nil && sess.ArchivedAt != nil) {
+			_ = w.procMgr.ReapSession(reapCtx, sessID)
+			reapedSessions[sessID] = struct{}{}
+		}
+	}
+
+	for runID, sessID := range nonDaemonRuns {
+		if reapCtx.Err() != nil {
+			return
+		}
+		if _, alreadyReaped := reapedSessions[sessID]; alreadyReaped {
+			continue
+		}
+		run, err := st.GetRun(reapCtx, runID)
+		if errors.Is(err, store.ErrNotFound) || (err == nil && run.Status == store.RunStatusAborted) {
+			_ = w.procMgr.ReapRunNonDaemons(reapCtx, runID)
+		}
 	}
 }
 
@@ -610,6 +724,7 @@ func formatDiffSummary(diff workspace.DiffSummary) string {
 // CommandExecutor and BackgroundTaskManager inside Layer 5 host assembly (#6 §2.2).
 type processToolsAdapter struct {
 	pm *workspace.ProcessManager
+	st *store.Store
 }
 
 var (
@@ -617,8 +732,12 @@ var (
 	_ tools.BackgroundTaskManager = (*processToolsAdapter)(nil)
 )
 
-func newProcessToolsAdapter(pm *workspace.ProcessManager) *processToolsAdapter {
-	return &processToolsAdapter{pm: pm}
+func newProcessToolsAdapter(pm *workspace.ProcessManager, st ...*store.Store) *processToolsAdapter {
+	var s *store.Store
+	if len(st) > 0 {
+		s = st[0]
+	}
+	return &processToolsAdapter{pm: pm, st: s}
 }
 
 func (a *processToolsAdapter) RunBash(ctx context.Context, req tools.RunBashRequest) (tools.RunBashResult, error) {
@@ -642,6 +761,27 @@ func (a *processToolsAdapter) RunBash(ctx context.Context, req tools.RunBashRequ
 	res, err := a.pm.RunCommand(ctx, cmdReq)
 	if err != nil {
 		return tools.RunBashResult{}, mapProcessBashError(err)
+	}
+	// Guard against a concurrent DELETE /api/sessions/{id} that removed the session row while the
+	// command was already detaching into background (deleted sessions do not emit EventRunFinished).
+	if res.Backgrounded && res.TaskID != "" {
+		if ctx != nil && ctx.Err() != nil {
+			stopCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), runAbortReapTimeout)
+			_, _ = a.pm.StopTask(stopCtx, res.TaskID)
+			cancel()
+			return tools.RunBashResult{}, ctx.Err()
+		}
+		if a.st != nil && req.SessionID != "" {
+			checkCtx, cancel := context.WithTimeout(context.Background(), runAbortReapTimeout)
+			_, sessErr := a.st.GetSession(checkCtx, req.SessionID)
+			cancel()
+			if errors.Is(sessErr, store.ErrNotFound) {
+				stopCtx, stopCancel := context.WithTimeout(context.Background(), runAbortReapTimeout)
+				_, _ = a.pm.StopTask(stopCtx, res.TaskID)
+				stopCancel()
+				return tools.RunBashResult{}, fmt.Errorf("%w: %w", tools.ErrNotFound, sessErr)
+			}
+		}
 	}
 	return tools.RunBashResult{
 		TaskID:       res.TaskID,
