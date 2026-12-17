@@ -152,6 +152,20 @@ func (s *Store) ListActiveRunsBySession(ctx context.Context, sessionID string) (
 	return readList(ctx, s, `SELECT `+runCols+` FROM runs WHERE session_id = ? AND status IN ('queued', 'running') ORDER BY created_at ASC, id ASC`, scanRun, sessionID)
 }
 
+// ListClaimedEventsByRun returns inbox events already claimed by runID within sessionID
+// in claim order (claimed_at ASC, created_at ASC, rowid ASC).
+func (s *Store) ListClaimedEventsByRun(ctx context.Context, sessionID, runID string) ([]InboxEvent, error) {
+	if strings.TrimSpace(sessionID) == "" || strings.TrimSpace(runID) == "" {
+		return nil, fmt.Errorf("%w: session_id and run_id are required", ErrInvalidInput)
+	}
+	return readList(ctx, s,
+		`SELECT `+inboxCols+` FROM event_inbox
+		 WHERE session_id = ? AND run_id = ? AND status = 'claimed'
+		 ORDER BY claimed_at ASC, created_at ASC, rowid ASC`,
+		scanInboxEvent, sessionID, runID,
+	)
+}
+
 // AcquireRunLease transitions a non-terminal Run to running and increments its monotonic lease epoch.
 func (s *Store) AcquireRunLease(ctx context.Context, runID string, expectedEpoch int64) (Run, error) {
 	if runID == "" || expectedEpoch < 0 {

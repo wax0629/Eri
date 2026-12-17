@@ -1,8 +1,10 @@
 package core
 
 import (
+	"bytes"
 	"cmp"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"slices"
@@ -55,9 +57,11 @@ type recoveredStep struct {
 }
 
 type recoveredRun struct {
-	run           store.Run
-	steps         []recoveredStep
-	stepCommitted bool
+	run             store.Run
+	steps           []recoveredStep
+	stepCommitted   bool
+	pendingSteers   []SteerInput
+	desiredThinking model.ThinkingLevel
 }
 
 type resumableRunTask struct {
@@ -142,6 +146,15 @@ func (r *Runtime) recoverOrphanActiveRuns(ctx context.Context) ([]recoveredRun, 
 			continue
 		}
 
+		pendingSteers, err := r.loadPendingSteersForRun(ctx, leased.SessionID, leased.ID)
+		if err != nil {
+			return nil, fmt.Errorf("load pending steers for orphan run %s: %w", leased.ID, err)
+		}
+		desiredThinking, err := r.loadDesiredThinkingForRun(ctx, leased.SessionID, leased.ID)
+		if err != nil {
+			return nil, fmt.Errorf("load claimed events for orphan run %s: %w", leased.ID, err)
+		}
+
 		if !plan.needsExecution {
 			committed, err := r.commitTerminalRecoveredSteps(ctx, leased, plan.steps)
 			if err != nil {
@@ -151,16 +164,20 @@ func (r *Runtime) recoverOrphanActiveRuns(ctx context.Context) ([]recoveredRun, 
 				return nil, fmt.Errorf("commit recovered tool results for run %s: %w", leased.ID, err)
 			}
 			resumable = append(resumable, recoveredRun{
-				run:           committed,
-				stepCommitted: true,
+				run:             committed,
+				stepCommitted:   true,
+				pendingSteers:   pendingSteers,
+				desiredThinking: desiredThinking,
 			})
 			continue
 		}
 
 		resumable = append(resumable, recoveredRun{
-			run:           leased,
-			steps:         plan.steps,
-			stepCommitted: false,
+			run:             leased,
+			steps:           plan.steps,
+			stepCommitted:   false,
+			pendingSteers:   pendingSteers,
+			desiredThinking: desiredThinking,
 		})
 	}
 	return resumable, nil
@@ -200,19 +217,14 @@ func (r *Runtime) planOrphanRunRecovery(ctx context.Context, run store.Run) (orp
 
 	for _, act := range actions {
 		key := runToolUseKey{stepNo: act.StepNo, toolUseID: act.ToolUseID}
-		u, inUnpaired := unpairedByKey[key]
-		if !inUnpaired {
+		if _, inUnpaired := unpairedByKey[key]; !inUnpaired {
 			if act.State == store.ActionStatePending || act.State == store.ActionStateRunning {
 				// Defensive fallback: unfinished action outside an unpaired step fails safely.
 				return orphanRecoveryPlan{resumable: false}, nil
 			}
 			continue
 		}
-		stepNo := act.StepNo
-		if stepNo <= 0 {
-			stepNo = u.stepNo
-		}
-		stepActions[stepNo] = append(stepActions[stepNo], act)
+		stepActions[act.StepNo] = append(stepActions[act.StepNo], act)
 		matchedUnpaired[key] = struct{}{}
 		if act.State == store.ActionStatePending || act.State == store.ActionStateRunning {
 			needsExecution = true
@@ -358,6 +370,7 @@ func (r *Runtime) enqueueRecoveredRuns(resumable []recoveredRun) <-chan resumabl
 			sessionID:  rec.run.SessionID,
 			runID:      rec.run.ID,
 			runCancel:  runCancel,
+			steerQueue: slices.Clone(rec.pendingSteers),
 			releasedCh: make(chan struct{}),
 		}
 		r.registerActiveSlot(slot)
@@ -430,6 +443,7 @@ func (r *Runtime) executeRecoveredRun(task resumableRunTask) {
 	}
 
 	execOpts := RunExecOptions{
+		DesiredThinking:  task.rec.desiredThinking,
 		DrainSteers:      task.slot.drainSteers,
 		TryBeginFinalize: task.slot.tryBeginFinalize,
 	}
@@ -492,7 +506,11 @@ func (r *Runtime) recoverOneStepActions(ctx context.Context, run store.Run, step
 		switch act.State {
 		case store.ActionStateAccepted, store.ActionStateBlocked:
 			results[slot] = rebuildOrFallbackToolResult(act, r.executor.blobsDir)
-		case store.ActionStatePending:
+		case store.ActionStatePending, store.ActionStateRunning:
+			// Defense-in-depth for Invariant #5 §3.2 #2: never auto-rerun a side-effect running action.
+			if act.State == store.ActionStateRunning && act.SideEffect {
+				return nil, fmt.Errorf("%w: refusing to auto-rerun side-effect running action %s", store.ErrInvalidTransition, act.ID)
+			}
 			item, blockReason, evalErr := r.executor.evaluateAction(ctx, run, slot, act)
 			if evalErr != nil {
 				return nil, evalErr
@@ -507,24 +525,6 @@ func (r *Runtime) recoverOneStepActions(ctx context.Context, run store.Run, step
 			}
 			if item.sideEffect {
 				anySideEffect = true
-			}
-			planned = append(planned, item)
-		case store.ActionStateRunning:
-			// Defense-in-depth for Invariant #5 §3.2 #2: never auto-rerun a side-effect running action.
-			if act.SideEffect {
-				return nil, fmt.Errorf("%w: refusing to auto-rerun side-effect running action %s", store.ErrInvalidTransition, act.ID)
-			}
-			item, blockReason, evalErr := r.executor.evaluateAction(ctx, run, slot, act)
-			if evalErr != nil {
-				return nil, evalErr
-			}
-			if blockReason != "" {
-				blk, err := r.executor.blockAction(ctx, run, act, blockReason)
-				if err != nil {
-					return nil, err
-				}
-				results[slot] = blk
-				continue
 			}
 			planned = append(planned, item)
 		default:
@@ -573,4 +573,64 @@ func rebuildOrFallbackToolResult(act store.Action, blobsDir string) model.Conten
 		}
 	}
 	return blk
+}
+
+func (r *Runtime) loadPendingSteersForRun(ctx context.Context, sessionID, runID string) ([]SteerInput, error) {
+	pending, err := r.store.ListPendingEvents(ctx, sessionID)
+	if err != nil {
+		return nil, err
+	}
+	var steers []SteerInput
+	for _, ev := range pending {
+		if ev.RunID == runID && ev.Type == InboxEventTypeSteer {
+			steers = append(steers, inboxEventToSteerInput(ev))
+		}
+	}
+	return steers, nil
+}
+
+func (r *Runtime) loadDesiredThinkingForRun(ctx context.Context, sessionID, runID string) (model.ThinkingLevel, error) {
+	claimed, err := r.store.ListClaimedEventsByRun(ctx, sessionID, runID)
+	if err != nil {
+		return "", err
+	}
+	return extractBatchDesiredThinking(claimed), nil
+}
+
+// inboxEventToSteerInput decodes a persisted steer event back into a SteerInput for
+// activeSessionSlot.steerQueue so watchSteerCommit observes len(steerQueue) == PendingSteerCount.
+func inboxEventToSteerInput(ev store.InboxEvent) SteerInput {
+	in := SteerInput{EventID: ev.ID}
+	trimmed := bytes.TrimSpace(ev.Payload)
+	var p inboxUserPayload
+	if len(trimmed) > 0 && json.Unmarshal(trimmed, &p) == nil {
+		if p.ThinkingLevel != "" && p.ThinkingLevel.IsValid() {
+			in.ThinkingLevel = p.ThinkingLevel
+		}
+		if len(p.Blocks) > 0 {
+			blocks := make([]model.ContentBlock, len(p.Blocks))
+			for i, blk := range p.Blocks {
+				if blk.Type.IsValid() {
+					blocks[i] = blk.Clone()
+				} else {
+					blocks[i] = model.ContentBlock{
+						Type: model.BlockTypeText,
+						Text: fmt.Sprintf("[unsupported_block:%s]", blk.Type),
+					}
+				}
+			}
+			in.Blocks = blocks
+			return in
+		}
+		if p.Text != "" {
+			in.Text = p.Text
+			return in
+		}
+	}
+	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("{}")) || bytes.Equal(trimmed, []byte("null")) {
+		in.Text = fmt.Sprintf("[empty:%s]", InboxEventTypeSteer)
+		return in
+	}
+	in.Text = string(trimmed)
+	return in
 }

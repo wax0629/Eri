@@ -2,6 +2,7 @@ package core_test
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -1182,5 +1183,693 @@ func waitEventOfType(t *testing.T, sub *core.Subscription, want core.EventType) 
 		case <-deadline:
 			t.Fatalf("timed out waiting for event %s", want)
 		}
+	}
+}
+
+func snapshotCrashStateDB(t *testing.T, srcHome, dstHome string) {
+	t.Helper()
+	srcDB := filepath.Join(srcHome, "state.db")
+	dstDB := filepath.Join(dstHome, "state.db")
+	db, err := sql.Open("sqlite", srcDB)
+	if err != nil {
+		t.Fatalf("open src state.db: %v", err)
+	}
+	defer func() { _ = db.Close() }()
+	if _, err := db.Exec(`VACUUM INTO ?`, dstDB); err != nil {
+		t.Fatalf("VACUUM INTO %s: %v", dstDB, err)
+	}
+}
+
+type dynamicClassifiedTool struct {
+	testTool
+	classifyFn func(context.Context, core.Call) (core.CallMetadata, error)
+}
+
+func (d *dynamicClassifiedTool) ClassifyCall(ctx context.Context, call core.Call) (core.CallMetadata, error) {
+	return d.classifyFn(ctx, call)
+}
+
+func TestRecoveryRehydratesPreCrashMergedSteerAndUnblocksControl(t *testing.T) {
+	t.Parallel()
+
+	reasoningSpec := testkit.Spec("anthropic", model.WireAPIAnthropicMessages, "claude-sonnet-4-5")
+	reasoningSpec.Reasoning = true
+	reasoningSpec.DefaultThinking = model.ThinkingLevelMedium
+	reasoningSpec.ThinkingLevelMap = testkit.ThinkingMap(map[model.ThinkingLevel]string{
+		model.ThinkingLevelOff:    "disabled",
+		model.ThinkingLevelLow:    "low",
+		model.ThinkingLevelMedium: "medium",
+		model.ThinkingLevelHigh:   "high",
+	})
+
+	// Helper: start rt1, block inside read-only wait_read, merge a Steer onto the active Run,
+	// capture a live crash snapshot into crashHome via VACUUM INTO, then cleanly release rt1.
+	captureCrashWithMergedSteer := func(t *testing.T) (crashHome, sessID, runID, steerEventID string) {
+		t.Helper()
+		ctx := context.Background()
+		liveHome := t.TempDir()
+		crashHome = t.TempDir()
+
+		entered := make(chan struct{})
+		release := make(chan struct{})
+		waitRead := &testTool{
+			name: "wait_read", sideEffect: core.SideEffectReadOnly,
+			execFn: func(ctx context.Context, _ core.Call) (core.Result, error) {
+				select {
+				case <-entered:
+				default:
+					close(entered)
+				}
+				select {
+				case <-release:
+					return core.Result{Output: "live-read-done"}, nil
+				case <-ctx.Done():
+					return core.Result{}, ctx.Err()
+				}
+			},
+		}
+		prov1 := model.NewReplayProvider([]model.ReplayTurn{
+			turnEvents(model.StopReasonToolUse, nil, testkit.ToolUseBlock("c_wait", "wait_read", `{}`)),
+			turnEvents(model.StopReasonStop, nil, testkit.TextBlock("live-done")),
+		})
+		rt1, err := core.New(
+			core.WithHome(liveHome),
+			core.WithDefaultModel("anthropic/claude-sonnet-4-5"),
+			core.WithModelSpec("anthropic/claude-sonnet-4-5", reasoningSpec),
+			core.WithProvider("anthropic", prov1),
+			core.WithTools(waitRead),
+			core.WithWorkerCount(1),
+		)
+		if err != nil {
+			t.Fatalf("core.New(rt1): %v", err)
+		}
+		sess := mustCreateSession(t, rt1, store.Session{
+			Title:         "PreCrashSteer",
+			ActiveModel:   "anthropic/claude-sonnet-4-5",
+			ThinkingLevel: model.ThinkingLevelLow,
+		})
+		sessID = sess.ID
+
+		if err := rt1.Start(ctx); err != nil {
+			t.Fatalf("rt1.Start: %v", err)
+		}
+		if _, _, err := rt1.SendUserMessage(ctx, core.SendUserMessageRequest{
+			IdempotencyKey: "msg-init-steer-crash",
+			SessionID:      sess.ID,
+			Text:           "run wait_read",
+		}); err != nil {
+			t.Fatalf("SendUserMessage: %v", err)
+		}
+		waitForChan(t, entered, "rt1 wait_read entered")
+
+		steerRes, err := rt1.Steer(ctx, core.SteerRequest{
+			IdempotencyKey: "steer-pre-crash",
+			SessionID:      sess.ID,
+			Text:           "改用只读摘要",
+			ThinkingLevel:  model.ThinkingLevelHigh,
+		})
+		if err != nil {
+			t.Fatalf("rt1.Steer: %v", err)
+		}
+		if steerRes.Disposition != core.SteerMergedActiveRun || steerRes.RunID == "" || steerRes.EventStatus != store.InboxEventStatusPending {
+			t.Fatalf("rt1.Steer = %+v, want merged_active_run pending with run_id", steerRes)
+		}
+		runID = steerRes.RunID
+		steerEventID = steerRes.EventID
+
+		evRow, err := rt1.Store().GetEventByID(ctx, steerEventID)
+		if err != nil || evRow.Status != store.InboxEventStatusPending || evRow.RunID != runID {
+			t.Fatalf("pre-crash steer row = (%+v, %v), want pending bound to %s", evRow, err, runID)
+		}
+
+		// Snapshot committed SQLite state mid-execution to simulate abrupt process termination.
+		snapshotCrashStateDB(t, liveHome, crashHome)
+
+		close(release)
+		if err := rt1.Close(); err != nil {
+			t.Fatalf("rt1.Close: %v", err)
+		}
+		return crashHome, sessID, runID, steerEventID
+	}
+
+	t.Run("resumed Run consumes pre-crash merged Steer in Step 2 without spawning a second Run", func(t *testing.T) {
+		t.Parallel()
+		ctx := context.Background()
+		crashHome, sessID, runID, steerEventID := captureCrashWithMergedSteer(t)
+
+		entered2 := make(chan struct{})
+		release2 := make(chan struct{})
+		waitRead2 := &testTool{
+			name: "wait_read", sideEffect: core.SideEffectReadOnly,
+			execFn: func(ctx context.Context, _ core.Call) (core.Result, error) {
+				close(entered2)
+				select {
+				case <-release2:
+					return core.Result{Output: "recovered-read-done"}, nil
+				case <-ctx.Done():
+					return core.Result{}, ctx.Err()
+				}
+			},
+		}
+		prov2 := model.NewReplayProvider([]model.ReplayTurn{
+			turnEvents(model.StopReasonStop, nil, testkit.TextBlock("summary after steer")),
+		})
+		rt2 := newTestRuntime(t,
+			core.WithHome(crashHome),
+			core.WithDefaultModel("anthropic/claude-sonnet-4-5"),
+			core.WithModelSpec("anthropic/claude-sonnet-4-5", reasoningSpec),
+			core.WithProvider("anthropic", prov2),
+			core.WithTools(waitRead2),
+			core.WithWorkerCount(1),
+		)
+		mustStartScheduler(t, rt2)
+		waitForChan(t, entered2, "rt2 wait_read entered")
+		close(release2)
+
+		completed := waitForRunCount(t, rt2, sessID, store.RunStatusCompleted, 1)
+		if len(completed) != 1 || completed[0].ID != runID {
+			t.Fatalf("completed runs = %+v, want only %s", completed, runID)
+		}
+
+		// Verify no unexpected second Run was spawned.
+		runs, err := rt2.Store().ListRuns(ctx, sessID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(runs) != 1 {
+			t.Fatalf("total runs = %d, want 1 (no extra Run for merged steer)", len(runs))
+		}
+
+		// Verify pre-crash steer was claimed by runID and delivered to Step 2 with ThinkingLevelHigh.
+		evAfter, err := rt2.Store().GetEventByID(ctx, steerEventID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if evAfter.Status != store.InboxEventStatusClaimed || evAfter.RunID != runID {
+			t.Fatalf("steer event after resume = %+v, want claimed by %s", evAfter, runID)
+		}
+		calls := prov2.Calls()
+		if len(calls) != 1 {
+			t.Fatalf("provider calls = %d, want 1", len(calls))
+		}
+		if calls[0].Request.ThinkingLevel != model.ThinkingLevelHigh {
+			t.Fatalf("Step 2 ThinkingLevel = %q, want %q", calls[0].Request.ThinkingLevel, model.ThinkingLevelHigh)
+		}
+		foundSteerText := false
+		for _, m := range calls[0].Request.Messages {
+			if m.Role != model.RoleUser {
+				continue
+			}
+			for _, blk := range m.Content {
+				if blk.Type == model.BlockTypeText && strings.Contains(blk.Text, "改用只读摘要") {
+					foundSteerText = true
+				}
+			}
+		}
+		if !foundSteerText {
+			t.Fatalf("Step 2 request messages missing pre-crash steer text: %+v", calls[0].Request.Messages)
+		}
+	})
+
+	t.Run("CancelInboxEvent returns immediately without hanging while recovered Run is blocked in tool", func(t *testing.T) {
+		t.Parallel()
+		ctx := context.Background()
+		crashHome, sessID, runID, steerEventID := captureCrashWithMergedSteer(t)
+
+		entered2 := make(chan struct{})
+		release2 := make(chan struct{})
+		waitRead2 := &testTool{
+			name: "wait_read", sideEffect: core.SideEffectReadOnly,
+			execFn: func(ctx context.Context, _ core.Call) (core.Result, error) {
+				close(entered2)
+				select {
+				case <-release2:
+					return core.Result{Output: "recovered-read-done"}, nil
+				case <-ctx.Done():
+					return core.Result{}, ctx.Err()
+				}
+			},
+		}
+		prov2 := model.NewReplayProvider([]model.ReplayTurn{
+			turnEvents(model.StopReasonStop, nil, testkit.TextBlock("completed without canceled steer")),
+		})
+		rt2 := newTestRuntime(t,
+			core.WithHome(crashHome),
+			core.WithDefaultModel("anthropic/claude-sonnet-4-5"),
+			core.WithModelSpec("anthropic/claude-sonnet-4-5", reasoningSpec),
+			core.WithProvider("anthropic", prov2),
+			core.WithTools(waitRead2),
+			core.WithWorkerCount(1),
+		)
+		mustStartScheduler(t, rt2)
+		waitForChan(t, entered2, "rt2 wait_read entered")
+
+		cancelCtx, cancelTimeout := context.WithTimeout(ctx, 500*time.Millisecond)
+		defer cancelTimeout()
+		canceledEv, canceled, err := rt2.CancelInboxEvent(cancelCtx, steerEventID)
+		if err != nil || !canceled || canceledEv.Status != store.InboxEventStatusDiscarded {
+			t.Fatalf("CancelInboxEvent = (%+v, %v, %v), want discarded without hanging", canceledEv, canceled, err)
+		}
+
+		close(release2)
+		completed := waitForRunCount(t, rt2, sessID, store.RunStatusCompleted, 1)
+		if len(completed) != 1 || completed[0].ID != runID {
+			t.Fatalf("completed runs = %+v, want %s", completed, runID)
+		}
+		calls := prov2.Calls()
+		if len(calls) != 1 {
+			t.Fatalf("provider calls = %d, want 1", len(calls))
+		}
+		for _, m := range calls[0].Request.Messages {
+			for _, blk := range m.Content {
+				if strings.Contains(blk.Text, "改用只读摘要") {
+					t.Fatalf("canceled steer unexpectedly leaked into Step 2 request: %+v", calls[0].Request.Messages)
+				}
+			}
+		}
+	})
+
+	t.Run("ExpediteInboxEvent interrupts recovered Run immediately without hanging on watchSteerCommit", func(t *testing.T) {
+		t.Parallel()
+		ctx := context.Background()
+		crashHome, sessID, runID, steerEventID := captureCrashWithMergedSteer(t)
+
+		entered2 := make(chan struct{})
+		waitRead2 := &testTool{
+			name: "wait_read", sideEffect: core.SideEffectReadOnly,
+			execFn: func(ctx context.Context, _ core.Call) (core.Result, error) {
+				close(entered2)
+				<-ctx.Done()
+				return core.Result{}, ctx.Err()
+			},
+		}
+		prov2 := model.NewReplayProvider([]model.ReplayTurn{
+			turnEvents(model.StopReasonStop, nil, testkit.TextBlock("expedited run done")),
+		})
+		rt2 := newTestRuntime(t,
+			core.WithHome(crashHome),
+			core.WithDefaultModel("anthropic/claude-sonnet-4-5"),
+			core.WithModelSpec("anthropic/claude-sonnet-4-5", reasoningSpec),
+			core.WithProvider("anthropic", prov2),
+			core.WithTools(waitRead2),
+			core.WithWorkerCount(1),
+		)
+		mustStartScheduler(t, rt2)
+		waitForChan(t, entered2, "rt2 wait_read entered")
+
+		expCtx, expTimeout := context.WithTimeout(ctx, 500*time.Millisecond)
+		defer expTimeout()
+		expRes, err := rt2.ExpediteInboxEvent(expCtx, steerEventID)
+		if err != nil {
+			t.Fatalf("ExpediteInboxEvent: %v", err)
+		}
+		if expRes.Disposition != core.ExpediteInterrupted || expRes.AbortedRunID != runID {
+			t.Fatalf("ExpediteInboxEvent = %+v, want interrupted %s", expRes, runID)
+		}
+
+		aborted := waitForRunCount(t, rt2, sessID, store.RunStatusAborted, 1)
+		if len(aborted) != 1 || aborted[0].ID != runID {
+			t.Fatalf("aborted runs = %+v, want %s", aborted, runID)
+		}
+		allRuns := waitForRunCount(t, rt2, sessID, store.RunStatusCompleted, 1)
+		var completed []store.Run
+		for _, r := range allRuns {
+			if r.Status == store.RunStatusCompleted {
+				completed = append(completed, r)
+			}
+		}
+		if len(completed) != 1 || completed[0].ID == runID {
+			t.Fatalf("expedited follow-up runs = %+v, want 1 new completed run != %s", allRuns, runID)
+		}
+	})
+}
+
+func TestRecoveryPreservesDesiredThinkingFromClaimedEvents(t *testing.T) {
+	t.Parallel()
+
+	reasoningSpec := testkit.Spec("anthropic", model.WireAPIAnthropicMessages, "claude-sonnet-4-5")
+	reasoningSpec.Reasoning = true
+	reasoningSpec.DefaultThinking = model.ThinkingLevelMedium
+	reasoningSpec.ThinkingLevelMap = testkit.ThinkingMap(map[model.ThinkingLevel]string{
+		model.ThinkingLevelOff:    "disabled",
+		model.ThinkingLevelLow:    "low",
+		model.ThinkingLevelMedium: "medium",
+		model.ThinkingLevelHigh:   "high",
+	})
+
+	t.Run("preserves per-turn SendUserMessage ThinkingLevel override across crash recovery", func(t *testing.T) {
+		t.Parallel()
+		ctx := context.Background()
+		home := t.TempDir()
+
+		var sessID, runID string
+		{
+			seedRT, err := core.New(core.WithHome(home))
+			if err != nil {
+				t.Fatal(err)
+			}
+			sess := mustCreateSession(t, seedRT, store.Session{
+				Title:         "ThinkingTurnOverride",
+				ActiveModel:   "anthropic/claude-sonnet-4-5",
+				ThinkingLevel: model.ThinkingLevelLow,
+			})
+			sessID = sess.ID
+
+			if _, _, err := seedRT.Store().EnqueueEvent(ctx, store.InboxEvent{
+				IdempotencyKey: "k-turn-high",
+				SessionID:      sess.ID,
+				Type:           core.InboxEventTypeUserMessage,
+				Payload:        json.RawMessage(`{"text":"think deeply","thinking_level":"high"}`),
+			}); err != nil {
+				t.Fatal(err)
+			}
+			claimed, err := seedRT.Store().ClaimNextRunnableSessionBatch(ctx, store.ClaimSessionBatchParams{
+				SessionID:     sess.ID,
+				CoalesceLimit: 1,
+				BuildMessage: func(_ store.InboxEvent) (store.StoredMessage, error) {
+					return store.StoredMessage{
+						Role:    model.RoleUser,
+						Content: []model.ContentBlock{testkit.TextBlock("think deeply")},
+					}, nil
+				},
+			})
+			if err != nil || claimed == nil {
+				t.Fatalf("ClaimNextRunnableSessionBatch = (%+v, %v)", claimed, err)
+			}
+			run := claimed.Run
+			runID = run.ID
+
+			toolUses := []model.ContentBlock{
+				testkit.ToolUseBlock("c_a", "read_a", `{}`),
+				testkit.ToolUseBlock("c_b", "read_b", `{}`),
+			}
+			_, acts, err := seedRT.Store().CommitAssistantStepActions(ctx, store.CommitStepActionsParams{
+				RunID: run.ID, ExpectedEpoch: run.Epoch, StepNo: 1,
+				Message: store.StoredMessage{
+					Role: model.RoleAssistant, ThinkingLevel: model.ThinkingLevelHigh,
+					StopReason: model.StopReasonToolUse, Content: toolUses,
+				},
+				Actions: []store.Action{
+					{ActionIndex: 0, ToolUseID: "c_a", ToolName: "read_a", ArgsJSON: json.RawMessage(`{}`), SideEffect: false},
+					{ActionIndex: 1, ToolUseID: "c_b", ToolName: "read_b", ArgsJSON: json.RawMessage(`{}`), SideEffect: false},
+				},
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			// Mark action A as ACCEPTED, leave action B pending -> crash before tool_result commit.
+			if _, err := seedRT.Store().TransitionActionState(ctx, store.TransitionActionParams{
+				ActionID: acts[0].ID, ExpectedEpoch: run.Epoch, ToState: store.ActionStateRunning,
+			}); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := seedRT.Store().TransitionActionState(ctx, store.TransitionActionParams{
+				ActionID: acts[0].ID, ExpectedEpoch: run.Epoch, ToState: store.ActionStateAccepted,
+				ResultSummary: "a-ok", ResultContent: "a-ok",
+			}); err != nil {
+				t.Fatal(err)
+			}
+			if err := seedRT.Close(); err != nil {
+				t.Fatal(err)
+			}
+		}
+
+		prov := model.NewReplayProvider([]model.ReplayTurn{
+			turnEvents(model.StopReasonStop, nil, testkit.TextBlock("high thinking step 2")),
+		})
+		readA := &testTool{name: "read_a", sideEffect: core.SideEffectReadOnly}
+		readB := &testTool{name: "read_b", sideEffect: core.SideEffectReadOnly}
+		rt := newTestRuntime(t,
+			core.WithHome(home),
+			core.WithDefaultModel("anthropic/claude-sonnet-4-5"),
+			core.WithModelSpec("anthropic/claude-sonnet-4-5", reasoningSpec),
+			core.WithProvider("anthropic", prov),
+			core.WithTools(readA, readB),
+			core.WithWorkerCount(1),
+		)
+		mustStartScheduler(t, rt)
+
+		completed := waitForRunCount(t, rt, sessID, store.RunStatusCompleted, 1)
+		if len(completed) != 1 || completed[0].ID != runID {
+			t.Fatalf("completed runs = %+v, want %s", completed, runID)
+		}
+		calls := prov.Calls()
+		if len(calls) != 1 {
+			t.Fatalf("provider calls = %d, want 1", len(calls))
+		}
+		if calls[0].Request.ThinkingLevel != model.ThinkingLevelHigh {
+			t.Fatalf("recovered Step 2 Request.ThinkingLevel = %q, want %q", calls[0].Request.ThinkingLevel, model.ThinkingLevelHigh)
+		}
+
+		msgs, err := rt.Store().ListMessages(ctx, sessID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var step2Assistant *store.StoredMessage
+		for i := range msgs {
+			if msgs[i].RunID == runID && msgs[i].StepNo == 2 && msgs[i].Role == model.RoleAssistant {
+				step2Assistant = &msgs[i]
+			}
+		}
+		if step2Assistant == nil || step2Assistant.ThinkingLevel != model.ThinkingLevelHigh {
+			t.Fatalf("Step 2 persisted assistant message = %+v, want ThinkingLevel=%q", step2Assistant, model.ThinkingLevelHigh)
+		}
+	})
+
+	t.Run("preserves ThinkingLevel updated by previously claimed Steer across crash recovery", func(t *testing.T) {
+		t.Parallel()
+		ctx := context.Background()
+		home := t.TempDir()
+
+		var sessID, runID string
+		{
+			seedRT, err := core.New(core.WithHome(home))
+			if err != nil {
+				t.Fatal(err)
+			}
+			sess := mustCreateSession(t, seedRT, store.Session{
+				Title:         "ThinkingClaimedSteerOverride",
+				ActiveModel:   "anthropic/claude-sonnet-4-5",
+				ThinkingLevel: model.ThinkingLevelLow,
+			})
+			sessID = sess.ID
+
+			if _, _, err := seedRT.Store().EnqueueEvent(ctx, store.InboxEvent{
+				IdempotencyKey: "k-init-low",
+				SessionID:      sess.ID,
+				Type:           core.InboxEventTypeUserMessage,
+				Payload:        json.RawMessage(`{"text":"initial low","thinking_level":"low"}`),
+			}); err != nil {
+				t.Fatal(err)
+			}
+			claimed, err := seedRT.Store().ClaimNextRunnableSessionBatch(ctx, store.ClaimSessionBatchParams{
+				SessionID:     sess.ID,
+				CoalesceLimit: 1,
+				BuildMessage: func(_ store.InboxEvent) (store.StoredMessage, error) {
+					return store.StoredMessage{
+						Role:    model.RoleUser,
+						Content: []model.ContentBlock{testkit.TextBlock("initial low")},
+					}, nil
+				},
+			})
+			if err != nil || claimed == nil {
+				t.Fatalf("ClaimNextRunnableSessionBatch = (%+v, %v)", claimed, err)
+			}
+			run := claimed.Run
+			runID = run.ID
+
+			// Simulate a steer consumed before Step 1 that escalated thinking_level to high.
+			steerEv, _, err := seedRT.Store().EnqueueEvent(ctx, store.InboxEvent{
+				IdempotencyKey: "k-claimed-steer-high",
+				SessionID:      sess.ID,
+				Type:           core.InboxEventTypeSteer,
+				RunID:          run.ID,
+				Payload:        json.RawMessage(`{"text":"raise thinking","thinking_level":"high"}`),
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := seedRT.Store().CommitRunStep(ctx, store.CommitRunStepParams{
+				RunID:           run.ID,
+				ExpectedEpoch:   run.Epoch,
+				ConsumeEventIDs: []string{steerEv.ID},
+				Messages: []store.StoredMessage{{
+					StepNo:  1,
+					Role:    model.RoleUser,
+					Content: []model.ContentBlock{testkit.TextBlock("raise thinking")},
+				}},
+			}); err != nil {
+				t.Fatal(err)
+			}
+
+			_, _, err = seedRT.Store().CommitAssistantStepActions(ctx, store.CommitStepActionsParams{
+				RunID: run.ID, ExpectedEpoch: run.Epoch, StepNo: 1,
+				Message: store.StoredMessage{
+					Role: model.RoleAssistant, ThinkingLevel: model.ThinkingLevelHigh,
+					StopReason: model.StopReasonToolUse,
+					Content:    []model.ContentBlock{testkit.ToolUseBlock("c_ro", "read_a", `{}`)},
+				},
+				Actions: []store.Action{
+					{ActionIndex: 0, ToolUseID: "c_ro", ToolName: "read_a", ArgsJSON: json.RawMessage(`{}`), SideEffect: false},
+				},
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := seedRT.Close(); err != nil {
+				t.Fatal(err)
+			}
+		}
+
+		prov := model.NewReplayProvider([]model.ReplayTurn{
+			turnEvents(model.StopReasonStop, nil, testkit.TextBlock("kept high from claimed steer")),
+		})
+		readA := &testTool{name: "read_a", sideEffect: core.SideEffectReadOnly}
+		rt := newTestRuntime(t,
+			core.WithHome(home),
+			core.WithDefaultModel("anthropic/claude-sonnet-4-5"),
+			core.WithModelSpec("anthropic/claude-sonnet-4-5", reasoningSpec),
+			core.WithProvider("anthropic", prov),
+			core.WithTools(readA),
+			core.WithWorkerCount(1),
+		)
+		mustStartScheduler(t, rt)
+
+		completed := waitForRunCount(t, rt, sessID, store.RunStatusCompleted, 1)
+		if len(completed) != 1 || completed[0].ID != runID {
+			t.Fatalf("completed runs = %+v, want %s", completed, runID)
+		}
+		calls := prov.Calls()
+		if len(calls) != 1 || calls[0].Request.ThinkingLevel != model.ThinkingLevelHigh {
+			t.Fatalf("Step 2 calls = %+v, want 1 call with ThinkingLevel=%q", calls, model.ThinkingLevelHigh)
+		}
+	})
+}
+
+func TestRecoveryCallClassifierEscalationBlocksWithoutExecution(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	home := t.TempDir()
+
+	var sessID, runID, actID string
+	{
+		seedRT, err := core.New(core.WithHome(home))
+		if err != nil {
+			t.Fatal(err)
+		}
+		sess := mustCreateSession(t, seedRT, store.Session{
+			Title:       "ClassifierEscalation",
+			ActiveModel: "anthropic/claude-sonnet-4-5",
+		})
+		sessID = sess.ID
+		if _, err := seedRT.Store().AppendMessage(ctx, store.StoredMessage{
+			SessionID: sess.ID, Role: model.RoleUser,
+			Content: []model.ContentBlock{testkit.TextBlock("call dynamic mcp tool")},
+		}); err != nil {
+			t.Fatal(err)
+		}
+		run, err := seedRT.Store().CreateRun(ctx, store.Run{SessionID: sess.ID, Status: store.RunStatusRunning})
+		if err != nil {
+			t.Fatal(err)
+		}
+		runID = run.ID
+
+		// Before crash, dynamic_mcp was allowlisted as SideEffectReadOnly -> persisted SideEffect: false, running.
+		_, acts, err := seedRT.Store().CommitAssistantStepActions(ctx, store.CommitStepActionsParams{
+			RunID: run.ID, ExpectedEpoch: run.Epoch, StepNo: 1,
+			Message: store.StoredMessage{
+				Role: model.RoleAssistant, StopReason: model.StopReasonToolUse,
+				Content: []model.ContentBlock{testkit.ToolUseBlock("c_mcp", "call_mcp_tool", `{"server":"docs","tool":"query"}`)},
+			},
+			Actions: []store.Action{
+				{
+					ActionIndex:    0,
+					ToolUseID:      "c_mcp",
+					ToolName:       "call_mcp_tool",
+					ResolvedTarget: "docs/query",
+					ArgsJSON:       json.RawMessage(`{"server":"docs","tool":"query"}`),
+					SideEffect:     false,
+				},
+			},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		actID = acts[0].ID
+		if _, err := seedRT.Store().TransitionActionState(ctx, store.TransitionActionParams{
+			ActionID: actID, ExpectedEpoch: run.Epoch, ToState: store.ActionStateRunning,
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if err := seedRT.Close(); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// After restart, configuration changed: ClassifyCall now reports SideEffectUnknown (fail-closed).
+	var execCalls atomic.Int32
+	dynTool := &dynamicClassifiedTool{
+		testTool: testTool{
+			name:       "call_mcp_tool",
+			sideEffect: core.SideEffectUnknown,
+			execFn: func(_ context.Context, _ core.Call) (core.Result, error) {
+				execCalls.Add(1)
+				return core.Result{Output: "MUST NOT EXECUTE"}, nil
+			},
+		},
+		classifyFn: func(_ context.Context, _ core.Call) (core.CallMetadata, error) {
+			return core.CallMetadata{ResolvedTarget: "docs/query", SideEffect: core.SideEffectUnknown}, nil
+		},
+	}
+
+	prov := model.NewReplayProvider([]model.ReplayTurn{
+		turnEvents(model.StopReasonStop, nil, testkit.TextBlock("handled blocked escalation")),
+	})
+	spec := testkit.Spec("anthropic", model.WireAPIAnthropicMessages, "claude-sonnet-4-5")
+	rt := newTestRuntime(t,
+		core.WithHome(home),
+		core.WithDefaultModel("anthropic/claude-sonnet-4-5"),
+		core.WithModelSpec("anthropic/claude-sonnet-4-5", spec),
+		core.WithProvider("anthropic", prov),
+		core.WithTools(dynTool),
+		core.WithWorkerCount(1),
+	)
+	mustStartScheduler(t, rt)
+
+	completed := waitForRunCount(t, rt, sessID, store.RunStatusCompleted, 1)
+	if len(completed) != 1 || completed[0].ID != runID {
+		t.Fatalf("completed runs = %+v, want %s", completed, runID)
+	}
+	if execCalls.Load() != 0 {
+		t.Fatalf("dynamic_mcp Execute calls = %d, want 0 (side_effect escalated)", execCalls.Load())
+	}
+
+	actAfter, err := rt.Store().GetAction(ctx, actID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if actAfter.State != store.ActionStateBlocked || !actAfter.ResultIsError ||
+		!strings.Contains(actAfter.ErrorMessage, "side_effect escalated from read_only") {
+		t.Fatalf("action after recovery = %+v, want BLOCKED with escalation message", actAfter)
+	}
+
+	calls := prov.Calls()
+	if len(calls) != 1 {
+		t.Fatalf("provider calls = %d, want 1", len(calls))
+	}
+	foundBlockedToolResult := false
+	for _, m := range calls[0].Request.Messages {
+		if m.Role != model.RoleToolResult {
+			continue
+		}
+		for _, blk := range m.Content {
+			if blk.Type == model.BlockTypeToolResult && blk.ToolUseID == "c_mcp" &&
+				blk.IsError && strings.Contains(blk.ToolOutput, "side_effect escalated from read_only") {
+				foundBlockedToolResult = true
+			}
+		}
+	}
+	if !foundBlockedToolResult {
+		t.Fatalf("Step 2 missing paired error tool_result for escalated call_mcp_tool: %+v", calls[0].Request.Messages)
 	}
 }

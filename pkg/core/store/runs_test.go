@@ -595,3 +595,85 @@ func TestStoreResolveUnknownAction(t *testing.T) {
 		t.Fatalf("ForkSession after resolving all UNKNOWN actions = (%+v, %v), want success", forked, err)
 	}
 }
+
+func TestStoreListClaimedEventsByRun(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	st := openTestStore(t)
+
+	if _, err := st.ListClaimedEventsByRun(ctx, "", "run_1"); !errors.Is(err, store.ErrInvalidInput) {
+		t.Fatalf("missing session_id err = %v, want ErrInvalidInput", err)
+	}
+	if _, err := st.ListClaimedEventsByRun(ctx, "sess_1", ""); !errors.Is(err, store.ErrInvalidInput) {
+		t.Fatalf("missing run_id err = %v, want ErrInvalidInput", err)
+	}
+
+	_, sess := seedProjectSession(t, st)
+	ev1, _, err := st.EnqueueEvent(ctx, store.InboxEvent{
+		IdempotencyKey: "k-init",
+		SessionID:      sess.ID,
+		Type:           "user_message",
+		Payload:        json.RawMessage(`{"text":"hello","thinking_level":"low"}`),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	batch1, err := st.ClaimNextRunnableSessionBatch(ctx, store.ClaimSessionBatchParams{
+		SessionID: sess.ID, CoalesceLimit: 1,
+	})
+	if err != nil || batch1 == nil {
+		t.Fatalf("ClaimNextRunnableSessionBatch(1) = (%+v, %v)", batch1, err)
+	}
+	run1 := batch1.Run
+
+	// Enqueue and consume a steer onto run1; enqueue another steer that remains pending, plus a discarded steer.
+	steerClaimed, _, err := st.EnqueueEvent(ctx, store.InboxEvent{
+		IdempotencyKey: "k-steer-claimed",
+		SessionID:      sess.ID,
+		Type:           "steer",
+		RunID:          run1.ID,
+		Payload:        json.RawMessage(`{"text":"go deeper","thinking_level":"high"}`),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	steerPending, _, err := st.EnqueueEvent(ctx, store.InboxEvent{
+		IdempotencyKey: "k-steer-pending",
+		SessionID:      sess.ID,
+		Type:           "steer",
+		RunID:          run1.ID,
+		Payload:        json.RawMessage(`{"text":"still pending"}`),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	steerDiscarded, _, err := st.EnqueueEvent(ctx, store.InboxEvent{
+		IdempotencyKey: "k-steer-discarded",
+		SessionID:      sess.ID,
+		Type:           "steer",
+		RunID:          run1.ID,
+		Payload:        json.RawMessage(`{"text":"cancel me"}`),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, canceled, err := st.CancelInboxEvent(ctx, steerDiscarded.ID); err != nil || !canceled {
+		t.Fatalf("CancelInboxEvent = (%v, %v)", canceled, err)
+	}
+	if _, err := st.CommitRunStep(ctx, store.CommitRunStepParams{
+		RunID:           run1.ID,
+		ExpectedEpoch:   run1.Epoch,
+		ConsumeEventIDs: []string{steerClaimed.ID},
+	}); err != nil {
+		t.Fatalf("CommitRunStep(consume steer): %v", err)
+	}
+
+	got, err := st.ListClaimedEventsByRun(ctx, sess.ID, run1.ID)
+	if err != nil {
+		t.Fatalf("ListClaimedEventsByRun: %v", err)
+	}
+	if len(got) != 2 || got[0].ID != ev1.ID || got[1].ID != steerClaimed.ID {
+		t.Fatalf("ListClaimedEventsByRun = %+v, want [%s, %s] (excluding pending %s and discarded %s)",
+			got, ev1.ID, steerClaimed.ID, steerPending.ID, steerDiscarded.ID)
+	}
+}
