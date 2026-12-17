@@ -221,12 +221,23 @@ func WithSystemPrompt(prompt string) Option {
 }
 
 // WithMaxSteps sets the maximum number of steps per Run (must be > 0; defaults to DefaultMaxSteps).
+// Calling WithMaxSteps after WithUnlimitedSteps restores a finite hard step cap.
 func WithMaxSteps(n int) Option {
 	return func(c *Config) error {
 		if n <= 0 {
 			return fmt.Errorf("%w: max steps must be > 0, got %d", ErrInvalidConfig, n)
 		}
 		c.maxSteps = n
+		return nil
+	}
+}
+
+// WithUnlimitedSteps disables the default 32-step per-Run hard limit (setting MaxSteps to 0).
+// Runs then continue without a built-in step cap until natural completion, an explicit
+// WithMaxSteps override, a Watchdog LoopHook halt, or user Abort.
+func WithUnlimitedSteps() Option {
+	return func(c *Config) error {
+		c.maxSteps = 0
 		return nil
 	}
 }

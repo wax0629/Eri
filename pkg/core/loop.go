@@ -160,7 +160,7 @@ func (r *Runtime) executeRun(ctx context.Context, run store.Run, opts RunExecOpt
 	}
 
 	maxSteps := r.maxSteps
-	if maxSteps <= 0 {
+	if maxSteps < 0 {
 		maxSteps = DefaultMaxSteps
 	}
 	activeOpts := opts
@@ -180,7 +180,7 @@ func (r *Runtime) executeStep(ctx context.Context, run store.Run, maxSteps int, 
 		return out, false, err
 	}
 	stepNo := run.CurrentStep + 1
-	if stepNo > maxSteps {
+	if maxSteps > 0 && stepNo > maxSteps {
 		out, err := r.failRun(ctx, run, "", fmt.Sprintf("max steps exceeded (%d)", maxSteps), nil, nil)
 		return out, false, err
 	}
@@ -341,7 +341,7 @@ func (r *Runtime) handleStopBranch(
 	run = commitRes.Run
 	nextStep := stepNo + 1
 
-	if nextStep <= maxSteps {
+	if maxSteps <= 0 || nextStep <= maxSteps {
 		if steers := drainSteers(opts.DrainSteers); len(steers) > 0 {
 			applySteerThinking(opts, steers)
 			var appended bool
@@ -364,7 +364,7 @@ func (r *Runtime) handleStopBranch(
 		return out, false, err
 	}
 	if opts.TryBeginFinalize != nil {
-		if nextStep > maxSteps {
+		if maxSteps > 0 && nextStep > maxSteps {
 			// Run already reached maxSteps and converged naturally on StopReasonStop.
 			// Close it as completed without injecting another step so pending steers
 			// stay in event_inbox and seamlessly start the next Run with a fresh budget.
@@ -452,7 +452,7 @@ func (r *Runtime) runBeforeRunEndHooks(
 
 func (r *Runtime) handleLengthBranch(ctx context.Context, run store.Run, stepNo, maxSteps int, msg store.StoredMessage) (store.Run, bool, error) {
 	toolUses := extractToolUseBlocks(msg.Content)
-	reachedLimit := stepNo >= maxSteps
+	reachedLimit := maxSteps > 0 && stepNo >= maxSteps
 
 	durableMsgs := make([]store.StoredMessage, 0, 2)
 	durableMsgs = append(durableMsgs, msg)

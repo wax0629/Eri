@@ -945,12 +945,13 @@ func TestSchedulerInjectedLockBorrowingOrphanRecoveryValidationAndEventOrder(t *
 		}
 	})
 
-	t.Run("Start recovers orphan running and queued Runs with full action reconciliation and ForkSession integrity", func(t *testing.T) {
+	t.Run("Start recovers orphan running and queued Runs with per-action reconciliation, resume, and ForkSession integrity", func(t *testing.T) {
 		t.Parallel()
 		prov := model.NewReplayProvider([]model.ReplayTurn{
-			turnEvents(model.StopReasonStop, nil, testkit.TextBlock("side-effect session ok")),
-			turnEvents(model.StopReasonStop, nil, testkit.TextBlock("forkable session ok")),
-			turnEvents(model.StopReasonStop, nil, testkit.TextBlock("queued session ok")),
+			turnEvents(model.StopReasonStop, nil, testkit.TextBlock("turn-1 ok")),
+			turnEvents(model.StopReasonStop, nil, testkit.TextBlock("turn-2 ok")),
+			turnEvents(model.StopReasonStop, nil, testkit.TextBlock("turn-3 ok")),
+			turnEvents(model.StopReasonStop, nil, testkit.TextBlock("turn-4 ok")),
 		})
 		rt := newSchedulerTestRuntime(t, prov, core.WithWorkerCount(1))
 		ctx := context.Background()
@@ -991,8 +992,9 @@ func TestSchedulerInjectedLockBorrowingOrphanRecoveryValidationAndEventOrder(t *
 		}
 
 		// Session 2: orphan running Run with mixed read-only actions (ACCEPTED + running + pending).
-		// Recovery must rebuild ACCEPTED output, mark running/pending read-only actions BLOCKED,
-		// append a paired RoleToolResult message, and keep subsequent ForkSession healthy.
+		// Under Slice 2C per-action recovery, there is no side-effect running/UNKNOWN action so the
+		// Run resumes: ACCEPTED output is reused, unregistered read_file actions transition to BLOCKED,
+		// paired RoleToolResult is committed, the Run completes, and ForkSession stays healthy.
 		forkSess := mustCreateSession(t, rt, store.Session{Title: "CrashForkIntegrity"})
 		forkOrphan, err := rt.Store().CreateRun(ctx, store.Run{SessionID: forkSess.ID, Status: store.RunStatusRunning})
 		if err != nil {
@@ -1048,14 +1050,15 @@ func TestSchedulerInjectedLockBorrowingOrphanRecoveryValidationAndEventOrder(t *
 		mustSendMsg(t, rt, queuedSess.ID, "after-crash-queued", "continue queued session")
 		mustStartScheduler(t, rt)
 
-		// All 3 sessions must recover and complete their fresh Runs.
+		// All 3 sessions recover: sideOrphan & queuedOrphan fail (0 replays), while forkOrphan
+		// seamlessly resumes to completion before its fresh inbox Run also completes.
 		sideRuns := waitForRunCount(t, rt, sideSess.ID, store.RunStatusCompleted, 1)
-		forkRuns := waitForRunCount(t, rt, forkSess.ID, store.RunStatusCompleted, 1)
+		forkRuns := waitForRunCount(t, rt, forkSess.ID, store.RunStatusCompleted, 2)
 		queuedRuns := waitForRunCount(t, rt, queuedSess.ID, store.RunStatusCompleted, 1)
 		if len(sideRuns) != 2 || sideRuns[0].ID != sideOrphan.ID || sideRuns[0].Status != store.RunStatusFailed || sideRuns[1].Status != store.RunStatusCompleted {
 			t.Fatalf("sideRuns = %+v", sideRuns)
 		}
-		if len(forkRuns) != 2 || forkRuns[0].ID != forkOrphan.ID || forkRuns[0].Status != store.RunStatusFailed || forkRuns[1].Status != store.RunStatusCompleted {
+		if len(forkRuns) != 2 || forkRuns[0].ID != forkOrphan.ID || forkRuns[0].Status != store.RunStatusCompleted || forkRuns[1].Status != store.RunStatusCompleted {
 			t.Fatalf("forkRuns = %+v", forkRuns)
 		}
 		if len(queuedRuns) != 2 || queuedRuns[0].ID != queuedOrphan.ID || queuedRuns[0].Status != store.RunStatusFailed || queuedRuns[1].Status != store.RunStatusCompleted {
@@ -1106,8 +1109,8 @@ func TestSchedulerInjectedLockBorrowingOrphanRecoveryValidationAndEventOrder(t *
 		if err != nil || forked.ParentSessionID != forkSess.ID {
 			t.Fatalf("ForkSession after orphan recovery = (%+v, %v), want success", forked, err)
 		}
-		if len(prov.Calls()) != 3 {
-			t.Fatalf("provider calls = %d, want 3 (orphan runs must never replay)", len(prov.Calls()))
+		if len(prov.Calls()) != 4 {
+			t.Fatalf("provider calls = %d, want 4 (1 resumed forkOrphan + 3 new runs; sideOrphan & queuedOrphan must not replay)", len(prov.Calls()))
 		}
 	})
 

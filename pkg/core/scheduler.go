@@ -120,7 +120,8 @@ func (r *Runtime) Start(ctx context.Context) error {
 		acquiredOwnedLock = lock
 	}
 
-	if err := r.recoverOrphanActiveRuns(ctx); err != nil {
+	resumable, err := r.recoverOrphanActiveRuns(ctx)
+	if err != nil {
 		if acquiredOwnedLock != nil {
 			_ = acquiredOwnedLock.Release()
 		}
@@ -137,9 +138,10 @@ func (r *Runtime) Start(ctx context.Context) error {
 	r.intakeCtx, r.stopIntake = context.WithCancel(r.workerRunCtx)
 	r.schedStarted = true
 
+	resumeCh := r.enqueueRecoveredRuns(resumable)
 	for range r.workerCount {
 		r.workerWG.Add(1)
-		go r.workerLoop()
+		go r.workerLoop(resumeCh)
 	}
 	return nil
 }
@@ -294,13 +296,14 @@ func (r *Runtime) publishSessionLifecycleEvent(action string, sess store.Session
 	})
 }
 
-func (r *Runtime) workerLoop() {
+func (r *Runtime) workerLoop(resumeCh <-chan resumableRunTask) {
 	defer r.workerWG.Done()
 
 	if r.schedulerReady != nil {
 		select {
 		case <-r.schedulerReady:
 		case <-r.intakeCtx.Done():
+			r.drainRecoveredRuns(resumeCh)
 			return
 		}
 	}
@@ -311,7 +314,13 @@ func (r *Runtime) workerLoop() {
 
 	for {
 		if r.IsClosed() {
+			r.drainRecoveredRuns(resumeCh)
 			return
+		}
+
+		if task, ok := nextRecoveredRun(&resumeCh); ok {
+			r.executeRecoveredRun(task)
+			continue
 		}
 
 		claimedMore, err := r.claimAndExecuteOne()
@@ -477,59 +486,6 @@ func (r *Runtime) finalizeStrandedRun(runCtx context.Context, run store.Run, run
 	return lastErr
 }
 
-const orphanCrashErrMsg = "run interrupted by unexpected process termination before completion"
-
-// recoverOrphanActiveRuns runs after acquiring exclusive scheduler ownership and before
-// starting workers. It safely finalizes any left-over queued or running Runs from a prior
-// crashed process, reconciling tool-step actions and pairing any unpaired tool_use blocks
-// without replaying old Runs or re-executing unknown side-effect actions.
-func (r *Runtime) recoverOrphanActiveRuns(ctx context.Context) error {
-	var (
-		orphans []store.Run
-		err     error
-	)
-	if r.schedulerSessionID != "" {
-		orphans, err = r.store.ListActiveRunsBySession(ctx, r.schedulerSessionID)
-	} else {
-		orphans, err = r.store.ListActiveRuns(ctx)
-	}
-	if err != nil {
-		return fmt.Errorf("list orphan active runs: %w", err)
-	}
-	for _, run := range orphans {
-		if run.Status == store.RunStatusQueued {
-			if _, err := r.transitionRunAndPublish(ctx, store.TransitionRunParams{
-				RunID:         run.ID,
-				ExpectedEpoch: run.Epoch,
-				ToStatus:      store.RunStatusFailed,
-				StopReason:    model.StopReasonError,
-				ErrorMessage:  orphanCrashErrMsg,
-			}); err != nil {
-				if errors.Is(err, store.ErrNotFound) || errors.Is(err, store.ErrInvalidTransition) || errors.Is(err, store.ErrStaleEpoch) {
-					continue
-				}
-				return fmt.Errorf("finalize orphan queued run %s: %w", run.ID, err)
-			}
-			continue
-		}
-
-		leased, err := r.store.AcquireRunLease(ctx, run.ID, run.Epoch)
-		if err != nil {
-			if errors.Is(err, store.ErrNotFound) || errors.Is(err, store.ErrInvalidTransition) || errors.Is(err, store.ErrStaleEpoch) {
-				continue
-			}
-			return fmt.Errorf("take over orphan run %s: %w", run.ID, err)
-		}
-		if _, err := r.reconcileAndFinalizeRun(ctx, leased, false, store.RunStatusFailed, model.StopReasonError, orphanCrashErrMsg); err != nil {
-			if errors.Is(err, store.ErrNotFound) || errors.Is(err, store.ErrInvalidTransition) || errors.Is(err, store.ErrStaleEpoch) {
-				continue
-			}
-			return fmt.Errorf("finalize orphan run %s: %w", leased.ID, err)
-		}
-	}
-	return nil
-}
-
 type runToolUseKey struct {
 	stepNo    int
 	toolUseID string
@@ -562,40 +518,7 @@ func (r *Runtime) reconcileAndFinalizeRun(
 		return run, fmt.Errorf("list actions for run %s: %w", run.ID, err)
 	}
 
-	pairedToolUses := make(map[runToolUseKey]struct{})
-	for _, m := range msgs {
-		if m.RunID != run.ID {
-			continue
-		}
-		for _, blk := range m.Content {
-			if blk.Type == model.BlockTypeToolResult && blk.ToolUseID != "" {
-				pairedToolUses[runToolUseKey{stepNo: m.StepNo, toolUseID: blk.ToolUseID}] = struct{}{}
-			}
-		}
-	}
-
-	unpairedByKey := make(map[runToolUseKey]unpairedToolUse)
-	var unpairedOrder []unpairedToolUse
-	for _, m := range msgs {
-		if m.RunID != run.ID || m.Role != model.RoleAssistant {
-			continue
-		}
-		for _, blk := range m.Content {
-			if blk.Type != model.BlockTypeToolUse || blk.ToolUseID == "" {
-				continue
-			}
-			key := runToolUseKey{stepNo: m.StepNo, toolUseID: blk.ToolUseID}
-			if _, ok := pairedToolUses[key]; ok {
-				continue
-			}
-			if _, seen := unpairedByKey[key]; seen {
-				continue
-			}
-			u := unpairedToolUse{stepNo: m.StepNo, toolUseID: blk.ToolUseID, toolName: blk.ToolName}
-			unpairedByKey[key] = u
-			unpairedOrder = append(unpairedOrder, u)
-		}
-	}
+	unpairedByKey, unpairedOrder := findUnpairedToolUses(run.ID, msgs)
 
 	stepBlocks := make(map[int][]model.ContentBlock)
 	matchedUnpaired := make(map[runToolUseKey]struct{})

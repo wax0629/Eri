@@ -6,9 +6,11 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"strconv"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/wax0629/eri/pkg/core/model"
 )
@@ -734,6 +736,136 @@ func (s *Store) TransitionActionState(ctx context.Context, p TransitionActionPar
 		}
 		return queryOne(c, tx, `SELECT `+actionCols+` FROM actions WHERE id = ?`, scanAction, cur.ID)
 	})
+}
+
+// UnknownActionDecision represents the user's manual verification decision for an UNKNOWN action.
+type UnknownActionDecision string
+
+const (
+	// UnknownActionDecisionAccepted confirms an interrupted side-effect action succeeded or is acceptable (UNKNOWN -> ACCEPTED).
+	UnknownActionDecisionAccepted UnknownActionDecision = "accepted"
+	// UnknownActionDecisionDiscarded rejects and skips an interrupted side-effect action (UNKNOWN -> BLOCKED).
+	UnknownActionDecisionDiscarded UnknownActionDecision = "discarded"
+)
+
+// IsValid reports whether d is a supported UnknownActionDecision.
+func (d UnknownActionDecision) IsValid() bool {
+	return d == UnknownActionDecisionAccepted || d == UnknownActionDecisionDiscarded
+}
+
+// ResolveUnknownActionParams configures a manual post-crash resolution of an ActionStateUnknown action.
+type ResolveUnknownActionParams struct {
+	ActionID string                `json:"action_id"`
+	Decision UnknownActionDecision `json:"decision"`
+	Note     string                `json:"note,omitempty"`
+}
+
+const (
+	maxResolutionSummaryBytes  = 512
+	defaultAcceptedActionNote  = "manually confirmed as accepted"
+	defaultDiscardedActionNote = "manually discarded after crash"
+)
+
+// ResolveUnknownAction atomically resolves an ActionStateUnknown action based on an explicit
+// user verification decision ("accepted" -> ACCEPTED, "discarded" -> BLOCKED), persisting
+// resolution metadata and timestamps. Non-UNKNOWN actions fail with ErrInvalidTransition.
+func (s *Store) ResolveUnknownAction(ctx context.Context, p ResolveUnknownActionParams) (Action, error) {
+	actionID := strings.TrimSpace(p.ActionID)
+	decision := UnknownActionDecision(strings.TrimSpace(string(p.Decision)))
+	note := strings.TrimSpace(p.Note)
+	if actionID == "" || !decision.IsValid() {
+		return Action{}, fmt.Errorf("%w: action_id and valid decision (accepted|discarded) are required", ErrInvalidInput)
+	}
+	return withTxVal(ctx, s, func(c context.Context, tx *sql.Tx) (Action, error) {
+		cur, err := queryOne(c, tx, `SELECT `+actionCols+` FROM actions WHERE id = ?`, scanAction, actionID)
+		if err != nil {
+			return Action{}, err
+		}
+		if cur.State != ActionStateUnknown {
+			return Action{}, fmt.Errorf("%w: action %s state %q is not %q", ErrInvalidTransition, cur.ID, cur.State, ActionStateUnknown)
+		}
+
+		now := nowUTC()
+		nowStr := formatTime(now)
+		meta := make(map[string]string, len(cur.ResultMetadata)+3)
+		maps.Copy(meta, cur.ResultMetadata)
+		meta["resolution_decision"] = string(decision)
+		meta["resolved_at"] = nowStr
+		if note != "" {
+			meta["resolution_note"] = note
+		} else {
+			delete(meta, "resolution_note")
+		}
+		metaJSON, err := marshalJSONField("result_metadata", meta)
+		if err != nil {
+			return Action{}, err
+		}
+
+		var (
+			toState       ActionState
+			resultSummary string
+			errorMessage  string
+			resultContent string
+			resultIsError bool
+		)
+		switch decision {
+		case UnknownActionDecisionAccepted:
+			toState = ActionStateAccepted
+			text := note
+			if text == "" {
+				text = defaultAcceptedActionNote
+			}
+			resultSummary = summarizeActionText(text)
+			if cur.BlobPath == "" {
+				resultContent = text
+			}
+			resultIsError = false
+		case UnknownActionDecisionDiscarded:
+			toState = ActionStateBlocked
+			text := note
+			if text == "" {
+				text = defaultDiscardedActionNote
+			}
+			errorMessage = summarizeActionText(text)
+			if cur.BlobPath == "" {
+				resultContent = text
+			}
+			resultIsError = true
+		}
+
+		var mediaNS sql.NullString
+		if cur.ResultMedia != nil {
+			mediaRaw, err := marshalJSONField("result_media", cur.ResultMedia)
+			if err != nil {
+				return Action{}, err
+			}
+			mediaNS = sql.NullString{String: mediaRaw, Valid: true}
+		}
+
+		if err := execSQL(c, tx,
+			`UPDATE actions SET state = ?, result_summary = ?, error_message = ?,
+			 result_content = ?, result_is_error = ?, result_media_json = ?, result_metadata_json = ?,
+			 blob_path = ?, edit_diff_ref = ?, started_at = ?, finished_at = ?, updated_at = ? WHERE id = ?`,
+			string(toState), resultSummary, errorMessage,
+			resultContent, boolToInt(resultIsError), mediaNS, metaJSON,
+			cur.BlobPath, cur.EditDiffRef, nullTime(cur.StartedAt), nowStr, nowStr, cur.ID,
+		); err != nil {
+			return Action{}, err
+		}
+		return queryOne(c, tx, `SELECT `+actionCols+` FROM actions WHERE id = ?`, scanAction, cur.ID)
+	})
+}
+
+func summarizeActionText(s string) string {
+	trimmed := strings.TrimSpace(s)
+	if len(trimmed) <= maxResolutionSummaryBytes {
+		return trimmed
+	}
+	n := maxResolutionSummaryBytes - 3
+	for n > 0 && !utf8.RuneStart(trimmed[n]) {
+		n--
+	}
+	return trimmed[:n] + "..."
 }
 
 func appendMessageTx(ctx context.Context, tx *sql.Tx, m StoredMessage) (StoredMessage, error) {
