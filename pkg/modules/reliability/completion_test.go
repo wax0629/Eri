@@ -480,6 +480,75 @@ func TestCompletionChecker_ActionErrorsAndResolution(t *testing.T) {
 			t.Fatalf("decision = %q, want %q", dec.Kind, core.LoopDecisionProceed)
 		}
 	})
+
+	t.Run("same_step_sibling_success_never_masks_failure_regardless_of_action_order", func(t *testing.T) {
+		orders := []struct {
+			name  string
+			seeds []actionSeed
+		}{
+			{
+				name: "fail_then_success_same_step",
+				seeds: []actionSeed{
+					{StepNo: 1, ToolName: "bash", ArgsJSON: `{"command":"go test ./pkg/a"}`, SideEffect: true, State: store.ActionStateAccepted, ResultIsError: true, ErrorMessage: "FAIL pkg/a"},
+					{StepNo: 1, ToolName: "bash", ArgsJSON: `{"command":"go test ./pkg/b"}`, SideEffect: true, State: store.ActionStateAccepted, ResultIsError: false},
+				},
+			},
+			{
+				name: "success_then_fail_same_step",
+				seeds: []actionSeed{
+					{StepNo: 1, ToolName: "bash", ArgsJSON: `{"command":"go test ./pkg/b"}`, SideEffect: true, State: store.ActionStateAccepted, ResultIsError: false},
+					{StepNo: 1, ToolName: "bash", ArgsJSON: `{"command":"go test ./pkg/a"}`, SideEffect: true, State: store.ActionStateAccepted, ResultIsError: true, ErrorMessage: "FAIL pkg/a"},
+				},
+			},
+		}
+
+		for _, tc := range orders {
+			t.Run(tc.name, func(t *testing.T) {
+				st := openTestStore(t)
+				sess, run := seedSessionAndRun(t, st)
+				commitSeedActions(t, st, run, tc.seeds...)
+
+				checker, err := reliability.NewCompletionChecker(reliability.CompletionConfig{Store: st})
+				if err != nil {
+					t.Fatal(err)
+				}
+				res, dec, err := checker.Check(context.Background(), makeEndCtx(sess, run, 2, 10, "Done."))
+				if err != nil {
+					t.Fatal(err)
+				}
+				if dec.Kind != core.LoopDecisionContinueWithPrompt {
+					t.Fatalf("decision = %q, want %q", dec.Kind, core.LoopDecisionContinueWithPrompt)
+				}
+				if len(res.Gaps) != 1 || res.Gaps[0].Kind != reliability.CompletionGapUnresolvedActionError {
+					t.Fatalf("unexpected gaps: %+v", res.Gaps)
+				}
+				if !strings.Contains(res.Gaps[0].Evidence, "FAIL pkg/a") {
+					t.Fatalf("gap evidence = %q, want FAIL pkg/a", res.Gaps[0].Evidence)
+				}
+			})
+		}
+	})
+
+	t.Run("probe_read_enoent_resolved_by_subsequent_write_to_same_path", func(t *testing.T) {
+		st := openTestStore(t)
+		sess, run := seedSessionAndRun(t, st)
+		commitSeedActions(t, st, run,
+			actionSeed{StepNo: 1, ToolName: "read", ResolvedTarget: "/repo/new.json", ArgsJSON: `{"path":"/repo/new.json"}`, State: store.ActionStateAccepted, ResultIsError: true, ErrorMessage: "ENOENT: file not found"},
+			actionSeed{StepNo: 2, ToolName: "write", ResolvedTarget: "/repo/new.json", ArgsJSON: `{"path":"/repo/new.json"}`, SideEffect: true, State: store.ActionStateAccepted, ResultIsError: false},
+		)
+
+		checker, err := reliability.NewCompletionChecker(reliability.CompletionConfig{Store: st})
+		if err != nil {
+			t.Fatal(err)
+		}
+		res, dec, err := checker.Check(context.Background(), makeEndCtx(sess, run, 3, 10, "Created /repo/new.json."))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if dec.Kind != core.LoopDecisionProceed || res.ConvergeReason != "no_gaps" {
+			t.Fatalf("expected probe read + same-path write to converge cleanly, got dec=%+v res=%+v", dec, res)
+		}
+	})
 }
 
 func TestCompletionChecker_TextGapHeuristics(t *testing.T) {
@@ -518,6 +587,46 @@ func TestCompletionChecker_TextGapHeuristics(t *testing.T) {
 			wantSubstr: "Update API error mapping",
 		},
 		{
+			name:       "commonmark_blank_lines_under_unfinished_heading_triggers_continue",
+			text:       "## Remaining tasks\n\n1. Update API error mapping\n\n2. Re-run linter",
+			wantKind:   core.LoopDecisionContinueWithPrompt,
+			wantSubstr: "Re-run linter",
+		},
+		{
+			name:       "bold_heading_with_outer_colon_and_blank_line_triggers_continue",
+			text:       "**未完成**：\n\n- 补充并发单测",
+			wantKind:   core.LoopDecisionContinueWithPrompt,
+			wantSubstr: "补充并发单测",
+		},
+		{
+			name:       "inline_todo_preserves_inline_code_backticks",
+			text:       "TODO: `go test -race ./...`",
+			wantKind:   core.LoopDecisionContinueWithPrompt,
+			wantSubstr: "`go test -race ./...`",
+		},
+		{
+			name:       "inline_triple_backtick_span_does_not_open_fence",
+			text:       "```go test ./...``` failed earlier.\n- [ ] Fix failing test",
+			wantKind:   core.LoopDecisionContinueWithPrompt,
+			wantSubstr: "Fix failing test",
+		},
+		{
+			name:     "four_backtick_outer_fence_ignores_nested_three_backticks",
+			text:     "````markdown\n```text\n- [ ] nested example\n```\n- [ ] still inside outer fence\n````\nAll done.",
+			wantKind: core.LoopDecisionProceed,
+		},
+		{
+			name:     "backtick_code_enum_pending_not_treated_as_unfinished",
+			text:     "State transitions:\n- `pending`: queued before execution\n- `ACCEPTED`: persisted result",
+			wantKind: core.LoopDecisionProceed,
+		},
+		{
+			name:       "non_blocking_prose_and_code_block_permission_denied_do_not_mask_checkbox",
+			text:       "已完成非阻塞通道改造。\n```go\nreturn errors.New(\"permission denied\")\n```\n- [ ] 补充竞态测试",
+			wantKind:   core.LoopDecisionContinueWithPrompt,
+			wantSubstr: "补充竞态测试",
+		},
+		{
 			name:     "checked_boxes_only_allow_completion",
 			text:     "- [x] Implemented types\n- [X] Verified tests",
 			wantKind: core.LoopDecisionProceed,
@@ -529,7 +638,7 @@ func TestCompletionChecker_TextGapHeuristics(t *testing.T) {
 		},
 		{
 			name:     "none_marker_in_remaining_section_ignored",
-			text:     "## 未完成项\n- 无\nRemaining: None.",
+			text:     "## 未完成项\n\n- 无\n\n其他说明：\n- 已同步更新文档\nRemaining: None.",
 			wantKind: core.LoopDecisionProceed,
 		},
 		{
@@ -616,6 +725,45 @@ func TestCompletionChecker_ConvergenceCapsAndCleanup(t *testing.T) {
 		}
 		if checker.TrackedRuns() != 0 {
 			t.Fatalf("TrackedRuns after convergence = %d, want 0", checker.TrackedRuns())
+		}
+	})
+
+	t.Run("following_prompt_blocker_template_preserves_fingerprint_and_converges_immediately", func(t *testing.T) {
+		st := openTestStore(t)
+		sess, run := seedSessionAndRun(t, st)
+		commitSeedActions(t, st, run,
+			actionSeed{StepNo: 1, ToolName: "bash", ArgsJSON: `{"command":"go test -tags integration ./..."}`, SideEffect: true, State: store.ActionStateAccepted, ResultIsError: true, ErrorMessage: "connect: local Postgres not running"},
+		)
+		checker, err := reliability.NewCompletionChecker(reliability.CompletionConfig{
+			Store:     st,
+			MaxChecks: 3,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		res1, dec1, err := checker.Check(context.Background(), makeEndCtx(sess, run, 2, 10, "Local edits finished."))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if dec1.Kind != core.LoopDecisionContinueWithPrompt || res1.CheckCount != 1 {
+			t.Fatalf("check 1 got dec=%+v res=%+v", dec1, res1)
+		}
+
+		// Model follows the follow-up prompt template and reports Completed / Remaining / Blocker.
+		blockerReply := "Completed: local edits\nRemaining:\n- Run integration suite\nBlocker: local Postgres service is not installed"
+		res2, dec2, err := checker.Check(context.Background(), makeEndCtx(sess, run, 3, 10, blockerReply))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if dec2.Kind != core.LoopDecisionProceed || !res2.AllowedToEnd || res2.ConvergeReason != "unchanged_gaps" {
+			t.Fatalf("check 2 should converge immediately on unchanged_gaps, got dec=%+v res=%+v", dec2, res2)
+		}
+		if res2.CheckCount != 1 || res2.Fingerprint != res1.Fingerprint {
+			t.Fatalf("expected checkCount=1 and identical fingerprint, got res1=%+v res2=%+v", res1, res2)
+		}
+		if checker.TrackedRuns() != 0 {
+			t.Fatalf("TrackedRuns = %d, want 0", checker.TrackedRuns())
 		}
 	})
 

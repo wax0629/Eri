@@ -53,8 +53,12 @@ var (
 		"lack authorization",
 		"lacks authorization",
 		"out of scope",
+		"blocker:",
+		"concrete blocker",
+		"blocked:",
 		"受阻",
-		"阻塞",
+		"被阻塞",
+		"因阻塞",
 		"无法继续",
 		"无法推进",
 		"缺少必要",
@@ -74,7 +78,6 @@ var (
 	compInlineUnfinishedLabels = map[string]struct{}{
 		"todo":              {},
 		"fixme":             {},
-		"pending":           {},
 		"remaining":         {},
 		"remaining work":    {},
 		"remaining tasks":   {},
@@ -324,24 +327,22 @@ func (c *CompletionChecker) TrackedRuns() int {
 }
 
 func (c *CompletionChecker) compEvictOverflowLocked() {
-	for len(c.runs) > c.maxTrackedRuns {
-		var (
-			oldestID  string
-			oldestSeq uint64
-			first     = true
-		)
-		for id, st := range c.runs {
-			if first || st.lastSeenSeq < oldestSeq || (st.lastSeenSeq == oldestSeq && id < oldestID) {
-				oldestID = id
-				oldestSeq = st.lastSeenSeq
-				first = false
-			}
-		}
-		if first {
-			break
-		}
-		delete(c.runs, oldestID)
+	if len(c.runs) <= c.maxTrackedRuns {
+		return
 	}
+	var (
+		oldestID  string
+		oldestSeq uint64
+		first     = true
+	)
+	for id, st := range c.runs {
+		if first || st.lastSeenSeq < oldestSeq || (st.lastSeenSeq == oldestSeq && id < oldestID) {
+			oldestID = id
+			oldestSeq = st.lastSeenSeq
+			first = false
+		}
+	}
+	delete(c.runs, oldestID)
 }
 
 func (c *CompletionChecker) compCollectGaps(ctx context.Context, sessionID, runID string, lastMsg *model.Message) ([]CompletionGap, error) {
@@ -468,7 +469,19 @@ func (c *CompletionChecker) compCollectActionErrorGaps(ctx context.Context, runI
 		}
 		resKey := compActionResolutionKey(&act)
 		if !act.ResultIsError {
-			delete(unresolvedByKey, resKey)
+			if existing, ok := unresolvedByKey[resKey]; ok && existing.action.StepNo < act.StepNo {
+				delete(unresolvedByKey, resKey)
+			}
+			tool := strings.ToLower(strings.TrimSpace(act.ToolName))
+			if tool == "write" || tool == "edit" {
+				if writeTarget := compNormalizeKey(compActionTargetPath(&act)); writeTarget != "" {
+					if readErr, ok := unresolvedByKey["read"]; ok && readErr.action.StepNo < act.StepNo {
+						if compNormalizeKey(compActionTargetPath(&readErr.action)) == writeTarget {
+							delete(unresolvedByKey, "read")
+						}
+					}
+				}
+			}
 			continue
 		}
 		if act.StepNo < minStep {
@@ -521,7 +534,7 @@ func compActionResolutionKey(act *store.Action) string {
 	case "bash", "read", "search":
 		return tool
 	case "write", "edit":
-		target := cmp.Or(strings.TrimSpace(act.ResolvedTarget), compExtractJSONPath(act.ArgsJSON))
+		target := compActionTargetPath(act)
 		if target != "" {
 			return "file_mutate:" + compNormalizeKey(target)
 		}
@@ -532,6 +545,10 @@ func compActionResolutionKey(act *store.Action) string {
 		}
 		return tool
 	}
+}
+
+func compActionTargetPath(act *store.Action) string {
+	return cmp.Or(strings.TrimSpace(act.ResolvedTarget), compExtractJSONPath(act.ArgsJSON))
 }
 
 func compExtractJSONPath(raw json.RawMessage) string {
@@ -559,14 +576,16 @@ func compActionErrorText(act *store.Action) string {
 
 func compCollectTextGaps(msg *model.Message) []CompletionGap {
 	text := compExtractAssistantText(msg)
-	if text == "" || compHasBlockerSignal(text) {
+	if text == "" {
 		return nil
 	}
 
-	lines := strings.Split(strings.ReplaceAll(text, "\r\n", "\n"), "\n")
+	proseLines := compExtractProseLines(text)
+	if len(proseLines) == 0 || compHasBlockerSignal(strings.Join(proseLines, "\n")) {
+		return nil
+	}
+
 	var (
-		inFence          bool
-		fenceChar        byte
 		inUnfinishedSec  bool
 		rawItems         []string
 		seenNormalized   = make(map[string]struct{})
@@ -587,23 +606,9 @@ func compCollectTextGaps(msg *model.Message) []CompletionGap {
 		}
 	)
 
-	for _, rawLine := range lines {
+	for _, rawLine := range proseLines {
 		trimmed := strings.TrimSpace(rawLine)
-		if fence, ok := compFenceDelimiter(trimmed); ok {
-			if !inFence {
-				inFence = true
-				fenceChar = fence
-			} else if fence == fenceChar {
-				inFence = false
-				fenceChar = 0
-			}
-			continue
-		}
-		if inFence {
-			continue
-		}
 		if trimmed == "" {
-			inUnfinishedSec = false
 			continue
 		}
 
@@ -625,13 +630,17 @@ func compCollectTextGaps(msg *model.Message) []CompletionGap {
 			continue
 		}
 
-		if strings.HasPrefix(trimmed, "#") {
+		if strings.HasPrefix(trimmed, "#") || compIsHorizontalRule(trimmed) {
 			inUnfinishedSec = false
 			continue
 		}
 
 		if inUnfinishedSec {
 			if item, ok := compStripListMarker(trimmed); ok {
+				if compIsEmptyItem(compNormalizeKey(item)) {
+					inUnfinishedSec = false
+					continue
+				}
 				addUnfinishedRow(item)
 				continue
 			}
@@ -654,6 +663,35 @@ func compCollectTextGaps(msg *model.Message) []CompletionGap {
 	return gaps
 }
 
+func compExtractProseLines(text string) []string {
+	lines := strings.Split(strings.ReplaceAll(text, "\r\n", "\n"), "\n")
+	prose := make([]string, 0, len(lines))
+	var (
+		inFence   bool
+		fenceChar byte
+		fenceLen  int
+	)
+	for _, rawLine := range lines {
+		trimmed := strings.TrimSpace(rawLine)
+		if !inFence {
+			if ch, n, ok := compParseFenceOpen(trimmed); ok {
+				inFence = true
+				fenceChar = ch
+				fenceLen = n
+				continue
+			}
+			prose = append(prose, rawLine)
+			continue
+		}
+		if compIsFenceClose(trimmed, fenceChar, fenceLen) {
+			inFence = false
+			fenceChar = 0
+			fenceLen = 0
+		}
+	}
+	return prose
+}
+
 func compExtractAssistantText(msg *model.Message) string {
 	if msg == nil || len(msg.Content) == 0 {
 		return ""
@@ -672,23 +710,68 @@ func compExtractAssistantText(msg *model.Message) string {
 }
 
 func compHasBlockerSignal(text string) bool {
-	lower := strings.ToLower(text)
+	normalized := strings.ReplaceAll(strings.ToLower(text), "：", ":")
 	for _, kw := range compBlockerKeywords {
-		if strings.Contains(lower, kw) {
+		if strings.Contains(normalized, kw) {
 			return true
 		}
 	}
 	return false
 }
 
-func compFenceDelimiter(trimmed string) (byte, bool) {
-	if strings.HasPrefix(trimmed, "```") {
-		return '`', true
+func compParseFenceOpen(trimmed string) (byte, int, bool) {
+	if len(trimmed) < 3 {
+		return 0, 0, false
 	}
-	if strings.HasPrefix(trimmed, "~~~") {
-		return '~', true
+	ch := trimmed[0]
+	if ch != '`' && ch != '~' {
+		return 0, 0, false
 	}
-	return 0, false
+	n := 0
+	for n < len(trimmed) && trimmed[n] == ch {
+		n++
+	}
+	if n < 3 {
+		return 0, 0, false
+	}
+	// Per CommonMark, backtick fence info strings cannot contain backticks;
+	// this prevents inline code like ```cmd``` from opening a fenced block.
+	if ch == '`' && strings.ContainsRune(trimmed[n:], '`') {
+		return 0, 0, false
+	}
+	return ch, n, true
+}
+
+func compIsFenceClose(trimmed string, fenceChar byte, openLen int) bool {
+	if len(trimmed) < openLen || trimmed[0] != fenceChar {
+		return false
+	}
+	n := 0
+	for n < len(trimmed) && trimmed[n] == fenceChar {
+		n++
+	}
+	return n >= openLen && strings.TrimSpace(trimmed[n:]) == ""
+}
+
+func compIsHorizontalRule(trimmed string) bool {
+	if len(trimmed) < 3 {
+		return false
+	}
+	ch := trimmed[0]
+	if ch != '-' && ch != '*' && ch != '_' {
+		return false
+	}
+	count := 0
+	for i := 0; i < len(trimmed); i++ {
+		switch trimmed[i] {
+		case ch:
+			count++
+		case ' ', '\t':
+		default:
+			return false
+		}
+	}
+	return count >= 3
 }
 
 func compParseTaskCheckbox(trimmed string) (string, bool, bool) {
@@ -719,12 +802,16 @@ func compMatchInlineUnfinished(trimmed string) (string, bool) {
 	if !ok {
 		return "", false
 	}
-	label = strings.ToLower(compNormalizeText(strings.Trim(strings.TrimLeft(label, "#"), "*_` ")))
-	if _, matched := compInlineUnfinishedLabels[label]; !matched {
+	rawLabel := strings.TrimSpace(strings.TrimLeft(label, "#"))
+	hadEmphasis := strings.HasPrefix(rawLabel, "*") || strings.HasPrefix(rawLabel, "_")
+	cleanLabel := strings.ToLower(compNormalizeText(strings.Trim(rawLabel, "*_ ")))
+	if _, matched := compInlineUnfinishedLabels[cleanLabel]; !matched {
 		return "", false
 	}
-	// Strip leading emphasis markers left over from "**TODO:** rest".
-	rest = strings.TrimLeft(rest, "*_` ")
+	// Strip leading emphasis markers left over from "**TODO:** rest" without touching inline code backticks.
+	if hadEmphasis {
+		rest = strings.TrimLeft(rest, "*_ ")
+	}
 	rest = strings.TrimSpace(rest)
 	if rest == "" {
 		return "", false
@@ -744,6 +831,7 @@ func compIsUnfinishedHeading(trimmed string) bool {
 func compCleanHeading(trimmed string) string {
 	s := strings.TrimLeft(trimmed, "#")
 	s = strings.TrimSpace(s)
+	s = strings.TrimRight(s, ":：")
 	s = compStripMarkdownEmphasis(s)
 	s = strings.TrimRight(s, ":：")
 	return strings.TrimSpace(s)
@@ -751,7 +839,7 @@ func compCleanHeading(trimmed string) string {
 
 func compStripMarkdownEmphasis(s string) string {
 	s = strings.TrimSpace(s)
-	for _, wrap := range []string{"**", "__", "`"} {
+	for _, wrap := range []string{"**", "__"} {
 		if strings.HasPrefix(s, wrap) && strings.HasSuffix(s, wrap) && len(s) >= 2*len(wrap) {
 			s = strings.TrimSpace(s[len(wrap) : len(s)-len(wrap)])
 		}
