@@ -281,13 +281,17 @@ func TestEditFile_Tier1ExactMatchTakesPrecedenceAndJSONCompatibility(t *testing.
 		t.Fatalf("mixed.txt = %q, want untouched CRLF block and edited LF block", got)
 	}
 
-	// JSON compatibility: Tier 1 omits line_ending_normalized via omitempty.
+	// JSON compatibility: Tier 1 omits top-level line_ending_normalized via omitempty.
 	rawTier1, err := json.Marshal(edExact)
 	if err != nil {
 		t.Fatalf("json.Marshal Tier 1: %v", err)
 	}
-	if strings.Contains(string(rawTier1), "line_ending_normalized") {
-		t.Fatalf("Tier 1 JSON unexpectedly included line_ending_normalized: %s", rawTier1)
+	var tier1Fields map[string]json.RawMessage
+	if err := json.Unmarshal(rawTier1, &tier1Fields); err != nil {
+		t.Fatalf("json.Unmarshal Tier 1: %v", err)
+	}
+	if _, exists := tier1Fields["line_ending_normalized"]; exists {
+		t.Fatalf("Tier 1 JSON unexpectedly included top-level line_ending_normalized: %s", rawTier1)
 	}
 
 	// 2. Explicit CRLF -> LF conversion passes Tier 1 exact match and writes LF literally.
@@ -323,7 +327,7 @@ func TestEditFile_Tier1ExactMatchTakesPrecedenceAndJSONCompatibility(t *testing.
 		t.Fatalf("single-line edit on CRLF = (%+v, disk=%q)", edSingle, readDiskFile(t, crlfPath))
 	}
 
-	// 4. Tier 2 JSON explicitly records line_ending_normalized: true.
+	// 4. Tier 2 JSON explicitly records top-level line_ending_normalized as boolean true.
 	edFallback, err := env.mgr.EditFile(ctx, workspace.EditFileRequest{
 		SessionID: sess.ID,
 		Path:      "single.txt",
@@ -337,8 +341,17 @@ func TestEditFile_Tier1ExactMatchTakesPrecedenceAndJSONCompatibility(t *testing.
 	if err != nil {
 		t.Fatalf("json.Marshal Tier 2: %v", err)
 	}
-	if !strings.Contains(string(rawTier2), `"line_ending_normalized":true`) {
-		t.Fatalf("Tier 2 JSON missing line_ending_normalized=true: %s", rawTier2)
+	var tier2Fields map[string]json.RawMessage
+	if err := json.Unmarshal(rawTier2, &tier2Fields); err != nil {
+		t.Fatalf("json.Unmarshal Tier 2: %v", err)
+	}
+	rawFlag, exists := tier2Fields["line_ending_normalized"]
+	if !exists {
+		t.Fatalf("Tier 2 JSON missing top-level line_ending_normalized: %s", rawTier2)
+	}
+	var normalizedFlag bool
+	if err := json.Unmarshal(rawFlag, &normalizedFlag); err != nil || !normalizedFlag {
+		t.Fatalf("Tier 2 JSON top-level line_ending_normalized = %s (err=%v), want boolean true", rawFlag, err)
 	}
 }
 
@@ -393,6 +406,20 @@ func TestEditFile_MixedLineEndingsPreserveUntouchedRegionsAndTieBreakers(t *test
 			oldText:  "a\nb\n",
 			newText:  "A\nB\n",
 			wantDisk: "A\nB\n",
+		},
+		{
+			name:     "tied matched span and tied file use whole-file first newline LF over matched-span first CRLF",
+			initial:  "h\na\r\nb\nend\r\n",
+			oldText:  "a\nb\n",
+			newText:  "A\nB\n",
+			wantDisk: "h\nA\nB\nend\r\n",
+		},
+		{
+			name:     "tied matched span and tied file use whole-file first newline CRLF over matched-span first LF",
+			initial:  "h\r\na\nb\r\nend\n",
+			oldText:  "a\nb\n",
+			newText:  "A\nB\n",
+			wantDisk: "h\r\nA\r\nB\r\nend\n",
 		},
 	}
 
@@ -614,6 +641,59 @@ func TestEditFile_CRLFFallbackReplaceAllAndSizeLimits(t *testing.T) {
 			t.Fatalf("bound.txt modified on replaceAll=%v despite ErrFileTooLarge", replaceAll)
 		}
 	}
+
+	// 7. Adjacent matches whose normalized start/end fall directly on folded CRLF positions
+	// verify advanceOrig uses strict "<" (so preceding '\r' is consumed with no stray "\r\r\n").
+	adjPath := writeDiskFile(t, wsDir, "adj_crlf.txt", "a\r\nx\r\ny\r\nx\r\ny\r\n")
+	edAdj, err := env.mgr.EditFile(ctx, workspace.EditFileRequest{
+		SessionID:  sess.ID,
+		Path:       "adj_crlf.txt",
+		OldText:    "\nx\ny",
+		NewText:    "\nX\nY",
+		ReplaceAll: true,
+	})
+	if err != nil {
+		t.Fatalf("ReplaceAll adjacent folded CRLF boundaries: %v", err)
+	}
+	wantAdj := "a\r\nX\r\nY\r\nX\r\nY\r\n"
+	if !edAdj.LineEndingNormalized || edAdj.Replacements != 2 || readDiskFile(t, adjPath) != wantAdj {
+		t.Fatalf("ReplaceAll adjacent boundaries = (%+v, disk=%q), want 2 replacements and %q", edAdj, readDiskFile(t, adjPath), wantAdj)
+	}
+
+	// 8. Shrinking ReplaceAll on a file larger than maxWriteBytes: verifies negative deltas
+	// interact safely with emittedSoFar early exit and exact post-CRLF limit enforcement.
+	shrinkMgr, err := workspace.NewManager(env.store, workspace.WithMaxWriteBytes(20))
+	if err != nil {
+		t.Fatalf("NewManager shrinkMgr: %v", err)
+	}
+	shrinkInit := strings.Repeat("long\r\n", 5) // 30 bytes > 20-byte write limit
+	shrinkPath := writeDiskFile(t, wsDir, "shrink.txt", shrinkInit)
+	if _, err := shrinkMgr.EditFile(ctx, workspace.EditFileRequest{
+		SessionID:  sess.ID,
+		Path:       "shrink.txt",
+		OldText:    "long\n",
+		NewText:    "abc\n", // 5 * len("abc\r\n") = 25 bytes > 20
+		ReplaceAll: true,
+	}); !errors.Is(err, workspace.ErrFileTooLarge) {
+		t.Fatalf("ReplaceAll shrinking above limit = %v, want ErrFileTooLarge", err)
+	}
+	if got := readDiskFile(t, shrinkPath); got != shrinkInit {
+		t.Fatalf("shrink.txt modified despite ErrFileTooLarge: %q", got)
+	}
+	edShrink, err := shrinkMgr.EditFile(ctx, workspace.EditFileRequest{
+		SessionID:  sess.ID,
+		Path:       "shrink.txt",
+		OldText:    "long\n",
+		NewText:    "ab\n", // 5 * len("ab\r\n") = 20 bytes == limit
+		ReplaceAll: true,
+	})
+	if err != nil {
+		t.Fatalf("ReplaceAll shrinking to exact limit: %v", err)
+	}
+	wantShrink := strings.Repeat("ab\r\n", 5)
+	if !edShrink.LineEndingNormalized || edShrink.Replacements != 5 || readDiskFile(t, shrinkPath) != wantShrink {
+		t.Fatalf("ReplaceAll shrinking = (%+v, disk=%q), want 5 replacements and %q", edShrink, readDiskFile(t, shrinkPath), wantShrink)
+	}
 }
 
 func TestEditFile_CRLFFallbackRejectsUnsafeFuzzyMatchesAndNoOp(t *testing.T) {
@@ -666,6 +746,12 @@ func TestEditFile_CRLFFallbackRejectsUnsafeFuzzyMatchesAndNoOp(t *testing.T) {
 			initial: "alpha\nbeta\n",
 			oldText: "gamma\ndelta",
 			newText: "GAMMA\nDELTA",
+		},
+		{
+			name:    "single-line missing target in CRLF file takes zero-alloc fast exit",
+			initial: "alpha\r\nbeta\r\n",
+			oldText: "missingSymbol",
+			newText: "replacedSymbol",
 		},
 	}
 

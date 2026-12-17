@@ -134,7 +134,7 @@ func normalizeCRLFView(s string) normalizedLFView {
 	}
 }
 
-func analyzeLineEndings(s string) (dominant, first lineEndingStyle) {
+func dominantLineEnding(s string) lineEndingStyle {
 	var crlfCount, lfOnlyCount int
 	for pos := 0; pos < len(s); {
 		nl := strings.IndexByte(s[pos:], '\n')
@@ -143,41 +143,32 @@ func analyzeLineEndings(s string) (dominant, first lineEndingStyle) {
 		}
 		absNL := pos + nl
 		if absNL > pos && s[absNL-1] == '\r' {
-			if first == lineEndingNone {
-				first = lineEndingCRLF
-			}
 			crlfCount++
 		} else {
-			if first == lineEndingNone {
-				first = lineEndingLF
-			}
 			lfOnlyCount++
 		}
 		pos = absNL + 1
 	}
 	switch {
 	case crlfCount > lfOnlyCount:
-		dominant = lineEndingCRLF
+		return lineEndingCRLF
 	case lfOnlyCount > crlfCount:
-		dominant = lineEndingLF
+		return lineEndingLF
+	default:
+		return lineEndingNone
 	}
-	return dominant, first
 }
 
 // resolveMatchUsesCRLF chooses the replacement line-ending style for a matched original span:
 //  1. Dominant style within the matched original span itself (preserves local style in mixed files);
-//  2. Dominant style of the whole file when the matched span is tied or has no newlines;
-//  3. First-seen line ending in the matched span, then in the whole file, defaulting to LF.
+//  2. Dominant style of the whole file when the matched span is tied;
+//  3. First-seen line ending in the whole file, defaulting to LF.
 func resolveMatchUsesCRLF(matchedOrig string, fileDominant, fileFirst lineEndingStyle) bool {
-	matchDominant, matchFirst := analyzeLineEndings(matchedOrig)
-	if matchDominant != lineEndingNone {
+	if matchDominant := dominantLineEnding(matchedOrig); matchDominant != lineEndingNone {
 		return matchDominant == lineEndingCRLF
 	}
 	if fileDominant != lineEndingNone {
 		return fileDominant == lineEndingCRLF
-	}
-	if matchFirst != lineEndingNone {
-		return matchFirst == lineEndingCRLF
 	}
 	return fileFirst == lineEndingCRLF
 }
@@ -195,9 +186,13 @@ func applyCRLFNormalizedEdit(
 	maxWriteBytes int64,
 	display string,
 ) (editMatchOutcome, error) {
-	// Fast exit: when neither the file nor old_text contains "\r\n", CRLF normalization is an
-	// identity transform, so Tier 2 is guaranteed to find 0 matches with zero extra allocations.
-	if !strings.Contains(oldContent, "\r\n") && !strings.Contains(oldText, "\r\n") {
+	// Fast exit:
+	//  1. Folding "\r\n" -> "\n" cannot introduce a match for a single-line old_text without '\n'
+	//     after Tier 1 missed (every '\n'-free substring of the folded view already exists verbatim
+	//     in oldContent), so short-circuit with zero allocations before scanning oldContent.
+	//  2. When neither old_text nor oldContent contains "\r\n", CRLF normalization is an identity
+	//     transform, so Tier 2 is guaranteed to find 0 matches with zero extra allocations.
+	if strings.IndexByte(oldText, '\n') < 0 || (!strings.Contains(oldText, "\r\n") && !strings.Contains(oldContent, "\r\n")) {
 		return editMatchOutcome{}, fmt.Errorf("%w: %s", ErrEditTargetNotFound, display)
 	}
 
