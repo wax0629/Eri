@@ -1023,7 +1023,7 @@ export function extractWebDomain(raw?: string): string | undefined {
   }
 }
 
-function stripWebTargetPrefix(raw?: string): string {
+export function stripWebTargetPrefix(raw?: string): string {
   if (!raw) return '';
   const trimmed = raw.trim();
   if (trimmed.startsWith('web:search:')) {
@@ -1035,7 +1035,7 @@ function stripWebTargetPrefix(raw?: string): string {
   return trimmed;
 }
 
-function isWebUrlOrCanonicalTarget(raw?: string): boolean {
+export function isWebUrlOrCanonicalTarget(raw?: string): boolean {
   if (!raw) return false;
   return /^(?:web:)?https?:\/\//i.test(raw.trim());
 }
@@ -1056,25 +1056,51 @@ function isWebReadToolCall(
   return false;
 }
 
+function stripEmbeddedTargetsForErrorClassification(raw: string): string {
+  // Strip quoted search query prefix (`web search failed for "<query>":`) and embedded URLs so
+  // user queries or URL slugs/params (e.g. `/attacks/SSRF`, `?status=200`) cannot hijack error kind.
+  return raw
+    .replace(/^web search failed for "(?:[^"\\]|\\.)*"\s*:\s*/i, '')
+    .replace(/(?:web:)?https?:\/\/[^\s"'<>]+/gi, ' ');
+}
+
 export function classifyWebError(
   errorCode?: string,
   errorMessage?: string
 ): { errorKind: WebErrorKind; httpStatus?: number } {
   const msg = errorMessage?.trim() ?? '';
+  const sanitizedMsg = stripEmbeddedTargetsForErrorClassification(msg);
   const statusMatch =
-    /\bHTTP\s+(\d{3})\b/i.exec(msg) ?? /\bstatus(?:\s+code)?[:=\s]+(\d{3})\b/i.exec(msg);
-  const httpStatus = statusMatch ? Number.parseInt(statusMatch[1], 10) : undefined;
+    /\bHTTP\s+(\d{3})\b/i.exec(sanitizedMsg) ??
+    /\bstatus(?:\s+code)?[:=\s]+(\d{3})\b/i.exec(sanitizedMsg);
+  const parsedStatus = statusMatch ? Number.parseInt(statusMatch[1], 10) : undefined;
+  const httpStatus =
+    parsedStatus !== undefined && parsedStatus >= 400 && parsedStatus < 600
+      ? parsedStatus
+      : undefined;
 
-  if (
-    errorCode === 'binary_file' ||
-    /unsupported content type|binary file|cannot be read as text/i.test(msg)
-  ) {
+  // 1. Structured backend error_code always takes precedence over heuristic message matching.
+  if (errorCode === 'binary_file') {
+    return { errorKind: 'binary_unsupported', httpStatus };
+  }
+  if (errorCode === 'not_found') {
+    return { errorKind: 'not_found', httpStatus: httpStatus ?? 404 };
+  }
+  if (errorCode === 'capability_unavailable') {
+    return { errorKind: 'capability_unavailable' };
+  }
+  if (errorCode === 'invalid_arguments') {
+    return { errorKind: 'invalid_request' };
+  }
+
+  // 2. Heuristic classification on target-stripped message for generic `read_failed`/`search_failed`.
+  if (/unsupported content type|binary file|cannot be read as text/i.test(sanitizedMsg)) {
     return { errorKind: 'binary_unsupported', httpStatus };
   }
 
   if (
     /blocked web host|\bssrf\b|loopback|private network|private ip|link-local|metadata host/i.test(
-      msg
+      sanitizedMsg
     )
   ) {
     return { errorKind: 'ssrf_blocked', httpStatus };
@@ -1082,49 +1108,47 @@ export function classifyWebError(
 
   if (
     /web request timed out|context deadline exceeded|deadline exceeded|i\/o timeout|timed out|\btimeout\b/i.test(
-      msg
+      sanitizedMsg
     )
   ) {
     return { errorKind: 'timeout', httpStatus };
   }
 
-  if (errorCode === 'not_found' || httpStatus === 404) {
-    return { errorKind: 'not_found', httpStatus: httpStatus ?? 404 };
+  if (httpStatus === 404) {
+    return { errorKind: 'not_found', httpStatus };
   }
 
   if (httpStatus !== undefined) {
     return { errorKind: 'http_status', httpStatus };
   }
 
-  if (/too many redirects|redirect loop/i.test(msg)) {
+  if (/too many redirects|redirect loop/i.test(sanitizedMsg)) {
     return { errorKind: 'too_many_redirects' };
   }
 
-  if (/response body too large|body too large/i.test(msg)) {
+  if (/response body too large|body too large/i.test(sanitizedMsg)) {
     return { errorKind: 'body_too_large' };
   }
 
   if (
     /web host unreachable|no such host|connection refused|connection reset|dial tcp|tls:|x509:|unreachable/i.test(
-      msg
+      sanitizedMsg
     )
   ) {
     return { errorKind: 'unreachable' };
   }
 
   if (
-    errorCode === 'capability_unavailable' ||
     /web search unavailable|not enabled in this runtime|capability unavailable|search provider is disabled|web client is not configured/i.test(
-      msg
+      sanitizedMsg
     )
   ) {
     return { errorKind: 'capability_unavailable' };
   }
 
   if (
-    errorCode === 'invalid_arguments' ||
     /invalid web url|invalid search arguments|invalid read arguments|invalid resource target/i.test(
-      msg
+      sanitizedMsg
     )
   ) {
     return { errorKind: 'invalid_request' };
@@ -1305,7 +1329,12 @@ function buildWebReadMeta(
     undefined;
   const url = rawUrl || undefined;
   const rawFinalUrl = (meta?.final_url || parsed.headers.final_url || '').trim();
-  const finalUrl = rawFinalUrl && rawFinalUrl !== url ? rawFinalUrl : undefined;
+  const normalizedUrl = sanitizeSafeWebUrl(url);
+  const normalizedFinalUrl = sanitizeSafeWebUrl(rawFinalUrl);
+  const isEquivalentNormalizedUrl =
+    Boolean(normalizedUrl && normalizedFinalUrl && normalizedUrl === normalizedFinalUrl) ||
+    (Boolean(rawFinalUrl) && rawFinalUrl === url);
+  const finalUrl = rawFinalUrl && !isEquivalentNormalizedUrl ? rawFinalUrl : undefined;
   const domain = extractWebDomain(url);
   const finalDomain = extractWebDomain(finalUrl);
   const title = (meta?.title || parsed.headers.title || '').trim() || undefined;

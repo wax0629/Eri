@@ -23,6 +23,7 @@ import {
   classifyWebError,
   extractWebDomain,
   sanitizeSafeWebUrl,
+  stripWebTargetPrefix,
 } from '../workbench/adapters';
 
 export type WebDisplayStatus = 'pending' | 'running' | 'success' | 'error';
@@ -37,18 +38,6 @@ function formatDuration(ms?: number): string {
   const mins = Math.floor(ms / 60_000);
   const secs = Math.round((ms % 60_000) / 1000);
   return `${mins}m ${secs}s`;
-}
-
-function stripWebPrefix(raw?: string): string {
-  if (!raw) return '';
-  const trimmed = raw.trim();
-  if (trimmed.startsWith('web:search:')) {
-    return trimmed.slice('web:search:'.length).trim();
-  }
-  if (/^web:https?:\/\//i.test(trimmed)) {
-    return trimmed.slice('web:'.length).trim();
-  }
-  return trimmed;
 }
 
 function formatErrorReasonLabel(
@@ -137,7 +126,7 @@ function deriveFallbackWebMeta(action: ActionItem): WebActionMeta {
   if (action.toolName === 'search') {
     const query =
       (typeof args.query === 'string' && args.query.trim()) ||
-      stripWebPrefix(action.targetPath) ||
+      stripWebTargetPrefix(action.targetPath) ||
       undefined;
     const errorMessage = isError ? action.outputPreview : undefined;
     const classified = isError ? classifyWebError(undefined, errorMessage) : undefined;
@@ -154,7 +143,7 @@ function deriveFallbackWebMeta(action: ActionItem): WebActionMeta {
     (typeof args.path === 'string' && args.path.trim()) ||
     action.targetPath ||
     undefined;
-  const url = stripWebPrefix(rawPath) || undefined;
+  const url = stripWebTargetPrefix(rawPath) || undefined;
   const errorMessage = isError ? action.outputPreview : undefined;
   const classified = isError ? classifyWebError(undefined, errorMessage) : undefined;
   return {
@@ -249,7 +238,13 @@ export const WebActionCard = memo(function WebActionCard({
 
   const safeUrl = useMemo(() => sanitizeSafeWebUrl(meta.url), [meta.url]);
   const safeFinalUrl = useMemo(() => sanitizeSafeWebUrl(meta.finalUrl), [meta.finalUrl]);
-  const hasRedirect = Boolean(meta.finalUrl && meta.finalUrl !== meta.url);
+  const hasRedirect = Boolean(
+    meta.finalUrl &&
+      (safeUrl && safeFinalUrl
+        ? safeFinalUrl !== safeUrl
+        : meta.finalUrl.trim() !== (meta.url?.trim() ?? ''))
+  );
+  const displayOriginalUrl = meta.url?.trim() || safeUrl || undefined;
   const effectiveDomain = meta.domain || (safeUrl ? extractWebDomain(safeUrl) : undefined);
   const effectiveFinalDomain =
     meta.finalDomain || (safeFinalUrl ? extractWebDomain(safeFinalUrl) : undefined);
@@ -274,7 +269,10 @@ export const WebActionCard = memo(function WebActionCard({
   const canLinkFinalUrl =
     Boolean(safeFinalUrl) && resolvedError?.kind !== 'ssrf_blocked';
 
+  const hasHydratedContent = meta.content !== undefined;
   const content = meta.content ?? '';
+  const isConfirmedReadEmpty =
+    (hasHydratedContent && content === '') || (meta.totalLines === 0 && !meta.truncated);
   const contentLineCount = useMemo(() => countContentLines(content), [content]);
   const isLongBody =
     Boolean(meta.truncated) ||
@@ -301,8 +299,11 @@ export const WebActionCard = memo(function WebActionCard({
     syncScrollFade();
   }, [expanded, shouldRenderBody, content, syncScrollFade]);
 
-  const searchResultCount =
-    meta.hits !== undefined ? safeHits.length : (meta.resultCount ?? safeHits.length);
+  const searchResultCount: number | undefined =
+    meta.hits !== undefined ? safeHits.length : meta.resultCount;
+  const isConfirmedSearchEmpty =
+    meta.hits !== undefined ? safeHits.length === 0 : meta.resultCount === 0;
+  const fallbackPreview = action.outputPreview?.trim() || undefined;
 
   let statusIcon: ReactNode;
   if (isPending) {
@@ -424,7 +425,7 @@ export const WebActionCard = memo(function WebActionCard({
                   {meta.query}
                 </span>
               )}
-              {!isPending && !isRunning && !isError && (
+              {!isPending && !isRunning && !isError && searchResultCount !== undefined && (
                 <span
                   data-testid="web-search-count"
                   className="shrink-0 whitespace-nowrap text-[12px] tabular-nums"
@@ -545,7 +546,9 @@ export const WebActionCard = memo(function WebActionCard({
                     style={{ color: 'var(--text-muted)' }}
                   >
                     {[
-                      !isError && !isPending && !isRunning ? `${searchResultCount} 条来源` : '',
+                      !isError && !isPending && !isRunning && searchResultCount !== undefined
+                        ? `${searchResultCount} 条来源`
+                        : '',
                       meta.provider || '',
                       durationLabel,
                     ]
@@ -598,15 +601,27 @@ export const WebActionCard = memo(function WebActionCard({
                   正在检索公开网页来源…
                 </div>
               ) : safeHits.length === 0 ? (
-                <div
-                  data-testid="web-search-empty"
-                  className="px-3.5 py-3 text-[12.5px] leading-[1.6]"
-                  style={{ color: 'var(--text-muted)' }}
-                >
-                  {meta.query
-                    ? `未找到与「${meta.query}」匹配的公开网页来源。`
-                    : '未找到匹配的公开网页来源。'}
-                </div>
+                isConfirmedSearchEmpty ? (
+                  <div
+                    data-testid="web-search-empty"
+                    className="px-3.5 py-3 text-[12.5px] leading-[1.6]"
+                    style={{ color: 'var(--text-muted)' }}
+                  >
+                    {meta.query
+                      ? `未找到与「${meta.query}」匹配的公开网页来源。`
+                      : '未找到匹配的公开网页来源。'}
+                  </div>
+                ) : (
+                  <div
+                    data-testid="web-search-syncing"
+                    className="px-3.5 py-3 whitespace-pre-wrap break-words text-[12.5px] leading-[1.6]"
+                    style={{
+                      color: fallbackPreview ? 'var(--text-secondary)' : 'var(--text-muted)',
+                    }}
+                  >
+                    {fallbackPreview || '正在同步搜索结果详情…'}
+                  </div>
+                )
               ) : (
                 <ol className="m-0 list-none p-0">
                   {safeHits.map((hit, idx) => (
@@ -769,7 +784,7 @@ export const WebActionCard = memo(function WebActionCard({
                         className="eri-text-action-accent inline-flex min-w-0 items-center gap-1 font-mono text-[12px]"
                         title={safeUrl}
                       >
-                        <span className="truncate">{safeUrl}</span>
+                        <span className="truncate">{displayOriginalUrl}</span>
                         <ExternalLink size={12} className="shrink-0" />
                       </a>
                     ) : (
@@ -784,7 +799,7 @@ export const WebActionCard = memo(function WebActionCard({
                   </div>
                 )}
 
-                {/* 跨 URL 重定向 final_url 标注行 */}
+                {/* 跨 URL 重定向标注行 */}
                 {hasRedirect && meta.finalUrl && (
                   <div
                     data-testid="web-read-redirect"
@@ -797,7 +812,7 @@ export const WebActionCard = memo(function WebActionCard({
                       style={{ color: 'var(--accent-text)' }}
                     />
                     <span className="shrink-0 whitespace-nowrap" style={{ color: 'var(--text-muted)' }}>
-                      重定向至 final_url
+                      重定向至
                     </span>
                     {canLinkFinalUrl && safeFinalUrl ? (
                       <a
@@ -865,6 +880,16 @@ export const WebActionCard = memo(function WebActionCard({
                     style={{ color: 'var(--text-muted)' }}
                   >
                     正在抓取并提取网页正文…
+                  </div>
+                ) : !hasHydratedContent && !isConfirmedReadEmpty ? (
+                  <div
+                    data-testid="web-read-syncing"
+                    className="py-0.5 whitespace-pre-wrap break-words text-[12.5px] leading-[1.6]"
+                    style={{
+                      color: fallbackPreview ? 'var(--text-secondary)' : 'var(--text-muted)',
+                    }}
+                  >
+                    {fallbackPreview || '正在同步网页正文…'}
                   </div>
                 ) : !content ? (
                   <div

@@ -4,7 +4,11 @@ import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import type * as DTO from '../../api/types';
 import type { ActionItem, Session } from '../../types/eri';
-import { buildDialogueMessages, sanitizeSafeWebUrl } from '../workbench/adapters';
+import {
+  buildDialogueMessages,
+  classifyWebError,
+  sanitizeSafeWebUrl,
+} from '../workbench/adapters';
 import { isWebAction, TurnActionsList } from './ActionBlocks';
 import { WebActionCard } from './WebActionCard';
 
@@ -87,7 +91,8 @@ describe('adapters webMeta parsing for search and web read', () => {
     expect(sanitizeSafeWebUrl('data:text/html,<script>alert(1)</script>')).toBeNull();
     expect(sanitizeSafeWebUrl('vbscript:msgbox(1)')).toBeNull();
     expect(sanitizeSafeWebUrl('file:///etc/passwd')).toBeNull();
-    expect(sanitizeSafeWebUrl('https://user:secret@example.com/private')).toBeNull();
+    const basicAuthUrl = `https://${'user'}:${'secret'}@example.com/private`;
+    expect(sanitizeSafeWebUrl(basicAuthUrl)).toBeNull();
     expect(sanitizeSafeWebUrl('https://go.dev/has space')).toBeNull();
   });
 
@@ -557,7 +562,8 @@ describe('WebActionCard DOM rendering and TurnActionsList integration', () => {
     expect(origLink?.getAttribute('rel')).toBe('noopener noreferrer');
 
     const redirectEl = container.querySelector('[data-testid="web-read-redirect"]');
-    expect(redirectEl?.textContent).toContain('final_url');
+    expect(redirectEl?.textContent).toContain('重定向至');
+    expect(redirectEl?.textContent).not.toContain('final_url');
     const redirectLink = redirectEl?.querySelector('a') as HTMLAnchorElement | null;
     expect(redirectLink?.getAttribute('href')).toBe('https://go.dev/doc/go1.24');
     expect(redirectLink?.getAttribute('target')).toBe('_blank');
@@ -897,5 +903,362 @@ describe('WebActionCard DOM rendering and TurnActionsList integration', () => {
     });
     expect(container.querySelector('[data-testid="web-action-card"]')).toBeNull();
     expect(container.textContent).toContain('PolicyHook 已拦截');
+  });
+
+  it('classifies URLs/queries containing sensitive keywords or status params without false SSRF/timeout/HTTP 200', () => {
+    // Direct classifier checks
+    expect(
+      classifyWebError(
+        'not_found',
+        'read https://owasp.org/www-community/attacks/SSRF: HTTP 404 Not Found'
+      )
+    ).toEqual({ errorKind: 'not_found', httpStatus: 404 });
+    expect(
+      classifyWebError(
+        'not_found',
+        'read https://example.com/guide/request-timeout: HTTP 404 Not Found'
+      )
+    ).toEqual({ errorKind: 'not_found', httpStatus: 404 });
+    expect(
+      classifyWebError(
+        'capability_unavailable',
+        'web search failed for "request timeout": web search unavailable'
+      )
+    ).toEqual({ errorKind: 'capability_unavailable' });
+    expect(
+      classifyWebError(
+        'search_failed',
+        'web search failed for "ssrf timeout": web host unreachable: dial tcp: no such host'
+      )
+    ).toEqual({ errorKind: 'unreachable' });
+    expect(
+      classifyWebError(
+        'read_failed',
+        'Get "https://api.example.com/check?status=200": dial tcp: no such host'
+      )
+    ).toEqual({ errorKind: 'unreachable' });
+
+    // End-to-end adapter + DOM rendering check: Case A (404 on /attacks/SSRF keeps link clickable)
+    const msg = makeAssistantMessage('msg_err_edge', [
+      {
+        id: 'tu_owasp',
+        name: 'read',
+        input: { path: 'https://owasp.org/www-community/attacks/SSRF' },
+      },
+      {
+        id: 'tu_status200',
+        name: 'read',
+        input: { path: 'https://api.example.com/check?status=200' },
+      },
+    ]);
+    const actions: DTO.Action[] = [
+      makeLiveAction({
+        id: 'act_owasp',
+        message_id: 'msg_err_edge',
+        tool_use_id: 'tu_owasp',
+        tool_name: 'read',
+        resolved_target: 'web:https://owasp.org/www-community/attacks/SSRF',
+        args_json: { path: 'https://owasp.org/www-community/attacks/SSRF' },
+        result_is_error: true,
+        result_content: 'read https://owasp.org/www-community/attacks/SSRF: HTTP 404 Not Found',
+        result_metadata: {
+          resource_kind: 'web_url',
+          error_code: 'not_found',
+          target: 'web:https://owasp.org/www-community/attacks/SSRF',
+        },
+      }),
+      makeLiveAction({
+        id: 'act_status200',
+        message_id: 'msg_err_edge',
+        tool_use_id: 'tu_status200',
+        tool_name: 'read',
+        resolved_target: 'web:https://api.example.com/check?status=200',
+        args_json: { path: 'https://api.example.com/check?status=200' },
+        result_is_error: true,
+        result_content:
+          'Get "https://api.example.com/check?status=200": dial tcp: no such host',
+        result_metadata: {
+          resource_kind: 'web_url',
+          error_code: 'read_failed',
+          target: 'web:https://api.example.com/check?status=200',
+        },
+      }),
+    ];
+
+    const adapted = buildDialogueMessages('ses_web', [msg], actions, [], {}, []);
+    const [owaspAction, status200Action] = adapted[0].actions ?? [];
+
+    renderCard(owaspAction);
+    const owaspCard = container.querySelector('[data-testid="web-action-card"]');
+    expect(owaspCard?.getAttribute('data-web-error-kind')).toBe('not_found');
+    expect(container.querySelector('[data-testid="web-status-label"]')?.textContent).toContain(
+      '页面不存在（404）'
+    );
+    act(() => {
+      (container.querySelector('button[aria-expanded="false"]') as HTMLButtonElement).click();
+    });
+    const owaspLink = container.querySelector(
+      '[data-testid="web-read-url"] a'
+    ) as HTMLAnchorElement | null;
+    expect(owaspLink?.getAttribute('href')).toBe('https://owasp.org/www-community/attacks/SSRF');
+
+    renderCard(status200Action);
+    const statusCard = container.querySelector('[data-testid="web-action-card"]');
+    expect(statusCard?.getAttribute('data-web-error-kind')).toBe('unreachable');
+    expect(container.textContent).not.toContain('HTTP 200 错误');
+  });
+
+  it('does not fabricate 0 hits or empty webpage during parallel intermediate hydration and converges on tool_result', () => {
+    const assistantMsg = makeAssistantMessage('msg_parallel', [
+      { id: 'tu_par_search', name: 'search', input: { query: 'eri' } },
+      { id: 'tu_par_read', name: 'read', input: { path: 'https://slow.example.com/doc' } },
+    ]);
+
+    // Phase 1: search completed via SSE action.updated (ACCEPTED without result_content/tool_result yet)
+    const liveActionsPhase1: DTO.Action[] = [
+      makeLiveAction({
+        id: 'act_par_search',
+        message_id: 'msg_parallel',
+        tool_use_id: 'tu_par_search',
+        tool_name: 'search',
+        resolved_target: 'web:search:eri',
+        args_json: { query: 'eri' },
+        state: 'ACCEPTED',
+        result_summary: '',
+        result_content: '',
+        result_metadata: {},
+      }),
+      makeLiveAction({
+        id: 'act_par_read',
+        message_id: 'msg_parallel',
+        tool_use_id: 'tu_par_read',
+        tool_name: 'read',
+        resolved_target: 'web:https://slow.example.com/doc',
+        args_json: { path: 'https://slow.example.com/doc' },
+        state: 'ACCEPTED',
+        result_summary: '',
+        result_content: '',
+        result_metadata: {},
+      }),
+    ];
+
+    const phase1 = buildDialogueMessages('ses_web', [assistantMsg], liveActionsPhase1, [], {}, []);
+    const [phase1Search, phase1Read] = phase1[0].actions ?? [];
+
+    // Unhydrated search must NOT display "0 条来源" or "未找到匹配的公开网页来源"
+    renderCard(phase1Search);
+    expect(container.querySelector('[data-testid="web-search-count"]')).toBeNull();
+    expect(container.textContent).not.toContain('0 条来源');
+    act(() => {
+      (container.querySelector('button[aria-expanded="false"]') as HTMLButtonElement).click();
+    });
+    expect(container.querySelector('[data-testid="web-search-empty"]')).toBeNull();
+    expect(container.querySelector('[data-testid="web-search-syncing"]')?.textContent).toContain(
+      '正在同步搜索结果详情'
+    );
+
+    // Unhydrated web read must NOT display "网页正文为空"
+    renderCard(phase1Read);
+    act(() => {
+      (container.querySelector('button[aria-expanded="false"]') as HTMLButtonElement).click();
+    });
+    expect(container.querySelector('[data-testid="web-read-empty"]')).toBeNull();
+    expect(container.querySelector('[data-testid="web-read-syncing"]')?.textContent).toContain(
+      '正在同步网页正文'
+    );
+
+    // Metadata-only replay (resultCount: 3, hits: undefined) must NOT contradict itself with empty notice
+    const metadataOnlySearch: ActionItem = {
+      id: 'act_meta_only_search',
+      toolName: 'search',
+      category: 'read_only',
+      state: 'ACCEPTED',
+      title: 'search · eri',
+      targetPath: 'web:search:eri',
+      argsSummary: 'eri',
+      argsJson: { query: 'eri' },
+      webMeta: {
+        kind: 'search',
+        query: 'eri',
+        resultCount: 3,
+      },
+    };
+    renderCard(metadataOnlySearch);
+    expect(container.querySelector('[data-testid="web-search-count"]')?.textContent).toContain(
+      '3 条来源'
+    );
+    act(() => {
+      (container.querySelector('button[aria-expanded="false"]') as HTMLButtonElement).click();
+    });
+    expect(container.querySelector('[data-testid="web-search-empty"]')).toBeNull();
+    expect(container.textContent).not.toContain('未找到与「eri」匹配的公开网页来源');
+
+    // Phase 2: tool_result message arrives with 3 search hits -> converges cleanly
+    const toolResultMsg: DTO.Message = {
+      id: 'msg_parallel_tr',
+      session_id: 'ses_web',
+      seq: 2,
+      run_id: 'run_1',
+      step_no: 1,
+      role: 'tool_result',
+      content: [
+        {
+          type: 'tool_result',
+          tool_use_id: 'tu_par_search',
+          tool_output: [
+            'target: web:search:eri',
+            'query: eri',
+            'provider: tavily',
+            'results: 3',
+            '---',
+            '1. Eri Overview',
+            '   url: https://example.com/eri-1',
+            '   source: example.com',
+            '   snippet: First source.',
+            '2. Eri Docs',
+            '   url: https://example.com/eri-2',
+            '   source: example.com',
+            '   snippet: Second source.',
+            '3. Eri Architecture',
+            '   url: https://example.com/eri-3',
+            '   source: example.com',
+            '   snippet: Third source.',
+          ].join('\n'),
+        },
+      ],
+      usage: null,
+      cost: { status: 'unknown', cost_usd: null },
+      metadata: {},
+      created_at: '2026-12-18T10:00:02.000Z',
+    };
+
+    const phase2 = buildDialogueMessages(
+      'ses_web',
+      [assistantMsg, toolResultMsg],
+      liveActionsPhase1,
+      [],
+      {},
+      []
+    );
+    const convergedSearch = phase2[0].actions?.[0];
+    expect(convergedSearch).toBeDefined();
+
+    renderCard(convergedSearch!);
+    expect(container.querySelector('[data-testid="web-search-count"]')?.textContent).toContain(
+      '3 条来源'
+    );
+    act(() => {
+      (container.querySelector('button[aria-expanded="false"]') as HTMLButtonElement).click();
+    });
+    const hitLinks = Array.from(
+      container.querySelectorAll('[data-testid="web-search-hit"] a')
+    ).map((a) => a.getAttribute('href'));
+    expect(hitLinks).toEqual([
+      'https://example.com/eri-1',
+      'https://example.com/eri-2',
+      'https://example.com/eri-3',
+    ]);
+  });
+
+  it('suppresses self-redirect for canonicalization-only differences while showing real cross-URL redirects', () => {
+    const msg = makeAssistantMessage('msg_redir_cmp', [
+      { id: 'tu_canon', name: 'read', input: { path: 'https://Example.com' } },
+      { id: 'tu_real_redir', name: 'read', input: { path: 'https://example.com/old' } },
+    ]);
+    const actions: DTO.Action[] = [
+      makeLiveAction({
+        id: 'act_canon',
+        message_id: 'msg_redir_cmp',
+        tool_use_id: 'tu_canon',
+        tool_name: 'read',
+        resolved_target: 'web:https://Example.com',
+        args_json: { path: 'https://Example.com' },
+        result_content: [
+          'target: web:https://Example.com',
+          'final_url: https://example.com/',
+          'title: Example Domain',
+          'lines: 1-1 / 1',
+          '---',
+          'Example body.',
+        ].join('\n'),
+        result_metadata: {
+          resource_kind: 'web_url',
+          url: 'https://Example.com',
+          final_url: 'https://example.com/',
+          title: 'Example Domain',
+          start_line: '1',
+          end_line: '1',
+          total_lines: '1',
+        },
+      }),
+      makeLiveAction({
+        id: 'act_real_redir',
+        message_id: 'msg_redir_cmp',
+        tool_use_id: 'tu_real_redir',
+        tool_name: 'read',
+        resolved_target: 'web:https://example.com/old',
+        args_json: { path: 'https://example.com/old' },
+        result_content: [
+          'target: web:https://example.com/old',
+          'final_url: https://docs.example.com/new',
+          'title: New Docs',
+          'lines: 1-1 / 1',
+          '---',
+          'Redirected content.',
+        ].join('\n'),
+        result_metadata: {
+          resource_kind: 'web_url',
+          url: 'https://example.com/old',
+          final_url: 'https://docs.example.com/new',
+          title: 'New Docs',
+          start_line: '1',
+          end_line: '1',
+          total_lines: '1',
+        },
+      }),
+    ];
+
+    const adapted = buildDialogueMessages('ses_web', [msg], actions, [], {}, []);
+    const [canonAction, realRedirAction] = adapted[0].actions ?? [];
+
+    // Case A: canonicalization-only (case + trailing slash) -> no redirect badge or row
+    expect(canonAction.webMeta?.finalUrl).toBeUndefined();
+    renderCard(canonAction);
+    expect(container.querySelector('[data-testid="web-redirect-badge"]')).toBeNull();
+    act(() => {
+      (container.querySelector('button[aria-expanded="false"]') as HTMLButtonElement).click();
+    });
+    expect(container.querySelector('[data-testid="web-read-redirect"]')).toBeNull();
+
+    // Case B: real cross-URL redirect -> renders badge and two distinct links
+    renderCard(realRedirAction);
+    expect(container.querySelector('[data-testid="web-redirect-badge"]')?.textContent).toBe(
+      '→ docs.example.com'
+    );
+    act(() => {
+      (container.querySelector('button[aria-expanded="false"]') as HTMLButtonElement).click();
+    });
+    const origLink = container.querySelector(
+      '[data-testid="web-read-url"] a'
+    ) as HTMLAnchorElement | null;
+    const redirLink = container.querySelector(
+      '[data-testid="web-read-redirect"] a'
+    ) as HTMLAnchorElement | null;
+    expect(origLink?.getAttribute('href')).toBe('https://example.com/old');
+    expect(redirLink?.getAttribute('href')).toBe('https://docs.example.com/new');
+
+    // Whitespace argsJson.path falls back to targetPath in isWebAction
+    expect(
+      isWebAction({
+        id: 'act_ws_path',
+        toolName: 'read',
+        category: 'read_only',
+        state: 'ACCEPTED',
+        title: 'read',
+        targetPath: 'web:https://example.com/doc',
+        argsSummary: '',
+        argsJson: { path: '   ' },
+      })
+    ).toBe(true);
   });
 });

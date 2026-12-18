@@ -19,6 +19,7 @@ import {
 import { ThinkingMarkdown } from './MarkdownContent';
 import { ExecActionCard } from './ExecActionCard';
 import { WebActionCard } from './WebActionCard';
+import { isWebUrlOrCanonicalTarget } from '../workbench/adapters';
 
 /* ============================================================================
  * 1. 可折叠思考过程（安静无边框单行披露：已思考 2.4 秒）
@@ -96,11 +97,10 @@ export function isWebAction(action: ActionItem): boolean {
   if (action.webMeta) return true;
   if (action.toolName === 'search') return true;
   if (action.toolName === 'read') {
-    const rawTarget =
-      (typeof action.argsJson?.path === 'string' ? action.argsJson.path : '') ||
-      action.targetPath ||
-      '';
-    return /^(?:web:)?https?:\/\//i.test(rawTarget.trim());
+    const argPath =
+      typeof action.argsJson?.path === 'string' ? action.argsJson.path.trim() : '';
+    const rawTarget = argPath || action.targetPath || '';
+    return isWebUrlOrCanonicalTarget(rawTarget);
   }
   return false;
 }
