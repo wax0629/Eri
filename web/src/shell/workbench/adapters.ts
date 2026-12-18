@@ -14,6 +14,9 @@ import type {
   Project,
   ReadActionMeta,
   Session,
+  WebActionMeta,
+  WebErrorKind,
+  WebSearchHit,
 } from '../../types/eri';
 
 export type LiveSession = EventState['sessions'] extends ReadonlyMap<string, infer V> ? V : never;
@@ -979,6 +982,401 @@ function buildReadMeta(
   };
 }
 
+function hasControlOrWhitespace(text: string): boolean {
+  for (let i = 0; i < text.length; i++) {
+    const code = text.charCodeAt(i);
+    if (code <= 0x20 || code === 0x7f) return true;
+  }
+  return /\s/.test(text);
+}
+
+export function sanitizeSafeWebUrl(raw?: string): string | null {
+  if (!raw) return null;
+  const trimmed = raw.trim();
+  if (!trimmed || hasControlOrWhitespace(trimmed)) return null;
+  try {
+    const parsed = new URL(trimmed);
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+      return null;
+    }
+    if (!parsed.hostname || parsed.username || parsed.password) {
+      return null;
+    }
+    return parsed.toString();
+  } catch {
+    return null;
+  }
+}
+
+export function extractWebDomain(raw?: string): string | undefined {
+  if (!raw) return undefined;
+  const trimmed = raw.trim();
+  if (!trimmed) return undefined;
+  try {
+    const parsed = new URL(trimmed);
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+      return undefined;
+    }
+    return parsed.hostname ? parsed.hostname.toLowerCase() : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+function stripWebTargetPrefix(raw?: string): string {
+  if (!raw) return '';
+  const trimmed = raw.trim();
+  if (trimmed.startsWith('web:search:')) {
+    return trimmed.slice('web:search:'.length).trim();
+  }
+  if (/^web:https?:\/\//i.test(trimmed)) {
+    return trimmed.slice('web:'.length).trim();
+  }
+  return trimmed;
+}
+
+function isWebUrlOrCanonicalTarget(raw?: string): boolean {
+  if (!raw) return false;
+  return /^(?:web:)?https?:\/\//i.test(raw.trim());
+}
+
+function isWebReadToolCall(
+  toolName: string,
+  argsJson: Record<string, unknown>,
+  action: LiveAction | undefined,
+  parsed: ParsedToolOutput
+): boolean {
+  if (toolName !== 'read') return false;
+  if (action?.result_metadata?.resource_kind === 'web_url') return true;
+  if (isWebUrlOrCanonicalTarget(action?.resolved_target)) return true;
+  if (isWebUrlOrCanonicalTarget(action?.result_metadata?.target)) return true;
+  if (isWebUrlOrCanonicalTarget(action?.result_metadata?.url)) return true;
+  if (isWebUrlOrCanonicalTarget(parsed.headers.target)) return true;
+  if (typeof argsJson.path === 'string' && isWebUrlOrCanonicalTarget(argsJson.path)) return true;
+  return false;
+}
+
+export function classifyWebError(
+  errorCode?: string,
+  errorMessage?: string
+): { errorKind: WebErrorKind; httpStatus?: number } {
+  const msg = errorMessage?.trim() ?? '';
+  const statusMatch =
+    /\bHTTP\s+(\d{3})\b/i.exec(msg) ?? /\bstatus(?:\s+code)?[:=\s]+(\d{3})\b/i.exec(msg);
+  const httpStatus = statusMatch ? Number.parseInt(statusMatch[1], 10) : undefined;
+
+  if (
+    errorCode === 'binary_file' ||
+    /unsupported content type|binary file|cannot be read as text/i.test(msg)
+  ) {
+    return { errorKind: 'binary_unsupported', httpStatus };
+  }
+
+  if (
+    /blocked web host|\bssrf\b|loopback|private network|private ip|link-local|metadata host/i.test(
+      msg
+    )
+  ) {
+    return { errorKind: 'ssrf_blocked', httpStatus };
+  }
+
+  if (
+    /web request timed out|context deadline exceeded|deadline exceeded|i\/o timeout|timed out|\btimeout\b/i.test(
+      msg
+    )
+  ) {
+    return { errorKind: 'timeout', httpStatus };
+  }
+
+  if (errorCode === 'not_found' || httpStatus === 404) {
+    return { errorKind: 'not_found', httpStatus: httpStatus ?? 404 };
+  }
+
+  if (httpStatus !== undefined) {
+    return { errorKind: 'http_status', httpStatus };
+  }
+
+  if (/too many redirects|redirect loop/i.test(msg)) {
+    return { errorKind: 'too_many_redirects' };
+  }
+
+  if (/response body too large|body too large/i.test(msg)) {
+    return { errorKind: 'body_too_large' };
+  }
+
+  if (
+    /web host unreachable|no such host|connection refused|connection reset|dial tcp|tls:|x509:|unreachable/i.test(
+      msg
+    )
+  ) {
+    return { errorKind: 'unreachable' };
+  }
+
+  if (
+    errorCode === 'capability_unavailable' ||
+    /web search unavailable|not enabled in this runtime|capability unavailable|search provider is disabled|web client is not configured/i.test(
+      msg
+    )
+  ) {
+    return { errorKind: 'capability_unavailable' };
+  }
+
+  if (
+    errorCode === 'invalid_arguments' ||
+    /invalid web url|invalid search arguments|invalid read arguments|invalid resource target/i.test(
+      msg
+    )
+  ) {
+    return { errorKind: 'invalid_request' };
+  }
+
+  return { errorKind: 'unknown' };
+}
+
+function parseStringArrayArg(value: unknown): string[] | undefined {
+  if (!Array.isArray(value)) return undefined;
+  const cleaned = value
+    .filter((entry): entry is string => typeof entry === 'string')
+    .map((entry) => entry.trim())
+    .filter(Boolean);
+  return cleaned.length > 0 ? cleaned : undefined;
+}
+
+interface ParsedSearchHitsResult {
+  hits: WebSearchHit[];
+  filteredHitCount: number;
+  parsedBody: boolean;
+}
+
+function parseSearchResultHits(body: string): ParsedSearchHitsResult {
+  const normalized = body.replace(/\r\n/g, '\n').trim();
+  if (!normalized) {
+    return { hits: [], filteredHitCount: 0, parsedBody: false };
+  }
+  if (/^No web results found\b/i.test(normalized)) {
+    return { hits: [], filteredHitCount: 0, parsedBody: true };
+  }
+
+  const lines = normalized.split('\n');
+  interface DraftHit {
+    title: string;
+    url?: string;
+    source?: string;
+    publishedAt?: string;
+    snippet?: string;
+  }
+
+  const drafts: DraftHit[] = [];
+  let current: DraftHit | null = null;
+
+  for (const line of lines) {
+    const titleMatch = /^\d+\.\s+(.*)$/.exec(line);
+    if (titleMatch) {
+      if (current) drafts.push(current);
+      current = { title: titleMatch[1].trim() };
+      continue;
+    }
+    if (!current) continue;
+    const fieldMatch = /^\s+(url|source|published_at|snippet):\s*(.*)$/.exec(line);
+    if (fieldMatch) {
+      const key = fieldMatch[1];
+      const val = fieldMatch[2].trim();
+      if (key === 'url') current.url = val;
+      else if (key === 'source') current.source = val;
+      else if (key === 'published_at') current.publishedAt = val;
+      else if (key === 'snippet') current.snippet = val;
+    }
+  }
+  if (current) drafts.push(current);
+
+  if (drafts.length === 0) {
+    return { hits: [], filteredHitCount: 0, parsedBody: false };
+  }
+
+  const hits: WebSearchHit[] = [];
+  let filteredHitCount = 0;
+
+  for (const draft of drafts) {
+    const safeUrl = sanitizeSafeWebUrl(draft.url);
+    if (!safeUrl) {
+      filteredHitCount += 1;
+      continue;
+    }
+    const domain =
+      (draft.source && !/^[a-z][a-z0-9+.-]*:/i.test(draft.source) ? draft.source : undefined) ||
+      extractWebDomain(safeUrl) ||
+      '';
+    hits.push({
+      title: draft.title || domain || safeUrl,
+      url: safeUrl,
+      domain,
+      snippet: draft.snippet || undefined,
+      publishedAt: draft.publishedAt || undefined,
+    });
+  }
+
+  return { hits, filteredHitCount, parsedBody: true };
+}
+
+function buildWebSearchMeta(
+  argsJson: Record<string, unknown>,
+  action: LiveAction | undefined,
+  parsed: ParsedToolOutput,
+  rawOutput: string,
+  state: ActionState,
+  isError: boolean
+): WebActionMeta {
+  const meta = action?.result_metadata;
+  const argQuery =
+    typeof argsJson.query === 'string' && argsJson.query.trim()
+      ? argsJson.query.trim()
+      : undefined;
+  const targetQuery = stripWebTargetPrefix(
+    meta?.target || parsed.headers.target || action?.resolved_target
+  );
+  const query = meta?.query || parsed.headers.query || argQuery || targetQuery || undefined;
+  const provider = meta?.provider || parsed.headers.provider || undefined;
+  const sourceTrust = meta?.source_trust || parsed.headers.source_trust || undefined;
+  const allowedDomains = parseStringArrayArg(argsJson.allowed_domains);
+  const blockedDomains = parseStringArrayArg(argsJson.blocked_domains);
+  const recency =
+    typeof argsJson.recency === 'string' && argsJson.recency.trim()
+      ? argsJson.recency.trim()
+      : undefined;
+
+  if (isError) {
+    const errorCode = meta?.error_code || undefined;
+    const errorMessage =
+      rawOutput.trim() ||
+      (state !== 'UNKNOWN' ? action?.error_message?.trim() : undefined) ||
+      action?.result_summary?.trim() ||
+      undefined;
+    const { errorKind, httpStatus } = classifyWebError(errorCode, errorMessage);
+    return {
+      kind: 'search',
+      query,
+      provider,
+      allowedDomains,
+      blockedDomains,
+      recency,
+      sourceTrust,
+      errorCode,
+      errorKind,
+      httpStatus,
+      errorMessage,
+    };
+  }
+
+  const parsedHits = parsed.hasSeparator
+    ? parseSearchResultHits(parsed.body)
+    : { hits: [], filteredHitCount: 0, parsedBody: false };
+  const reportedCount = parseOptionalInt(meta?.result_count ?? parsed.headers.results);
+  const resultCount = parsedHits.parsedBody ? parsedHits.hits.length : reportedCount;
+
+  return {
+    kind: 'search',
+    query,
+    provider,
+    hits: parsedHits.parsedBody ? parsedHits.hits : undefined,
+    resultCount,
+    filteredHitCount: parsedHits.filteredHitCount > 0 ? parsedHits.filteredHitCount : undefined,
+    allowedDomains,
+    blockedDomains,
+    recency,
+    sourceTrust,
+  };
+}
+
+function buildWebReadMeta(
+  argsJson: Record<string, unknown>,
+  action: LiveAction | undefined,
+  parsed: ParsedToolOutput,
+  rawOutput: string,
+  state: ActionState,
+  isError: boolean
+): WebActionMeta {
+  const meta = action?.result_metadata;
+  const argPath =
+    typeof argsJson.path === 'string' && argsJson.path.trim() ? argsJson.path.trim() : undefined;
+  const rawUrl =
+    meta?.url ||
+    stripWebTargetPrefix(meta?.target || parsed.headers.target || action?.resolved_target) ||
+    stripWebTargetPrefix(argPath) ||
+    undefined;
+  const url = rawUrl || undefined;
+  const rawFinalUrl = (meta?.final_url || parsed.headers.final_url || '').trim();
+  const finalUrl = rawFinalUrl && rawFinalUrl !== url ? rawFinalUrl : undefined;
+  const domain = extractWebDomain(url);
+  const finalDomain = extractWebDomain(finalUrl);
+  const title = (meta?.title || parsed.headers.title || '').trim() || undefined;
+  const contentType = (meta?.content_type || parsed.headers.content_type || '').trim() || undefined;
+
+  if (isError) {
+    const errorCode = meta?.error_code || undefined;
+    const errorMessage =
+      rawOutput.trim() ||
+      (state !== 'UNKNOWN' ? action?.error_message?.trim() : undefined) ||
+      action?.result_summary?.trim() ||
+      undefined;
+    const { errorKind, httpStatus } = classifyWebError(errorCode, errorMessage);
+    return {
+      kind: 'web_read',
+      url,
+      finalUrl,
+      domain,
+      finalDomain,
+      title,
+      contentType,
+      errorCode,
+      errorKind,
+      httpStatus,
+      errorMessage,
+    };
+  }
+
+  let startLine = parseOptionalInt(meta?.start_line);
+  let endLine = parseOptionalInt(meta?.end_line);
+  let totalLines = parseOptionalInt(meta?.total_lines);
+  let truncated = meta?.truncated === 'true';
+  let nextOffset = parseOptionalInt(meta?.next_offset);
+
+  const linesHeader = parsed.headers.lines;
+  if (linesHeader) {
+    const rangeMatch = /^(\d+)-(\d+)\s*\/\s*(\d+)/.exec(linesHeader);
+    if (rangeMatch) {
+      startLine ??= Number.parseInt(rangeMatch[1], 10);
+      endLine ??= Number.parseInt(rangeMatch[2], 10);
+      totalLines ??= Number.parseInt(rangeMatch[3], 10);
+    } else if (/^0\s*\/\s*0\b/.test(linesHeader)) {
+      startLine ??= 0;
+      endLine ??= 0;
+      totalLines ??= 0;
+    }
+    if (linesHeader.includes('truncated')) truncated = true;
+    const nextMatch = /offset=(\d+)/.exec(linesHeader);
+    if (nextMatch) nextOffset ??= Number.parseInt(nextMatch[1], 10);
+  }
+
+  const content = parsed.hasSeparator ? parsed.body : undefined;
+
+  return {
+    kind: 'web_read',
+    url,
+    finalUrl,
+    domain,
+    finalDomain,
+    title,
+    contentType,
+    content,
+    startLine,
+    endLine,
+    totalLines,
+    truncated: truncated || undefined,
+    nextOffset,
+    sourceTrust: meta?.source_trust || parsed.headers.source_trust || 'untrusted_external_web',
+  };
+}
+
 function buildFileActionDiff(
   toolName: string,
   itemId: string,
@@ -1110,10 +1508,18 @@ function buildActionItem(
   const parsedOutput = parseToolOutputBlock(rawOutput);
   const itemId = action?.id || fallbackId;
 
-  const isReadTool = toolName === 'read' || toolName === 'read_file';
+  const isSearchTool = toolName === 'search';
+  const isWebRead = isWebReadToolCall(toolName, argsJson, action, parsedOutput);
+  const isReadTool = (toolName === 'read' || toolName === 'read_file') && !isWebRead;
   const readMeta =
     isReadTool && !isError && (state === 'ACCEPTED' || Boolean(rawOutput))
       ? buildReadMeta(targetPath ?? '', action?.result_metadata, parsedOutput)
+      : undefined;
+
+  const webMeta = isSearchTool
+    ? buildWebSearchMeta(argsJson, action, parsedOutput, rawOutput, state, isError)
+    : isWebRead
+      ? buildWebReadMeta(argsJson, action, parsedOutput, rawOutput, state, isError)
       : undefined;
 
   const execMeta =
@@ -1170,6 +1576,7 @@ function buildActionItem(
         : undefined,
     readMeta,
     execMeta,
+    webMeta,
     diff,
     blobRef: action?.blob_path || execMeta?.blobRef || undefined,
   };
