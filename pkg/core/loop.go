@@ -522,8 +522,11 @@ func (r *Runtime) handleToolUseBranch(ctx context.Context, run store.Run, stepNo
 		r.executor.publishActionUpdated(committedActions[i])
 	}
 
-	allowWait := (opts != nil && opts.onSuspend != nil) || r.findActiveSlotByRun(run.ID) == nil
-	execRes, err := r.executeStepActionsForLoop(ctx, run, committedActions, allowWait)
+	waitMode := waitExecDisallowSync
+	if opts != nil && opts.onSuspend != nil {
+		waitMode = waitExecAllow
+	}
+	execRes, err := r.executor.executeStepActions(ctx, run, committedActions, waitMode)
 	if err != nil {
 		out, ferr := r.reconcileCommittedToolStepAndTerminate(ctx, run, stepNo, nil, fmt.Errorf("execute step actions: %w", err))
 		return out, false, ferr
@@ -841,6 +844,7 @@ func (r *Runtime) commitRunStepAndPublish(ctx context.Context, p store.CommitRun
 		r.inboxOrderMu.Unlock()
 	}
 	r.publishDiscardedInboxEvents(res.Run.SessionID, res.Run.ID, res.DiscardedSteerEventIDs)
+	r.publishDiscardedInboxEvents(res.Run.SessionID, res.Run.ID, res.DiscardedTaskEventIDs)
 	for i := range res.Messages {
 		r.publishMessageAppended(res.Messages[i])
 	}
@@ -864,6 +868,7 @@ func (r *Runtime) transitionRunAndPublish(ctx context.Context, p store.Transitio
 		r.markActiveSlotCommitted(p.RunID)
 	}
 	r.publishDiscardedInboxEvents(res.Run.SessionID, res.Run.ID, res.DiscardedSteerEventIDs)
+	r.publishDiscardedInboxEvents(res.Run.SessionID, res.Run.ID, res.DiscardedTaskEventIDs)
 	if isTerminal {
 		r.publishRunEvent(EventRunFinished, res.Run)
 	}

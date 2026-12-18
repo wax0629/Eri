@@ -234,18 +234,20 @@ type CommitRunStepParams struct {
 	DiscardPendingSteer bool
 }
 
-// CommitRunStepResult returns the updated Run, appended messages, and discarded pending steer details.
+// CommitRunStepResult returns the updated Run, appended messages, and discarded pending inbox event details.
 type CommitRunStepResult struct {
 	Run                    Run
 	Messages               []StoredMessage
 	DiscardedSteerCount    int64
 	DiscardedSteerEventIDs []string
+	DiscardedTaskEventIDs  []string
 }
 
-// TransitionRunResult returns the updated Run and any pending steer EventIDs discarded in the same transaction.
+// TransitionRunResult returns the updated Run and any pending inbox EventIDs discarded in the same transaction.
 type TransitionRunResult struct {
 	Run                    Run
 	DiscardedSteerEventIDs []string
+	DiscardedTaskEventIDs  []string
 }
 
 // TransitionActionParams updates an Action's state while preserving its immutable execution snapshot.

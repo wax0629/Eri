@@ -51,6 +51,22 @@ func (s *Store) EnqueueEvent(ctx context.Context, ev InboxEvent) (InboxEvent, bo
 			if run.SessionID != ev.SessionID {
 				return enqueueOut{}, fmt.Errorf("%w: run %s does not belong to session %s", ErrInvalidInput, ev.RunID, ev.SessionID)
 			}
+			if ev.Type == InboxEventTypeTaskCompleted && run.Status.IsTerminal() {
+				stored, getErr := queryOne(c, tx, `SELECT `+inboxCols+` FROM event_inbox WHERE idempotency_key = ?`, scanInboxEvent, ev.IdempotencyKey)
+				if getErr == nil {
+					if stored.SessionID != ev.SessionID {
+						return enqueueOut{}, fmt.Errorf("%w: idempotency_key %q already bound to session %s", ErrConflict, ev.IdempotencyKey, stored.SessionID)
+					}
+					if stored.Type != ev.Type {
+						return enqueueOut{}, fmt.Errorf("%w: idempotency_key %q already bound to type %q, not %q", ErrConflict, ev.IdempotencyKey, stored.Type, ev.Type)
+					}
+					return enqueueOut{ev: stored, inserted: false}, nil
+				}
+				if !errors.Is(getErr, ErrNotFound) {
+					return enqueueOut{}, getErr
+				}
+				return enqueueOut{}, fmt.Errorf("%w: cannot enqueue %s for terminal run %s (%s)", ErrInvalidTransition, InboxEventTypeTaskCompleted, run.ID, run.Status)
+			}
 		}
 		now := nowUTC()
 		r, err := tx.ExecContext(c,

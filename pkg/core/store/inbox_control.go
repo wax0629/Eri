@@ -32,8 +32,14 @@ func (s *Store) CancelInboxEvent(ctx context.Context, eventID string) (InboxEven
 	var canceled bool
 	ev, err := withTxVal(ctx, s, func(c context.Context, tx *sql.Tx) (InboxEvent, error) {
 		ev, err := queryOne(c, tx, `SELECT `+inboxCols+` FROM event_inbox WHERE id = ?`, scanInboxEvent, eventID)
-		if err != nil || ev.Status == InboxEventStatusDiscarded {
-			return ev, err
+		if err != nil {
+			return InboxEvent{}, err
+		}
+		if ev.Type == InboxEventTypeTaskCompleted {
+			return InboxEvent{}, fmt.Errorf("%w: cannot cancel internal %s inbox event", ErrInvalidTransition, InboxEventTypeTaskCompleted)
+		}
+		if ev.Status == InboxEventStatusDiscarded {
+			return ev, nil
 		}
 		if ev.Status != InboxEventStatusPending {
 			return InboxEvent{}, ErrInvalidTransition
@@ -77,6 +83,9 @@ func (s *Store) ExpediteInboxEvent(ctx context.Context, p ExpediteInboxParams) (
 		ev, err := queryOne(c, tx, `SELECT `+inboxCols+` FROM event_inbox WHERE id = ?`, scanInboxEvent, p.EventID)
 		if err != nil {
 			return InboxExpediteResult{}, err
+		}
+		if ev.Type == InboxEventTypeTaskCompleted {
+			return InboxExpediteResult{}, fmt.Errorf("%w: cannot expedite internal %s inbox event", ErrInvalidTransition, InboxEventTypeTaskCompleted)
 		}
 		if ev.Status == InboxEventStatusDiscarded ||
 			(ev.Status == InboxEventStatusPending && p.AbortingRunID != "" && ev.RunID == p.AbortingRunID) {

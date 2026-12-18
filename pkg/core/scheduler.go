@@ -59,12 +59,11 @@ type activeSessionSlot struct {
 	runCancel  context.CancelFunc
 	releasedCh chan struct{}
 
-	mu           sync.Mutex
-	phase        slotPhase
-	steerQueue   []SteerInput
-	waiting      bool
-	waitSignaled bool
-	suspended    *suspendedRunState
+	mu         sync.Mutex
+	phase      slotPhase
+	steerQueue []SteerInput
+	waiting    bool
+	suspended  *suspendedRunState
 
 	waitingFlag atomic.Bool
 }
@@ -171,6 +170,9 @@ func (r *Runtime) SubmitInboxEvent(ctx context.Context, req SubmitEventRequest) 
 	req.Type = strings.TrimSpace(req.Type)
 	if req.IdempotencyKey == "" || req.SessionID == "" || req.Type == "" {
 		return store.InboxEvent{}, false, fmt.Errorf("%w: idempotency_key, session_id, and type are required", store.ErrInvalidInput)
+	}
+	if req.Type == InboxEventTypeTaskCompleted {
+		return store.InboxEvent{}, false, fmt.Errorf("%w: %s events must be submitted via NotifyTaskCompleted", store.ErrInvalidInput, InboxEventTypeTaskCompleted)
 	}
 	if err := validateInboxEventPayload(req.Type, req.Payload); err != nil {
 		return store.InboxEvent{}, false, err
@@ -703,9 +705,6 @@ func validateUserBlocks(blocks []model.ContentBlock) error {
 }
 
 func validateInboxEventPayload(evType string, payload json.RawMessage) error {
-	if evType == InboxEventTypeTaskCompleted {
-		return validateTaskCompletedPayload(payload)
-	}
 	if evType != InboxEventTypeUserMessage && evType != InboxEventTypeSteer {
 		return nil
 	}

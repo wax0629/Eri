@@ -179,10 +179,14 @@ func (s *Store) AcquireRunLease(ctx context.Context, runID string, expectedEpoch
 		if cur.Status.IsTerminal() {
 			return Run{}, fmt.Errorf("%w: cannot acquire lease on terminal run (%s)", ErrInvalidTransition, cur.Status)
 		}
+		metaRaw, err := withoutRunTaskWaitMetadata(cur.Metadata)
+		if err != nil {
+			return Run{}, err
+		}
 		nowStr := formatTime(nowUTC())
 		if err := execSQL(c, tx,
-			`UPDATE runs SET status = ?, epoch = epoch + 1, started_at = COALESCE(started_at, ?), updated_at = ? WHERE id = ? AND epoch = ?`,
-			string(RunStatusRunning), nowStr, nowStr, runID, expectedEpoch,
+			`UPDATE runs SET status = ?, epoch = epoch + 1, metadata_json = ?, started_at = COALESCE(started_at, ?), updated_at = ? WHERE id = ? AND epoch = ?`,
+			string(RunStatusRunning), metaRaw, nowStr, nowStr, runID, expectedEpoch,
 		); err != nil {
 			return Run{}, err
 		}
@@ -288,8 +292,9 @@ func (s *Store) TransitionRunStatusWithResult(ctx context.Context, p TransitionR
 				return TransitionRunResult{}, err
 			}
 		}
+		var discardedTaskIDs []string
 		if p.ToStatus.IsTerminal() {
-			if _, err = discardPendingTaskCompletedTx(c, tx, cur.SessionID, cur.ID, nowStr); err != nil {
+			if discardedTaskIDs, err = discardPendingTaskCompletedTx(c, tx, cur.SessionID, cur.ID, nowStr); err != nil {
 				return TransitionRunResult{}, err
 			}
 		}
@@ -300,6 +305,7 @@ func (s *Store) TransitionRunStatusWithResult(ctx context.Context, p TransitionR
 		return TransitionRunResult{
 			Run:                    updated,
 			DiscardedSteerEventIDs: discardedIDs,
+			DiscardedTaskEventIDs:  discardedTaskIDs,
 		}, nil
 	})
 }
@@ -395,16 +401,12 @@ func (s *Store) CommitRunStep(ctx context.Context, p CommitRunStepParams) (Commi
 			errMsg = p.ErrorMessage
 		}
 		finished := nullTime(cur.FinishedAt)
-		metaRaw := string(cur.Metadata)
-		if nextStatus.IsTerminal() {
-			if !finished.Valid {
-				finished = sql.NullString{String: nowStr, Valid: true}
-			}
-			var metaErr error
-			metaRaw, metaErr = withoutRunTaskWaitMetadata(cur.Metadata)
-			if metaErr != nil {
-				return CommitRunStepResult{}, metaErr
-			}
+		if nextStatus.IsTerminal() && !finished.Valid {
+			finished = sql.NullString{String: nowStr, Valid: true}
+		}
+		metaRaw, metaErr := withoutRunTaskWaitMetadata(cur.Metadata)
+		if metaErr != nil {
+			return CommitRunStepResult{}, metaErr
 		}
 		if err := execSQL(c, tx,
 			`UPDATE runs SET status = ?, stop_reason = ?, error_message = ?, current_step = ?,
@@ -421,8 +423,9 @@ func (s *Store) CommitRunStep(ctx context.Context, p CommitRunStepParams) (Commi
 				return CommitRunStepResult{}, err
 			}
 		}
+		var discardedTaskIDs []string
 		if nextStatus.IsTerminal() {
-			if _, err = discardPendingTaskCompletedTx(c, tx, cur.SessionID, cur.ID, nowStr); err != nil {
+			if discardedTaskIDs, err = discardPendingTaskCompletedTx(c, tx, cur.SessionID, cur.ID, nowStr); err != nil {
 				return CommitRunStepResult{}, err
 			}
 		}
@@ -435,6 +438,7 @@ func (s *Store) CommitRunStep(ctx context.Context, p CommitRunStepParams) (Commi
 			Messages:               appended,
 			DiscardedSteerCount:    int64(len(discardedIDs)),
 			DiscardedSteerEventIDs: discardedIDs,
+			DiscardedTaskEventIDs:  discardedTaskIDs,
 		}, nil
 	})
 }

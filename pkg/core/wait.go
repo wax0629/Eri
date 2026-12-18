@@ -11,7 +11,6 @@ import (
 	"slices"
 	"strconv"
 	"strings"
-	"sync"
 	"time"
 	"unicode"
 	"unicode/utf8"
@@ -113,74 +112,87 @@ func (r *Runtime) NotifyTaskCompleted(ctx context.Context, ev TaskCompletionEven
 		return TaskCompletionNotifyResult{}, err
 	}
 
-	targetRun, hasTarget, err := r.resolveTaskCompletionTarget(ctx, ev)
-	if err != nil {
-		return TaskCompletionNotifyResult{}, err
-	}
-	if !hasTarget {
-		return TaskCompletionNotifyResult{}, nil
-	}
+	const maxTargetAttempts = 2
+	for attempt := range maxTargetAttempts {
+		targetRun, hasTarget, err := r.resolveTaskCompletionTarget(ctx, ev)
+		if err != nil {
+			return TaskCompletionNotifyResult{}, err
+		}
+		if !hasTarget {
+			return TaskCompletionNotifyResult{}, nil
+		}
 
-	ev.SessionID = targetRun.SessionID
-	ev.RunID = targetRun.ID
-	idemKey := TaskCompletedIdempotencyKey(ev.TaskID, targetRun.ID)
+		targetEv := ev
+		targetEv.SessionID = targetRun.SessionID
+		targetEv.RunID = targetRun.ID
+		idemKey := TaskCompletedIdempotencyKey(targetEv.TaskID, targetRun.ID)
 
-	if targetRun.Status.IsTerminal() {
-		existing, getErr := r.store.GetEvent(ctx, idemKey)
-		if getErr == nil {
+		if targetRun.Status.IsTerminal() {
+			existing, getErr := r.store.GetEvent(ctx, idemKey)
+			if getErr == nil {
+				return TaskCompletionNotifyResult{
+					Event:     existing,
+					Inserted:  false,
+					Duplicate: true,
+					TargetRun: targetRun.ID,
+					Woken:     false,
+				}, nil
+			}
+			if !errors.Is(getErr, store.ErrNotFound) {
+				return TaskCompletionNotifyResult{}, getErr
+			}
 			return TaskCompletionNotifyResult{
-				Event:     existing,
-				Inserted:  false,
-				Duplicate: true,
 				TargetRun: targetRun.ID,
 				Woken:     false,
 			}, nil
 		}
-		if !errors.Is(getErr, store.ErrNotFound) {
-			return TaskCompletionNotifyResult{}, getErr
+
+		payload, err := json.Marshal(targetEv)
+		if err != nil {
+			return TaskCompletionNotifyResult{}, fmt.Errorf("%w: marshal task_completed payload: %w", store.ErrInvalidInput, err)
 		}
+
+		inboxEv, inserted, err := r.enqueueInboxEvent(ctx, store.InboxEvent{
+			IdempotencyKey: idemKey,
+			SessionID:      targetRun.SessionID,
+			Type:           InboxEventTypeTaskCompleted,
+			Payload:        payload,
+			RunID:          targetRun.ID,
+		})
+		if err != nil {
+			if errors.Is(err, store.ErrInvalidTransition) {
+				if attempt+1 < maxTargetAttempts {
+					continue
+				}
+				return TaskCompletionNotifyResult{
+					TargetRun: targetRun.ID,
+					Woken:     false,
+				}, nil
+			}
+			return TaskCompletionNotifyResult{}, err
+		}
+
+		woken := false
+		if inserted {
+			if slot := r.getActiveSlot(targetRun.SessionID); slot != nil {
+				slot.mu.Lock()
+				if slot.runID == targetRun.ID && slot.waiting && slot.suspended != nil && slot.suspended.wait.TaskID == targetEv.TaskID {
+					woken = true
+				}
+				slot.mu.Unlock()
+			}
+			r.signalWakeup()
+		}
+
 		return TaskCompletionNotifyResult{
+			Event:     inboxEv,
+			Inserted:  inserted,
+			Duplicate: !inserted,
 			TargetRun: targetRun.ID,
-			Woken:     false,
+			Woken:     woken,
 		}, nil
 	}
-
-	payload, err := json.Marshal(ev)
-	if err != nil {
-		return TaskCompletionNotifyResult{}, fmt.Errorf("%w: marshal task_completed payload: %w", store.ErrInvalidInput, err)
-	}
-
-	inboxEv, inserted, err := r.enqueueInboxEvent(ctx, store.InboxEvent{
-		IdempotencyKey: idemKey,
-		SessionID:      targetRun.SessionID,
-		Type:           InboxEventTypeTaskCompleted,
-		Payload:        payload,
-		RunID:          targetRun.ID,
-	})
-	if err != nil {
-		return TaskCompletionNotifyResult{}, err
-	}
-
-	woken := false
-	if inserted {
-		if slot := r.getActiveSlot(targetRun.SessionID); slot != nil {
-			slot.mu.Lock()
-			if slot.runID == targetRun.ID && slot.waiting && slot.suspended != nil && slot.suspended.wait.TaskID == ev.TaskID {
-				slot.waitSignaled = true
-				woken = true
-			}
-			slot.mu.Unlock()
-		}
-		r.signalWakeup()
-	}
-
-	return TaskCompletionNotifyResult{
-		Event:     inboxEv,
-		Inserted:  inserted,
-		Duplicate: !inserted,
-		TargetRun: targetRun.ID,
-		Woken:     woken,
-	}, nil
+	return TaskCompletionNotifyResult{}, nil
 }
 
 func normalizeTaskCompletionEvent(ev TaskCompletionEvent) (TaskCompletionEvent, error) {
@@ -225,24 +237,6 @@ func validateWaitTaskID(taskID string) error {
 	return nil
 }
 
-func validateTaskCompletedPayload(payload json.RawMessage) error {
-	trimmed := bytes.TrimSpace(payload)
-	if len(trimmed) == 0 {
-		return fmt.Errorf("%w: %s requires non-empty JSON payload", store.ErrInvalidInput, InboxEventTypeTaskCompleted)
-	}
-	var ev TaskCompletionEvent
-	if err := json.Unmarshal(trimmed, &ev); err != nil {
-		return fmt.Errorf("%w: decode %s payload: %w", store.ErrInvalidInput, InboxEventTypeTaskCompleted, err)
-	}
-	if err := validateWaitTaskID(strings.TrimSpace(ev.TaskID)); err != nil {
-		return err
-	}
-	if strings.EqualFold(strings.TrimSpace(ev.Status), "running") {
-		return fmt.Errorf("%w: task_completed status must be terminal, got %q", store.ErrInvalidInput, ev.Status)
-	}
-	return nil
-}
-
 func (r *Runtime) resolveTaskCompletionTarget(ctx context.Context, ev TaskCompletionEvent) (store.Run, bool, error) {
 	if ev.RunID != "" {
 		run, err := r.store.GetRun(ctx, ev.RunID)
@@ -255,15 +249,32 @@ func (r *Runtime) resolveTaskCompletionTarget(ctx context.Context, ev TaskComple
 		if !run.Status.IsTerminal() {
 			return run, true, nil
 		}
-		// If the originating Run already finished, check whether a newer active Run
-		// in the same session is explicitly waiting on this task_id.
+		// If the originating Run already finished, prefer a newer active Run in the same
+		// session that is explicitly waiting on this task_id. If none has persisted task_wait
+		// yet (pre-suspend cross-run race), fall back to the session's current running Run
+		// unless the originating Run already received a completion record for this task.
 		activeRuns, err := r.store.ListActiveRunsBySession(ctx, run.SessionID)
 		if err != nil {
 			return store.Run{}, false, err
 		}
-		for _, ar := range activeRuns {
+		var fallback *store.Run
+		for i := range activeRuns {
+			ar := activeRuns[i]
 			if w, ok := store.ParseRunTaskWait(ar); ok && w.TaskID == ev.TaskID {
 				return ar, true, nil
+			}
+			if fallback == nil && ar.Status == store.RunStatusRunning {
+				cp := ar
+				fallback = &cp
+			}
+		}
+		if fallback != nil {
+			_, getErr := r.store.GetEvent(ctx, TaskCompletedIdempotencyKey(ev.TaskID, run.ID))
+			if errors.Is(getErr, store.ErrNotFound) {
+				return *fallback, true, nil
+			}
+			if getErr != nil {
+				return store.Run{}, false, getErr
 			}
 		}
 		return run, true, nil
@@ -303,7 +314,6 @@ func (s *activeSessionSlot) enterWaiting(state *suspendedRunState) bool {
 		return false
 	}
 	s.waiting = true
-	s.waitSignaled = false
 	s.suspended = state
 	s.waitingFlag.Store(true)
 	return true
@@ -400,7 +410,6 @@ func (r *Runtime) claimAndResumeWaitingRun() (bool, error) {
 		}
 		suspended := p.slot.suspended
 		p.slot.waiting = false
-		p.slot.waitSignaled = false
 		p.slot.suspended = nil
 		p.slot.waitingFlag.Store(false)
 		isAbort := p.slot.phase == slotPhaseAborting || suspended.runCtx.Err() != nil || r.IsClosed()
@@ -429,7 +438,6 @@ func (r *Runtime) drainSuspendedRuns() {
 			}
 			suspended := slot.suspended
 			slot.waiting = false
-			slot.waitSignaled = false
 			slot.suspended = nil
 			slot.waitingFlag.Store(false)
 			slot.abortLocked()
@@ -570,223 +578,42 @@ func (r *Runtime) resumeSuspendedRun(slot *activeSessionSlot, suspended *suspend
 	}
 }
 
-func (r *Runtime) executeStepActionsForLoop(ctx context.Context, run store.Run, actions []store.Action, allowWait bool) (loopStepExecResult, error) {
-	e := r.executor
-	if ctx == nil {
-		ctx = context.Background()
+func buildWaitNotSuspendedResult(taskID string, initial Result, reason string) Result {
+	meta := maps.Clone(initial.Metadata)
+	if meta == nil {
+		meta = make(map[string]string, 3)
 	}
-	if err := ctx.Err(); err != nil {
-		return loopStepExecResult{}, err
-	}
-	if len(actions) == 0 {
-		return loopStepExecResult{blocks: []model.ContentBlock{}}, nil
-	}
-	ordered, err := orderAndValidateActions(run, actions)
-	if err != nil {
-		return loopStepExecResult{}, err
-	}
+	meta[MetadataKeyWaitForTaskID] = taskID
+	meta["waiting"] = "false"
+	meta["wait_suspended"] = "false"
 
-	results := make([]model.ContentBlock, len(ordered))
-	waits := make([]*waitActionSignal, len(ordered))
-	planned := make([]plannedAction, 0, len(ordered))
-	anySideEffect := false
-
-	for slotIdx, act := range ordered {
-		if err := ctx.Err(); err != nil {
-			return loopStepExecResult{}, err
-		}
-		item, blockReason, evalErr := e.evaluateAction(ctx, run, slotIdx, act)
-		if evalErr != nil {
-			return loopStepExecResult{}, evalErr
-		}
-		if blockReason != "" {
-			blk, err := e.blockAction(ctx, run, act, blockReason)
-			if err != nil {
-				return loopStepExecResult{}, err
-			}
-			results[slotIdx] = blk
+	var kept []string
+	for _, line := range strings.Split(initial.Output, "\n") {
+		lower := strings.ToLower(strings.TrimSpace(line))
+		if lower == "waiting: true" || strings.HasPrefix(lower, "note: run suspended") {
 			continue
 		}
-		if item.sideEffect {
-			anySideEffect = true
-		}
-		planned = append(planned, item)
+		kept = append(kept, line)
 	}
-	if len(planned) == 0 {
-		return loopStepExecResult{blocks: results}, nil
-	}
+	body := strings.TrimRight(strings.Join(kept, "\n"), "\n")
 
-	if !anySideEffect && len(planned) > 1 {
-		if err := e.executeConcurrentForLoop(ctx, run, planned, results, waits, allowWait); err != nil {
-			return loopStepExecResult{}, err
-		}
+	var b strings.Builder
+	if strings.TrimSpace(body) != "" {
+		b.WriteString(body)
+		b.WriteString("\n")
 	} else {
-		for _, item := range planned {
-			blk, sig, err := e.executeOneForLoop(ctx, run, item, allowWait)
-			if err != nil {
-				return loopStepExecResult{}, err
-			}
-			results[item.slot] = blk
-			waits[item.slot] = sig
-		}
+		fmt.Fprintf(&b, "task_id: %s\n", taskID)
 	}
+	b.WriteString("waiting: false\n")
+	fmt.Fprintf(&b, "reason: %s", reason)
 
-	var primary *waitActionSignal
-	for i := range waits {
-		sig := waits[i]
-		if sig == nil {
-			continue
-		}
-		if primary == nil {
-			primary = sig
-			continue
-		}
-		// Only one wait action per step remains suspended; finalize any additional wait action.
-		if sig.leftRunning {
-			blk, err := e.acceptActionResult(ctx, run, sig.action, sig.initialResult)
-			if err != nil {
-				return loopStepExecResult{}, err
-			}
-			results[sig.slot] = blk
-		}
+	return Result{
+		Output:      b.String(),
+		IsError:     initial.IsError,
+		Media:       initial.Media.Clone(),
+		Metadata:    meta,
+		EditDiffRef: initial.EditDiffRef,
 	}
-	return loopStepExecResult{blocks: results, wait: primary}, nil
-}
-
-func (e *ActionExecutor) executeConcurrentForLoop(
-	ctx context.Context,
-	run store.Run,
-	planned []plannedAction,
-	results []model.ContentBlock,
-	waits []*waitActionSignal,
-	allowWait bool,
-) error {
-	execCtx, cancel := context.WithCancel(ctx)
-	defer cancel()
-
-	var (
-		wg       sync.WaitGroup
-		errMu    sync.Mutex
-		firstErr error
-	)
-	recordErr := func(err error) {
-		errMu.Lock()
-		if firstErr == nil || (ctx.Err() == nil && isContextErr(firstErr) && !isContextErr(err)) {
-			firstErr = err
-		}
-		errMu.Unlock()
-		cancel()
-	}
-
-	for _, item := range planned {
-		wg.Add(1)
-		go func(it plannedAction) {
-			defer wg.Done()
-			blk, sig, err := e.executeOneForLoop(execCtx, run, it, allowWait)
-			if err != nil {
-				recordErr(err)
-				return
-			}
-			results[it.slot] = blk
-			waits[it.slot] = sig
-		}(item)
-	}
-	wg.Wait()
-	return firstErr
-}
-
-func (e *ActionExecutor) executeOneForLoop(ctx context.Context, run store.Run, item plannedAction, allowWait bool) (model.ContentBlock, *waitActionSignal, error) {
-	if err := ctx.Err(); err != nil {
-		return model.ContentBlock{}, nil, err
-	}
-	runningAct, err := e.store.TransitionActionState(ctx, store.TransitionActionParams{
-		ActionID: item.action.ID, ExpectedEpoch: run.Epoch, ToState: store.ActionStateRunning,
-	})
-	if err != nil {
-		return model.ContentBlock{}, nil, err
-	}
-	e.publishActionUpdated(runningAct)
-
-	res, execErr := item.tool.Execute(ctx, item.call.Clone())
-	if ctxErr := ctx.Err(); ctxErr != nil {
-		return model.ContentBlock{}, nil, ctxErr
-	}
-	if execErr != nil {
-		res = Result{Output: execErr.Error(), IsError: true}
-	}
-
-	waitTaskID := res.ResolvedWaitForTaskID()
-	if waitTaskID != "" && allowWait {
-		resCopy := res.Clone()
-		if resCopy.Metadata == nil {
-			resCopy.Metadata = make(map[string]string, 1)
-		}
-		resCopy.Metadata[MetadataKeyWaitForTaskID] = waitTaskID
-
-		// Keep read-only wait actions (such as task(action="wait")) in ActionStateRunning
-		// while suspended so they transition to ACCEPTED with the real completion outcome.
-		// Mutating tools that declare WaitForTaskID transition to ACCEPTED immediately so
-		// an abort or crash never misclassifies their already-completed side effect as UNKNOWN.
-		if !item.sideEffect {
-			return resCopy.ToContentBlock(item.action.ToolUseID, item.action.ToolName), &waitActionSignal{
-				slot:          item.slot,
-				action:        runningAct,
-				taskID:        waitTaskID,
-				initialResult: resCopy,
-				leftRunning:   true,
-			}, nil
-		}
-		blk, accAct, err := e.acceptActionResultWithAction(ctx, run, runningAct, resCopy)
-		if err != nil {
-			return model.ContentBlock{}, nil, err
-		}
-		return blk, &waitActionSignal{
-			slot:          item.slot,
-			action:        accAct,
-			taskID:        waitTaskID,
-			initialResult: resCopy,
-			leftRunning:   false,
-		}, nil
-	}
-
-	if waitTaskID != "" {
-		if res.Metadata == nil {
-			res.Metadata = make(map[string]string, 1)
-		}
-		res.Metadata[MetadataKeyWaitForTaskID] = waitTaskID
-	}
-	blk, err := e.acceptActionResult(ctx, run, runningAct, res)
-	if err != nil {
-		return model.ContentBlock{}, nil, err
-	}
-	return blk, nil, nil
-}
-
-func (e *ActionExecutor) acceptActionResult(ctx context.Context, run store.Run, act store.Action, res Result) (model.ContentBlock, error) {
-	blk, _, err := e.acceptActionResultWithAction(ctx, run, act, res)
-	return blk, err
-}
-
-func (e *ActionExecutor) acceptActionResultWithAction(ctx context.Context, run store.Run, act store.Action, res Result) (model.ContentBlock, store.Action, error) {
-	params := store.TransitionActionParams{
-		ActionID: act.ID, ExpectedEpoch: run.Epoch, ToState: store.ActionStateAccepted,
-		ResultIsError: res.IsError, ResultMedia: res.Media.Clone(),
-		ResultMetadata: maps.Clone(res.Metadata), EditDiffRef: res.EditDiffRef,
-	}
-	if res.IsError {
-		params.ErrorMessage = cmp.Or(summarizeOutput(res.Output), "tool returned error")
-	} else {
-		params.ResultSummary = summarizeOutput(res.Output)
-	}
-	if err := e.attachRecoverableResult(&params, act.ID, res.Output); err != nil {
-		return model.ContentBlock{}, store.Action{}, err
-	}
-	acceptedAct, err := e.store.TransitionActionState(ctx, params)
-	if err != nil {
-		return model.ContentBlock{}, store.Action{}, err
-	}
-	e.publishActionUpdated(acceptedAct)
-	return res.ToContentBlock(act.ToolUseID, act.ToolName), acceptedAct, nil
 }
 
 func (r *Runtime) handleToolUseWait(

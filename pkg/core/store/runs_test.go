@@ -834,8 +834,101 @@ func TestSuspendRunForTaskWaitAndClaimWaitingRunWakeup(t *testing.T) {
 	if _, stillWaiting := store.ParseRunTaskWait(aborted.Run); stillWaiting {
 		t.Fatalf("terminal CommitRunStep leaked task_wait metadata: %s", aborted.Run.Metadata)
 	}
+	if len(aborted.DiscardedTaskEventIDs) != 2 || aborted.DiscardedTaskEventIDs[0] != compEv.ID || aborted.DiscardedTaskEventIDs[1] != earlyEv.ID {
+		t.Fatalf("terminal CommitRunStep DiscardedTaskEventIDs = %v, want [%s %s]", aborted.DiscardedTaskEventIDs, compEv.ID, earlyEv.ID)
+	}
 	gotEarly, err := st.GetEvent(ctx, earlyKey)
 	if err != nil || gotEarly.Status != store.InboxEventStatusDiscarded {
 		t.Fatalf("unconsumed task_completed after abort = (%+v, %v), want discarded", gotEarly, err)
+	}
+}
+
+func TestRunTaskWaitClearedByAcquireLeaseAndNonTerminalCommit(t *testing.T) {
+	t.Parallel()
+
+	st := openTestStore(t)
+	ctx := context.Background()
+
+	sess, err := st.CreateSession(ctx, store.Session{Title: "WaitLeaseClear"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	run, err := st.CreateRun(ctx, store.Run{
+		SessionID: sess.ID,
+		Status:    store.RunStatusRunning,
+		Metadata:  json.RawMessage(`{"trace":"preserve-me"}`),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	sus, err := st.SuspendRunForTaskWait(ctx, store.SuspendRunTaskWaitParams{
+		RunID:         run.ID,
+		ExpectedEpoch: run.Epoch,
+		Wait: store.RunTaskWait{
+			TaskID:    "tsk_crash",
+			StepNo:    1,
+			ActionID:  "act_crash",
+			ToolUseID: "tu_crash",
+			ToolName:  "task",
+		},
+	})
+	if err != nil || sus.AlreadyCompleted {
+		t.Fatalf("SuspendRunForTaskWait = (%+v, %v)", sus, err)
+	}
+
+	// AcquireRunLease (used by crash recovery) must strip stale task_wait while keeping other metadata.
+	leased, err := st.AcquireRunLease(ctx, run.ID, sus.Run.Epoch)
+	if err != nil {
+		t.Fatalf("AcquireRunLease: %v", err)
+	}
+	if leased.Epoch != sus.Run.Epoch+1 {
+		t.Fatalf("leased epoch = %d, want %d", leased.Epoch, sus.Run.Epoch+1)
+	}
+	if _, stillWaiting := store.ParseRunTaskWait(leased); stillWaiting {
+		t.Fatalf("AcquireRunLease leaked task_wait metadata: %s", leased.Metadata)
+	}
+	var meta map[string]json.RawMessage
+	if err := json.Unmarshal(leased.Metadata, &meta); err != nil || string(meta["trace"]) != `"preserve-me"` {
+		t.Fatalf("AcquireRunLease lost unrelated metadata: %s (err=%v)", leased.Metadata, err)
+	}
+
+	// Non-terminal CommitRunStep must also clear any task_wait metadata while keeping other metadata.
+	sus2, err := st.SuspendRunForTaskWait(ctx, store.SuspendRunTaskWaitParams{
+		RunID:         run.ID,
+		ExpectedEpoch: leased.Epoch,
+		Wait: store.RunTaskWait{
+			TaskID:    "tsk_step",
+			StepNo:    2,
+			ActionID:  "act_step",
+			ToolUseID: "tu_step",
+			ToolName:  "task",
+		},
+	})
+	if err != nil || sus2.AlreadyCompleted {
+		t.Fatalf("second SuspendRunForTaskWait = (%+v, %v)", sus2, err)
+	}
+	stepNo := 2
+	committed, err := st.CommitRunStep(ctx, store.CommitRunStepParams{
+		RunID:         run.ID,
+		ExpectedEpoch: sus2.Run.Epoch,
+		StepNo:        &stepNo,
+		Messages: []store.StoredMessage{{
+			StepNo:  stepNo,
+			Role:    model.RoleToolResult,
+			Content: []model.ContentBlock{{Type: model.BlockTypeToolResult, ToolUseID: "tu_step", ToolName: "task", ToolOutput: "done"}},
+		}},
+	})
+	if err != nil {
+		t.Fatalf("non-terminal CommitRunStep: %v", err)
+	}
+	if committed.Run.Status != store.RunStatusRunning {
+		t.Fatalf("non-terminal CommitRunStep status = %q, want running", committed.Run.Status)
+	}
+	if _, stillWaiting := store.ParseRunTaskWait(committed.Run); stillWaiting {
+		t.Fatalf("non-terminal CommitRunStep leaked task_wait metadata: %s", committed.Run.Metadata)
+	}
+	meta = nil
+	if err := json.Unmarshal(committed.Run.Metadata, &meta); err != nil || string(meta["trace"]) != `"preserve-me"` {
+		t.Fatalf("non-terminal CommitRunStep lost unrelated metadata: %s (err=%v)", committed.Run.Metadata, err)
 	}
 }
