@@ -92,7 +92,7 @@ func TestTaskTool_DefinitionSchemaEnumsAndClassifyCall(t *testing.T) {
 			t.Errorf("task schema missing property %q", field)
 		}
 	}
-	wantActions := []string{"list", "status", "output", "input", "stop"}
+	wantActions := []string{"list", "status", "output", "input", "stop", "wait"}
 	if !slices.Equal(parsedSchema.Properties["action"].Enum, wantActions) {
 		t.Fatalf("task schema action.enum = %v, want %v", parsedSchema.Properties["action"].Enum, wantActions)
 	}
@@ -109,7 +109,7 @@ func TestTaskTool_DefinitionSchemaEnumsAndClassifyCall(t *testing.T) {
 	if tools.TaskStatus("bogus").IsValid() || tools.TaskStatus("bogus").IsTerminal() {
 		t.Fatal("invalid TaskStatus reported valid or terminal")
 	}
-	for _, a := range []tools.TaskAction{tools.TaskActionList, tools.TaskActionStatus, tools.TaskActionOutput} {
+	for _, a := range []tools.TaskAction{tools.TaskActionList, tools.TaskActionStatus, tools.TaskActionOutput, tools.TaskActionWait} {
 		if !a.IsValid() || !a.IsReadOnly() {
 			t.Errorf("TaskAction(%q) expected valid & read-only", a)
 		}
@@ -137,6 +137,7 @@ func TestTaskTool_DefinitionSchemaEnumsAndClassifyCall(t *testing.T) {
 		{"input", `{"action":"input","task_id":"tsk_01","data":"yes"}`, "task:tsk_01:input", core.SideEffectMutating},
 		{"input_without_data_still_classifies_mutating", `{"action":"input","task_id":"tsk_01"}`, "task:tsk_01:input", core.SideEffectMutating},
 		{"stop", `{"action":"stop","task_id":"tsk_01"}`, "task:tsk_01:stop", core.SideEffectMutating},
+		{"wait", `{"action":"wait","task_id":"tsk_01"}`, "task:tsk_01:wait", core.SideEffectReadOnly},
 	}
 	for _, tc := range validCases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -941,4 +942,251 @@ func TestInvariant_BashAndTaskProfilePolicyAndActionExecutor(t *testing.T) {
 			t.Fatalf("mutActs[%d] = (side_effect=%v, state=%q), want (true, ACCEPTED)", i, a.SideEffect, a.State)
 		}
 	}
+}
+
+func TestTaskTool_WaitAction(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+
+	t.Run("running_task_emits_wait_signal", func(t *testing.T) {
+		t.Parallel()
+		var gotReq tools.GetTaskRequest
+		tt := tools.NewTaskTool(stubTaskManager{
+			getFn: func(_ context.Context, req tools.GetTaskRequest) (tools.TaskInfo, error) {
+				gotReq = req
+				return tools.TaskInfo{
+					TaskID:    req.TaskID,
+					SessionID: req.SessionID,
+					Status:    tools.TaskStatusRunning,
+					Command:   "go test ./...",
+					StartedAt: time.Date(2026, 12, 18, 12, 0, 0, 0, time.UTC),
+				}, nil
+			},
+		})
+
+		res, err := tt.Execute(ctx, core.Call{
+			SessionID: "ses_wait",
+			ToolName:  tools.ToolNameTask,
+			Input:     json.RawMessage(`{"action":"wait","task_id":"tsk_run_1"}`),
+		})
+		if err != nil {
+			t.Fatalf("Execute(wait running) err = %v", err)
+		}
+		if res.IsError {
+			t.Fatalf("Execute(wait running) returned IsError=true: %+v", res)
+		}
+		if gotReq.SessionID != "ses_wait" || gotReq.TaskID != "tsk_run_1" {
+			t.Fatalf("GetTask req = %+v, want (ses_wait, tsk_run_1)", gotReq)
+		}
+		if res.WaitForTaskID != "tsk_run_1" || res.ResolvedWaitForTaskID() != "tsk_run_1" {
+			t.Fatalf("WaitForTaskID = %q (resolved=%q), want tsk_run_1", res.WaitForTaskID, res.ResolvedWaitForTaskID())
+		}
+		if res.Metadata["waiting"] != "true" || res.Metadata[core.MetadataKeyWaitForTaskID] != "tsk_run_1" || res.Metadata["action"] != "wait" {
+			t.Fatalf("unexpected wait metadata: %+v", res.Metadata)
+		}
+		if !strings.Contains(res.Output, "waiting: true") || !strings.Contains(res.Output, "task_id: tsk_run_1") {
+			t.Fatalf("unexpected wait output:\n%s", res.Output)
+		}
+	})
+
+	t.Run("already_terminal_task_does_not_suspend", func(t *testing.T) {
+		t.Parallel()
+		exitCode := 0
+		fin := time.Date(2026, 12, 18, 12, 1, 0, 0, time.UTC)
+		tt := tools.NewTaskTool(stubTaskManager{
+			getFn: func(_ context.Context, req tools.GetTaskRequest) (tools.TaskInfo, error) {
+				return tools.TaskInfo{
+					TaskID:     req.TaskID,
+					Status:     tools.TaskStatusExited,
+					ExitCode:   &exitCode,
+					DurationMs: 250,
+					FinishedAt: &fin,
+				}, nil
+			},
+		})
+
+		res, err := tt.Execute(ctx, core.Call{
+			SessionID: "ses_wait",
+			ToolName:  tools.ToolNameTask,
+			Input:     json.RawMessage(`{"action":"wait","task_id":"tsk_done_1"}`),
+		})
+		if err != nil {
+			t.Fatalf("Execute(wait terminal) err = %v", err)
+		}
+		if res.IsError {
+			t.Fatalf("Execute(wait terminal) returned IsError=true: %+v", res)
+		}
+		if res.WaitForTaskID != "" || res.ResolvedWaitForTaskID() != "" {
+			t.Fatalf("terminal task must not set WaitForTaskID, got %q", res.WaitForTaskID)
+		}
+		if res.Metadata["waiting"] != "false" || res.Metadata["status"] != "exited" || res.Metadata["exit_code"] != "0" {
+			t.Fatalf("unexpected terminal wait metadata: %+v", res.Metadata)
+		}
+	})
+
+	t.Run("not_found_and_invalid_params", func(t *testing.T) {
+		t.Parallel()
+		tt := tools.NewTaskTool(stubTaskManager{
+			getFn: func(_ context.Context, _ tools.GetTaskRequest) (tools.TaskInfo, error) {
+				return tools.TaskInfo{}, tools.ErrTaskNotFound
+			},
+		})
+
+		notFoundRes, err := tt.Execute(ctx, core.Call{
+			SessionID: "ses_wait",
+			ToolName:  tools.ToolNameTask,
+			Input:     json.RawMessage(`{"action":"wait","task_id":"tsk_missing"}`),
+		})
+		if err != nil || !notFoundRes.IsError || notFoundRes.Metadata["error_code"] != "not_found" || notFoundRes.WaitForTaskID != "" {
+			t.Fatalf("Execute(wait missing) = (%+v, %v), want not_found error without WaitForTaskID", notFoundRes, err)
+		}
+
+		badParamRes, err := tt.Execute(ctx, core.Call{
+			SessionID: "ses_wait",
+			ToolName:  tools.ToolNameTask,
+			Input:     json.RawMessage(`{"action":"wait","task_id":"tsk_1","offset":10}`),
+		})
+		if err != nil || !badParamRes.IsError || badParamRes.Metadata["error_code"] != "invalid_arguments" || badParamRes.WaitForTaskID != "" {
+			t.Fatalf("Execute(wait with offset) = (%+v, %v), want invalid_arguments", badParamRes, err)
+		}
+	})
+}
+
+type taskWaitTestProvider struct {
+	streamFn func(ctx context.Context, req *model.GenerateRequest) (<-chan model.StreamEvent, error)
+}
+
+func (p *taskWaitTestProvider) Name() string { return "anthropic" }
+func (p *taskWaitTestProvider) Stream(ctx context.Context, req *model.GenerateRequest) (<-chan model.StreamEvent, error) {
+	return p.streamFn(ctx, req)
+}
+
+func TestTaskTool_WaitActionWithRuntimeEndToEnd(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+
+	var (
+		taskDone   atomic.Bool
+		modelCalls atomic.Int32
+	)
+	exitCode := 0
+	tt := tools.NewTaskTool(stubTaskManager{
+		getFn: func(_ context.Context, req tools.GetTaskRequest) (tools.TaskInfo, error) {
+			if taskDone.Load() {
+				return tools.TaskInfo{
+					TaskID:   req.TaskID,
+					Status:   tools.TaskStatusExited,
+					ExitCode: &exitCode,
+				}, nil
+			}
+			return tools.TaskInfo{
+				TaskID:  req.TaskID,
+				Status:  tools.TaskStatusRunning,
+				Command: "go test ./...",
+			}, nil
+		},
+	})
+
+	prov := &taskWaitTestProvider{
+		streamFn: func(_ context.Context, req *model.GenerateRequest) (<-chan model.StreamEvent, error) {
+			ch := make(chan model.StreamEvent, 4)
+			if modelCalls.Add(1) == 1 {
+				ch <- model.StreamEvent{Type: model.StreamEventToolUseStart, ToolUseID: "tu_w1", ToolName: tools.ToolNameTask}
+				ch <- model.StreamEvent{Type: model.StreamEventToolUseEnd, ToolUseID: "tu_w1", ToolName: tools.ToolNameTask, ToolInput: json.RawMessage(`{"action":"wait","task_id":"tsk_e2e_1"}`)}
+				ch <- model.StreamEvent{Type: model.StreamEventDone, StopReason: model.StopReasonToolUse}
+				close(ch)
+				return ch, nil
+			}
+			var gotOut string
+			for _, m := range req.Messages {
+				if m.Role == model.RoleToolResult && len(m.Content) > 0 {
+					gotOut = m.Content[0].ToolOutput
+				}
+			}
+			ch <- model.StreamEvent{Type: model.StreamEventTextDelta, Delta: "observed: " + gotOut}
+			ch <- model.StreamEvent{Type: model.StreamEventDone, StopReason: model.StopReasonStop}
+			close(ch)
+			return ch, nil
+		},
+	}
+
+	spec := model.ModelSpec{
+		Model: "claude-sonnet-4-5", Provider: "anthropic", WireAPI: model.WireAPIAnthropicMessages,
+		ContextWindow: 200_000, MaxOutput: 4096,
+	}
+	rt, err := core.New(
+		core.WithHome(t.TempDir()),
+		core.WithDefaultModel("anthropic/claude-sonnet-4-5"),
+		core.WithModelSpec("anthropic/claude-sonnet-4-5", spec),
+		core.WithProvider("anthropic", prov),
+		core.WithWorkerCount(1),
+		core.WithPollInterval(10*time.Second),
+		core.WithTools(tt),
+	)
+	if err != nil {
+		t.Fatalf("core.New: %v", err)
+	}
+	t.Cleanup(func() { _ = rt.Close() })
+
+	sess, err := rt.Store().CreateSession(ctx, store.Session{Title: "TaskToolWaitE2E"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := rt.Start(ctx); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	if _, _, err := rt.SendUserMessage(ctx, core.SendUserMessageRequest{
+		IdempotencyKey: "k-task-wait-e2e", SessionID: sess.ID, Text: "wait for tsk_e2e_1",
+	}); err != nil {
+		t.Fatalf("SendUserMessage: %v", err)
+	}
+
+	// Wait until Run suspends on tsk_e2e_1.
+	var runID string
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		runs, err := rt.Store().ListRuns(ctx, sess.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(runs) == 1 && runs[0].Status == store.RunStatusRunning {
+			if w, ok := store.ParseRunTaskWait(runs[0]); ok && w.TaskID == "tsk_e2e_1" {
+				runID = runs[0].ID
+				break
+			}
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if runID == "" {
+		t.Fatal("timed out waiting for TaskTool(wait) to suspend Run")
+	}
+
+	taskDone.Store(true)
+	notifyRes, err := rt.NotifyTaskCompleted(ctx, core.TaskCompletionEvent{
+		TaskID:    "tsk_e2e_1",
+		SessionID: sess.ID,
+		RunID:     runID,
+		Status:    string(tools.TaskStatusExited),
+		ExitCode:  &exitCode,
+		Summary:   "e2e background task passed",
+	})
+	if err != nil || !notifyRes.Inserted || !notifyRes.Woken {
+		t.Fatalf("NotifyTaskCompleted = (%+v, %v), want inserted & woken", notifyRes, err)
+	}
+
+	deadline = time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		run, err := rt.Store().GetRun(ctx, runID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if run.Status == store.RunStatusCompleted {
+			if run.Epoch != 2 || modelCalls.Load() != 2 {
+				t.Fatalf("completed Run = (epoch=%d, modelCalls=%d), want (2, 2)", run.Epoch, modelCalls.Load())
+			}
+			return
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	t.Fatalf("timed out waiting for Run %s to complete after TaskTool(wait) wakeup", runID)
 }

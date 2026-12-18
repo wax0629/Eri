@@ -365,7 +365,11 @@ func (r *Runtime) enqueueRecoveredRuns(resumable []recoveredRun) <-chan resumabl
 	}
 	ch := make(chan resumableRunTask, len(resumable))
 	for _, rec := range resumable {
-		runCtx, runCancel := context.WithCancel(r.workerRunCtx)
+		runCtx, baseCancel := context.WithCancel(r.workerRunCtx)
+		runCancel := func() {
+			baseCancel()
+			r.signalWakeup()
+		}
 		slot := &activeSessionSlot{
 			sessionID:  rec.run.SessionID,
 			runID:      rec.run.ID,
@@ -411,9 +415,12 @@ func (r *Runtime) executeRecoveredRun(task resumableRunTask) {
 	run := task.rec.run
 	sessionID := run.SessionID
 
+	keepSlot := false
 	defer func() {
-		task.runCancel()
-		r.unregisterActiveSlot(sessionID, task.slot)
+		if !keepSlot {
+			task.runCancel()
+			r.unregisterActiveSlot(sessionID, task.slot)
+		}
 		r.signalWakeup()
 	}()
 
@@ -442,14 +449,34 @@ func (r *Runtime) executeRecoveredRun(task resumableRunTask) {
 		}
 	}
 
+	var suspendedWait *suspendedRunState
 	execOpts := RunExecOptions{
 		DesiredThinking:  task.rec.desiredThinking,
 		DrainSteers:      task.slot.drainSteers,
 		TryBeginFinalize: task.slot.tryBeginFinalize,
+		onSuspend: func(sRun store.Run, sWait store.RunTaskWait, sThinking model.ThinkingLevel) {
+			suspendedWait = &suspendedRunState{
+				run:             sRun,
+				wait:            sWait,
+				runCtx:          task.runCtx,
+				runCancel:       task.runCancel,
+				desiredThinking: sThinking,
+			}
+		},
 	}
 	if _, err := r.executeRun(task.runCtx, run, execOpts); err != nil {
 		if persistErr := r.finalizeStrandedRun(task.runCtx, run, err); persistErr != nil {
 			r.recordDrainError(run.ID, persistErr)
+		}
+		return
+	}
+	if suspendedWait != nil {
+		if task.slot.enterWaiting(suspendedWait) {
+			keepSlot = true
+			return
+		}
+		if persistErr := r.finalizeStrandedRun(task.runCtx, suspendedWait.run, cmp.Or(task.runCtx.Err(), context.Canceled)); persistErr != nil {
+			r.recordDrainError(suspendedWait.run.ID, persistErr)
 		}
 	}
 }
@@ -534,12 +561,12 @@ func (r *Runtime) recoverOneStepActions(ctx context.Context, run store.Run, step
 
 	if len(planned) > 0 {
 		if !anySideEffect && len(planned) > 1 {
-			if err := r.executor.executeConcurrent(ctx, run, planned, results); err != nil {
+			if err := r.executor.executeConcurrentActions(ctx, run, planned, results, nil, waitExecDisallowRecovery); err != nil {
 				return nil, err
 			}
 		} else {
 			for _, item := range planned {
-				blk, err := r.executor.executeOne(ctx, run, item)
+				blk, _, err := r.executor.executeOneAction(ctx, run, item, waitExecDisallowRecovery)
 				if err != nil {
 					return nil, err
 				}

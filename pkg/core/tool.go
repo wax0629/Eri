@@ -7,12 +7,19 @@ import (
 	"errors"
 	"fmt"
 	"maps"
+	"strings"
 	"unicode/utf8"
 
 	"github.com/wax0629/eri/pkg/core/model"
 )
 
-const maxToolNameLength = 64
+const (
+	maxToolNameLength = 64
+
+	// MetadataKeyWaitForTaskID is the canonical Result.Metadata key naming a
+	// background task ID that the current Run should suspend waiting for.
+	MetadataKeyWaitForTaskID = "wait_for_task_id"
+)
 
 var (
 	// ErrInvalidTool indicates a nil tool, invalid tool name, or invalid SideEffect declaration.
@@ -97,12 +104,32 @@ func (c Call) Clone() Call {
 }
 
 // Result captures the output produced by executing a stateless Tool.
+// When WaitForTaskID is non-empty (and IsError is false), the runtime suspends
+// the current Run to release its scheduler worker until that background task
+// finishes (or immediately delivers the completion if it already arrived).
 type Result struct {
-	Output      string            `json:"output,omitempty"`
-	IsError     bool              `json:"is_error,omitempty"`
-	EditDiffRef string            `json:"edit_diff_ref,omitempty"`
-	Media       *model.Media      `json:"media,omitempty"`
-	Metadata    map[string]string `json:"metadata,omitempty"`
+	Output        string            `json:"output,omitempty"`
+	IsError       bool              `json:"is_error,omitempty"`
+	EditDiffRef   string            `json:"edit_diff_ref,omitempty"`
+	Media         *model.Media      `json:"media,omitempty"`
+	Metadata      map[string]string `json:"metadata,omitempty"`
+	WaitForTaskID string            `json:"wait_for_task_id,omitempty"`
+}
+
+// ResolvedWaitForTaskID returns the trimmed background task ID declared by r,
+// checking WaitForTaskID first and falling back to Metadata[MetadataKeyWaitForTaskID].
+// Error results never trigger a wait suspension.
+func (r Result) ResolvedWaitForTaskID() string {
+	if r.IsError {
+		return ""
+	}
+	if id := strings.TrimSpace(r.WaitForTaskID); id != "" {
+		return id
+	}
+	if len(r.Metadata) > 0 {
+		return strings.TrimSpace(r.Metadata[MetadataKeyWaitForTaskID])
+	}
+	return ""
 }
 
 // Clone returns a deep copy of r with independent Media and Metadata buffers.

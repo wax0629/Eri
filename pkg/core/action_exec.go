@@ -187,37 +187,66 @@ type plannedAction struct {
 //
 // Returned tool_result ContentBlocks match len(actions) and are strictly ordered by ActionIndex.
 func (e *ActionExecutor) ExecuteStepActions(ctx context.Context, run store.Run, actions []store.Action) ([]model.ContentBlock, error) {
+	res, err := e.executeStepActions(ctx, run, actions, waitExecDisallowSync)
+	if err != nil {
+		return nil, err
+	}
+	return res.blocks, nil
+}
+
+type waitExecMode uint8
+
+const (
+	waitExecDisallowSync waitExecMode = iota
+	waitExecAllow
+	waitExecDisallowMultiple
+	waitExecDisallowRecovery
+)
+
+func (m waitExecMode) notSuspendedReason() string {
+	switch m {
+	case waitExecDisallowMultiple:
+		return "only one background task wait may suspend a step; task is still running"
+	case waitExecDisallowRecovery:
+		return "run suspension is unavailable during crash recovery; task is still running"
+	default:
+		return "run suspension is unavailable in synchronous ExecuteRun; task is still running"
+	}
+}
+
+func (e *ActionExecutor) executeStepActions(ctx context.Context, run store.Run, actions []store.Action, mode waitExecMode) (loopStepExecResult, error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
 	if err := ctx.Err(); err != nil {
-		return nil, err
+		return loopStepExecResult{}, err
 	}
 	if len(actions) == 0 {
-		return []model.ContentBlock{}, nil
+		return loopStepExecResult{blocks: []model.ContentBlock{}}, nil
 	}
 	ordered, err := orderAndValidateActions(run, actions)
 	if err != nil {
-		return nil, err
+		return loopStepExecResult{}, err
 	}
 
 	results := make([]model.ContentBlock, len(ordered))
+	waits := make([]*waitActionSignal, len(ordered))
 	planned := make([]plannedAction, 0, len(ordered))
 	anySideEffect := false
 
 	// Stage A: Per-action pre-execution validation and PolicyChain evaluation.
 	for slot, act := range ordered {
 		if err := ctx.Err(); err != nil {
-			return nil, err
+			return loopStepExecResult{}, err
 		}
 		item, blockReason, evalErr := e.evaluateAction(ctx, run, slot, act)
 		if evalErr != nil {
-			return nil, evalErr
+			return loopStepExecResult{}, evalErr
 		}
 		if blockReason != "" {
 			blk, err := e.blockAction(ctx, run, act, blockReason)
 			if err != nil {
-				return nil, err
+				return loopStepExecResult{}, err
 			}
 			results[slot] = blk
 			continue
@@ -228,24 +257,55 @@ func (e *ActionExecutor) ExecuteStepActions(ctx context.Context, run store.Run, 
 		planned = append(planned, item)
 	}
 	if len(planned) == 0 {
-		return results, nil
+		return loopStepExecResult{blocks: results}, nil
 	}
 
 	// Stage B: Strictly read-only multi-action steps run concurrently; any side-effect serializes.
 	if !anySideEffect && len(planned) > 1 {
-		if err := e.executeConcurrent(ctx, run, planned, results); err != nil {
-			return nil, err
+		if err := e.executeConcurrentActions(ctx, run, planned, results, waits, mode); err != nil {
+			return loopStepExecResult{}, err
 		}
-		return results, nil
-	}
-	for _, item := range planned {
-		blk, err := e.executeOne(ctx, run, item)
-		if err != nil {
-			return nil, err
+	} else {
+		hasPrimaryWait := false
+		for _, item := range planned {
+			itemMode := mode
+			if mode == waitExecAllow && hasPrimaryWait {
+				itemMode = waitExecDisallowMultiple
+			}
+			blk, sig, err := e.executeOneAction(ctx, run, item, itemMode)
+			if err != nil {
+				return loopStepExecResult{}, err
+			}
+			results[item.slot] = blk
+			if sig != nil {
+				waits[item.slot] = sig
+				hasPrimaryWait = true
+			}
 		}
-		results[item.slot] = blk
 	}
-	return results, nil
+
+	var primary *waitActionSignal
+	for i := range waits {
+		sig := waits[i]
+		if sig == nil {
+			continue
+		}
+		if primary == nil {
+			primary = sig
+			continue
+		}
+		// Only one wait action per step remains suspended; finalize any additional
+		// concurrent read-only wait action with an explicit non-suspended result.
+		if sig.leftRunning {
+			degraded := buildWaitNotSuspendedResult(sig.taskID, sig.initialResult, waitExecDisallowMultiple.notSuspendedReason())
+			blk, err := e.acceptActionResult(ctx, run, sig.action, degraded)
+			if err != nil {
+				return loopStepExecResult{}, err
+			}
+			results[sig.slot] = blk
+		}
+	}
+	return loopStepExecResult{blocks: results, wait: primary}, nil
 }
 
 func orderAndValidateActions(run store.Run, actions []store.Action) ([]store.Action, error) {
@@ -355,7 +415,14 @@ func (e *ActionExecutor) blockAction(ctx context.Context, run store.Run, act sto
 	return Result{Output: fullReason, IsError: true}.ToContentBlock(act.ToolUseID, act.ToolName), nil
 }
 
-func (e *ActionExecutor) executeConcurrent(ctx context.Context, run store.Run, planned []plannedAction, results []model.ContentBlock) error {
+func (e *ActionExecutor) executeConcurrentActions(
+	ctx context.Context,
+	run store.Run,
+	planned []plannedAction,
+	results []model.ContentBlock,
+	waits []*waitActionSignal,
+	mode waitExecMode,
+) error {
 	execCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
 
@@ -378,41 +445,96 @@ func (e *ActionExecutor) executeConcurrent(ctx context.Context, run store.Run, p
 		wg.Add(1)
 		go func(it plannedAction) {
 			defer wg.Done()
-			blk, err := e.executeOne(execCtx, run, it)
+			blk, sig, err := e.executeOneAction(execCtx, run, it, mode)
 			if err != nil {
 				recordErr(err)
 				return
 			}
 			results[it.slot] = blk
+			if waits != nil {
+				waits[it.slot] = sig
+			}
 		}(item)
 	}
 	wg.Wait()
 	return firstErr
 }
 
-// executeOne implements Stage C: pending -> running, Tool.Execute, running -> ACCEPTED.
-func (e *ActionExecutor) executeOne(ctx context.Context, run store.Run, item plannedAction) (model.ContentBlock, error) {
+// executeOneAction implements Stage C: pending -> running, Tool.Execute, and either
+// running -> ACCEPTED or (when mode == waitExecAllow and WaitForTaskID is set) returning
+// a waitActionSignal for durable suspension.
+func (e *ActionExecutor) executeOneAction(ctx context.Context, run store.Run, item plannedAction, mode waitExecMode) (model.ContentBlock, *waitActionSignal, error) {
 	if err := ctx.Err(); err != nil {
-		return model.ContentBlock{}, err
+		return model.ContentBlock{}, nil, err
 	}
 	runningAct, err := e.store.TransitionActionState(ctx, store.TransitionActionParams{
 		ActionID: item.action.ID, ExpectedEpoch: run.Epoch, ToState: store.ActionStateRunning,
 	})
 	if err != nil {
-		return model.ContentBlock{}, err
+		return model.ContentBlock{}, nil, err
 	}
 	e.publishActionUpdated(runningAct)
 
 	res, execErr := item.tool.Execute(ctx, item.call.Clone())
 	if ctxErr := ctx.Err(); ctxErr != nil {
-		return model.ContentBlock{}, ctxErr
+		return model.ContentBlock{}, nil, ctxErr
 	}
 	if execErr != nil {
 		res = Result{Output: execErr.Error(), IsError: true}
 	}
 
+	waitTaskID := res.ResolvedWaitForTaskID()
+	if waitTaskID != "" && mode == waitExecAllow {
+		resCopy := res.Clone()
+		if resCopy.Metadata == nil {
+			resCopy.Metadata = make(map[string]string, 1)
+		}
+		resCopy.Metadata[MetadataKeyWaitForTaskID] = waitTaskID
+
+		// Keep read-only wait actions (such as task(action="wait")) in ActionStateRunning
+		// while suspended so they transition to ACCEPTED with the real completion outcome.
+		// Mutating tools that declare WaitForTaskID transition to ACCEPTED immediately so
+		// an abort or crash never misclassifies their already-completed side effect as UNKNOWN.
+		if !item.sideEffect {
+			return resCopy.ToContentBlock(item.action.ToolUseID, item.action.ToolName), &waitActionSignal{
+				slot:          item.slot,
+				action:        runningAct,
+				taskID:        waitTaskID,
+				initialResult: resCopy,
+				leftRunning:   true,
+			}, nil
+		}
+		blk, accAct, err := e.acceptActionResultWithAction(ctx, run, runningAct, resCopy)
+		if err != nil {
+			return model.ContentBlock{}, nil, err
+		}
+		return blk, &waitActionSignal{
+			slot:          item.slot,
+			action:        accAct,
+			taskID:        waitTaskID,
+			initialResult: resCopy,
+			leftRunning:   false,
+		}, nil
+	}
+
+	if waitTaskID != "" {
+		res = buildWaitNotSuspendedResult(waitTaskID, res, mode.notSuspendedReason())
+	}
+	blk, err := e.acceptActionResult(ctx, run, runningAct, res)
+	if err != nil {
+		return model.ContentBlock{}, nil, err
+	}
+	return blk, nil, nil
+}
+
+func (e *ActionExecutor) acceptActionResult(ctx context.Context, run store.Run, act store.Action, res Result) (model.ContentBlock, error) {
+	blk, _, err := e.acceptActionResultWithAction(ctx, run, act, res)
+	return blk, err
+}
+
+func (e *ActionExecutor) acceptActionResultWithAction(ctx context.Context, run store.Run, act store.Action, res Result) (model.ContentBlock, store.Action, error) {
 	params := store.TransitionActionParams{
-		ActionID: item.action.ID, ExpectedEpoch: run.Epoch, ToState: store.ActionStateAccepted,
+		ActionID: act.ID, ExpectedEpoch: run.Epoch, ToState: store.ActionStateAccepted,
 		ResultIsError: res.IsError, ResultMedia: res.Media.Clone(),
 		ResultMetadata: maps.Clone(res.Metadata), EditDiffRef: res.EditDiffRef,
 	}
@@ -421,15 +543,15 @@ func (e *ActionExecutor) executeOne(ctx context.Context, run store.Run, item pla
 	} else {
 		params.ResultSummary = summarizeOutput(res.Output)
 	}
-	if err := e.attachRecoverableResult(&params, item.action.ID, res.Output); err != nil {
-		return model.ContentBlock{}, err
+	if err := e.attachRecoverableResult(&params, act.ID, res.Output); err != nil {
+		return model.ContentBlock{}, store.Action{}, err
 	}
 	acceptedAct, err := e.store.TransitionActionState(ctx, params)
 	if err != nil {
-		return model.ContentBlock{}, err
+		return model.ContentBlock{}, store.Action{}, err
 	}
 	e.publishActionUpdated(acceptedAct)
-	return res.ToContentBlock(item.action.ToolUseID, item.action.ToolName), nil
+	return res.ToContentBlock(act.ToolUseID, act.ToolName), acceptedAct, nil
 }
 
 func (e *ActionExecutor) attachRecoverableResult(params *store.TransitionActionParams, actionID, output string) error {

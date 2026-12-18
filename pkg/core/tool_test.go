@@ -319,3 +319,55 @@ func TestResolveCallMetadata_MonotonicSideEffectLattice(t *testing.T) {
 		})
 	}
 }
+
+func TestResultResolvedWaitForTaskID(t *testing.T) {
+	t.Parallel()
+
+	cases := []struct {
+		name string
+		res  core.Result
+		want string
+	}{
+		{
+			name: "direct_field_takes_precedence",
+			res: core.Result{
+				Output:        "waiting",
+				WaitForTaskID: " tsk_direct ",
+				Metadata:      map[string]string{core.MetadataKeyWaitForTaskID: "tsk_meta"},
+			},
+			want: "tsk_direct",
+		},
+		{
+			name: "metadata_fallback",
+			res: core.Result{
+				Output:   "waiting",
+				Metadata: map[string]string{core.MetadataKeyWaitForTaskID: " tsk_meta "},
+			},
+			want: "tsk_meta",
+		},
+		{
+			name: "error_result_never_suspends",
+			res: core.Result{
+				Output:        "failed",
+				IsError:       true,
+				WaitForTaskID: "tsk_err",
+				Metadata:      map[string]string{core.MetadataKeyWaitForTaskID: "tsk_err"},
+			},
+			want: "",
+		},
+		{
+			name: "empty_when_absent",
+			res:  core.Result{Output: "ok"},
+			want: "",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			if got := tc.res.ResolvedWaitForTaskID(); got != tc.want {
+				t.Fatalf("ResolvedWaitForTaskID() = %q, want %q", got, tc.want)
+			}
+		})
+	}
+}
