@@ -18,6 +18,8 @@ import {
 } from '../../types/eri';
 import { ThinkingMarkdown } from './MarkdownContent';
 import { ExecActionCard } from './ExecActionCard';
+import { WebActionCard } from './WebActionCard';
+import { isWebUrlOrCanonicalTarget } from '../workbench/adapters';
 
 /* ============================================================================
  * 1. 可折叠思考过程（安静无边框单行披露：已思考 2.4 秒）
@@ -91,6 +93,18 @@ export type GroupedActionEntry =
   | { kind: 'read_only_group'; items: ActionItem[] }
   | { kind: 'single'; item: ActionItem };
 
+export function isWebAction(action: ActionItem): boolean {
+  if (action.webMeta) return true;
+  if (action.toolName === 'search') return true;
+  if (action.toolName === 'read') {
+    const argPath =
+      typeof action.argsJson?.path === 'string' ? action.argsJson.path.trim() : '';
+    const rawTarget = argPath || action.targetPath || '';
+    return isWebUrlOrCanonicalTarget(rawTarget);
+  }
+  return false;
+}
+
 export function groupConsecutiveActions(actions: ActionItem[]): GroupedActionEntry[] {
   const result: GroupedActionEntry[] = [];
   let roBuffer: ActionItem[] = [];
@@ -105,9 +119,10 @@ export function groupConsecutiveActions(actions: ActionItem[]): GroupedActionEnt
   };
 
   for (const act of actions) {
-    const isDedicatedExec = act.toolName === 'bash' || act.toolName === 'task';
+    const isDedicatedCard =
+      act.toolName === 'bash' || act.toolName === 'task' || isWebAction(act);
     if (
-      !isDedicatedExec &&
+      !isDedicatedCard &&
       act.category === 'read_only' &&
       act.state === 'ACCEPTED' &&
       !act.isError
@@ -685,6 +700,14 @@ export function GenericActionCard({
     return <ExecActionCard action={action} theme={theme} />;
   }
 
+  if (
+    isWebAction(action) &&
+    action.state !== 'UNKNOWN' &&
+    action.state !== 'BLOCKED'
+  ) {
+    return <WebActionCard action={action} theme={theme} />;
+  }
+
   return <GenericActionCardInner action={action} theme={theme} />;
 }
 
@@ -748,6 +771,14 @@ const ActionSlotDispatcherInner = memo(function ActionSlotDispatcherInner({
     action.state !== 'BLOCKED'
   ) {
     return <ExecActionCard action={action} theme={theme} />;
+  }
+
+  if (
+    isWebAction(action) &&
+    action.state !== 'UNKNOWN' &&
+    action.state !== 'BLOCKED'
+  ) {
+    return <WebActionCard action={action} theme={theme} />;
   }
 
   return <GenericActionCardInner action={action} theme={theme} />;

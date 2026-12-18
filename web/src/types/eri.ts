@@ -191,6 +191,74 @@ export interface ExecActionMeta {
   output?: string;
 }
 
+export type WebActionKind = 'search' | 'web_read';
+
+export type WebErrorKind =
+  | 'timeout'
+  | 'not_found'
+  | 'http_status'
+  | 'ssrf_blocked'
+  | 'binary_unsupported'
+  | 'unreachable'
+  | 'too_many_redirects'
+  | 'body_too_large'
+  | 'capability_unavailable'
+  | 'invalid_request'
+  | 'unknown';
+
+export interface WebSearchHit {
+  title: string;
+  url: string;
+  domain: string;
+  snippet?: string;
+  publishedAt?: string;
+}
+
+export interface WebActionMeta {
+  kind: WebActionKind;
+  /** Normalized search query for kind === 'search' */
+  query?: string;
+  /** Search provider attribution (e.g. tavily, brave, searxng, duckduckgo) */
+  provider?: string;
+  /** Traceable search hits after strict http(s) URL protocol validation */
+  hits?: WebSearchHit[];
+  /** Total valid hit count */
+  resultCount?: number;
+  /** Count of raw hits dropped due to non-http(s) or malformed URL schemes */
+  filteredHitCount?: number;
+  /** Optional search filter hints from tool arguments */
+  allowedDomains?: string[];
+  blockedDomains?: string[];
+  recency?: string;
+  /** Requested webpage URL for kind === 'web_read' */
+  url?: string;
+  /** Final URL after cross-URL HTTP redirect (only set when different from url) */
+  finalUrl?: string;
+  /** Normalized hostname for url */
+  domain?: string;
+  /** Normalized hostname for finalUrl */
+  finalDomain?: string;
+  /** Extracted page title */
+  title?: string;
+  /** HTTP Content-Type reported by backend */
+  contentType?: string;
+  /** Extracted webpage text body (headers stripped) */
+  content?: string;
+  /** 1-based line pagination bounds */
+  startLine?: number;
+  endLine?: number;
+  totalLines?: number;
+  truncated?: boolean;
+  nextOffset?: number;
+  /** Untrusted external web provenance marker */
+  sourceTrust?: string;
+  /** Structured error attribution when tool execution failed */
+  errorCode?: string;
+  errorKind?: WebErrorKind;
+  httpStatus?: number;
+  errorMessage?: string;
+}
+
 export interface ActionItem {
   id: string;
   toolName: string;
@@ -211,6 +279,8 @@ export interface ActionItem {
   readMeta?: ReadActionMeta;
   /** Structured execution summary populated for bash / task actions */
   execMeta?: ExecActionMeta;
+  /** Structured web search / webpage read provenance summary */
+  webMeta?: WebActionMeta;
   /** Populated for edit / write file mutations */
   diff?: ActionDiff;
   /** Optional Layer-3 observation-masked blob reference */
