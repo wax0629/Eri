@@ -57,6 +57,7 @@ type GitStatusFailureKind =
 interface GitStatusFailure {
   kind: GitStatusFailureKind;
   message: string;
+  fetchKey: string;
 }
 
 function trimSingleTrailingNewline(text: string): string {
@@ -96,6 +97,7 @@ export function GitChangesView({
 }: GitChangesViewProps) {
   const [manualRefreshNonce, setManualRefreshNonce] = useState(0);
   const [statusState, setStatusState] = useState<{
+    scopeKey: string;
     fetchKey: string;
     data: GitStatus;
   } | null>(null);
@@ -110,7 +112,9 @@ export function GitChangesView({
   const [selectedKey, setSelectedKey] = useState<string | null>(null);
 
   const [diffState, setDiffState] = useState<{
+    scopeKey: string;
     fetchKey: string;
+    itemKey: string;
     data: GitDiff;
   } | null>(null);
   const [diffLoading, setDiffLoading] = useState(false);
@@ -135,8 +139,9 @@ export function GitChangesView({
   const statusScopeKey = `${targetKind}:${targetId}:${targetRootPath}:${targetSource}`;
   const statusFetchKey = `${statusScopeKey}:${workspaceRevision}:${manualRefreshNonce}`;
   const isStatusForCurrentScope =
-    statusState !== null && statusState.fetchKey.startsWith(`${statusScopeKey}:`);
+    statusState !== null && statusState.scopeKey === statusScopeKey;
   const isStatusCurrent = statusState?.fetchKey === statusFetchKey;
+  const isStatusFailureCurrent = statusFailure?.fetchKey === statusFetchKey;
   const status = isStatusForCurrentScope ? statusState.data : null;
 
   /* 1. 拉取当前生效工作区的只读 Git 状态（绝不在 missing / unbound 态回退主仓） */
@@ -166,7 +171,7 @@ export function GitChangesView({
     void req
       .then((res) => {
         if (!active || reqSeq !== statusReqSeqRef.current) return;
-        setStatusState({ fetchKey: statusFetchKey, data: res });
+        setStatusState({ scopeKey: statusScopeKey, fetchKey: statusFetchKey, data: res });
         setStatusLoading(false);
       })
       .catch(async (err) => {
@@ -186,6 +191,7 @@ export function GitChangesView({
             setStatusFailure({
               kind: code,
               message: formatGitErrorMessage(err, '读取 Git 状态失败'),
+              fetchKey: statusFetchKey,
             });
           }
           return;
@@ -197,6 +203,7 @@ export function GitChangesView({
           setStatusFailure({
             kind: 'not_git_repo',
             message: formatGitErrorMessage(err, '读取 Git 状态失败'),
+            fetchKey: statusFetchKey,
           });
           return;
         }
@@ -207,6 +214,7 @@ export function GitChangesView({
           setStatusFailure({
             kind: 'git_unavailable',
             message: formatGitErrorMessage(err, '读取 Git 状态失败'),
+            fetchKey: statusFetchKey,
           });
           return;
         }
@@ -214,6 +222,7 @@ export function GitChangesView({
         setStatusFailure({
           kind: 'error',
           message: formatGitErrorMessage(err, '读取 Git 状态失败'),
+          fetchKey: statusFetchKey,
         });
       });
 
@@ -221,7 +230,7 @@ export function GitChangesView({
       active = false;
       controller.abort();
     };
-  }, [targetKind, targetId, statusFetchKey, gitApi, refreshActiveWorkspace]);
+  }, [targetKind, targetId, statusScopeKey, statusFetchKey, gitApi, refreshActiveWorkspace]);
 
   const groups = useMemo(
     () => (status?.is_git_repo ? buildGitChangeGroups(status.entries ?? []) : []),
@@ -246,12 +255,14 @@ export function GitChangesView({
   const isDiffForActiveItem =
     diffState !== null &&
     activeItemKey !== '' &&
-    diffState.fetchKey.startsWith(`${statusScopeKey}:`) &&
-    diffState.fetchKey.endsWith(`:${activeItemKey}`);
+    diffState.scopeKey === statusScopeKey &&
+    diffState.itemKey === activeItemKey;
   const activeDiff = isDiffForActiveItem ? diffState.data : null;
 
   /* 2. 按需拉取当前选中文件的只读 Diff（区分 staged=true/false，等待当前批次状态就绪防止竞态） */
   const diffReqSeqRef = useRef(0);
+  const diffStateRef = useRef(diffState);
+  diffStateRef.current = diffState;
   useEffect(() => {
     const reqSeq = ++diffReqSeqRef.current;
     if (
@@ -265,11 +276,22 @@ export function GitChangesView({
       return;
     }
     if (!isStatusCurrent) {
+      setDiffLoading(false);
       if (!isStatusForCurrentScope) {
         setDiffState(null);
         setDiffError(null);
+        return;
       }
-      return;
+      // If status refresh is still in flight, wait for it before fetching diff.
+      // If status refresh settled with a transient error, keep any already-loaded diff
+      // for the active item, but still allow fetching diffs when the user clicks another item.
+      const hasCachedDiffForActiveItem =
+        diffStateRef.current !== null &&
+        diffStateRef.current.scopeKey === statusScopeKey &&
+        diffStateRef.current.itemKey === activeItemKey;
+      if (!isStatusFailureCurrent || hasCachedDiffForActiveItem) {
+        return;
+      }
     }
 
     const controller = new AbortController();
@@ -293,7 +315,12 @@ export function GitChangesView({
     void req
       .then((res) => {
         if (!active || reqSeq !== diffReqSeqRef.current) return;
-        setDiffState({ fetchKey: diffFetchKey, data: res });
+        setDiffState({
+          scopeKey: statusScopeKey,
+          fetchKey: diffFetchKey,
+          itemKey: activeItemKey,
+          data: res,
+        });
         setDiffLoading(false);
       })
       .catch(async (err) => {
@@ -313,6 +340,7 @@ export function GitChangesView({
             setStatusFailure({
               kind: code,
               message: formatGitErrorMessage(err, '读取文件 Diff 失败'),
+              fetchKey: statusFetchKey,
             });
           }
           return;
@@ -324,6 +352,7 @@ export function GitChangesView({
           setStatusFailure({
             kind: code,
             message: formatGitErrorMessage(err, '读取文件 Diff 失败'),
+            fetchKey: statusFetchKey,
           });
           return;
         }
@@ -343,7 +372,10 @@ export function GitChangesView({
     activeItemPath,
     activeItemStaged,
     status?.is_git_repo,
+    statusScopeKey,
+    statusFetchKey,
     isStatusCurrent,
+    isStatusFailureCurrent,
     isStatusForCurrentScope,
     diffFetchKey,
     gitApi,
@@ -854,23 +886,25 @@ export function GitChangesView({
                 </div>
 
                 <div className="flex items-center gap-2.5 shrink-0 font-mono text-[11.5px] tabular-nums">
-                  {activeDiff && !activeDiff.is_binary && (
-                    <span>
-                      {activeDiff.added_lines > 0 && (
-                        <span style={{ color: 'var(--diff-add-text)' }}>
-                          +{activeDiff.added_lines}
-                        </span>
-                      )}
-                      {activeDiff.removed_lines > 0 && (
-                        <span
-                          className={activeDiff.added_lines > 0 ? 'ml-1' : undefined}
-                          style={{ color: 'var(--diff-del-text)' }}
-                        >
-                          -{activeDiff.removed_lines}
-                        </span>
-                      )}
-                    </span>
-                  )}
+                  {activeDiff &&
+                    !activeDiff.is_binary &&
+                    (activeDiff.added_lines > 0 || activeDiff.removed_lines > 0) && (
+                      <span>
+                        {activeDiff.added_lines > 0 && (
+                          <span style={{ color: 'var(--diff-add-text)' }}>
+                            +{activeDiff.added_lines}
+                          </span>
+                        )}
+                        {activeDiff.removed_lines > 0 && (
+                          <span
+                            className={activeDiff.added_lines > 0 ? 'ml-1' : undefined}
+                            style={{ color: 'var(--diff-del-text)' }}
+                          >
+                            -{activeDiff.removed_lines}
+                          </span>
+                        )}
+                      </span>
+                    )}
                   {onOpenFileInTree && activeDiff && !activeDiff.is_deleted && (
                     <button
                       type="button"
@@ -916,6 +950,10 @@ export function GitChangesView({
               ) : renderMode === 'empty-file' ? (
                 <div data-testid="git-diff-empty-file" className="flex flex-1 min-h-0">
                   <PanelEmpty>空文件（0 字节）</PanelEmpty>
+                </div>
+              ) : renderMode === 'deleted-empty' ? (
+                <div data-testid="git-diff-deleted-empty" className="flex flex-1 min-h-0">
+                  <PanelEmpty>已删除空文件（0 字节）</PanelEmpty>
                 </div>
               ) : renderMode === 'no-text-diff' ? (
                 <div data-testid="git-diff-no-text" className="flex flex-1 min-h-0">

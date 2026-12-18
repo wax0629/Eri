@@ -359,6 +359,8 @@ describe('filesModel git helpers', () => {
       { path: 'src/both.ts', code: 'MM', staged: true, unstaged: true, untracked: false },
       { path: 'src/staged-only.ts', code: 'A ', staged: true, unstaged: false, untracked: false },
       { path: 'src/unstaged-only.ts', code: ' D', staged: false, unstaged: true, untracked: false },
+      { path: 'src/conflict-ud.ts', code: 'UD', staged: false, unstaged: true, untracked: false },
+      { path: 'src/conflict-aa.ts', code: 'AA', staged: false, unstaged: true, untracked: false },
       { path: 'notes.md', code: '??', staged: false, unstaged: false, untracked: true },
     ]);
 
@@ -367,9 +369,11 @@ describe('filesModel git helpers', () => {
       ['src/both.ts', 'M', true],
       ['src/staged-only.ts', 'A', true],
     ]);
-    expect(groups[1].items.map((i) => [i.path, i.badge, i.staged])).toEqual([
-      ['src/both.ts', 'M', false],
-      ['src/unstaged-only.ts', 'D', false],
+    expect(groups[1].items.map((i) => [i.path, i.badge, i.badgeLabel, i.staged])).toEqual([
+      ['src/both.ts', 'M', '已修改', false],
+      ['src/unstaged-only.ts', 'D', '已删除', false],
+      ['src/conflict-ud.ts', 'U', '存在冲突', false],
+      ['src/conflict-aa.ts', 'U', '存在冲突', false],
     ]);
     expect(groups[2].items.map((i) => [i.path, i.badge, i.staged])).toEqual([
       ['notes.md', '?', false],
@@ -411,6 +415,12 @@ describe('filesModel git helpers', () => {
         { group: 'untracked' },
       ),
     ).toBe('empty-file');
+    expect(
+      resolveGitDiffRenderMode(
+        { ...baseDiff, is_deleted: true, old_content: '', new_content: '' },
+        { group: 'unstaged' },
+      ),
+    ).toBe('deleted-empty');
     expect(
       resolveGitDiffRenderMode(
         { ...baseDiff, patch: '', old_content: 'same\n', new_content: 'same\n' },
@@ -515,12 +525,11 @@ describe('FilesPanel Git 变更 integration', () => {
     await act(async () => {
       clickTab('Git 变更');
     });
-    await vi.waitFor(() => {
-      expect(gitApi.getSessionGitStatus).toHaveBeenCalledTimes(1);
-    });
     await act(async () => {
+      await import('./GitChangesView');
       await flushMicrotasks(20);
     });
+    expect(gitApi.getSessionGitStatus).toHaveBeenCalledTimes(1);
 
     expect(container.querySelector('[data-testid="git-branch-name"]')?.textContent).toBe('feat/git-panel');
     expect(container.querySelector('[data-testid="git-head-sha"]')?.textContent).toBe('a1b2c3d');
@@ -1057,12 +1066,15 @@ describe('FilesPanel Git 变更 integration', () => {
     await act(async () => {
       clickTab('Git 变更');
     });
-    await vi.waitFor(() => {
-      expect(projectGitApi.getProjectGitStatus).toHaveBeenCalledWith('prj_draft', undefined, expect.any(AbortSignal));
-    });
     await act(async () => {
+      await import('./GitChangesView');
       await flushMicrotasks(20);
     });
+    expect(projectGitApi.getProjectGitStatus).toHaveBeenCalledWith(
+      'prj_draft',
+      undefined,
+      expect.any(AbortSignal),
+    );
     expect(projectGitApi.getProjectGitDiff).toHaveBeenCalledWith(
       'prj_draft',
       { path: 'README.md', staged: false },
@@ -1114,5 +1126,289 @@ describe('FilesPanel Git 变更 integration', () => {
       container.querySelector('[data-testid="git-missing-workspace"]')?.getAttribute('data-missing-reason'),
     ).toBe('dedicated_workspace_missing');
     expect(dynamicMissingApi.getProjectGitStatus).not.toHaveBeenCalled();
+  });
+
+  it('guards against out-of-order responses during rapid MM staged/unstaged switching, session switching, and transient refresh failures', async () => {
+    function deferred<T>() {
+      let resolve!: (value: T) => void;
+      let reject!: (reason?: unknown) => void;
+      const promise = new Promise<T>((res, rej) => {
+        resolve = res;
+        reject = rej;
+      });
+      return { promise, resolve, reject };
+    }
+
+    const workspaceApi = makeWorkspaceApi();
+    const stagedDiffDeferred = deferred<GitDiff>();
+    const unstagedDiffDeferred = deferred<GitDiff>();
+    const otherFileDiffDeferred = deferred<GitDiff>();
+    const signals: AbortSignal[] = [];
+
+    let statusCall = 0;
+    const raceGitApi: GitApi = {
+      getProjectGitStatus: vi.fn(),
+      getSessionGitStatus: vi.fn(async (sid) => {
+        statusCall++;
+        if (sid === 'ses_race' && statusCall === 2) {
+          throw makeGitError(500, 'internal_error', 'transient git timeout');
+        }
+        return {
+          session_id: sid,
+          is_git_repo: true,
+          root_path: '/tmp/repo',
+          branch: 'feat/race',
+          head_sha: 'aaaa1111bbbb',
+          detached: false,
+          is_worktree: false,
+          managed_worktree: false,
+          ahead: 0,
+          behind: 0,
+          clean: false,
+          entries: [
+            { path: 'src/dual.ts', code: 'MM', staged: true, unstaged: true, untracked: false },
+            { path: 'src/other.ts', code: ' M', staged: false, unstaged: true, untracked: false },
+          ],
+        };
+      }),
+      getProjectGitDiff: vi.fn(),
+      getSessionGitDiff: vi.fn((_sid, q, signal) => {
+        if (signal) signals.push(signal);
+        if (q.path === 'src/dual.ts' && q.staged) {
+          return stagedDiffDeferred.promise;
+        }
+        if (q.path === 'src/dual.ts' && !q.staged) {
+          return unstagedDiffDeferred.promise;
+        }
+        return otherFileDiffDeferred.promise;
+      }),
+    };
+
+    const raceCtx = makeBaseContext({
+      activeSession: { ...EMPTY_DRAFT_SESSION, id: 'ses_race', projectId: 'prj_A' },
+      sessionWorkspaces: {
+        ses_race: {
+          session_id: 'ses_race',
+          bound: true,
+          source: 'project',
+          root_path: '/tmp/repo',
+          dir_ready: true,
+          dedicated: false,
+          blocking_reason: '',
+          binding: null,
+        },
+      },
+    });
+
+    await act(async () => {
+      root.render(
+        <WorkbenchStateContext.Provider value={raceCtx}>
+          <FilesPanel workspaceApi={workspaceApi} gitApi={raceGitApi} />
+        </WorkbenchStateContext.Provider>,
+      );
+      await flushMicrotasks();
+    });
+
+    // Open Git 变更 -> auto-selects Staged src/dual.ts (staged=true), which stays pending
+    await act(async () => {
+      clickTab('Git 变更');
+      await flushMicrotasks(20);
+    });
+    expect(raceGitApi.getSessionGitDiff).toHaveBeenCalledWith(
+      'ses_race',
+      { path: 'src/dual.ts', staged: true },
+      expect.any(AbortSignal),
+    );
+
+    // Immediately click Unstaged src/dual.ts (staged=false) before staged diff resolves
+    const unstagedDualBtn = container.querySelector<HTMLButtonElement>(
+      '[data-testid="git-change-item"][data-group="unstaged"][data-path="src/dual.ts"]',
+    );
+    expect(unstagedDualBtn).toBeTruthy();
+    await act(async () => {
+      unstagedDualBtn!.click();
+      await flushMicrotasks();
+    });
+    expect(signals[0]?.aborted).toBe(true);
+    expect(raceGitApi.getSessionGitDiff).toHaveBeenCalledWith(
+      'ses_race',
+      { path: 'src/dual.ts', staged: false },
+      expect.any(AbortSignal),
+    );
+
+    // Newer unstaged diff resolves first
+    await act(async () => {
+      unstagedDiffDeferred.resolve({
+        session_id: 'ses_race',
+        path: 'src/dual.ts',
+        staged: false,
+        patch: '@@ -1 +1 @@\n-index\n+worktree\n',
+        old_content: 'index\n',
+        new_content: 'worktree\n',
+        is_binary: false,
+        is_new_file: false,
+        is_deleted: false,
+        added_lines: 1,
+        removed_lines: 1,
+        truncated: false,
+      });
+      await flushMicrotasks();
+    });
+    expect(container.querySelector('[data-testid="diff-new"]')?.textContent).toContain('worktree');
+
+    // Late stale staged diff resolves AFTERWARDS -> must NOT overwrite worktree diff
+    await act(async () => {
+      stagedDiffDeferred.resolve({
+        session_id: 'ses_race',
+        path: 'src/dual.ts',
+        staged: true,
+        patch: '@@ -1 +1 @@\n-head\n+stale-index\n',
+        old_content: 'head\n',
+        new_content: 'stale-index\n',
+        is_binary: false,
+        is_new_file: false,
+        is_deleted: false,
+        added_lines: 1,
+        removed_lines: 1,
+        truncated: false,
+      });
+      await flushMicrotasks();
+    });
+    expect(container.querySelector('[data-testid="diff-new"]')?.textContent).toContain('worktree');
+    expect(container.querySelector('[data-testid="diff-new"]')?.textContent).not.toContain('stale-index');
+
+    // Trigger manual refresh that fails transiently -> stale list stays visible and clicking src/other.ts still works
+    const refreshBtn = container.querySelector<HTMLButtonElement>('button[aria-label="刷新 Git 状态"]');
+    await act(async () => {
+      refreshBtn!.click();
+      await flushMicrotasks(20);
+    });
+    expect(container.textContent).toContain('transient git timeout');
+    expect(container.querySelector('[data-testid="diff-new"]')?.textContent).toContain('worktree');
+
+    const otherBtn = container.querySelector<HTMLButtonElement>(
+      '[data-testid="git-change-item"][data-path="src/other.ts"]',
+    );
+    await act(async () => {
+      otherBtn!.click();
+      await flushMicrotasks();
+    });
+    await act(async () => {
+      otherFileDiffDeferred.resolve({
+        session_id: 'ses_race',
+        path: 'src/other.ts',
+        staged: false,
+        patch: '@@ -1 +1 @@\n-oldOther\n+newOther\n',
+        old_content: 'oldOther\n',
+        new_content: 'newOther\n',
+        is_binary: false,
+        is_new_file: false,
+        is_deleted: false,
+        added_lines: 1,
+        removed_lines: 1,
+        truncated: false,
+      });
+      await flushMicrotasks();
+    });
+    expect(container.querySelector('[data-testid="diff-new"]')?.textContent).toContain('newOther');
+
+    // Session switch race: slow status for ses_old must be aborted and never leak into ses_new
+    const oldStatusDeferred = deferred<GitStatus>();
+    const newStatusDeferred = deferred<GitStatus>();
+    let oldStatusSignal: AbortSignal | undefined;
+    const switchGitApi: GitApi = {
+      getProjectGitStatus: vi.fn(),
+      getSessionGitStatus: vi.fn((sid, signal) => {
+        if (sid === 'ses_old') {
+          oldStatusSignal = signal;
+          return oldStatusDeferred.promise;
+        }
+        return newStatusDeferred.promise;
+      }),
+      getProjectGitDiff: vi.fn(),
+      getSessionGitDiff: vi.fn(),
+    };
+
+    const makeSessCtx = (id: string) =>
+      makeBaseContext({
+        activeSession: { ...EMPTY_DRAFT_SESSION, id, projectId: 'prj_A' },
+        sessionWorkspaces: {
+          [id]: {
+            session_id: id,
+            bound: true,
+            source: 'project',
+            root_path: `/tmp/${id}`,
+            dir_ready: true,
+            dedicated: false,
+            blocking_reason: '',
+            binding: null,
+          },
+        },
+      });
+
+    await act(async () => {
+      root.render(
+        <WorkbenchStateContext.Provider value={makeSessCtx('ses_old')}>
+          <FilesPanel workspaceApi={workspaceApi} gitApi={switchGitApi} />
+        </WorkbenchStateContext.Provider>,
+      );
+      await flushMicrotasks();
+    });
+    await act(async () => {
+      clickTab('Git 变更');
+      await flushMicrotasks();
+    });
+    expect(oldStatusSignal?.aborted).toBe(false);
+
+    // Switch to ses_new before ses_old status resolves
+    await act(async () => {
+      root.render(
+        <WorkbenchStateContext.Provider value={makeSessCtx('ses_new')}>
+          <FilesPanel workspaceApi={workspaceApi} gitApi={switchGitApi} />
+        </WorkbenchStateContext.Provider>,
+      );
+      await flushMicrotasks();
+    });
+    expect(oldStatusSignal?.aborted).toBe(true);
+
+    await act(async () => {
+      clickTab('Git 变更');
+      await flushMicrotasks();
+    });
+
+    await act(async () => {
+      newStatusDeferred.resolve({
+        session_id: 'ses_new',
+        is_git_repo: true,
+        root_path: '/tmp/ses_new',
+        branch: 'branch-new',
+        head_sha: '222222222222',
+        detached: false,
+        is_worktree: false,
+        managed_worktree: false,
+        ahead: 0,
+        behind: 0,
+        clean: true,
+        entries: [],
+      });
+      oldStatusDeferred.resolve({
+        session_id: 'ses_old',
+        is_git_repo: true,
+        root_path: '/tmp/ses_old',
+        branch: 'branch-old-leaked',
+        head_sha: '111111111111',
+        detached: false,
+        is_worktree: false,
+        managed_worktree: false,
+        ahead: 0,
+        behind: 0,
+        clean: true,
+        entries: [],
+      });
+      await flushMicrotasks();
+    });
+
+    expect(container.querySelector('[data-testid="git-branch-name"]')?.textContent).toBe('branch-new');
+    expect(container.textContent).not.toContain('branch-old-leaked');
   });
 });

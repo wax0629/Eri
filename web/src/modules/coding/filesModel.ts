@@ -283,6 +283,12 @@ const GIT_BADGE_LABELS: Record<string, string> = {
   '?': '未跟踪新文件',
 };
 
+const UNMERGED_GIT_CODES = new Set(['DD', 'AU', 'UD', 'UA', 'DU', 'AA', 'UU']);
+
+function isUnmergedGitCode(code: string): boolean {
+  return UNMERGED_GIT_CODES.has(code);
+}
+
 function extractGitBadge(code: string, index: 0 | 1, fallback: string): string {
   const ch = code.charAt(index).trim();
   if (!ch || ch === '.') return fallback;
@@ -329,7 +335,9 @@ export function buildGitChangeGroups(entries: GitStatusEntry[]): GitChangeGroup[
       placed = true;
     }
     if (entry.unstaged) {
-      const badge = extractGitBadge(entry.code || '', 1, 'M');
+      const badge = isUnmergedGitCode(entry.code || '')
+        ? 'U'
+        : extractGitBadge(entry.code || '', 1, 'M');
       unstaged.push({
         key: `unstaged:${entry.path}`,
         group: 'unstaged',
@@ -396,7 +404,13 @@ export function splitRelativePath(path: string): { dir: string; base: string } {
   };
 }
 
-export type GitDiffRenderMode = 'binary' | 'empty-file' | 'silent-file' | 'no-text-diff' | 'diff';
+export type GitDiffRenderMode =
+  | 'binary'
+  | 'empty-file'
+  | 'deleted-empty'
+  | 'silent-file'
+  | 'no-text-diff'
+  | 'diff';
 
 export function resolveGitDiffRenderMode(
   diff: GitDiff,
@@ -407,6 +421,9 @@ export function resolveGitDiffRenderMode(
   }
   if (item.group === 'untracked' || (diff.is_new_file && diff.old_content.length === 0)) {
     return diff.new_content.length === 0 ? 'empty-file' : 'silent-file';
+  }
+  if (diff.is_deleted && diff.old_content.length === 0 && diff.new_content.length === 0) {
+    return 'deleted-empty';
   }
   if (
     !diff.is_deleted &&

@@ -456,15 +456,19 @@ function SessionFiles({
       const path = normalizeFileLookupPath(rawPath);
       if (!path) return;
       setSelectedFilePath(path);
-      const handle = treeModel.getItem(path);
-      if (handle && !handle.isDirectory()) {
-        handle.select();
-        treeModel.scrollToPath(path, { offset: 'nearest', focus: false });
+      if (treeIndex.filesByPath.has(path)) {
+        const handle = treeModel.getItem(path);
+        if (handle && !handle.isDirectory()) {
+          handle.select();
+          treeModel.scrollToPath(path, { offset: 'nearest', focus: false });
+        }
+      } else {
+        setManualRefreshNonce((n) => n + 1);
       }
       setSubMode('tree-editor');
       setFocusedDiffActionId?.(null);
     },
-    [treeModel, setFocusedDiffActionId]
+    [treeModel, treeIndex.filesByPath, setFocusedDiffActionId]
   );
 
   const treeHostStyle = useMemo(() => getPierreTreeHostStyle(theme), [theme]);
