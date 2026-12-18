@@ -26,12 +26,14 @@ const (
 	// action steps before Watchdog injects a Stage 1 Layer 4 soft-correction prompt.
 	DefaultWatchdogStallThreshold = 3
 
-	wdMaxTrackedRuns        = 1024
-	wdMaxSeenOutcomes       = 256
-	wdMaxProgressMilestones = 8
-	wdMaxErrorExcerptRunes  = 160
-	wdMaxActionLabelRunes   = 72
-	wdMaxStepLabels         = 3
+	wdMaxTrackedRuns         = 1024
+	wdMaxRetiredRuns         = 64
+	wdMaxSeenOutcomes        = 256
+	wdMaxProgressMilestones  = 8
+	wdMaxErrorExcerptRunes   = 160
+	wdMaxActionLabelRunes    = 72
+	wdMaxStepLabels          = 3
+	wdSoftResetReadOnlySteps = 2
 )
 
 // ErrInvalidWatchdogConfig indicates an invalid WatchdogConfig passed to NewWatchdog.
@@ -89,7 +91,10 @@ type WatchdogConfig struct {
 // intervention (Layer 4 soft correction followed by circuit-breaker halt), and explicit
 // MaxSteps / MaxBudgetUSD guardrails that strictly obey Issue #5 §3.2 Invariant #6.
 //
-// Watchdog is safe for concurrent use across multiple Runs.
+// Watchdog is safe for concurrent use across multiple Runs. When composing multiple
+// core.LoopHook instances (such as CompletionChecker and Watchdog), register Watchdog
+// after hooks that may continue a Run from BeforeRunEnd; Watchdog also preserves
+// retired per-run state across continuations and boundary steers.
 type Watchdog struct {
 	store                   *store.Store
 	stallThreshold          int
@@ -106,24 +111,25 @@ type Watchdog struct {
 var _ core.LoopHook = (*Watchdog)(nil)
 
 type wdRunState struct {
-	lastProcessedStep   int
-	hasPrev             bool
-	prevStep            wdStepSignal
-	consecutiveSame     int
-	noProgress          int
-	softCorrected       bool
-	postCorrectionSteps int
-	stallKind           string
-	seenOutcomes        map[string]struct{}
-	seenOrder           []string
-	progressSteps       int
-	progressMilestones  []string
-	lastTouch           uint64
+	lastProcessedStep      int
+	hasPrev                bool
+	prevStep               wdStepSignal
+	consecutiveSame        int
+	noProgress             int
+	softCorrected          bool
+	postCorrectionSteps    int
+	postCorrectionProgress int
+	stallKind              string
+	seenOutcomes           map[string]struct{}
+	seenOrder              []string
+	progressSteps          int
+	progressMilestones     []string
+	retired                bool
+	lastTouch              uint64
 }
 
 type wdActionSignal struct {
 	ToolName          string
-	ResolvedTarget    string
 	ArgsFingerprint   string
 	ErrorSignature    string
 	ProgressSignature string
@@ -135,7 +141,6 @@ type wdActionSignal struct {
 
 type wdStepSignal struct {
 	StepNo            int
-	Actions           []wdActionSignal
 	ActionFingerprint string
 	ErrorSignature    string
 	ProgressSignature string
@@ -167,10 +172,12 @@ type wdBudgetAssessment struct {
 }
 
 var (
-	wdReDurationHeader  = regexp.MustCompile(`(?im)^(duration_ms\s*:\s*)\d+`)
-	wdReTimestamp       = regexp.MustCompile(`\b\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:?\d{2})?\b`)
-	wdReElapsedDuration = regexp.MustCompile(`\(\d+(?:\.\d+)?s\)|\b\d+\.\d+s\b|\b\d+(?:\.\d+)?(?:ms|µs|us|ns)\b`)
-	wdReMultiSpace      = regexp.MustCompile(`[ \t]+`)
+	wdReDurationHeader   = regexp.MustCompile(`(?im)^(duration_ms\s*:\s*)\d+`)
+	wdReBlobActionHeader = regexp.MustCompile(`(?im)^(blob_action_id\s*:\s*)\S+`)
+	wdReEditDiffHeader   = regexp.MustCompile(`(?im)^(edit_diff_ref\s*:\s*)\S+`)
+	wdReTimestamp        = regexp.MustCompile(`\b\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:?\d{2})?\b`)
+	wdReElapsedDuration  = regexp.MustCompile(`\(\d+(?:\.\d+)?s\)|\b\d+\.\d+s\b|\b\d+(?:\.\d+)?(?:ms|µs|us|ns)\b`)
+	wdReMultiSpace       = regexp.MustCompile(`[ \t]+`)
 )
 
 // NewWatchdog validates cfg and constructs a concurrency-safe Watchdog LoopHook.
@@ -252,23 +259,25 @@ func (w *Watchdog) BeforeStep(ctx context.Context, info core.StepHookContext) (c
 		return core.HaltDecision(reason), nil
 	}
 
-	// 3. Read persisted actions outside the mutex so concurrent Runs never block each other on SQLite I/O.
-	var stepSignals []wdStepSignal
-	if info.Run.ID != "" {
-		actions, err := w.store.ListActionsByRun(ctx, info.Run.ID)
-		if err != nil {
-			return core.LoopDecision{}, fmt.Errorf("watchdog list actions for run %s: %w", info.Run.ID, err)
-		}
-		stepSignals = wdBuildStepSignals(actions, info.StepNo)
-	}
-
-	// 4. Fold any new completed action steps into per-run tracking state and evaluate stall stage.
+	// 3. Read persisted actions outside the mutex so concurrent Runs never block each other on SQLite I/O,
+	// pre-filtering steps already folded for this Run to avoid O(N^2) work on long tasks.
 	var (
 		stallDecision core.LoopDecision
 		hasStallDec   bool
 	)
 	if info.Run.ID != "" {
-		stallDecision, hasStallDec = w.wdEvaluateRunStall(info, stepSignals, budget)
+		actions, err := w.store.ListActionsByRun(ctx, info.Run.ID)
+		if err != nil {
+			return core.LoopDecision{}, fmt.Errorf("watchdog list actions for run %s: %w", info.Run.ID, err)
+		}
+		afterStep := w.wdLastProcessedStep(info.Run.ID)
+		stepSignals := wdBuildStepSignals(actions, afterStep, info.StepNo)
+		var needFullRebuild bool
+		stallDecision, hasStallDec, needFullRebuild = w.wdEvaluateRunStall(info, stepSignals, afterStep, budget)
+		if needFullRebuild {
+			stepSignals = wdBuildStepSignals(actions, 0, info.StepNo)
+			stallDecision, hasStallDec, _ = w.wdEvaluateRunStall(info, stepSignals, 0, budget)
+		}
 	}
 
 	if hasStallDec {
@@ -288,8 +297,9 @@ func (w *Watchdog) BeforeStep(ctx context.Context, info core.StepHookContext) (c
 	return core.ProceedDecision(), nil
 }
 
-// BeforeRunEnd clears in-memory tracking state for the completing Run so long-lived
-// services do not leak per-run Watchdog state, and allows the Run to finalize.
+// BeforeRunEnd marks per-run tracking state as retired (excluded from active TrackedRuns
+// and prioritized for bounded eviction) while allowing seamless continuation if another
+// LoopHook or boundary Steer keeps the same Run alive, and allows the Run to finalize.
 func (w *Watchdog) BeforeRunEnd(ctx context.Context, info core.RunEndHookContext) (core.LoopDecision, error) {
 	if w == nil {
 		return core.ProceedDecision(), nil
@@ -299,7 +309,7 @@ func (w *Watchdog) BeforeRunEnd(ctx context.Context, info core.RunEndHookContext
 			return core.LoopDecision{}, err
 		}
 	}
-	w.ForgetRun(info.Run.ID)
+	w.wdRetireRun(info.Run.ID)
 	return core.ProceedDecision(), nil
 }
 
@@ -313,13 +323,18 @@ func (w *Watchdog) ForgetRun(runID string) {
 	w.mu.Unlock()
 }
 
-// TrackedRuns returns the number of Runs currently tracked in memory by Watchdog.
+// TrackedRuns returns the number of active (non-retired) Runs currently tracked in memory by Watchdog.
 func (w *Watchdog) TrackedRuns() int {
 	if w == nil {
 		return 0
 	}
 	w.mu.Lock()
-	n := len(w.runs)
+	n := 0
+	for _, st := range w.runs {
+		if !st.retired {
+			n++
+		}
+	}
 	w.mu.Unlock()
 	return n
 }
@@ -350,11 +365,62 @@ func (w *Watchdog) wdTakeProgressSummaryAndForget(runID string) string {
 	return summary
 }
 
-func (w *Watchdog) wdEvaluateRunStall(info core.StepHookContext, steps []wdStepSignal, budget wdBudgetAssessment) (core.LoopDecision, bool) {
+func (w *Watchdog) wdLastProcessedStep(runID string) int {
+	if runID == "" {
+		return 0
+	}
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if st, ok := w.runs[runID]; ok {
+		return st.lastProcessedStep
+	}
+	return 0
+}
+
+func (w *Watchdog) wdRetireRun(runID string) {
+	if runID == "" {
+		return
+	}
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	st, ok := w.runs[runID]
+	if !ok {
+		return
+	}
+	st.retired = true
+	w.touchSeq++
+	st.lastTouch = w.touchSeq
+
+	retiredCount := 0
+	for _, entry := range w.runs {
+		if entry.retired {
+			retiredCount++
+		}
+	}
+	for retiredCount > wdMaxRetiredRuns {
+		if !wdEvictOldestRunLocked(w.runs, true) {
+			break
+		}
+		retiredCount--
+	}
+}
+
+func (w *Watchdog) wdEvaluateRunStall(
+	info core.StepHookContext,
+	steps []wdStepSignal,
+	afterStep int,
+	budget wdBudgetAssessment,
+) (core.LoopDecision, bool, bool) {
 	w.mu.Lock()
 	defer w.mu.Unlock()
 
 	st := w.wdGetOrCreateRunLocked(info.Run.ID)
+	if afterStep > 0 && st.lastProcessedStep < afterStep {
+		// State was concurrently evicted or cleared between wdLastProcessedStep and here;
+		// ask caller to rebuild signals from step 0 outside the mutex.
+		return core.LoopDecision{}, false, true
+	}
+
 	newStepsProcessed := 0
 	for i := range steps {
 		sig := steps[i]
@@ -366,7 +432,14 @@ func (w *Watchdog) wdEvaluateRunStall(info core.StepHookContext, steps []wdStepS
 		newStepsProcessed++
 	}
 	if newStepsProcessed == 0 {
-		return core.LoopDecision{}, false
+		return core.LoopDecision{}, false, false
+	}
+
+	// Only evaluate stall decisions when the immediately preceding step actually produced
+	// finalized actions. This avoids replaying stale stall prompts after zero-action steps
+	// (such as text-only stop + boundary Steer or length continuation).
+	if info.StepNo > 1 && st.lastProcessedStep != info.StepNo-1 {
+		return core.LoopDecision{}, false, false
 	}
 
 	// Stage 2: soft correction already delivered; halt if follow-up window remains stalled.
@@ -374,9 +447,9 @@ func (w *Watchdog) wdEvaluateRunStall(info core.StepHookContext, steps []wdStepS
 		if st.postCorrectionSteps >= w.postCorrectionThreshold {
 			reason := wdBuildHaltReason(st, info, w.maxSteps, w.maxBudgetUSD, budget)
 			delete(w.runs, info.Run.ID)
-			return core.HaltDecision(reason), true
+			return core.HaltDecision(reason), true, false
 		}
-		return core.LoopDecision{}, false
+		return core.LoopDecision{}, false, false
 	}
 
 	// Stage 1: first stall window reached; inject Layer 4 soft-correction prompt.
@@ -384,21 +457,25 @@ func (w *Watchdog) wdEvaluateRunStall(info core.StepHookContext, steps []wdStepS
 	if effectiveStall >= w.stallThreshold {
 		st.softCorrected = true
 		st.postCorrectionSteps = 0
+		st.postCorrectionProgress = 0
 		prompt := wdBuildSoftCorrectionPrompt(st, info, w.maxSteps, w.maxBudgetUSD, budget)
-		return core.ContinueWithPromptDecision(prompt), true
+		return core.ContinueWithPromptDecision(prompt), true, false
 	}
 
-	return core.LoopDecision{}, false
+	return core.LoopDecision{}, false, false
 }
 
 func (w *Watchdog) wdGetOrCreateRunLocked(runID string) *wdRunState {
 	w.touchSeq++
 	if st, ok := w.runs[runID]; ok {
+		st.retired = false
 		st.lastTouch = w.touchSeq
 		return st
 	}
 	if len(w.runs) >= wdMaxTrackedRuns {
-		wdEvictOldestRunLocked(w.runs)
+		if !wdEvictOldestRunLocked(w.runs, true) {
+			wdEvictOldestRunLocked(w.runs, false)
+		}
 	}
 	st := &wdRunState{
 		seenOutcomes: make(map[string]struct{}),
@@ -408,22 +485,27 @@ func (w *Watchdog) wdGetOrCreateRunLocked(runID string) *wdRunState {
 	return st
 }
 
-func wdEvictOldestRunLocked(runs map[string]*wdRunState) {
+func wdEvictOldestRunLocked(runs map[string]*wdRunState, retiredOnly bool) bool {
 	var (
 		oldestID    string
 		oldestTouch uint64
-		first       = true
+		found       bool
 	)
 	for id, st := range runs {
-		if first || st.lastTouch < oldestTouch {
+		if retiredOnly && !st.retired {
+			continue
+		}
+		if !found || st.lastTouch < oldestTouch {
 			oldestID = id
 			oldestTouch = st.lastTouch
-			first = false
+			found = true
 		}
 	}
-	if oldestID != "" {
-		delete(runs, oldestID)
+	if !found {
+		return false
 	}
+	delete(runs, oldestID)
+	return true
 }
 
 func wdFoldStep(st *wdRunState, cur wdStepSignal) {
@@ -446,6 +528,7 @@ func wdFoldStep(st *wdRunState, cur wdStepSignal) {
 		st.noProgress++
 		if st.softCorrected {
 			st.postCorrectionSteps++
+			st.postCorrectionProgress = 0
 		}
 		st.stallKind = "repeated identical action with unchanged outcome"
 	case sameErrorNoProgress:
@@ -453,6 +536,7 @@ func wdFoldStep(st *wdRunState, cur wdStepSignal) {
 		st.noProgress++
 		if st.softCorrected {
 			st.postCorrectionSteps++
+			st.postCorrectionProgress = 0
 		}
 		st.stallKind = "repeated identical error without progress"
 	case alreadySeen:
@@ -460,17 +544,47 @@ func wdFoldStep(st *wdRunState, cur wdStepSignal) {
 		st.noProgress++
 		if st.softCorrected {
 			st.postCorrectionSteps++
+			st.postCorrectionProgress = 0
 		}
 		st.stallKind = "repeated previously observed action cycle without new progress"
 	default:
-		// Genuine progress observed: reset stall counters and clear any active soft-correction episode.
+		// Unseen outcome: reset immediate stall counters and record outcome.
 		st.consecutiveSame = 1
 		st.noProgress = 0
-		st.softCorrected = false
-		st.postCorrectionSteps = 0
 		st.stallKind = ""
 		wdRecordSeenOutcome(st, outcomeKey)
-		if cur.HasSuccess || (cur.HasError && st.hasPrev && st.prevStep.HasError && cur.ErrorSignature != st.prevStep.ErrorSignature) {
+
+		newErrorSignature := cur.HasError &&
+			st.hasPrev && st.prevStep.HasError &&
+			cur.ErrorSignature != "" &&
+			cur.ErrorSignature != st.prevStep.ErrorSignature
+		sameActionRecovered := st.hasPrev &&
+			st.prevStep.HasError &&
+			!cur.HasError && cur.HasSuccess &&
+			cur.ActionFingerprint == st.prevStep.ActionFingerprint
+
+		if st.softCorrected {
+			// During soft correction, do not penalize unseen diagnostic reads, but only clear
+			// softCorrected upon substantive breakthrough (successful mutating action, same
+			// failing action recovering, new error signature) or sustained new read-only steps.
+			if cur.HasMutatingOK || sameActionRecovered || newErrorSignature {
+				st.softCorrected = false
+				st.postCorrectionSteps = 0
+				st.postCorrectionProgress = 0
+			} else {
+				st.postCorrectionProgress++
+				if st.postCorrectionProgress >= wdSoftResetReadOnlySteps {
+					st.softCorrected = false
+					st.postCorrectionSteps = 0
+					st.postCorrectionProgress = 0
+				}
+			}
+		} else {
+			st.postCorrectionSteps = 0
+			st.postCorrectionProgress = 0
+		}
+
+		if cur.HasSuccess || newErrorSignature {
 			wdRecordProgress(st, cur.SummaryLabel)
 		}
 	}
@@ -527,6 +641,7 @@ func wdInspectBudget(usage model.UsageSummary, maxBudgetUSD float64, policy Watc
 	isUnknown := usage.Cost.Status == model.CostStatusUnknown ||
 		usage.Cost.CostUSD == nil ||
 		!usage.Cost.IsValid() ||
+		!wdIsFiniteNonNeg(usage.KnownCostUSD) ||
 		usage.UnknownCostCount > 0
 
 	if isUnknown {
@@ -574,9 +689,6 @@ func wdInspectBudget(usage model.UsageSummary, maxBudgetUSD float64, policy Watc
 	}
 
 	spent := *usage.Cost.CostUSD
-	if wdIsFiniteNonNeg(usage.KnownCostUSD) && usage.KnownCostUSD > spent {
-		spent = usage.KnownCostUSD
-	}
 	if spent >= maxBudgetUSD {
 		return wdBudgetAssessment{
 			outcome:    wdBudgetExceeded,
@@ -594,7 +706,7 @@ func wdInspectBudget(usage model.UsageSummary, maxBudgetUSD float64, policy Watc
 	}
 }
 
-func wdBuildStepSignals(actions []store.Action, currentStepNo int) []wdStepSignal {
+func wdBuildStepSignals(actions []store.Action, afterStep, currentStepNo int) []wdStepSignal {
 	if len(actions) == 0 {
 		return nil
 	}
@@ -603,6 +715,9 @@ func wdBuildStepSignals(actions []store.Action, currentStepNo int) []wdStepSigna
 	for i := range actions {
 		act := actions[i]
 		if !wdIsFinalizedActionState(act.State) {
+			continue
+		}
+		if afterStep > 0 && act.StepNo <= afterStep {
 			continue
 		}
 		if currentStepNo > 0 && act.StepNo >= currentStepNo {
@@ -625,7 +740,6 @@ func wdBuildStepSignals(actions []store.Action, currentStepNo int) []wdStepSigna
 			return cmp.Compare(a.ActionIndex, b.ActionIndex)
 		})
 
-		actSigs := make([]wdActionSignal, len(stepActs))
 		actionParts := make([]string, 0, len(stepActs)*2)
 		progressParts := make([]string, 0, len(stepActs))
 		var errorParts []string
@@ -637,7 +751,6 @@ func wdBuildStepSignals(actions []store.Action, currentStepNo int) []wdStepSigna
 
 		for i := range stepActs {
 			s := wdExtractActionSignal(stepActs[i])
-			actSigs[i] = s
 			actionParts = append(actionParts, s.ToolName, s.ArgsFingerprint)
 			progressParts = append(progressParts, s.ProgressSignature)
 			labels = append(labels, s.Label)
@@ -661,7 +774,6 @@ func wdBuildStepSignals(actions []store.Action, currentStepNo int) []wdStepSigna
 		}
 		signals = append(signals, wdStepSignal{
 			StepNo:            stepNo,
-			Actions:           actSigs,
 			ActionFingerprint: wdHashParts(actionParts...),
 			ErrorSignature:    errSig,
 			ProgressSignature: wdHashParts(progressParts...),
@@ -716,7 +828,6 @@ func wdExtractActionSignal(act store.Action) wdActionSignal {
 		target,
 		string(act.State),
 		fmt.Sprintf("%t", isErr),
-		act.EditDiffRef,
 		metaDigest,
 		errSig,
 		normOutput,
@@ -724,7 +835,6 @@ func wdExtractActionSignal(act store.Action) wdActionSignal {
 
 	return wdActionSignal{
 		ToolName:          toolName,
-		ResolvedTarget:    target,
 		ArgsFingerprint:   argsFP,
 		ErrorSignature:    errSig,
 		ProgressSignature: progressSig,
@@ -765,7 +875,7 @@ func wdStableMetadataDigest(meta map[string]string) string {
 	keys := make([]string, 0, len(meta))
 	for k := range meta {
 		// Skip per-invocation volatile fields that do not represent semantic progress.
-		if k == "duration_ms" || k == "blob_action_id" {
+		if k == "duration_ms" || k == "blob_action_id" || k == "edit_diff_ref" {
 			continue
 		}
 		keys = append(keys, k)
@@ -791,6 +901,8 @@ func wdNormalizeText(s string) string {
 	norm := strings.ReplaceAll(s, "\r\n", "\n")
 	norm = strings.ReplaceAll(norm, "\r", "\n")
 	norm = wdReDurationHeader.ReplaceAllString(norm, "${1}<N>")
+	norm = wdReBlobActionHeader.ReplaceAllString(norm, "${1}<ID>")
+	norm = wdReEditDiffHeader.ReplaceAllString(norm, "${1}<ID>")
 	norm = wdReTimestamp.ReplaceAllString(norm, "")
 	norm = wdReElapsedDuration.ReplaceAllString(norm, "")
 
@@ -820,6 +932,7 @@ func wdIsMetadataHeaderLine(lower string) bool {
 		"total_bytes:",
 		"truncated:",
 		"blob_action_id:",
+		"edit_diff_ref:",
 	} {
 		if strings.HasPrefix(lower, prefix) {
 			return true

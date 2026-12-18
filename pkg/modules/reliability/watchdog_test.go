@@ -62,6 +62,12 @@ type wdStepActionSpec struct {
 
 func wdCommitStepActions(t *testing.T, st *store.Store, run *store.Run, stepNo int, specs ...wdStepActionSpec) {
 	t.Helper()
+	if err := wdTryCommitStepActions(st, run, stepNo, specs...); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func wdTryCommitStepActions(st *store.Store, run *store.Run, stepNo int, specs ...wdStepActionSpec) error {
 	ctx := context.Background()
 	blocks := make([]model.ContentBlock, len(specs))
 	actions := make([]store.Action, len(specs))
@@ -94,7 +100,7 @@ func wdCommitStepActions(t *testing.T, st *store.Store, run *store.Run, stepNo i
 		UsageTotal: &run.UsageTotal,
 	})
 	if err != nil {
-		t.Fatalf("CommitAssistantStepActions(step=%d) error: %v", stepNo, err)
+		return fmt.Errorf("CommitAssistantStepActions(step=%d): %w", stepNo, err)
 	}
 
 	for i, act := range committed {
@@ -112,7 +118,7 @@ func wdCommitStepActions(t *testing.T, st *store.Store, run *store.Run, stepNo i
 				ExpectedEpoch: run.Epoch,
 				ToState:       store.ActionStateRunning,
 			}); err != nil {
-				t.Fatalf("TransitionActionState(running) error: %v", err)
+				return fmt.Errorf("TransitionActionState(running): %w", err)
 			}
 			continue
 		case store.ActionStateBlocked:
@@ -125,7 +131,7 @@ func wdCommitStepActions(t *testing.T, st *store.Store, run *store.Run, stepNo i
 				ResultIsError:  true,
 				ResultMetadata: sp.ResultMetadata,
 			}); err != nil {
-				t.Fatalf("TransitionActionState(BLOCKED) error: %v", err)
+				return fmt.Errorf("TransitionActionState(BLOCKED): %w", err)
 			}
 		case store.ActionStateAccepted, store.ActionStateUnknown:
 			if _, err := st.TransitionActionState(ctx, store.TransitionActionParams{
@@ -133,7 +139,7 @@ func wdCommitStepActions(t *testing.T, st *store.Store, run *store.Run, stepNo i
 				ExpectedEpoch: run.Epoch,
 				ToState:       store.ActionStateRunning,
 			}); err != nil {
-				t.Fatalf("TransitionActionState(running) error: %v", err)
+				return fmt.Errorf("TransitionActionState(running): %w", err)
 			}
 			if _, err := st.TransitionActionState(ctx, store.TransitionActionParams{
 				ActionID:       act.ID,
@@ -146,13 +152,14 @@ func wdCommitStepActions(t *testing.T, st *store.Store, run *store.Run, stepNo i
 				ResultMetadata: sp.ResultMetadata,
 				EditDiffRef:    sp.EditDiffRef,
 			}); err != nil {
-				t.Fatalf("TransitionActionState(%s) error: %v", targetState, err)
+				return fmt.Errorf("TransitionActionState(%s): %w", targetState, err)
 			}
 		default:
-			t.Fatalf("unsupported action state %q in test helper", targetState)
+			return fmt.Errorf("unsupported action state %q in test helper", targetState)
 		}
 	}
 	run.CurrentStep = stepNo
+	return nil
 }
 
 func wdUsageWithCost(source model.PricingSource, costUSD float64) model.UsageSummary {
@@ -991,14 +998,17 @@ func TestWatchdogConcurrentRunsRace(t *testing.T) {
 						errCh <- fmt.Errorf("worker %d step %d got %q, want proceed", idx, step, dec.Kind)
 						return
 					}
-					wdCommitStepActions(t, st, &run, step, wdStepActionSpec{
+					if err := wdTryCommitStepActions(st, &run, step, wdStepActionSpec{
 						ToolName:       "edit",
 						ResolvedTarget: fmt.Sprintf("worker_%d_file_%d.go", idx, step),
 						ArgsJSON:       fmt.Sprintf(`{"path":"worker_%d_file_%d.go","old_text":"a","new_text":"b"}`, idx, step),
 						SideEffect:     true,
 						ResultContent:  fmt.Sprintf("edited step %d", step),
 						EditDiffRef:    fmt.Sprintf("diff_%d_%d", idx, step),
-					})
+					}); err != nil {
+						errCh <- fmt.Errorf("worker %d step %d commit error: %w", idx, step, err)
+						return
+					}
 					_ = wd.TrackedRuns()
 				}
 				endDec, err := wd.BeforeRunEnd(ctx, core.RunEndHookContext{Session: sess, Run: run, StepNo: 8})
@@ -1038,14 +1048,17 @@ func TestWatchdogConcurrentRunsRace(t *testing.T) {
 						return
 					}
 				}
-				wdCommitStepActions(t, st, &run, step, wdStepActionSpec{
+				if err := wdTryCommitStepActions(st, &run, step, wdStepActionSpec{
 					ToolName:       "bash",
 					ResolvedTarget: fmt.Sprintf("bash:go test ./pkg/w%d", idx),
 					ArgsJSON:       fmt.Sprintf(`{"command":"go test ./pkg/w%d"}`, idx),
 					SideEffect:     true,
 					ResultIsError:  true,
 					ResultContent:  fmt.Sprintf("FAIL: worker %d stuck error", idx),
-				})
+				}); err != nil {
+					errCh <- fmt.Errorf("stalled worker %d step %d commit error: %w", idx, step, err)
+					return
+				}
 			}
 			if !sawSoft || !sawHalt {
 				errCh <- fmt.Errorf("stalled worker %d sawSoft=%v sawHalt=%v", idx, sawSoft, sawHalt)
@@ -1201,4 +1214,416 @@ func TestWatchdogCoreRuntimeLoopIntegration(t *testing.T) {
 	if wd.TrackedRuns() != 0 {
 		t.Fatalf("TrackedRuns() = %d after runtime halt, want 0", wd.TrackedRuns())
 	}
+}
+
+func TestWatchdogStallIgnoresPerActionDiffRefAndBlobHeader(t *testing.T) {
+	t.Parallel()
+
+	ctx := context.Background()
+
+	t.Run("repeated_identical_write_with_per_action_edit_diff_ref", func(t *testing.T) {
+		t.Parallel()
+
+		st := wdOpenStore(t)
+		sess, run := wdCreateSessionAndRun(t, st, "write diff ref stall")
+		wd, err := reliability.NewWatchdog(reliability.WatchdogConfig{
+			Store:                   st,
+			StallThreshold:          3,
+			PostCorrectionThreshold: 1,
+		})
+		if err != nil {
+			t.Fatalf("NewWatchdog() error: %v", err)
+		}
+
+		for step := 1; step <= 3; step++ {
+			if dec, err := wd.BeforeStep(ctx, core.StepHookContext{Session: sess, Run: run, StepNo: step}); err != nil || dec.Kind != core.LoopDecisionProceed {
+				t.Fatalf("step %d BeforeStep = (%+v, %v), want proceed", step, dec, err)
+			}
+			diffRef := fmt.Sprintf("act_%d", step)
+			wdCommitStepActions(t, st, &run, step, wdStepActionSpec{
+				ToolName:       "write",
+				ResolvedTarget: "pkg/a.go",
+				ArgsJSON:       `{"path":"pkg/a.go","content":"package a\n"}`,
+				SideEffect:     true,
+				EditDiffRef:    diffRef,
+				ResultContent:  fmt.Sprintf("status: updated\ntarget: pkg/a.go\nbytes_written: 10\nedit_diff_ref: %s", diffRef),
+				ResultMetadata: map[string]string{"target": "pkg/a.go", "edit_diff_ref": diffRef},
+			})
+		}
+
+		softDec, err := wd.BeforeStep(ctx, core.StepHookContext{Session: sess, Run: run, StepNo: 4})
+		if err != nil || softDec.Kind != core.LoopDecisionContinueWithPrompt {
+			t.Fatalf("BeforeStep(4) = (%+v, %v), want continue_with_prompt", softDec, err)
+		}
+
+		wdCommitStepActions(t, st, &run, 4, wdStepActionSpec{
+			ToolName:       "write",
+			ResolvedTarget: "pkg/a.go",
+			ArgsJSON:       `{"path":"pkg/a.go","content":"package a\n"}`,
+			SideEffect:     true,
+			EditDiffRef:    "act_4",
+			ResultContent:  "status: updated\ntarget: pkg/a.go\nbytes_written: 10\nedit_diff_ref: act_4",
+			ResultMetadata: map[string]string{"target": "pkg/a.go", "edit_diff_ref": "act_4"},
+		})
+
+		haltDec, err := wd.BeforeStep(ctx, core.StepHookContext{Session: sess, Run: run, StepNo: 5})
+		if err != nil || haltDec.Kind != core.LoopDecisionHalt {
+			t.Fatalf("BeforeStep(5) = (%+v, %v), want halt", haltDec, err)
+		}
+	})
+
+	t.Run("alternating_edit_ab_ba_cycle_with_per_action_edit_diff_ref", func(t *testing.T) {
+		t.Parallel()
+
+		st := wdOpenStore(t)
+		sess, run := wdCreateSessionAndRun(t, st, "edit flip-flop stall")
+		wd, err := reliability.NewWatchdog(reliability.WatchdogConfig{
+			Store:                   st,
+			StallThreshold:          3,
+			PostCorrectionThreshold: 1,
+		})
+		if err != nil {
+			t.Fatalf("NewWatchdog() error: %v", err)
+		}
+
+		editSpec := func(step int, oldText, newText string) wdStepActionSpec {
+			diffRef := fmt.Sprintf("act_%d", step)
+			return wdStepActionSpec{
+				ToolName:       "edit",
+				ResolvedTarget: "pkg/a.go",
+				ArgsJSON:       fmt.Sprintf(`{"path":"pkg/a.go","old_text":%q,"new_text":%q}`, oldText, newText),
+				SideEffect:     true,
+				EditDiffRef:    diffRef,
+				ResultContent:  fmt.Sprintf("status: edited\ntarget: pkg/a.go\nedit_diff_ref: %s\n---\n-%s\n+%s", diffRef, oldText, newText),
+				ResultMetadata: map[string]string{"target": "pkg/a.go", "edit_diff_ref": diffRef},
+			}
+		}
+
+		// Steps 1-2: first time seeing A->B and B->A.
+		// Steps 3-5: alternating A->B -> B->A -> A->B with fresh EditDiffRef each step.
+		for step := 1; step <= 5; step++ {
+			if dec, err := wd.BeforeStep(ctx, core.StepHookContext{Session: sess, Run: run, StepNo: step}); err != nil || dec.Kind != core.LoopDecisionProceed {
+				t.Fatalf("step %d BeforeStep = (%+v, %v), want proceed", step, dec, err)
+			}
+			if step%2 == 1 {
+				wdCommitStepActions(t, st, &run, step, editSpec(step, "A", "B"))
+			} else {
+				wdCommitStepActions(t, st, &run, step, editSpec(step, "B", "A"))
+			}
+		}
+
+		softDec, err := wd.BeforeStep(ctx, core.StepHookContext{Session: sess, Run: run, StepNo: 6})
+		if err != nil || softDec.Kind != core.LoopDecisionContinueWithPrompt {
+			t.Fatalf("BeforeStep(6) = (%+v, %v), want continue_with_prompt", softDec, err)
+		}
+
+		wdCommitStepActions(t, st, &run, 6, editSpec(6, "B", "A"))
+		haltDec, err := wd.BeforeStep(ctx, core.StepHookContext{Session: sess, Run: run, StepNo: 7})
+		if err != nil || haltDec.Kind != core.LoopDecisionHalt {
+			t.Fatalf("BeforeStep(7) = (%+v, %v), want halt", haltDec, err)
+		}
+	})
+
+	t.Run("large_output_bash_failure_with_per_action_blob_action_id_header", func(t *testing.T) {
+		t.Parallel()
+
+		st := wdOpenStore(t)
+		sess, run := wdCreateSessionAndRun(t, st, "blob header stall")
+		wd, err := reliability.NewWatchdog(reliability.WatchdogConfig{
+			Store:                   st,
+			StallThreshold:          3,
+			PostCorrectionThreshold: 1,
+		})
+		if err != nil {
+			t.Fatalf("NewWatchdog() error: %v", err)
+		}
+
+		commitBlobFail := func(step int) {
+			blobID := fmt.Sprintf("act_%d", step)
+			wdCommitStepActions(t, st, &run, step, wdStepActionSpec{
+				ToolName:       "bash",
+				ResolvedTarget: "bash:go test -v ./...",
+				ArgsJSON:       `{"command":"go test -v ./..."}`,
+				SideEffect:     true,
+				ResultIsError:  true,
+				ResultContent: fmt.Sprintf(
+					"status: failed\nexit_code: 1\nduration_ms: %d\ntruncated: true\nblob_action_id: %s\n---\n--- FAIL: TestLargeSuite (0.%02ds)\n    suite_test.go:42: invariant mismatch",
+					500+step*13, blobID, 10+step,
+				),
+				ResultMetadata: map[string]string{
+					"exit_code":      "1",
+					"duration_ms":    fmt.Sprintf("%d", 500+step*13),
+					"truncated":      "true",
+					"blob_action_id": blobID,
+				},
+			})
+		}
+
+		for step := 1; step <= 3; step++ {
+			if dec, err := wd.BeforeStep(ctx, core.StepHookContext{Session: sess, Run: run, StepNo: step}); err != nil || dec.Kind != core.LoopDecisionProceed {
+				t.Fatalf("step %d BeforeStep = (%+v, %v), want proceed", step, dec, err)
+			}
+			commitBlobFail(step)
+		}
+
+		softDec, err := wd.BeforeStep(ctx, core.StepHookContext{Session: sess, Run: run, StepNo: 4})
+		if err != nil || softDec.Kind != core.LoopDecisionContinueWithPrompt {
+			t.Fatalf("BeforeStep(4) = (%+v, %v), want continue_with_prompt", softDec, err)
+		}
+
+		commitBlobFail(4)
+		haltDec, err := wd.BeforeStep(ctx, core.StepHookContext{Session: sess, Run: run, StepNo: 5})
+		if err != nil || haltDec.Kind != core.LoopDecisionHalt {
+			t.Fatalf("BeforeStep(5) = (%+v, %v), want halt", haltDec, err)
+		}
+		if !strings.Contains(haltDec.Reason, "completed_progress=none") {
+			t.Fatalf("halt reason must report completed_progress=none (not falsely count blob_action_id churn as progress): %s", haltDec.Reason)
+		}
+	})
+}
+
+func TestWatchdogDiagnosticReadDoesNotResetSoftCorrection(t *testing.T) {
+	t.Parallel()
+
+	ctx := context.Background()
+
+	t.Run("single_read_during_soft_correction_keeps_stage2_armed", func(t *testing.T) {
+		t.Parallel()
+
+		st := wdOpenStore(t)
+		sess, run := wdCreateSessionAndRun(t, st, "diagnostic read preserves soft correction")
+		wd, err := reliability.NewWatchdog(reliability.WatchdogConfig{
+			Store:                   st,
+			StallThreshold:          3,
+			PostCorrectionThreshold: 2,
+		})
+		if err != nil {
+			t.Fatalf("NewWatchdog() error: %v", err)
+		}
+
+		failingBash := wdStepActionSpec{
+			ToolName:       "bash",
+			ResolvedTarget: "bash:go test ./pkg/auth",
+			ArgsJSON:       `{"command":"go test ./pkg/auth"}`,
+			SideEffect:     true,
+			ResultIsError:  true,
+			ResultContent:  "status: failed\nexit_code: 1\n---\nauth_test.go:18: expected 200, got 401",
+			ResultMetadata: map[string]string{"exit_code": "1"},
+		}
+
+		for step := 1; step <= 3; step++ {
+			if dec, err := wd.BeforeStep(ctx, core.StepHookContext{Session: sess, Run: run, StepNo: step}); err != nil || dec.Kind != core.LoopDecisionProceed {
+				t.Fatalf("step %d BeforeStep = (%+v, %v), want proceed", step, dec, err)
+			}
+			wdCommitStepActions(t, st, &run, step, failingBash)
+		}
+
+		softDec, err := wd.BeforeStep(ctx, core.StepHookContext{Session: sess, Run: run, StepNo: 4})
+		if err != nil || softDec.Kind != core.LoopDecisionContinueWithPrompt {
+			t.Fatalf("BeforeStep(4) = (%+v, %v), want continue_with_prompt", softDec, err)
+		}
+
+		// Step 4: unseen read-only diagnosis should neither penalize nor reset softCorrected.
+		wdCommitStepActions(t, st, &run, 4, wdStepActionSpec{
+			ToolName:       "read",
+			ResolvedTarget: "pkg/auth/auth.go",
+			ArgsJSON:       `{"path":"pkg/auth/auth.go","offset":1,"limit":50}`,
+			SideEffect:     false,
+			State:          store.ActionStateAccepted,
+			ResultContent:  "package auth\nfunc Check() int { return 401 }",
+		})
+		if dec5, err := wd.BeforeStep(ctx, core.StepHookContext{Session: sess, Run: run, StepNo: 5}); err != nil || dec5.Kind != core.LoopDecisionProceed {
+			t.Fatalf("BeforeStep(5) after diagnostic read = (%+v, %v), want proceed", dec5, err)
+		}
+
+		// Steps 5-6: repeating the same failing test must count toward PostCorrectionThreshold=2 and Halt on step 7.
+		wdCommitStepActions(t, st, &run, 5, failingBash)
+		if dec6, err := wd.BeforeStep(ctx, core.StepHookContext{Session: sess, Run: run, StepNo: 6}); err != nil || dec6.Kind != core.LoopDecisionProceed {
+			t.Fatalf("BeforeStep(6) = (%+v, %v), want proceed", dec6, err)
+		}
+
+		wdCommitStepActions(t, st, &run, 6, failingBash)
+		haltDec, err := wd.BeforeStep(ctx, core.StepHookContext{Session: sess, Run: run, StepNo: 7})
+		if err != nil || haltDec.Kind != core.LoopDecisionHalt {
+			t.Fatalf("BeforeStep(7) = (%+v, %v), want halt (must escalate to Stage 2, not loop Stage 1)", haltDec, err)
+		}
+	})
+
+	t.Run("sustained_two_new_readonly_steps_clear_soft_correction_for_research_runs", func(t *testing.T) {
+		t.Parallel()
+
+		st := wdOpenStore(t)
+		sess, run := wdCreateSessionAndRun(t, st, "sustained read-only pivot")
+		wd, err := reliability.NewWatchdog(reliability.WatchdogConfig{
+			Store:                   st,
+			StallThreshold:          3,
+			PostCorrectionThreshold: 1,
+		})
+		if err != nil {
+			t.Fatalf("NewWatchdog() error: %v", err)
+		}
+
+		stuckRead := wdStepActionSpec{
+			ToolName:       "read",
+			ResolvedTarget: "pkg/a.go",
+			ArgsJSON:       `{"path":"pkg/a.go"}`,
+			SideEffect:     false,
+			ResultContent:  "package a",
+		}
+		for step := 1; step <= 3; step++ {
+			if dec, err := wd.BeforeStep(ctx, core.StepHookContext{Session: sess, Run: run, StepNo: step}); err != nil || dec.Kind != core.LoopDecisionProceed {
+				t.Fatalf("step %d BeforeStep = (%+v, %v), want proceed", step, dec, err)
+			}
+			wdCommitStepActions(t, st, &run, step, stuckRead)
+		}
+		if dec4, err := wd.BeforeStep(ctx, core.StepHookContext{Session: sess, Run: run, StepNo: 4}); err != nil || dec4.Kind != core.LoopDecisionContinueWithPrompt {
+			t.Fatalf("BeforeStep(4) = (%+v, %v), want continue_with_prompt", dec4, err)
+		}
+
+		// Two consecutive unseen read-only steps represent a genuine research pivot and clear softCorrected.
+		wdCommitStepActions(t, st, &run, 4, wdStepActionSpec{
+			ToolName:       "read",
+			ResolvedTarget: "pkg/b.go",
+			ArgsJSON:       `{"path":"pkg/b.go"}`,
+			SideEffect:     false,
+			ResultContent:  "package b",
+		})
+		if dec5, err := wd.BeforeStep(ctx, core.StepHookContext{Session: sess, Run: run, StepNo: 5}); err != nil || dec5.Kind != core.LoopDecisionProceed {
+			t.Fatalf("BeforeStep(5) = (%+v, %v), want proceed", dec5, err)
+		}
+		wdCommitStepActions(t, st, &run, 5, wdStepActionSpec{
+			ToolName:       "read",
+			ResolvedTarget: "pkg/c.go",
+			ArgsJSON:       `{"path":"pkg/c.go"}`,
+			SideEffect:     false,
+			ResultContent:  "package c",
+		})
+		if dec6, err := wd.BeforeStep(ctx, core.StepHookContext{Session: sess, Run: run, StepNo: 6}); err != nil || dec6.Kind != core.LoopDecisionProceed {
+			t.Fatalf("BeforeStep(6) = (%+v, %v), want proceed", dec6, err)
+		}
+
+		// A brand-new stall episode later must get a fresh Stage 1 prompt, not immediate Halt.
+		newStuck := wdStepActionSpec{
+			ToolName:       "read",
+			ResolvedTarget: "pkg/d.go",
+			ArgsJSON:       `{"path":"pkg/d.go"}`,
+			SideEffect:     false,
+			ResultContent:  "package d",
+		}
+		for step := 6; step <= 8; step++ {
+			if step > 6 {
+				if dec, err := wd.BeforeStep(ctx, core.StepHookContext{Session: sess, Run: run, StepNo: step}); err != nil || dec.Kind != core.LoopDecisionProceed {
+					t.Fatalf("step %d BeforeStep = (%+v, %v), want proceed", step, dec, err)
+				}
+			}
+			wdCommitStepActions(t, st, &run, step, newStuck)
+		}
+		if dec9, err := wd.BeforeStep(ctx, core.StepHookContext{Session: sess, Run: run, StepNo: 9}); err != nil || dec9.Kind != core.LoopDecisionContinueWithPrompt {
+			t.Fatalf("BeforeStep(9) = (%+v, %v), want continue_with_prompt", dec9, err)
+		}
+	})
+}
+
+func TestWatchdogBeforeRunEndContinuationPreservesStallState(t *testing.T) {
+	t.Parallel()
+
+	ctx := context.Background()
+
+	t.Run("before_run_end_then_steer_or_hook_continuation_preserves_soft_correction", func(t *testing.T) {
+		t.Parallel()
+
+		st := wdOpenStore(t)
+		sess, run := wdCreateSessionAndRun(t, st, "before_run_end continuation")
+		wd, err := reliability.NewWatchdog(reliability.WatchdogConfig{
+			Store:                   st,
+			StallThreshold:          3,
+			PostCorrectionThreshold: 1,
+		})
+		if err != nil {
+			t.Fatalf("NewWatchdog() error: %v", err)
+		}
+
+		failingBash := wdStepActionSpec{
+			ToolName:       "bash",
+			ResolvedTarget: "bash:go test ./pkg/auth",
+			ArgsJSON:       `{"command":"go test ./pkg/auth"}`,
+			SideEffect:     true,
+			ResultIsError:  true,
+			ResultContent:  "FAIL: TestAuth",
+		}
+
+		for step := 1; step <= 3; step++ {
+			if dec, err := wd.BeforeStep(ctx, core.StepHookContext{Session: sess, Run: run, StepNo: step}); err != nil || dec.Kind != core.LoopDecisionProceed {
+				t.Fatalf("step %d BeforeStep = (%+v, %v), want proceed", step, dec, err)
+			}
+			wdCommitStepActions(t, st, &run, step, failingBash)
+		}
+
+		softDec, err := wd.BeforeStep(ctx, core.StepHookContext{Session: sess, Run: run, StepNo: 4})
+		if err != nil || softDec.Kind != core.LoopDecisionContinueWithPrompt {
+			t.Fatalf("BeforeStep(4) = (%+v, %v), want continue_with_prompt", softDec, err)
+		}
+
+		// Step 4 produces text-only stop (0 actions) and enters BeforeRunEnd; retired from active TrackedRuns.
+		endDec, err := wd.BeforeRunEnd(ctx, core.RunEndHookContext{Session: sess, Run: run, StepNo: 4})
+		if err != nil || endDec.Kind != core.LoopDecisionProceed {
+			t.Fatalf("BeforeRunEnd(4) = (%+v, %v), want proceed", endDec, err)
+		}
+		if got := wd.TrackedRuns(); got != 0 {
+			t.Fatalf("TrackedRuns() after BeforeRunEnd = %d, want 0", got)
+		}
+
+		// Boundary Steer or another LoopHook continues the same Run at Step 5.
+		// BeforeStep(5) must NOT replay a stale soft-correction prompt after the zero-action Step 4.
+		dec5, err := wd.BeforeStep(ctx, core.StepHookContext{Session: sess, Run: run, StepNo: 5})
+		if err != nil || dec5.Kind != core.LoopDecisionProceed {
+			t.Fatalf("BeforeStep(5) after BeforeRunEnd continuation = (%+v, %v), want proceed", dec5, err)
+		}
+		if got := wd.TrackedRuns(); got != 1 {
+			t.Fatalf("TrackedRuns() after continuation re-entry = %d, want 1", got)
+		}
+
+		// Step 5 repeats the same failing bash -> preserved softCorrected state must trigger Stage 2 Halt at Step 6.
+		wdCommitStepActions(t, st, &run, 5, failingBash)
+		haltDec, err := wd.BeforeStep(ctx, core.StepHookContext{Session: sess, Run: run, StepNo: 6})
+		if err != nil || haltDec.Kind != core.LoopDecisionHalt {
+			t.Fatalf("BeforeStep(6) = (%+v, %v), want halt", haltDec, err)
+		}
+		if got := wd.TrackedRuns(); got != 0 {
+			t.Fatalf("TrackedRuns() after halt = %d, want 0", got)
+		}
+	})
+
+	t.Run("cold_rebuild_after_zero_action_step_does_not_replay_stale_soft_correction", func(t *testing.T) {
+		t.Parallel()
+
+		st := wdOpenStore(t)
+		sess, run := wdCreateSessionAndRun(t, st, "cold rebuild zero action step")
+		wd, err := reliability.NewWatchdog(reliability.WatchdogConfig{
+			Store:                   st,
+			StallThreshold:          3,
+			PostCorrectionThreshold: 1,
+		})
+		if err != nil {
+			t.Fatalf("NewWatchdog() error: %v", err)
+		}
+
+		failingBash := wdStepActionSpec{
+			ToolName:       "bash",
+			ResolvedTarget: "bash:go test ./pkg/auth",
+			ArgsJSON:       `{"command":"go test ./pkg/auth"}`,
+			SideEffect:     true,
+			ResultIsError:  true,
+			ResultContent:  "FAIL: TestAuth",
+		}
+		for step := 1; step <= 3; step++ {
+			wdCommitStepActions(t, st, &run, step, failingBash)
+		}
+		// Simulate cold start / eviction right before Step 5 after a zero-action Step 4.
+		wd.ForgetRun(run.ID)
+		dec5, err := wd.BeforeStep(ctx, core.StepHookContext{Session: sess, Run: run, StepNo: 5})
+		if err != nil || dec5.Kind != core.LoopDecisionProceed {
+			t.Fatalf("BeforeStep(5) cold rebuild after zero-action Step 4 = (%+v, %v), want proceed", dec5, err)
+		}
+	})
 }
