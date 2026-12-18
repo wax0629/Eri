@@ -190,5 +190,7 @@ describe('worktree API client', () => {
     ).toBe(false);
     expect(isLikelyManagedWorktreePath('/tmp/deleted-worktree', 'ses_123')).toBe(false);
     expect(isLikelyManagedWorktreePath('/tmp/eri-home/worktrees/ses_123/', 'ses_123')).toBe(false);
+    expect(isLikelyManagedWorktreePath('/tmp/eri-home/worktrees/ses_123/.', 'ses_123')).toBe(false);
+    expect(isLikelyManagedWorktreePath('/tmp/eri-home/worktrees/ses_123/..', 'ses_123')).toBe(false);
   });
 });

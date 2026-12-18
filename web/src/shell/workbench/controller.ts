@@ -592,6 +592,7 @@ export class WorkbenchController {
       this.sessionWorkspaces.clear();
       this.sessionGitStatuses.clear();
       this.managedWorktreeSessions.clear();
+      this.gitStatusRequestSeq.clear();
     }
     this.seenMutatedActionIds.clear();
 
@@ -628,6 +629,35 @@ export class WorkbenchController {
     this.stepMeta = {};
 
     const validSessionIds = new Set(state.sessions.keys());
+    if (this.hasWorkspaceModule(snap.capabilities)) {
+      for (const sid of [...this.sessionGitStatuses.keys()]) {
+        const ws = this.sessionWorkspaces.get(sid);
+        if (
+          !validSessionIds.has(sid) ||
+          (ws &&
+            (ws.source !== 'session' ||
+              !ws.dir_ready ||
+              ws.blocking_reason === 'dedicated_workspace_missing'))
+        ) {
+          this.sessionGitStatuses.delete(sid);
+          this.bumpGitStatusRequestSeq(sid);
+        }
+      }
+      for (const sid of [...this.managedWorktreeSessions]) {
+        const ws = this.sessionWorkspaces.get(sid);
+        if (
+          !validSessionIds.has(sid) ||
+          (ws && ws.source !== 'session' && ws.blocking_reason !== 'dedicated_workspace_missing')
+        ) {
+          this.managedWorktreeSessions.delete(sid);
+        }
+      }
+      for (const sid of [...this.gitStatusRequestSeq.keys()]) {
+        if (!validSessionIds.has(sid)) {
+          this.gitStatusRequestSeq.delete(sid);
+        }
+      }
+    }
     const checkedSet = new Set(snap.checkedInboxIds);
     for (const [sid, steers] of this.trackedSteers.entries()) {
       if (!validSessionIds.has(sid)) {
@@ -784,16 +814,19 @@ export class WorkbenchController {
         break;
       }
       case 'action.updated': {
+        const isFileEditTool =
+          event.data.tool_name === 'write' || event.data.tool_name === 'edit';
+        const isWorkspaceMutatingTool = isFileEditTool || event.data.tool_name === 'bash';
         if (
           event.data.state === 'ACCEPTED' &&
           !event.data.error_message &&
-          (event.data.tool_name === 'write' || event.data.tool_name === 'edit') &&
+          isWorkspaceMutatingTool &&
           !this.seenMutatedActionIds.has(event.data.action_id)
         ) {
           this.seenMutatedActionIds.add(event.data.action_id);
           this.workspaceRevision += 1;
           const existingWs = this.sessionWorkspaces.get(event.session_id);
-          if (existingWs && existingWs.source === 'scratch' && !existingWs.dir_ready) {
+          if (isFileEditTool && existingWs && existingWs.source === 'scratch' && !existingWs.dir_ready) {
             this.sessionWorkspaces.set(event.session_id, { ...existingWs, dir_ready: true });
           }
         }
@@ -807,6 +840,7 @@ export class WorkbenchController {
           this.sessionWorkspaces.delete(sid);
           this.sessionGitStatuses.delete(sid);
           this.managedWorktreeSessions.delete(sid);
+          this.gitStatusRequestSeq.delete(sid);
           this.hydratedBySession.delete(sid);
           this.hydratedSessionIds.delete(sid);
           this.hydratingSessionIds.delete(sid);
@@ -1374,6 +1408,7 @@ export class WorkbenchController {
       this.sessionWorkspaces.delete(sessionId);
       this.sessionGitStatuses.delete(sessionId);
       this.managedWorktreeSessions.delete(sessionId);
+      this.gitStatusRequestSeq.delete(sessionId);
       this.hydratedBySession.delete(sessionId);
       this.hydratedSessionIds.delete(sessionId);
       this.hydratingSessionIds.delete(sessionId);
@@ -1818,13 +1853,19 @@ export class WorkbenchController {
         prev.dir_ready !== status.dir_ready ||
         prev.blocking_reason !== status.blocking_reason;
       this.sessionWorkspaces.set(sessionId, status);
+      const rootChanged = Boolean(prev && prev.root_path !== status.root_path);
       if (
+        rootChanged ||
         status.source !== 'session' ||
         !status.dir_ready ||
         status.blocking_reason === 'dedicated_workspace_missing'
       ) {
         this.sessionGitStatuses.delete(sessionId);
-        if (status.source !== 'session' && status.blocking_reason !== 'dedicated_workspace_missing') {
+        this.bumpGitStatusRequestSeq(sessionId);
+        if (
+          rootChanged ||
+          (status.source !== 'session' && status.blocking_reason !== 'dedicated_workspace_missing')
+        ) {
           this.managedWorktreeSessions.delete(sessionId);
         }
       }
@@ -1838,6 +1879,7 @@ export class WorkbenchController {
         this.sessionWorkspaces.delete(sessionId);
         this.sessionGitStatuses.delete(sessionId);
         this.managedWorktreeSessions.delete(sessionId);
+        this.bumpGitStatusRequestSeq(sessionId);
         this.emit();
         return null;
       }
@@ -1936,6 +1978,7 @@ export class WorkbenchController {
       this.sessionWorkspaces.set(sessionId, status);
       this.sessionGitStatuses.delete(sessionId);
       this.managedWorktreeSessions.delete(sessionId);
+      this.bumpGitStatusRequestSeq(sessionId);
       this.workspaceRevision += 1;
       this.emit();
       this.notify('已绑定会话专用目录');
@@ -1954,6 +1997,7 @@ export class WorkbenchController {
       this.workspaceMutationEpoch += 1;
       this.sessionGitStatuses.delete(sessionId);
       this.managedWorktreeSessions.delete(sessionId);
+      this.bumpGitStatusRequestSeq(sessionId);
       await this.refreshSessionWorkspace(sessionId);
       this.workspaceRevision += 1;
       this.emit();
@@ -1966,6 +2010,12 @@ export class WorkbenchController {
     }
   };
 
+  private bumpGitStatusRequestSeq(sessionId: string): number {
+    const next = (this.gitStatusRequestSeq.get(sessionId) ?? 0) + 1;
+    this.gitStatusRequestSeq.set(sessionId, next);
+    return next;
+  }
+
   isManagedWorktreeSession = (sessionId: string): boolean => {
     if (!sessionId) return false;
     return (
@@ -1976,8 +2026,7 @@ export class WorkbenchController {
 
   refreshSessionWorktreeStatus = async (sessionId: string): Promise<GitStatus | null> => {
     if (!sessionId || !this.hasWorkspaceModule()) return null;
-    const reqSeq = (this.gitStatusRequestSeq.get(sessionId) ?? 0) + 1;
-    this.gitStatusRequestSeq.set(sessionId, reqSeq);
+    const reqSeq = this.bumpGitStatusRequestSeq(sessionId);
     try {
       const status = await this.worktreeClient.getSessionGitStatus(sessionId);
       if (this.deletedSessionIds.has(sessionId) || this.gitStatusRequestSeq.get(sessionId) !== reqSeq) {
@@ -2022,9 +2071,12 @@ export class WorkbenchController {
     if (!sessionId) return { ok: false, error: '请先创建或选择会话' };
     try {
       const info = await this.worktreeClient.createSessionWorktree(sessionId, input);
+      if (this.deletedSessionIds.has(sessionId)) {
+        return { ok: false, error: '会话已删除' };
+      }
       this.workspaceMutationEpoch += 1;
       this.workspaceRevision += 1;
-      this.gitStatusRequestSeq.set(sessionId, (this.gitStatusRequestSeq.get(sessionId) ?? 0) + 1);
+      this.bumpGitStatusRequestSeq(sessionId);
       this.managedWorktreeSessions.add(sessionId);
       this.sessionWorkspaces.set(sessionId, {
         session_id: sessionId,
@@ -2077,7 +2129,7 @@ export class WorkbenchController {
       await this.worktreeClient.removeSessionWorktree(sessionId, options);
       this.workspaceMutationEpoch += 1;
       this.workspaceRevision += 1;
-      this.gitStatusRequestSeq.set(sessionId, (this.gitStatusRequestSeq.get(sessionId) ?? 0) + 1);
+      this.bumpGitStatusRequestSeq(sessionId);
       this.sessionGitStatuses.delete(sessionId);
       this.managedWorktreeSessions.delete(sessionId);
       await this.refreshSessionWorkspace(sessionId);

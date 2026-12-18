@@ -116,7 +116,9 @@ export function isLikelyManagedWorktreePath(
   const idx = normalized.indexOf(marker);
   if (idx === -1) return false;
   const rest = normalized.slice(idx + marker.length).replace(/\/+$/, '');
-  return rest.length > 0;
+  if (!rest) return false;
+  const segments = rest.split('/').filter(Boolean);
+  return segments.length > 0 && segments.every((seg) => seg !== '.' && seg !== '..');
 }
 
 export function getSessionGitStatus(

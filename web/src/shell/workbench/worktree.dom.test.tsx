@@ -5,11 +5,13 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type * as DTO from '../../api/types';
 import type { GitStatus, WorktreeInfo } from '../../api/worktree';
 import { WorkbenchProvider } from '../../App';
+import { useWorkbench, type WorkbenchStateContextValue } from '../../types/eri';
 import { TopBar } from '../TopBar';
 import {
   describeWorktreeCapsule,
   WorkspaceBindingDialog,
 } from '../WorkspaceControls';
+import { WorkbenchController } from './controller';
 import { EMPTY_GROUPED_MODELS } from './defaults';
 
 (globalThis as Record<string, unknown>).IS_REACT_ACT_ENVIRONMENT = true;
@@ -28,6 +30,10 @@ class FakeEventSource extends EventTarget {
     super();
     this.url = url;
     FakeEventSource.instances.push(this);
+  }
+
+  emit(type: string, payload: unknown): void {
+    this.dispatchEvent(new MessageEvent(type, { data: JSON.stringify(payload) }));
   }
 
   close(): void {
@@ -521,16 +527,23 @@ describe('Managed Git Worktree end-to-end UI flows (Issue #174)', () => {
     // Worktree must still be intact before confirmation
     expect(state.worktree).not.toBeNull();
 
-    // Cancel must dismiss confirmation without calling ?force=true
+    // Keyboard focus must land on safe default Cancel button
     const cancelBtn = document.body.querySelector(
       '[data-testid="worktree-force-cancel-btn"]'
     ) as HTMLButtonElement;
+    expect(document.activeElement).toBe(cancelBtn);
+
+    // Cancel must dismiss confirmation without calling ?force=true and restore focus to Remove button
     await act(async () => {
       cancelBtn.click();
       await flushMicrotasks();
     });
     expect(document.body.querySelector('[data-testid="worktree-dirty-confirm"]')).toBeNull();
     expect(state.deleteCalls).toHaveLength(1);
+    const removeBtnAfterCancel = document.body.querySelector(
+      '[data-testid="worktree-remove-btn"]'
+    ) as HTMLButtonElement;
+    expect(document.activeElement).toBe(removeBtnAfterCancel);
 
     // Step 2: Click remove again -> confirm force delete -> sends ?force=true
     const removeBtnAgain = document.body.querySelector(
@@ -618,5 +631,314 @@ describe('Managed Git Worktree end-to-end UI flows (Issue #174)', () => {
     expect(
       container.querySelector('[data-testid="workspace-header-capsule"]')?.textContent
     ).toContain('demo-repo');
+  });
+
+  it('refreshes worktree dirty indicator after ACCEPTED bash action SSE (#185 integration)', async () => {
+    const instanceId = `eb_wt_bash_${++instanceCounter}`;
+    const state: MockRepoState = {
+      projectRoot: '/Users/dev/demo-repo',
+      worktree: {
+        path: '/tmp/eri-home/worktrees/ses_1/feat-bash',
+        branch: 'feat/bash',
+        dirty: false,
+        missing: false,
+      },
+      createError: null,
+      deleteCalls: [],
+      createBodies: [],
+    };
+    installWorktreeBackendMock(state, instanceId);
+
+    await act(async () => {
+      root.render(<WorktreeWorkbenchHarness />);
+      await flushMicrotasks(18);
+    });
+
+    const wtCapsule = container.querySelector(
+      '[data-testid="worktree-header-capsule"]'
+    ) as HTMLButtonElement;
+    expect(wtCapsule).toBeTruthy();
+    expect(wtCapsule.getAttribute('data-worktree-state')).toBe('clean');
+    expect(wtCapsule.querySelector('[data-testid="worktree-dirty-dot"]')).toBeNull();
+
+    // Simulate bash tool modifying files in the managed worktree
+    state.worktree!.dirty = true;
+    const es = FakeEventSource.instances[FakeEventSource.instances.length - 1];
+    expect(es).toBeTruthy();
+
+    await act(async () => {
+      es.emit('action.updated', {
+        instance_id: instanceId,
+        type: 'action.updated',
+        seq: 2,
+        timestamp: '2026-12-17T10:02:00Z',
+        session_id: 'ses_1',
+        run_id: 'run_1',
+        step_no: 1,
+        data: {
+          action_id: 'act_bash_1',
+          action_index: 0,
+          tool_use_id: 'tu_bash_1',
+          tool_name: 'bash',
+          resolved_target: 'bash:touch dirty.txt',
+          side_effect: true,
+          state: 'ACCEPTED',
+        },
+      });
+      await flushMicrotasks(16);
+    });
+
+    const updatedCapsule = container.querySelector(
+      '[data-testid="worktree-header-capsule"]'
+    ) as HTMLButtonElement;
+    expect(updatedCapsule.getAttribute('data-worktree-state')).toBe('dirty');
+    expect(updatedCapsule.querySelector('[data-testid="worktree-dirty-dot"]')).toBeTruthy();
+  });
+
+  it('drops stale in-flight GET /git/status response after unbindSessionWorkspace or bindSessionWorkspace', async () => {
+    const instanceId = `eb_wt_race_${++instanceCounter}`;
+    let resolvePendingGitStatus!: (status: GitStatus) => void;
+    const pendingGitStatus = new Promise<GitStatus>((resolve) => {
+      resolvePendingGitStatus = resolve;
+    });
+
+    let sessionDedicatedPath: string | null = '/tmp/eri-home/worktrees/ses_1/feat-race';
+
+    const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = new URL(String(input), 'http://127.0.0.1:8080');
+      const method = (init?.method ?? 'GET').toUpperCase();
+      if (url.pathname === '/api/capabilities') {
+        return jsonResponse(
+          { version: '0.1.0', webui_embedded: false, modules: ['core', 'pkg/modules/workspace'], packs: [] },
+          { instanceId, seq: 1 }
+        );
+      }
+      if (url.pathname === '/api/models') return jsonResponse(EMPTY_GROUPED_MODELS, { instanceId, seq: 1 });
+      if (url.pathname === '/api/projects') return jsonResponse(pageBody([]), { instanceId, seq: 1 });
+      if (url.pathname === '/api/sessions') {
+        return jsonResponse(
+          pageBody([
+            {
+              id: 'ses_1',
+              project_id: '',
+              parent_session_id: '',
+              forked_up_to_seq: 0,
+              title: '竞态回归会话',
+              active_model: '',
+              thinking_level: '',
+              paused: false,
+              archived_at: null,
+              version: 1,
+              metadata: {},
+              created_at: '2026-12-17T10:00:00Z',
+              updated_at: '2026-12-17T10:00:00Z',
+            },
+          ]),
+          { instanceId, seq: 1 }
+        );
+      }
+      if (url.pathname === '/api/sessions/ses_1/messages' || url.pathname === '/api/sessions/ses_1/runs') {
+        return jsonResponse(pageBody([]), { instanceId, seq: 1 });
+      }
+      if (url.pathname === '/api/sessions/ses_1/workspace' && method === 'GET') {
+        return jsonResponse(
+          sessionDedicatedPath
+            ? {
+                session_id: 'ses_1',
+                bound: true,
+                source: 'session',
+                root_path: sessionDedicatedPath,
+                dir_ready: true,
+                dedicated: true,
+                blocking_reason: '',
+                binding: {
+                  scope: 'session',
+                  scope_id: 'ses_1',
+                  session_id: 'ses_1',
+                  root_path: sessionDedicatedPath,
+                  created_at: '2026-12-17T10:00:00Z',
+                  updated_at: '2026-12-17T10:00:00Z',
+                },
+              }
+            : {
+                session_id: 'ses_1',
+                bound: false,
+                source: 'scratch',
+                root_path: '/tmp/eri/scratch/ses_1',
+                dir_ready: false,
+                dedicated: false,
+                blocking_reason: '',
+                binding: null,
+              },
+          { instanceId, seq: 1 }
+        );
+      }
+      if (url.pathname === '/api/sessions/ses_1/workspace' && method === 'PUT') {
+        const body = JSON.parse(String(init?.body ?? '{}')) as { root_path: string };
+        sessionDedicatedPath = body.root_path;
+        return jsonResponse(
+          {
+            session_id: 'ses_1',
+            bound: true,
+            source: 'session',
+            root_path: sessionDedicatedPath,
+            dir_ready: true,
+            dedicated: true,
+            blocking_reason: '',
+            binding: {
+              scope: 'session',
+              scope_id: 'ses_1',
+              session_id: 'ses_1',
+              root_path: sessionDedicatedPath,
+              created_at: '2026-12-17T10:00:00Z',
+              updated_at: '2026-12-17T10:00:00Z',
+            },
+          },
+          { instanceId, seq: 2 }
+        );
+      }
+      if (url.pathname === '/api/sessions/ses_1/workspace' && method === 'DELETE') {
+        sessionDedicatedPath = null;
+        return jsonResponse(null, { status: 204, instanceId, seq: 3 });
+      }
+      return jsonResponse({ error: { code: 'not_found', message: url.pathname } }, { status: 404, instanceId, seq: 1 });
+    });
+
+    vi.stubGlobal('fetch', fetchMock);
+    vi.stubGlobal('EventSource', FakeEventSource);
+
+    const controller = new WorkbenchController({
+      worktreeClient: {
+        getSessionGitStatus: vi.fn(() => pendingGitStatus),
+        createSessionWorktree: vi.fn(),
+        removeSessionWorktree: vi.fn(),
+      },
+    });
+    const stop = controller.start();
+    try {
+      await flushMicrotasks(16);
+
+      // Start an in-flight git/status request while bound to managed worktree
+      const staleRefresh = controller.refreshSessionWorktreeStatus('ses_1');
+
+      // Switch dedicated directory to a manual path before git/status resolves
+      const bindRes = await controller.bindSessionWorkspace('ses_1', '/Users/dev/manual-dir');
+      expect(bindRes.error).toBeUndefined();
+
+      // Now the stale git/status resolves with managed_worktree: true -> MUST be ignored
+      resolvePendingGitStatus({
+        session_id: 'ses_1',
+        is_git_repo: true,
+        root_path: '/tmp/eri-home/worktrees/ses_1/feat-race',
+        repo_root: '/tmp/eri-home/worktrees/ses_1/feat-race',
+        branch: 'feat/race-old',
+        head_sha: 'deadbeef',
+        detached: false,
+        is_worktree: true,
+        managed_worktree: true,
+        ahead: 0,
+        behind: 0,
+        clean: true,
+        entries: [],
+      });
+      await staleRefresh;
+
+      expect(controller.getSnapshot().sessionGitStatuses.ses_1).toBeUndefined();
+      expect(controller.isManagedWorktreeSession('ses_1')).toBe(false);
+    } finally {
+      stop();
+    }
+  });
+
+  it('ignores stale worktree create completion if dialog is closed and reopened for another target', async () => {
+    const instanceId = `eb_wt_dlg_race_${++instanceCounter}`;
+    let resolveCreate!: (res: Response) => void;
+    const createPromise = new Promise<Response>((resolve) => {
+      resolveCreate = resolve;
+    });
+
+    const state: MockRepoState = {
+      projectRoot: '/Users/dev/demo-repo',
+      worktree: null,
+      createError: null,
+      deleteCalls: [],
+      createBodies: [],
+    };
+    const baseFetch = installWorktreeBackendMock(state, instanceId);
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = new URL(String(input), 'http://127.0.0.1:8080');
+        const method = (init?.method ?? 'GET').toUpperCase();
+        if (url.pathname === '/api/sessions/ses_1/worktree' && method === 'POST') {
+          return createPromise;
+        }
+        return baseFetch(input, init);
+      })
+    );
+
+    const ctxRef: { current: WorkbenchStateContextValue | null } = { current: null };
+    function Bridge() {
+      ctxRef.current = useWorkbench();
+      return (
+        <>
+          <TopBar
+            leftCollapsed={false}
+            onToggleLeft={vi.fn()}
+            availableSidebarCount={0}
+            visibleSidebarCount={0}
+          />
+          <WorkspaceBindingDialog />
+        </>
+      );
+    }
+
+    await act(async () => {
+      root.render(
+        <WorkbenchProvider>
+          <Bridge />
+        </WorkbenchProvider>
+      );
+      await flushMicrotasks(16);
+    });
+
+    // Open dialog for session and start creating a worktree
+    await act(async () => {
+      ctxRef.current?.openWorkspaceBinding?.({ scope: 'session', projectId: 'prj_1', sessionId: 'ses_1' });
+      await flushMicrotasks(14);
+    });
+
+    const createBtn = document.body.querySelector(
+      '[data-testid="worktree-create-btn"]'
+    ) as HTMLButtonElement;
+    expect(createBtn).toBeTruthy();
+
+    await act(async () => {
+      createBtn.click();
+      await flushMicrotasks(6);
+    });
+
+    // Before POST settles, close dialog and reopen it targeting project scope
+    await act(async () => {
+      ctxRef.current?.closeWorkspaceBinding?.();
+      await flushMicrotasks(4);
+      ctxRef.current?.openWorkspaceBinding?.({ scope: 'project', projectId: 'prj_1' });
+      await flushMicrotasks(8);
+    });
+    expect(document.body.querySelector('[data-testid="workspace-effective-summary"]')).toBeTruthy();
+
+    // Now the earlier POST fails with 409 -> MUST NOT pollute or close the newly opened dialog
+    await act(async () => {
+      resolveCreate(
+        jsonResponse(
+          { error: { code: 'worktree_exists', message: 'branch already exists' } },
+          { status: 409, instanceId, seq: 5 }
+        )
+      );
+      await flushMicrotasks(14);
+    });
+
+    expect(document.body.querySelector('[data-testid="workspace-effective-summary"]')).toBeTruthy();
+    expect(document.body.querySelector('[data-testid="worktree-error"]')).toBeNull();
   });
 });
