@@ -6,6 +6,16 @@ import {
   type SnapshotClient,
 } from '../../api/client';
 import {
+  formatWorktreeError,
+  getWorktreeErrorCode,
+  isWorktreeErrorCode,
+  worktreeApi,
+  type CreateWorktreeRequest,
+  type GitStatus,
+  type WorktreeApi,
+  type WorktreeInfo,
+} from '../../api/worktree';
+import {
   startEvents,
   stepKey,
   type EriEvent,
@@ -142,6 +152,34 @@ interface SessionHydration {
   actions: DTO.Action[];
 }
 
+export interface WorktreeCreateResult {
+  ok: boolean;
+  info?: WorktreeInfo;
+  status?: DTO.WorkspaceStatus | null;
+  error?: string;
+  code?: string;
+}
+
+export interface WorktreeRemoveResult {
+  ok: boolean;
+  dirty?: boolean;
+  error?: string;
+  code?: string;
+}
+
+const controllerByRefreshRef = new WeakMap<
+  () => Promise<DTO.WorkspaceStatus | null>,
+  WorkbenchController
+>();
+
+export function getWorktreeController(
+  refreshActiveWorkspace?: () => Promise<DTO.WorkspaceStatus | null>
+): WorkbenchController | null {
+  return refreshActiveWorkspace
+    ? (controllerByRefreshRef.get(refreshActiveWorkspace) ?? null)
+    : null;
+}
+
 export interface WorkbenchLiveSnapshot {
   runtimeCapabilities: DTO.RuntimeCapabilities | null;
   runtimeConnected: boolean;
@@ -157,6 +195,7 @@ export interface WorkbenchLiveSnapshot {
   draftProjectId: string;
   projectWorkspaces: Record<string, DTO.WorkspaceStatus>;
   sessionWorkspaces: Record<string, DTO.WorkspaceStatus>;
+  sessionGitStatuses: Record<string, GitStatus>;
   workspaceRevision: number;
   messagesBySession: Record<string, Message[]>;
   activeMessages: Message[];
@@ -169,12 +208,14 @@ export interface WorkbenchLiveSnapshot {
 
 export interface WorkbenchControllerOptions {
   client?: ApiClient;
+  worktreeClient?: WorktreeApi;
   subscribeEvents?: typeof startEvents;
   onNotify?: (message: string) => void;
 }
 
 export class WorkbenchController {
   private readonly client: ApiClient;
+  private readonly worktreeClient: WorktreeApi;
   private readonly subscribeEvents: typeof startEvents;
   private readonly onNotify?: (message: string) => void;
 
@@ -200,6 +241,9 @@ export class WorkbenchController {
   private pendingRetrySubmission = new Map<string, PendingRetrySubmission>();
   private projectWorkspaces = new Map<string, DTO.WorkspaceStatus>();
   private sessionWorkspaces = new Map<string, DTO.WorkspaceStatus>();
+  private sessionGitStatuses = new Map<string, GitStatus>();
+  private managedWorktreeSessions = new Set<string>();
+  private gitStatusRequestSeq = new Map<string, number>();
   private seenMutatedActionIds = new Set<string>();
   private workspaceRevision = 0;
   private workspaceMutationEpoch = 0;
@@ -228,9 +272,11 @@ export class WorkbenchController {
 
   constructor(options: WorkbenchControllerOptions = {}) {
     this.client = options.client ?? api;
+    this.worktreeClient = options.worktreeClient ?? worktreeApi;
     this.subscribeEvents = options.subscribeEvents ?? startEvents;
     this.onNotify = options.onNotify;
     this.cachedSnapshot = this.computeSnapshot();
+    controllerByRefreshRef.set(this.refreshActiveWorkspace, this);
   }
 
   subscribe = (listener: () => void): (() => void) => {
@@ -544,6 +590,9 @@ export class WorkbenchController {
     } else {
       this.projectWorkspaces.clear();
       this.sessionWorkspaces.clear();
+      this.sessionGitStatuses.clear();
+      this.managedWorktreeSessions.clear();
+      this.gitStatusRequestSeq.clear();
     }
     this.seenMutatedActionIds.clear();
 
@@ -580,6 +629,35 @@ export class WorkbenchController {
     this.stepMeta = {};
 
     const validSessionIds = new Set(state.sessions.keys());
+    if (this.hasWorkspaceModule(snap.capabilities)) {
+      for (const sid of [...this.sessionGitStatuses.keys()]) {
+        const ws = this.sessionWorkspaces.get(sid);
+        if (
+          !validSessionIds.has(sid) ||
+          (ws &&
+            (ws.source !== 'session' ||
+              !ws.dir_ready ||
+              ws.blocking_reason === 'dedicated_workspace_missing'))
+        ) {
+          this.sessionGitStatuses.delete(sid);
+          this.bumpGitStatusRequestSeq(sid);
+        }
+      }
+      for (const sid of [...this.managedWorktreeSessions]) {
+        const ws = this.sessionWorkspaces.get(sid);
+        if (
+          !validSessionIds.has(sid) ||
+          (ws && ws.source !== 'session' && ws.blocking_reason !== 'dedicated_workspace_missing')
+        ) {
+          this.managedWorktreeSessions.delete(sid);
+        }
+      }
+      for (const sid of [...this.gitStatusRequestSeq.keys()]) {
+        if (!validSessionIds.has(sid)) {
+          this.gitStatusRequestSeq.delete(sid);
+        }
+      }
+    }
     const checkedSet = new Set(snap.checkedInboxIds);
     for (const [sid, steers] of this.trackedSteers.entries()) {
       if (!validSessionIds.has(sid)) {
@@ -736,16 +814,19 @@ export class WorkbenchController {
         break;
       }
       case 'action.updated': {
+        const isFileEditTool =
+          event.data.tool_name === 'write' || event.data.tool_name === 'edit';
+        const isWorkspaceMutatingTool = isFileEditTool || event.data.tool_name === 'bash';
         if (
           event.data.state === 'ACCEPTED' &&
           !event.data.error_message &&
-          (event.data.tool_name === 'write' || event.data.tool_name === 'edit') &&
+          isWorkspaceMutatingTool &&
           !this.seenMutatedActionIds.has(event.data.action_id)
         ) {
           this.seenMutatedActionIds.add(event.data.action_id);
           this.workspaceRevision += 1;
           const existingWs = this.sessionWorkspaces.get(event.session_id);
-          if (existingWs && existingWs.source === 'scratch' && !existingWs.dir_ready) {
+          if (isFileEditTool && existingWs && existingWs.source === 'scratch' && !existingWs.dir_ready) {
             this.sessionWorkspaces.set(event.session_id, { ...existingWs, dir_ready: true });
           }
         }
@@ -757,6 +838,9 @@ export class WorkbenchController {
           this.deletedSessionIds.add(sid);
           this.sessionMutations.delete(sid);
           this.sessionWorkspaces.delete(sid);
+          this.sessionGitStatuses.delete(sid);
+          this.managedWorktreeSessions.delete(sid);
+          this.gitStatusRequestSeq.delete(sid);
           this.hydratedBySession.delete(sid);
           this.hydratedSessionIds.delete(sid);
           this.hydratingSessionIds.delete(sid);
@@ -952,6 +1036,9 @@ export class WorkbenchController {
     const sessionWorkspaces: Record<string, DTO.WorkspaceStatus> = Object.fromEntries(
       this.sessionWorkspaces.entries()
     );
+    const sessionGitStatuses: Record<string, GitStatus> = Object.fromEntries(
+      this.sessionGitStatuses.entries()
+    );
 
     return {
       runtimeCapabilities: this.capabilities,
@@ -968,6 +1055,7 @@ export class WorkbenchController {
       draftProjectId: resolvedActiveId ? '' : resolvedDraftProjectId,
       projectWorkspaces,
       sessionWorkspaces,
+      sessionGitStatuses,
       workspaceRevision: this.workspaceRevision,
       messagesBySession,
       activeMessages,
@@ -1318,6 +1406,9 @@ export class WorkbenchController {
       this.deletedSessionIds.add(sessionId);
       this.sessionMutations.delete(sessionId);
       this.sessionWorkspaces.delete(sessionId);
+      this.sessionGitStatuses.delete(sessionId);
+      this.managedWorktreeSessions.delete(sessionId);
+      this.gitStatusRequestSeq.delete(sessionId);
       this.hydratedBySession.delete(sessionId);
       this.hydratedSessionIds.delete(sessionId);
       this.hydratingSessionIds.delete(sessionId);
@@ -1753,12 +1844,42 @@ export class WorkbenchController {
     try {
       const status = await this.client.getSessionWorkspace(sessionId);
       if (this.deletedSessionIds.has(sessionId)) return null;
+      const prev = this.sessionWorkspaces.get(sessionId);
+      const changed =
+        !prev ||
+        prev.root_path !== status.root_path ||
+        prev.source !== status.source ||
+        prev.dedicated !== status.dedicated ||
+        prev.dir_ready !== status.dir_ready ||
+        prev.blocking_reason !== status.blocking_reason;
       this.sessionWorkspaces.set(sessionId, status);
+      const rootChanged = Boolean(prev && prev.root_path !== status.root_path);
+      if (
+        rootChanged ||
+        status.source !== 'session' ||
+        !status.dir_ready ||
+        status.blocking_reason === 'dedicated_workspace_missing'
+      ) {
+        this.sessionGitStatuses.delete(sessionId);
+        this.bumpGitStatusRequestSeq(sessionId);
+        if (
+          rootChanged ||
+          (status.source !== 'session' && status.blocking_reason !== 'dedicated_workspace_missing')
+        ) {
+          this.managedWorktreeSessions.delete(sessionId);
+        }
+      }
+      if (changed && prev) {
+        this.workspaceRevision += 1;
+      }
       this.emit();
       return status;
     } catch (error) {
       if (error instanceof ApiError && error.status === 404) {
         this.sessionWorkspaces.delete(sessionId);
+        this.sessionGitStatuses.delete(sessionId);
+        this.managedWorktreeSessions.delete(sessionId);
+        this.bumpGitStatusRequestSeq(sessionId);
         this.emit();
         return null;
       }
@@ -1855,6 +1976,9 @@ export class WorkbenchController {
       const status = await this.client.bindSessionWorkspace(sessionId, { root_path: trimmed });
       this.workspaceMutationEpoch += 1;
       this.sessionWorkspaces.set(sessionId, status);
+      this.sessionGitStatuses.delete(sessionId);
+      this.managedWorktreeSessions.delete(sessionId);
+      this.bumpGitStatusRequestSeq(sessionId);
       this.workspaceRevision += 1;
       this.emit();
       this.notify('已绑定会话专用目录');
@@ -1871,6 +1995,9 @@ export class WorkbenchController {
     try {
       await this.client.unbindSessionWorkspace(sessionId);
       this.workspaceMutationEpoch += 1;
+      this.sessionGitStatuses.delete(sessionId);
+      this.managedWorktreeSessions.delete(sessionId);
+      this.bumpGitStatusRequestSeq(sessionId);
       await this.refreshSessionWorkspace(sessionId);
       this.workspaceRevision += 1;
       this.emit();
@@ -1880,6 +2007,149 @@ export class WorkbenchController {
       const message = formatApiError(error, '解绑会话专用目录失败');
       this.notify(message);
       return { ok: false, error: message };
+    }
+  };
+
+  private bumpGitStatusRequestSeq(sessionId: string): number {
+    const next = (this.gitStatusRequestSeq.get(sessionId) ?? 0) + 1;
+    this.gitStatusRequestSeq.set(sessionId, next);
+    return next;
+  }
+
+  isManagedWorktreeSession = (sessionId: string): boolean => {
+    if (!sessionId) return false;
+    return (
+      Boolean(this.sessionGitStatuses.get(sessionId)?.managed_worktree) ||
+      this.managedWorktreeSessions.has(sessionId)
+    );
+  };
+
+  refreshSessionWorktreeStatus = async (sessionId: string): Promise<GitStatus | null> => {
+    if (!sessionId || !this.hasWorkspaceModule()) return null;
+    const reqSeq = this.bumpGitStatusRequestSeq(sessionId);
+    try {
+      const status = await this.worktreeClient.getSessionGitStatus(sessionId);
+      if (this.deletedSessionIds.has(sessionId) || this.gitStatusRequestSeq.get(sessionId) !== reqSeq) {
+        return null;
+      }
+      this.sessionGitStatuses.set(sessionId, status);
+      if (status.managed_worktree) {
+        this.managedWorktreeSessions.add(sessionId);
+      } else if (this.sessionWorkspaces.get(sessionId)?.blocking_reason !== 'dedicated_workspace_missing') {
+        this.managedWorktreeSessions.delete(sessionId);
+      }
+      this.emit();
+      return status;
+    } catch (error) {
+      if (this.deletedSessionIds.has(sessionId) || this.gitStatusRequestSeq.get(sessionId) !== reqSeq) {
+        return null;
+      }
+      if (isWorktreeErrorCode(error, 'dedicated_workspace_missing')) {
+        this.sessionGitStatuses.delete(sessionId);
+        await this.refreshSessionWorkspace(sessionId);
+        return null;
+      }
+      if (
+        isWorktreeErrorCode(error, 'workspace_missing') ||
+        isWorktreeErrorCode(error, 'workspace_unbound') ||
+        isWorktreeErrorCode(error, 'git_unavailable') ||
+        (error instanceof ApiError && error.status === 404)
+      ) {
+        if (this.sessionGitStatuses.delete(sessionId)) {
+          this.emit();
+        }
+        return null;
+      }
+      return null;
+    }
+  };
+
+  createSessionWorktree = async (
+    sessionId: string,
+    input: CreateWorktreeRequest = {}
+  ): Promise<WorktreeCreateResult> => {
+    if (!sessionId) return { ok: false, error: '请先创建或选择会话' };
+    try {
+      const info = await this.worktreeClient.createSessionWorktree(sessionId, input);
+      if (this.deletedSessionIds.has(sessionId)) {
+        return { ok: false, error: '会话已删除' };
+      }
+      this.workspaceMutationEpoch += 1;
+      this.workspaceRevision += 1;
+      this.bumpGitStatusRequestSeq(sessionId);
+      this.managedWorktreeSessions.add(sessionId);
+      this.sessionWorkspaces.set(sessionId, {
+        session_id: sessionId,
+        bound: true,
+        source: 'session',
+        root_path: info.path,
+        dir_ready: true,
+        dedicated: true,
+        blocking_reason: '',
+        binding: info.binding,
+      });
+      this.sessionGitStatuses.set(sessionId, {
+        session_id: sessionId,
+        is_git_repo: true,
+        root_path: info.path,
+        repo_root: info.repo_root || info.path,
+        branch: info.branch,
+        head_sha: info.head_sha,
+        detached: false,
+        is_worktree: true,
+        managed_worktree: true,
+        ahead: 0,
+        behind: 0,
+        clean: true,
+        entries: [],
+      });
+      this.emit();
+      const refreshed = await this.refreshSessionWorkspace(sessionId);
+      await this.refreshSessionWorktreeStatus(sessionId);
+      this.notify(`已创建托管 Worktree（${info.branch}）`);
+      return {
+        ok: true,
+        info,
+        status: refreshed ?? this.sessionWorkspaces.get(sessionId) ?? null,
+      };
+    } catch (error) {
+      const code = getWorktreeErrorCode(error) ?? undefined;
+      const message = formatWorktreeError(error, '创建托管 Worktree 失败');
+      this.notify(message);
+      return { ok: false, error: message, code };
+    }
+  };
+
+  removeSessionWorktree = async (
+    sessionId: string,
+    options: { force?: boolean } = {}
+  ): Promise<WorktreeRemoveResult> => {
+    if (!sessionId) return { ok: false, error: '请先创建或选择会话' };
+    try {
+      await this.worktreeClient.removeSessionWorktree(sessionId, options);
+      this.workspaceMutationEpoch += 1;
+      this.workspaceRevision += 1;
+      this.bumpGitStatusRequestSeq(sessionId);
+      this.sessionGitStatuses.delete(sessionId);
+      this.managedWorktreeSessions.delete(sessionId);
+      await this.refreshSessionWorkspace(sessionId);
+      this.emit();
+      this.notify(
+        options.force
+          ? '已强制移除托管 Worktree 并恢复默认目录'
+          : '已移除托管 Worktree 并恢复默认目录'
+      );
+      return { ok: true };
+    } catch (error) {
+      const code = getWorktreeErrorCode(error) ?? undefined;
+      const dirty = isWorktreeErrorCode(error, 'worktree_dirty');
+      const message = formatWorktreeError(error, '移除托管 Worktree 失败');
+      if (dirty) {
+        void this.refreshSessionWorktreeStatus(sessionId);
+        return { ok: false, dirty: true, code: 'worktree_dirty', error: message };
+      }
+      this.notify(message);
+      return { ok: false, dirty: false, code, error: message };
     }
   };
 }
