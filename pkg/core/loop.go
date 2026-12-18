@@ -41,6 +41,10 @@ type RunExecOptions struct {
 	// Returning non-empty steers or ok == false persists any returned steers and continues the loop;
 	// nil defaults to allowing completion.
 	TryBeginFinalize func() ([]SteerInput, bool)
+
+	// onSuspend is an internal scheduler callback invoked when a tool call suspends
+	// the Run to wait for a background task and release its worker goroutine.
+	onSuspend func(store.Run, store.RunTaskWait, model.ThinkingLevel)
 }
 
 // InboxEventData is the JSON payload emitted in EventInboxUpdated events.
@@ -250,7 +254,7 @@ func (r *Runtime) executeStep(ctx context.Context, run store.Run, maxSteps int, 
 	case model.StopReasonLength:
 		return r.handleLengthBranch(ctx, run, stepNo, maxSteps, msg)
 	case model.StopReasonToolUse:
-		return r.handleToolUseBranch(ctx, run, stepNo, msg)
+		return r.handleToolUseBranch(ctx, run, stepNo, msg, opts)
 	case model.StopReasonStop:
 		return r.handleStopBranch(ctx, sess, run, stepNo, maxSteps, msg, res.Message, opts)
 	default:
@@ -489,7 +493,7 @@ func (r *Runtime) handleLengthBranch(ctx context.Context, run store.Run, stepNo,
 	return commitRes.Run, !reachedLimit, nil
 }
 
-func (r *Runtime) handleToolUseBranch(ctx context.Context, run store.Run, stepNo int, msg store.StoredMessage) (store.Run, bool, error) {
+func (r *Runtime) handleToolUseBranch(ctx context.Context, run store.Run, stepNo int, msg store.StoredMessage, opts *RunExecOptions) (store.Run, bool, error) {
 	toolUses := extractToolUseBlocks(msg.Content)
 	if len(toolUses) == 0 {
 		out, err := r.failRun(ctx, run, model.StopReasonError, "model returned toolUse stop reason without tool_use blocks", &stepNo, []store.StoredMessage{msg})
@@ -518,18 +522,22 @@ func (r *Runtime) handleToolUseBranch(ctx context.Context, run store.Run, stepNo
 		r.executor.publishActionUpdated(committedActions[i])
 	}
 
-	resultBlocks, err := r.executor.ExecuteStepActions(ctx, run, committedActions)
+	allowWait := (opts != nil && opts.onSuspend != nil) || r.findActiveSlotByRun(run.ID) == nil
+	execRes, err := r.executeStepActionsForLoop(ctx, run, committedActions, allowWait)
 	if err != nil {
 		out, ferr := r.reconcileCommittedToolStepAndTerminate(ctx, run, stepNo, nil, fmt.Errorf("execute step actions: %w", err))
 		return out, false, ferr
 	}
+	if execRes.wait != nil {
+		return r.handleToolUseWait(ctx, run, stepNo, execRes, opts)
+	}
 
 	commitRes, err := r.commitRunStepAndPublish(ctx, store.CommitRunStepParams{
 		RunID: run.ID, ExpectedEpoch: run.Epoch, StepNo: &stepNo, UsageTotal: &run.UsageTotal,
-		Messages: []store.StoredMessage{{StepNo: stepNo, Role: model.RoleToolResult, Content: resultBlocks}},
+		Messages: []store.StoredMessage{{StepNo: stepNo, Role: model.RoleToolResult, Content: execRes.blocks}},
 	})
 	if err != nil {
-		out, cerr := r.reconcileCommittedToolStepAndTerminate(ctx, run, stepNo, resultBlocks, err)
+		out, cerr := r.reconcileCommittedToolStepAndTerminate(ctx, run, stepNo, execRes.blocks, err)
 		return out, false, cerr
 	}
 	return commitRes.Run, true, nil

@@ -265,20 +265,31 @@ func (s *Store) TransitionRunStatusWithResult(ctx context.Context, p TransitionR
 			startedAt = sql.NullString{String: nowStr, Valid: true}
 		}
 		var finished sql.NullString
+		metaRaw := string(cur.Metadata)
 		if p.ToStatus.IsTerminal() {
 			finished = sql.NullString{String: nowStr, Valid: true}
+			var metaErr error
+			metaRaw, metaErr = withoutRunTaskWaitMetadata(cur.Metadata)
+			if metaErr != nil {
+				return TransitionRunResult{}, metaErr
+			}
 		}
 		if err := execSQL(c, tx,
 			`UPDATE runs SET status = ?, stop_reason = ?, error_message = ?, current_step = ?,
-			 usage_total_json = ?, started_at = ?, updated_at = ?, finished_at = ? WHERE id = ? AND epoch = ?`,
+			 usage_total_json = ?, metadata_json = ?, started_at = ?, updated_at = ?, finished_at = ? WHERE id = ? AND epoch = ?`,
 			string(p.ToStatus), string(p.StopReason), p.ErrorMessage, nextStep,
-			usageRaw, startedAt, nowStr, finished, p.RunID, p.ExpectedEpoch,
+			usageRaw, metaRaw, startedAt, nowStr, finished, p.RunID, p.ExpectedEpoch,
 		); err != nil {
 			return TransitionRunResult{}, err
 		}
 		var discardedIDs []string
 		if p.ToStatus == RunStatusAborted || p.ToStatus == RunStatusFailed {
 			if discardedIDs, err = discardPendingSteersTx(c, tx, cur.SessionID, cur.ID, nowStr); err != nil {
+				return TransitionRunResult{}, err
+			}
+		}
+		if p.ToStatus.IsTerminal() {
+			if _, err = discardPendingTaskCompletedTx(c, tx, cur.SessionID, cur.ID, nowStr); err != nil {
 				return TransitionRunResult{}, err
 			}
 		}
@@ -384,14 +395,22 @@ func (s *Store) CommitRunStep(ctx context.Context, p CommitRunStepParams) (Commi
 			errMsg = p.ErrorMessage
 		}
 		finished := nullTime(cur.FinishedAt)
-		if nextStatus.IsTerminal() && !finished.Valid {
-			finished = sql.NullString{String: nowStr, Valid: true}
+		metaRaw := string(cur.Metadata)
+		if nextStatus.IsTerminal() {
+			if !finished.Valid {
+				finished = sql.NullString{String: nowStr, Valid: true}
+			}
+			var metaErr error
+			metaRaw, metaErr = withoutRunTaskWaitMetadata(cur.Metadata)
+			if metaErr != nil {
+				return CommitRunStepResult{}, metaErr
+			}
 		}
 		if err := execSQL(c, tx,
 			`UPDATE runs SET status = ?, stop_reason = ?, error_message = ?, current_step = ?,
-			 usage_total_json = ?, updated_at = ?, finished_at = ? WHERE id = ? AND epoch = ?`,
+			 usage_total_json = ?, metadata_json = ?, updated_at = ?, finished_at = ? WHERE id = ? AND epoch = ?`,
 			string(nextStatus), string(stopReason), errMsg, nextStep,
-			usageRaw, nowStr, finished, cur.ID, p.ExpectedEpoch,
+			usageRaw, metaRaw, nowStr, finished, cur.ID, p.ExpectedEpoch,
 		); err != nil {
 			return CommitRunStepResult{}, err
 		}
@@ -399,6 +418,11 @@ func (s *Store) CommitRunStep(ctx context.Context, p CommitRunStepParams) (Commi
 		var discardedIDs []string
 		if p.DiscardPendingSteer || nextStatus == RunStatusAborted || nextStatus == RunStatusFailed {
 			if discardedIDs, err = discardPendingSteersTx(c, tx, cur.SessionID, cur.ID, nowStr); err != nil {
+				return CommitRunStepResult{}, err
+			}
+		}
+		if nextStatus.IsTerminal() {
+			if _, err = discardPendingTaskCompletedTx(c, tx, cur.SessionID, cur.ID, nowStr); err != nil {
 				return CommitRunStepResult{}, err
 			}
 		}
@@ -413,6 +437,243 @@ func (s *Store) CommitRunStep(ctx context.Context, p CommitRunStepParams) (Commi
 			DiscardedSteerEventIDs: discardedIDs,
 		}, nil
 	})
+}
+
+// RunTaskWait records durable suspension metadata for a Run waiting on a background task.
+// Persisted inside runs.metadata_json under the "task_wait" key so the 5-state RunStatus
+// machine (queued | running | completed | aborted | failed) remains strictly unchanged.
+type RunTaskWait struct {
+	TaskID    string    `json:"task_id"`
+	StepNo    int       `json:"step_no"`
+	ActionID  string    `json:"action_id"`
+	ToolUseID string    `json:"tool_use_id"`
+	ToolName  string    `json:"tool_name"`
+	WaitingAt time.Time `json:"waiting_at"`
+}
+
+const runMetadataKeyTaskWait = "task_wait"
+
+// ParseRunTaskWait extracts any active background-task wait record from run.Metadata.
+func ParseRunTaskWait(run Run) (*RunTaskWait, bool) {
+	if len(run.Metadata) == 0 {
+		return nil, false
+	}
+	var obj map[string]json.RawMessage
+	if err := json.Unmarshal(run.Metadata, &obj); err != nil {
+		return nil, false
+	}
+	raw, ok := obj[runMetadataKeyTaskWait]
+	if !ok || len(raw) == 0 || string(raw) == "null" {
+		return nil, false
+	}
+	var wait RunTaskWait
+	if err := json.Unmarshal(raw, &wait); err != nil {
+		return nil, false
+	}
+	if strings.TrimSpace(wait.TaskID) == "" {
+		return nil, false
+	}
+	return &wait, true
+}
+
+// SuspendRunTaskWaitParams configures atomic Run suspension for a background task wait.
+type SuspendRunTaskWaitParams struct {
+	RunID         string
+	ExpectedEpoch int64
+	Wait          RunTaskWait
+}
+
+// SuspendRunTaskWaitResult reports whether the target task had already completed in
+// event_inbox (AlreadyCompleted == true, no suspension persisted) or the Run durably
+// entered waiting state (AlreadyCompleted == false).
+type SuspendRunTaskWaitResult struct {
+	Run              Run
+	AlreadyCompleted bool
+	CompletionEvent  *InboxEvent
+}
+
+// SuspendRunForTaskWait atomically checks event_inbox for an already-persisted
+// task_completed event matching (Wait.TaskID, RunID) before persisting task_wait
+// metadata onto runs.metadata_json under ExpectedEpoch fencing.
+//
+// Checking and persisting in one SQLite write transaction eliminates the lost-wakeup
+// race when a background task finishes right before the Run suspends.
+func (s *Store) SuspendRunForTaskWait(ctx context.Context, p SuspendRunTaskWaitParams) (SuspendRunTaskWaitResult, error) {
+	p.RunID = strings.TrimSpace(p.RunID)
+	p.Wait.TaskID = strings.TrimSpace(p.Wait.TaskID)
+	p.Wait.ActionID = strings.TrimSpace(p.Wait.ActionID)
+	p.Wait.ToolUseID = strings.TrimSpace(p.Wait.ToolUseID)
+	p.Wait.ToolName = strings.TrimSpace(p.Wait.ToolName)
+	if p.RunID == "" || p.ExpectedEpoch <= 0 || p.Wait.TaskID == "" || p.Wait.StepNo < 0 || p.Wait.ActionID == "" || p.Wait.ToolUseID == "" {
+		return SuspendRunTaskWaitResult{}, fmt.Errorf("%w: invalid suspend task wait parameters", ErrInvalidInput)
+	}
+	return withTxVal(ctx, s, func(c context.Context, tx *sql.Tx) (SuspendRunTaskWaitResult, error) {
+		cur, err := requireRunEpochTx(c, tx, p.RunID, p.ExpectedEpoch)
+		if err != nil {
+			return SuspendRunTaskWaitResult{}, err
+		}
+		if cur.Status != RunStatusRunning {
+			return SuspendRunTaskWaitResult{}, fmt.Errorf("%w: run %s status %q is not running", ErrInvalidTransition, cur.ID, cur.Status)
+		}
+
+		idemKey := TaskCompletedIdempotencyKey(p.Wait.TaskID, cur.ID)
+		existing, evErr := queryOne(c, tx,
+			`SELECT `+inboxCols+` FROM event_inbox
+			 WHERE idempotency_key = ? AND session_id = ? AND type = 'task_completed'`,
+			scanInboxEvent, idemKey, cur.SessionID,
+		)
+		if evErr != nil && !errors.Is(evErr, ErrNotFound) {
+			return SuspendRunTaskWaitResult{}, evErr
+		}
+		if evErr == nil && (existing.Status == InboxEventStatusPending || existing.Status == InboxEventStatusClaimed) {
+			return SuspendRunTaskWaitResult{
+				Run:              cur,
+				AlreadyCompleted: true,
+				CompletionEvent:  &existing,
+			}, nil
+		}
+
+		now := nowUTC()
+		wait := p.Wait
+		if wait.WaitingAt.IsZero() {
+			wait.WaitingAt = now
+		} else {
+			wait.WaitingAt = wait.WaitingAt.UTC()
+		}
+		metaRaw, err := withRunTaskWaitMetadata(cur.Metadata, wait)
+		if err != nil {
+			return SuspendRunTaskWaitResult{}, err
+		}
+		if err := execSQL(c, tx,
+			`UPDATE runs SET metadata_json = ?, updated_at = ? WHERE id = ? AND epoch = ?`,
+			metaRaw, formatTime(now), cur.ID, p.ExpectedEpoch,
+		); err != nil {
+			return SuspendRunTaskWaitResult{}, err
+		}
+		updated, err := queryOne(c, tx, `SELECT `+runCols+` FROM runs WHERE id = ?`, scanRun, cur.ID)
+		if err != nil {
+			return SuspendRunTaskWaitResult{}, err
+		}
+		return SuspendRunTaskWaitResult{
+			Run:              updated,
+			AlreadyCompleted: false,
+		}, nil
+	})
+}
+
+// ClaimWaitingRunWakeupParams configures atomic lease re-acquisition and wait-state
+// clearing for a suspended Run being woken up.
+type ClaimWaitingRunWakeupParams struct {
+	RunID         string
+	ExpectedEpoch int64
+}
+
+// ClaimWaitingRunWakeupResult returns the re-leased Run (with incremented Epoch and
+// cleared task_wait metadata), its prior wait record, and any matching pending
+// task_completed inbox event.
+type ClaimWaitingRunWakeupResult struct {
+	Run             Run
+	Wait            RunTaskWait
+	CompletionEvent *InboxEvent
+}
+
+// ClaimWaitingRunWakeup atomically verifies the Run is waiting under ExpectedEpoch,
+// increments its monotonic lease epoch, clears task_wait from runs.metadata_json,
+// and fetches any matching pending task_completed event for (Wait.TaskID, RunID).
+func (s *Store) ClaimWaitingRunWakeup(ctx context.Context, p ClaimWaitingRunWakeupParams) (ClaimWaitingRunWakeupResult, error) {
+	p.RunID = strings.TrimSpace(p.RunID)
+	if p.RunID == "" || p.ExpectedEpoch <= 0 {
+		return ClaimWaitingRunWakeupResult{}, fmt.Errorf("%w: invalid claim waiting run wakeup parameters", ErrInvalidInput)
+	}
+	return withTxVal(ctx, s, func(c context.Context, tx *sql.Tx) (ClaimWaitingRunWakeupResult, error) {
+		cur, err := requireRunEpochTx(c, tx, p.RunID, p.ExpectedEpoch)
+		if err != nil {
+			return ClaimWaitingRunWakeupResult{}, err
+		}
+		if cur.Status != RunStatusRunning {
+			return ClaimWaitingRunWakeupResult{}, fmt.Errorf("%w: run %s status %q is not running", ErrInvalidTransition, cur.ID, cur.Status)
+		}
+		wait, ok := ParseRunTaskWait(cur)
+		if !ok {
+			return ClaimWaitingRunWakeupResult{}, fmt.Errorf("%w: run %s is not waiting for a background task", ErrInvalidTransition, cur.ID)
+		}
+
+		idemKey := TaskCompletedIdempotencyKey(wait.TaskID, cur.ID)
+		var compEv *InboxEvent
+		ev, evErr := queryOne(c, tx,
+			`SELECT `+inboxCols+` FROM event_inbox
+			 WHERE idempotency_key = ? AND session_id = ? AND type = 'task_completed' AND status = 'pending' AND claimed_at IS NULL`,
+			scanInboxEvent, idemKey, cur.SessionID,
+		)
+		if evErr != nil && !errors.Is(evErr, ErrNotFound) {
+			return ClaimWaitingRunWakeupResult{}, evErr
+		}
+		if evErr == nil {
+			compEv = &ev
+		}
+
+		metaRaw, err := withoutRunTaskWaitMetadata(cur.Metadata)
+		if err != nil {
+			return ClaimWaitingRunWakeupResult{}, err
+		}
+		nowStr := formatTime(nowUTC())
+		if err := execSQL(c, tx,
+			`UPDATE runs SET epoch = epoch + 1, metadata_json = ?, updated_at = ? WHERE id = ? AND epoch = ?`,
+			metaRaw, nowStr, cur.ID, p.ExpectedEpoch,
+		); err != nil {
+			return ClaimWaitingRunWakeupResult{}, err
+		}
+		updated, err := queryOne(c, tx, `SELECT `+runCols+` FROM runs WHERE id = ?`, scanRun, cur.ID)
+		if err != nil {
+			return ClaimWaitingRunWakeupResult{}, err
+		}
+		return ClaimWaitingRunWakeupResult{
+			Run:             updated,
+			Wait:            *wait,
+			CompletionEvent: compEv,
+		}, nil
+	})
+}
+
+func withRunTaskWaitMetadata(raw json.RawMessage, wait RunTaskWait) (string, error) {
+	obj := make(map[string]json.RawMessage)
+	if len(raw) > 0 {
+		if err := json.Unmarshal(raw, &obj); err != nil {
+			return "", fmt.Errorf("decode run metadata: %w", err)
+		}
+	}
+	waitBytes, err := json.Marshal(wait)
+	if err != nil {
+		return "", fmt.Errorf("encode task_wait metadata: %w", err)
+	}
+	obj[runMetadataKeyTaskWait] = json.RawMessage(waitBytes)
+	out, err := json.Marshal(obj)
+	if err != nil {
+		return "", fmt.Errorf("encode run metadata: %w", err)
+	}
+	return string(out), nil
+}
+
+func withoutRunTaskWaitMetadata(raw json.RawMessage) (string, error) {
+	if len(raw) == 0 {
+		return "{}", nil
+	}
+	var obj map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &obj); err != nil {
+		return "", fmt.Errorf("decode run metadata: %w", err)
+	}
+	if _, exists := obj[runMetadataKeyTaskWait]; !exists {
+		return normalizeJSON(raw, "{}", true)
+	}
+	delete(obj, runMetadataKeyTaskWait)
+	if len(obj) == 0 {
+		return "{}", nil
+	}
+	out, err := json.Marshal(obj)
+	if err != nil {
+		return "", fmt.Errorf("encode run metadata: %w", err)
+	}
+	return string(out), nil
 }
 
 // AppendMessage appends an immutable session-level message (RunID must be empty).

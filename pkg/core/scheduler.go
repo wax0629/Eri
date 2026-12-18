@@ -10,6 +10,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/wax0629/eri/pkg/core/model"
@@ -58,9 +59,14 @@ type activeSessionSlot struct {
 	runCancel  context.CancelFunc
 	releasedCh chan struct{}
 
-	mu         sync.Mutex
-	phase      slotPhase
-	steerQueue []SteerInput
+	mu           sync.Mutex
+	phase        slotPhase
+	steerQueue   []SteerInput
+	waiting      bool
+	waitSignaled bool
+	suspended    *suspendedRunState
+
+	waitingFlag atomic.Bool
 }
 
 type sessionLifecycleEventData struct {
@@ -199,6 +205,9 @@ func (r *Runtime) enqueueInboxEvent(ctx context.Context, in store.InboxEvent) (s
 		})
 	}
 	r.inboxOrderMu.RUnlock()
+	if err == nil && inserted && in.Type == InboxEventTypeSteer && in.RunID != "" {
+		r.signalWakeup()
+	}
 	return ev, inserted, err
 }
 
@@ -304,6 +313,7 @@ func (r *Runtime) workerLoop(resumeCh <-chan resumableRunTask) {
 		case <-r.schedulerReady:
 		case <-r.intakeCtx.Done():
 			r.drainRecoveredRuns(resumeCh)
+			r.drainSuspendedRuns()
 			return
 		}
 	}
@@ -315,6 +325,7 @@ func (r *Runtime) workerLoop(resumeCh <-chan resumableRunTask) {
 	for {
 		if r.IsClosed() {
 			r.drainRecoveredRuns(resumeCh)
+			r.drainSuspendedRuns()
 			return
 		}
 
@@ -323,8 +334,18 @@ func (r *Runtime) workerLoop(resumeCh <-chan resumableRunTask) {
 			continue
 		}
 
+		resumedWaiting, waitErr := r.claimAndResumeWaitingRun()
+		if r.IsClosed() || errors.Is(waitErr, store.ErrClosed) {
+			r.drainSuspendedRuns()
+			return
+		}
+		if resumedWaiting {
+			continue
+		}
+
 		claimedMore, err := r.claimAndExecuteOne()
 		if r.IsClosed() || errors.Is(err, store.ErrClosed) {
+			r.drainSuspendedRuns()
 			return
 		}
 		if claimedMore {
@@ -337,6 +358,8 @@ func (r *Runtime) workerLoop(resumeCh <-chan resumableRunTask) {
 		}
 		select {
 		case <-r.intakeCtx.Done():
+			r.drainRecoveredRuns(resumeCh)
+			r.drainSuspendedRuns()
 			return
 		case <-r.wakeupCh:
 		case <-timer.C:
@@ -383,7 +406,11 @@ func (r *Runtime) claimAndExecuteOne() (bool, error) {
 		r.afterClaimBeforeSlot()
 	}
 
-	runCtx, runCancel := context.WithCancel(r.workerRunCtx)
+	runCtx, baseCancel := context.WithCancel(r.workerRunCtx)
+	runCancel := func() {
+		baseCancel()
+		r.signalWakeup()
+	}
 	slot := &activeSessionSlot{
 		sessionID:  claimed.Run.SessionID,
 		runID:      claimed.Run.ID,
@@ -406,9 +433,12 @@ func (r *Runtime) executeClaimedSessionBatch(
 	run := claimed.Run
 	sessionID := run.SessionID
 
+	keepSlot := false
 	defer func() {
-		runCancel()
-		r.unregisterActiveSlot(sessionID, slot)
+		if !keepSlot {
+			runCancel()
+			r.unregisterActiveSlot(sessionID, slot)
+		}
 		r.signalWakeup()
 	}()
 
@@ -432,14 +462,34 @@ func (r *Runtime) executeClaimedSessionBatch(
 	}
 	r.publishRunEvent(EventRunStarted, run)
 
+	var suspendedWait *suspendedRunState
 	execOpts := RunExecOptions{
 		DesiredThinking:  extractBatchDesiredThinking(claimed.Events),
 		DrainSteers:      slot.drainSteers,
 		TryBeginFinalize: slot.tryBeginFinalize,
+		onSuspend: func(sRun store.Run, sWait store.RunTaskWait, sThinking model.ThinkingLevel) {
+			suspendedWait = &suspendedRunState{
+				run:             sRun,
+				wait:            sWait,
+				runCtx:          runCtx,
+				runCancel:       runCancel,
+				desiredThinking: sThinking,
+			}
+		},
 	}
 	if _, err := r.executeRun(runCtx, run, execOpts); err != nil {
 		if persistErr := r.finalizeStrandedRun(runCtx, run, err); persistErr != nil {
 			r.recordDrainError(run.ID, persistErr)
+		}
+		return
+	}
+	if suspendedWait != nil {
+		if slot.enterWaiting(suspendedWait) {
+			keepSlot = true
+			return
+		}
+		if persistErr := r.finalizeStrandedRun(runCtx, suspendedWait.run, cmp.Or(runCtx.Err(), context.Canceled)); persistErr != nil {
+			r.recordDrainError(suspendedWait.run.ID, persistErr)
 		}
 	}
 }
@@ -653,6 +703,9 @@ func validateUserBlocks(blocks []model.ContentBlock) error {
 }
 
 func validateInboxEventPayload(evType string, payload json.RawMessage) error {
+	if evType == InboxEventTypeTaskCompleted {
+		return validateTaskCompletedPayload(payload)
+	}
 	if evType != InboxEventTypeUserMessage && evType != InboxEventTypeSteer {
 		return nil
 	}

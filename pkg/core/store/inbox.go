@@ -13,6 +13,16 @@ import (
 
 const inboxCols = `id, idempotency_key, session_id, type, payload_json, status, run_id, claimed_at, discarded_at, created_at`
 
+// InboxEventTypeTaskCompleted is the canonical non-user event_inbox type for
+// targeted background task completion wakeups.
+const InboxEventTypeTaskCompleted = "task_completed"
+
+// TaskCompletedIdempotencyKey returns the deterministic event_inbox idempotency key
+// for a background task completion event targeting a specific Run.
+func TaskCompletedIdempotencyKey(taskID, runID string) string {
+	return InboxEventTypeTaskCompleted + ":" + strings.TrimSpace(taskID) + ":" + strings.TrimSpace(runID)
+}
+
 // EnqueueEvent idempotently inserts an inbox event keyed by IdempotencyKey.
 // Returns (event, true, nil) on insert, (existing, false, nil) on duplicate IdempotencyKey within
 // the same session and event type, or ErrConflict if IdempotencyKey collides across sessions or types.
@@ -123,7 +133,7 @@ func (s *Store) ClaimSessionEvents(ctx context.Context, sessionID, runID string,
 			return nil, fmt.Errorf("%w: run %s is terminal (%s)", ErrInvalidTransition, runID, run.Status)
 		}
 		pending, err := listRows(c, tx,
-			`SELECT `+inboxCols+` FROM event_inbox WHERE session_id = ? AND status = 'pending' AND claimed_at IS NULL ORDER BY created_at ASC, rowid ASC LIMIT ?`,
+			`SELECT `+inboxCols+` FROM event_inbox WHERE session_id = ? AND status = 'pending' AND claimed_at IS NULL AND type != 'task_completed' ORDER BY created_at ASC, rowid ASC LIMIT ?`,
 			scanInboxEvent, sessionID, limit,
 		)
 		if err != nil {
@@ -203,7 +213,7 @@ func (s *Store) ClaimNextRunnableSessionBatch(ctx context.Context, p ClaimSessio
 
 		pending, err := listRows(c, tx,
 			`SELECT `+inboxCols+` FROM event_inbox
-			 WHERE session_id = ? AND claimed_at IS NULL AND status = 'pending'
+			 WHERE session_id = ? AND claimed_at IS NULL AND status = 'pending' AND type != 'task_completed'
 			 ORDER BY created_at ASC, rowid ASC LIMIT ?`,
 			scanInboxEvent, head.SessionID, limit,
 		)
@@ -301,6 +311,7 @@ func findOldestRunnableEventTx(ctx context.Context, tx *sql.Tx, sessionID string
 			  AND s.archived_at IS NULL
 			  AND e.claimed_at IS NULL
 			  AND e.status = 'pending'
+			  AND e.type != 'task_completed'
 			  AND NOT EXISTS (
 				  SELECT 1 FROM runs r
 				  WHERE r.session_id = s.id AND r.status IN ('queued', 'running')
@@ -314,7 +325,7 @@ func findOldestRunnableEventTx(ctx context.Context, tx *sql.Tx, sessionID string
 			`WITH candidates AS MATERIALIZED (
 				SELECT (
 					SELECT e.rowid FROM event_inbox e
-					WHERE e.session_id = s.id AND e.claimed_at IS NULL AND e.status = 'pending'
+					WHERE e.session_id = s.id AND e.claimed_at IS NULL AND e.status = 'pending' AND e.type != 'task_completed'
 					ORDER BY e.created_at ASC, e.rowid ASC
 					LIMIT 1
 				) AS head_rowid
@@ -367,6 +378,36 @@ func discardPendingSteersTx(ctx context.Context, tx *sql.Tx, sessionID, runID, n
 		`UPDATE event_inbox SET status = 'discarded', discarded_at = ?, run_id = ?
 		 WHERE session_id = ? AND run_id = ? AND type = 'steer' AND status = 'pending' AND claimed_at IS NULL`,
 		nowStr, nullString(runID), sessionID, runID,
+	); err != nil {
+		return nil, mapSQLiteErr(err)
+	}
+	return ids, nil
+}
+
+func discardPendingTaskCompletedTx(ctx context.Context, tx *sql.Tx, sessionID, runID, nowStr string) ([]string, error) {
+	if runID == "" {
+		return nil, nil
+	}
+	ids, err := listRows(ctx, tx,
+		`SELECT id FROM event_inbox
+		 WHERE session_id = ? AND run_id = ? AND type = 'task_completed' AND status = 'pending' AND claimed_at IS NULL
+		 ORDER BY created_at ASC, rowid ASC`,
+		func(s rowScanner) (string, error) {
+			var id string
+			return id, s.Scan(&id)
+		},
+		sessionID, runID,
+	)
+	if err != nil {
+		return nil, err
+	}
+	if len(ids) == 0 {
+		return nil, nil
+	}
+	if _, err := tx.ExecContext(ctx,
+		`UPDATE event_inbox SET status = 'discarded', discarded_at = ?
+		 WHERE session_id = ? AND run_id = ? AND type = 'task_completed' AND status = 'pending' AND claimed_at IS NULL`,
+		nowStr, sessionID, runID,
 	); err != nil {
 		return nil, mapSQLiteErr(err)
 	}

@@ -499,3 +499,72 @@ func TestClaimNextRunnableSessionBatchScopedToSessionAndListActiveRunsBySession(
 		t.Fatalf("ListActiveRunsBySession(B) = (%+v, %v), want [%s]", activeB, err, runB.ID)
 	}
 }
+
+func TestTaskCompletedInboxEventsExcludedFromNewRunClaims(t *testing.T) {
+	t.Parallel()
+
+	st := openTestStore(t)
+	ctx := context.Background()
+
+	sess, err := st.CreateSession(ctx, store.Session{Title: "TaskWakeupInbox"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	run, err := st.CreateRun(ctx, store.Run{SessionID: sess.ID, Status: store.RunStatusRunning})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	idemKey := store.TaskCompletedIdempotencyKey("tsk_1", run.ID)
+	if idemKey != "task_completed:tsk_1:"+run.ID {
+		t.Fatalf("TaskCompletedIdempotencyKey = %q", idemKey)
+	}
+	ev, inserted, err := st.EnqueueEvent(ctx, store.InboxEvent{
+		IdempotencyKey: idemKey,
+		SessionID:      sess.ID,
+		Type:           store.InboxEventTypeTaskCompleted,
+		RunID:          run.ID,
+		Payload:        json.RawMessage(`{"task_id":"tsk_1","status":"exited"}`),
+	})
+	if err != nil || !inserted {
+		t.Fatalf("EnqueueEvent(task_completed) = (%+v, %v, %v)", ev, inserted, err)
+	}
+
+	// ClaimSessionEvents must not sweep targeted task_completed events into user batches.
+	claimed, err := st.ClaimSessionEvents(ctx, sess.ID, run.ID, 10)
+	if err != nil || len(claimed) != 0 {
+		t.Fatalf("ClaimSessionEvents swept task_completed: (%+v, %v)", claimed, err)
+	}
+
+	// Even if a stray task_completed event exists without an active Run, ClaimNextRunnableSessionBatch
+	// must never launch a new Run or disguise it as a user message.
+	if _, err := st.TransitionRunStatus(ctx, store.TransitionRunParams{
+		RunID:         run.ID,
+		ExpectedEpoch: run.Epoch,
+		ToStatus:      store.RunStatusCompleted,
+		StopReason:    model.StopReasonStop,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	// Terminal transition discards unconsumed task_completed events bound to the Run.
+	afterTerm, err := st.GetEvent(ctx, idemKey)
+	if err != nil || afterTerm.Status != store.InboxEventStatusDiscarded {
+		t.Fatalf("task_completed status after terminal run = (%+v, %v), want discarded", afterTerm, err)
+	}
+
+	// Enqueue an unbound task_completed event and verify neither global nor scoped claims pick it up.
+	if _, _, err := st.EnqueueEvent(ctx, store.InboxEvent{
+		IdempotencyKey: "task_completed:tsk_stray:run_other",
+		SessionID:      sess.ID,
+		Type:           store.InboxEventTypeTaskCompleted,
+		Payload:        json.RawMessage(`{"task_id":"tsk_stray","status":"exited"}`),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if batch, err := st.ClaimNextRunnableSessionBatch(ctx, store.ClaimSessionBatchParams{}); err != nil || batch != nil {
+		t.Fatalf("global ClaimNextRunnableSessionBatch picked up task_completed: (%+v, %v)", batch, err)
+	}
+	if batch, err := st.ClaimNextRunnableSessionBatch(ctx, store.ClaimSessionBatchParams{SessionID: sess.ID}); err != nil || batch != nil {
+		t.Fatalf("scoped ClaimNextRunnableSessionBatch picked up task_completed: (%+v, %v)", batch, err)
+	}
+}

@@ -73,21 +73,23 @@ const (
 	TaskActionInput TaskAction = "input"
 	// TaskActionStop stops a running task.
 	TaskActionStop TaskAction = "stop"
+	// TaskActionWait suspends the current Run until a running background task completes.
+	TaskActionWait TaskAction = "wait"
 )
 
 // IsValid reports whether a is a supported TaskAction.
 func (a TaskAction) IsValid() bool {
 	switch a {
-	case TaskActionList, TaskActionStatus, TaskActionOutput, TaskActionInput, TaskActionStop:
+	case TaskActionList, TaskActionStatus, TaskActionOutput, TaskActionInput, TaskActionStop, TaskActionWait:
 		return true
 	default:
 		return false
 	}
 }
 
-// IsReadOnly reports whether a is a pure observation action (list, status, output).
+// IsReadOnly reports whether a is a pure observation action (list, status, output, wait).
 func (a TaskAction) IsReadOnly() bool {
-	return a == TaskActionList || a == TaskActionStatus || a == TaskActionOutput
+	return a == TaskActionList || a == TaskActionStatus || a == TaskActionOutput || a == TaskActionWait
 }
 
 var (
@@ -99,7 +101,7 @@ var (
 	ErrTaskNotRunning = errors.New("task is not running")
 )
 
-var taskToolSchema = []byte(`{"type":"object","properties":{"action":{"type":"string","enum":["list","status","output","input","stop"],"description":"Task management action: list (list session tasks), status (inspect one task), output (read incremental task output), input (write to running task stdin), or stop (terminate a running task)."},"task_id":{"type":"string","description":"Target task identifier. Required for status, output, input, and stop; omit for list."},"offset":{"type":"integer","minimum":0,"description":"Optional 0-based byte offset for action=\"output\" incremental reads."},"limit_bytes":{"type":"integer","minimum":1,"description":"Optional maximum bytes to return for action=\"output\"."},"data":{"type":"string","description":"Text payload to write to stdin for action=\"input\"."},"append_newline":{"type":"boolean","default":true,"description":"Optional flag for action=\"input\" (defaults to true): appends a trailing newline when not already present."},"include_finished":{"type":"boolean","default":false,"description":"Optional flag for action=\"list\" (defaults to false): include completed, failed, stopped, and timed-out tasks."}},"required":["action"],"additionalProperties":false}`)
+var taskToolSchema = []byte(`{"type":"object","properties":{"action":{"type":"string","enum":["list","status","output","input","stop","wait"],"description":"Task management action: list (list session tasks), status (inspect one task), output (read incremental task output), input (write to running task stdin), stop (terminate a running task), or wait (suspend the current run and resume automatically when a running task finishes)."},"task_id":{"type":"string","description":"Target task identifier. Required for status, output, input, stop, and wait; omit for list."},"offset":{"type":"integer","minimum":0,"description":"Optional 0-based byte offset for action=\"output\" incremental reads."},"limit_bytes":{"type":"integer","minimum":1,"description":"Optional maximum bytes to return for action=\"output\"."},"data":{"type":"string","description":"Text payload to write to stdin for action=\"input\"."},"append_newline":{"type":"boolean","default":true,"description":"Optional flag for action=\"input\" (defaults to true): appends a trailing newline when not already present."},"include_finished":{"type":"boolean","default":false,"description":"Optional flag for action=\"list\" (defaults to false): include completed, failed, stopped, and timed-out tasks."}},"required":["action"],"additionalProperties":false}`)
 
 // TaskInfo is a process-implementation-agnostic snapshot of a managed background task.
 type TaskInfo struct {
@@ -225,7 +227,7 @@ func (t *TaskTool) Name() string { return ToolNameTask }
 
 // Description returns the model-facing description of the task tool.
 func (t *TaskTool) Description() string {
-	return "Inspect and manage background tasks started in the current session. Read-only actions: list (enumerate tasks), status (inspect one task), output (read incremental byte-offset output). Mutating actions: input (write to a running task's stdin) and stop (terminate a running task)."
+	return "Inspect and manage background tasks started in the current session. Read-only actions: list (enumerate tasks), status (inspect one task), output (read incremental byte-offset output), and wait (suspend the current run and resume automatically when a running background task finishes). Mutating actions: input (write to a running task's stdin) and stop (terminate a running task)."
 }
 
 // Schema returns a cloned copy of the task tool's JSON Schema.
@@ -250,7 +252,7 @@ func parseTaskTarget(raw json.RawMessage) (taskInput, core.CallMetadata, error) 
 		return taskInput{}, core.CallMetadata{SideEffect: core.SideEffectUnknown}, err
 	}
 	if !in.Action.IsValid() {
-		return taskInput{}, core.CallMetadata{SideEffect: core.SideEffectUnknown}, fmt.Errorf("%w: unsupported action %q (expected list, status, output, input, or stop)", ErrInvalidTaskRequest, in.Action)
+		return taskInput{}, core.CallMetadata{SideEffect: core.SideEffectUnknown}, fmt.Errorf("%w: unsupported action %q (expected list, status, output, input, stop, or wait)", ErrInvalidTaskRequest, in.Action)
 	}
 
 	if in.Action == TaskActionList {
@@ -381,6 +383,8 @@ func (t *TaskTool) Execute(ctx context.Context, call core.Call) (core.Result, er
 		return t.execInput(ctx, call, in, meta.ResolvedTarget)
 	case TaskActionStop:
 		return t.execStop(ctx, call, in, meta.ResolvedTarget)
+	case TaskActionWait:
+		return t.execWait(ctx, call, in, meta.ResolvedTarget)
 	default:
 		return errorResult("invalid_arguments", meta.ResolvedTarget, fmt.Sprintf("unsupported task action %q", in.Action)), nil
 	}
@@ -573,6 +577,30 @@ func (t *TaskTool) execStop(ctx context.Context, call core.Call, in taskInput, t
 		info.Status = TaskStatusStopped
 	}
 	return formatTaskInfoResult(TaskActionStop, target, in.TaskID, info), nil
+}
+
+func (t *TaskTool) execWait(ctx context.Context, call core.Call, in taskInput, target string) (core.Result, error) {
+	info, err := t.tasks.GetTask(ctx, GetTaskRequest{
+		SessionID: call.SessionID,
+		TaskID:    in.TaskID,
+	})
+	if err != nil {
+		return handleTaskError(ctx, in.Action, target, err)
+	}
+
+	res := formatTaskInfoResult(TaskActionWait, target, in.TaskID, info)
+	if info.Status.IsTerminal() {
+		res.Metadata["waiting"] = "false"
+		res.Output += "\nwaiting: false"
+		return res, nil
+	}
+
+	taskID := cmp.Or(info.TaskID, in.TaskID)
+	res.WaitForTaskID = taskID
+	res.Metadata["waiting"] = "true"
+	res.Metadata[core.MetadataKeyWaitForTaskID] = taskID
+	res.Output += "\nwaiting: true\nnote: run suspended until background task finishes"
+	return res, nil
 }
 
 func formatTaskInfoResult(action TaskAction, target, reqTaskID string, info TaskInfo) core.Result {

@@ -677,3 +677,165 @@ func TestStoreListClaimedEventsByRun(t *testing.T) {
 			got, ev1.ID, steerClaimed.ID, steerPending.ID, steerDiscarded.ID)
 	}
 }
+
+func TestSuspendRunForTaskWaitAndClaimWaitingRunWakeup(t *testing.T) {
+	t.Parallel()
+
+	st := openTestStore(t)
+	ctx := context.Background()
+
+	sess, err := st.CreateSession(ctx, store.Session{Title: "WaitStore"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	run, err := st.CreateRun(ctx, store.Run{
+		SessionID: sess.ID,
+		Status:    store.RunStatusRunning,
+		Metadata:  json.RawMessage(`{"trace":"keep-me"}`),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Normal suspend: persists task_wait inside metadata_json while preserving RunStatusRunning
+	// and unrelated metadata keys.
+	susRes, err := st.SuspendRunForTaskWait(ctx, store.SuspendRunTaskWaitParams{
+		RunID:         run.ID,
+		ExpectedEpoch: run.Epoch,
+		Wait: store.RunTaskWait{
+			TaskID:    "tsk_100",
+			StepNo:    1,
+			ActionID:  "act_1",
+			ToolUseID: "tu_1",
+			ToolName:  "task",
+		},
+	})
+	if err != nil || susRes.AlreadyCompleted || susRes.CompletionEvent != nil {
+		t.Fatalf("SuspendRunForTaskWait = (%+v, %v), want suspended", susRes, err)
+	}
+	if susRes.Run.Status != store.RunStatusRunning {
+		t.Fatalf("suspended Run status = %q, want running (5-state contract)", susRes.Run.Status)
+	}
+	waitMeta, ok := store.ParseRunTaskWait(susRes.Run)
+	if !ok || waitMeta.TaskID != "tsk_100" || waitMeta.ActionID != "act_1" || waitMeta.WaitingAt.IsZero() {
+		t.Fatalf("ParseRunTaskWait = (%+v, %v)", waitMeta, ok)
+	}
+	var rawMeta map[string]json.RawMessage
+	if err := json.Unmarshal(susRes.Run.Metadata, &rawMeta); err != nil || string(rawMeta["trace"]) != `"keep-me"` {
+		t.Fatalf("unrelated run metadata not preserved: %s (err=%v)", susRes.Run.Metadata, err)
+	}
+
+	// Enqueue task_completed event for (tsk_100, run.ID), then claim wakeup.
+	idemKey := store.TaskCompletedIdempotencyKey("tsk_100", run.ID)
+	compEv, inserted, err := st.EnqueueEvent(ctx, store.InboxEvent{
+		IdempotencyKey: idemKey,
+		SessionID:      sess.ID,
+		Type:           store.InboxEventTypeTaskCompleted,
+		RunID:          run.ID,
+		Payload:        json.RawMessage(`{"task_id":"tsk_100","status":"exited"}`),
+	})
+	if err != nil || !inserted {
+		t.Fatalf("EnqueueEvent = (%+v, %v, %v)", compEv, inserted, err)
+	}
+
+	// Stale epoch must be rejected.
+	if _, err := st.ClaimWaitingRunWakeup(ctx, store.ClaimWaitingRunWakeupParams{
+		RunID:         run.ID,
+		ExpectedEpoch: run.Epoch + 5,
+	}); !errors.Is(err, store.ErrStaleEpoch) {
+		t.Fatalf("ClaimWaitingRunWakeup stale epoch err = %v, want ErrStaleEpoch", err)
+	}
+
+	wakeup, err := st.ClaimWaitingRunWakeup(ctx, store.ClaimWaitingRunWakeupParams{
+		RunID:         run.ID,
+		ExpectedEpoch: susRes.Run.Epoch,
+	})
+	if err != nil {
+		t.Fatalf("ClaimWaitingRunWakeup: %v", err)
+	}
+	if wakeup.Run.Epoch != susRes.Run.Epoch+1 || wakeup.Run.Status != store.RunStatusRunning {
+		t.Fatalf("wakeup Run = (epoch=%d, status=%q), want (epoch=%d, running)", wakeup.Run.Epoch, wakeup.Run.Status, susRes.Run.Epoch+1)
+	}
+	if _, stillWaiting := store.ParseRunTaskWait(wakeup.Run); stillWaiting {
+		t.Fatalf("task_wait metadata leaked after wakeup: %s", wakeup.Run.Metadata)
+	}
+	if wakeup.CompletionEvent == nil || wakeup.CompletionEvent.ID != compEv.ID {
+		t.Fatalf("wakeup CompletionEvent = %+v, want %s", wakeup.CompletionEvent, compEv.ID)
+	}
+	if err := json.Unmarshal(wakeup.Run.Metadata, &rawMeta); err != nil || string(rawMeta["trace"]) != `"keep-me"` {
+		t.Fatalf("unrelated run metadata lost after wakeup: %s (err=%v)", wakeup.Run.Metadata, err)
+	}
+
+	// Second wakeup attempt on non-waiting Run must fail with ErrInvalidTransition.
+	if _, err := st.ClaimWaitingRunWakeup(ctx, store.ClaimWaitingRunWakeupParams{
+		RunID:         run.ID,
+		ExpectedEpoch: wakeup.Run.Epoch,
+	}); !errors.Is(err, store.ErrInvalidTransition) {
+		t.Fatalf("second ClaimWaitingRunWakeup err = %v, want ErrInvalidTransition", err)
+	}
+
+	// Lost-wakeup guard: if task_completed already arrived in event_inbox before suspend,
+	// SuspendRunForTaskWait immediately returns AlreadyCompleted=true without persisting task_wait.
+	earlyKey := store.TaskCompletedIdempotencyKey("tsk_early", run.ID)
+	earlyEv, inserted, err := st.EnqueueEvent(ctx, store.InboxEvent{
+		IdempotencyKey: earlyKey,
+		SessionID:      sess.ID,
+		Type:           store.InboxEventTypeTaskCompleted,
+		RunID:          run.ID,
+		Payload:        json.RawMessage(`{"task_id":"tsk_early","status":"exited"}`),
+	})
+	if err != nil || !inserted {
+		t.Fatalf("EnqueueEvent(early) = (%+v, %v, %v)", earlyEv, inserted, err)
+	}
+	earlySus, err := st.SuspendRunForTaskWait(ctx, store.SuspendRunTaskWaitParams{
+		RunID:         run.ID,
+		ExpectedEpoch: wakeup.Run.Epoch,
+		Wait: store.RunTaskWait{
+			TaskID:    "tsk_early",
+			StepNo:    2,
+			ActionID:  "act_2",
+			ToolUseID: "tu_2",
+			ToolName:  "task",
+		},
+	})
+	if err != nil || !earlySus.AlreadyCompleted || earlySus.CompletionEvent == nil || earlySus.CompletionEvent.ID != earlyEv.ID {
+		t.Fatalf("SuspendRunForTaskWait(early) = (%+v, %v), want AlreadyCompleted with %s", earlySus, err, earlyEv.ID)
+	}
+	if _, waiting := store.ParseRunTaskWait(earlySus.Run); waiting {
+		t.Fatalf("early completion must not persist task_wait: %s", earlySus.Run.Metadata)
+	}
+
+	// Terminal CommitRunStep strips task_wait metadata and discards pending task_completed events.
+	sus2, err := st.SuspendRunForTaskWait(ctx, store.SuspendRunTaskWaitParams{
+		RunID:         run.ID,
+		ExpectedEpoch: wakeup.Run.Epoch,
+		Wait: store.RunTaskWait{
+			TaskID:    "tsk_abort",
+			StepNo:    3,
+			ActionID:  "act_3",
+			ToolUseID: "tu_3",
+			ToolName:  "task",
+		},
+	})
+	if err != nil || sus2.AlreadyCompleted {
+		t.Fatalf("SuspendRunForTaskWait(tsk_abort) = (%+v, %v)", sus2, err)
+	}
+	aborted, err := st.CommitRunStep(ctx, store.CommitRunStepParams{
+		RunID:               run.ID,
+		ExpectedEpoch:       sus2.Run.Epoch,
+		ToStatus:            store.RunStatusAborted,
+		StopReason:          model.StopReasonAborted,
+		ErrorMessage:        "user aborted",
+		DiscardPendingSteer: true,
+	})
+	if err != nil {
+		t.Fatalf("CommitRunStep(aborted): %v", err)
+	}
+	if _, stillWaiting := store.ParseRunTaskWait(aborted.Run); stillWaiting {
+		t.Fatalf("terminal CommitRunStep leaked task_wait metadata: %s", aborted.Run.Metadata)
+	}
+	gotEarly, err := st.GetEvent(ctx, earlyKey)
+	if err != nil || gotEarly.Status != store.InboxEventStatusDiscarded {
+		t.Fatalf("unconsumed task_completed after abort = (%+v, %v), want discarded", gotEarly, err)
+	}
+}
