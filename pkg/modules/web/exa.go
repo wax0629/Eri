@@ -299,14 +299,20 @@ func jsonRPCIDEquals(raw json.RawMessage, want int64) bool {
 	return got == want
 }
 
+func isNullJSONRPCError(resp exaMCPJSONRPCResponse) bool {
+	return resp.Error != nil && resp.Result == nil && bytes.Equal(bytes.TrimSpace(resp.ID), []byte("null"))
+}
+
 func isMatchingExaMCPResponse(resp exaMCPJSONRPCResponse, expectedID int64) bool {
 	if resp.JSONRPC != "2.0" {
 		return false
 	}
-	if !jsonRPCIDEquals(resp.ID, expectedID) {
-		return false
+	if jsonRPCIDEquals(resp.ID, expectedID) {
+		return resp.Result != nil || resp.Error != nil
 	}
-	return resp.Result != nil || resp.Error != nil
+	// Per JSON-RPC 2.0 §5, an error response may carry an explicit "id": null.
+	// Notifications (missing id and Error == nil) remain ignored.
+	return isNullJSONRPCError(resp)
 }
 
 func parseExaMCPBody(body []byte, expectedID int64) (exaMCPJSONRPCResponse, error) {
@@ -324,7 +330,7 @@ func parseExaMCPBody(body []byte, expectedID int64) (exaMCPJSONRPCResponse, erro
 	if rpcResp.JSONRPC != "2.0" {
 		return exaMCPJSONRPCResponse{}, fmt.Errorf("%w: exa mcp JSON-RPC version %q is not 2.0", errUpstreamDecode, rpcResp.JSONRPC)
 	}
-	if !jsonRPCIDEquals(rpcResp.ID, expectedID) {
+	if !jsonRPCIDEquals(rpcResp.ID, expectedID) && !isNullJSONRPCError(rpcResp) {
 		return exaMCPJSONRPCResponse{}, fmt.Errorf("%w: exa mcp JSON-RPC response id mismatch", errUpstreamDecode)
 	}
 	return rpcResp, nil
@@ -522,7 +528,7 @@ func parseExaMCPText(raw string) []SearchHit {
 					prevBlank = false
 					continue
 				}
-				if val, ok := matchExaField(line, "URL"); ok && isHTTPPrefix(val) && nextNonEmptyIsExaField(lines, i+1, "Title") {
+				if val, ok := matchExaField(line, "URL"); ok && isHTTPPrefix(val) && nextImmediateLineIsExaField(lines, i+1, "Title") {
 					flush()
 					cur.active = true
 					cur.url = val
@@ -654,6 +660,14 @@ func isExaRecordSeparator(line string) bool {
 	return true
 }
 
+func isExaBodyField(line string) bool {
+	return hasExaField(line, "Highlights") ||
+		hasExaField(line, "Text") ||
+		hasExaField(line, "Summary") ||
+		hasExaField(line, "Snippet") ||
+		hasExaField(line, "Content")
+}
+
 func nextStartsExaRecordOrEOF(lines []string, start int) bool {
 	for i := start; i < len(lines); i++ {
 		line := strings.TrimSpace(lines[i])
@@ -661,35 +675,32 @@ func nextStartsExaRecordOrEOF(lines []string, start int) bool {
 			continue
 		}
 		if hasExaField(line, "Title") {
-			return true
+			return lookaheadHasExaURL(lines, i+1, 4)
 		}
 		if val, ok := matchExaField(line, "URL"); ok && isHTTPPrefix(val) {
-			return true
+			return nextImmediateLineIsExaField(lines, i+1, "Title")
 		}
 		return false
 	}
 	return true
 }
 
-func nextNonEmptyIsExaField(lines []string, start int, label string) bool {
-	for i := start; i < len(lines); i++ {
-		line := strings.TrimSpace(lines[i])
-		if line == "" {
-			continue
-		}
-		return hasExaField(line, label)
+func nextImmediateLineIsExaField(lines []string, start int, label string) bool {
+	if start < 0 || start >= len(lines) {
+		return false
 	}
-	return false
+	line := strings.TrimSpace(lines[start])
+	if line == "" || isExaRecordSeparator(line) {
+		return false
+	}
+	return hasExaField(line, label)
 }
 
 func lookaheadHasExaURL(lines []string, start, maxNonEmpty int) bool {
 	seen := 0
 	for i := start; i < len(lines) && seen < maxNonEmpty; i++ {
 		line := strings.TrimSpace(lines[i])
-		if line == "" {
-			continue
-		}
-		if isExaRecordSeparator(line) {
+		if line == "" || isExaRecordSeparator(line) || isExaBodyField(line) || hasExaField(line, "Title") {
 			return false
 		}
 		seen++

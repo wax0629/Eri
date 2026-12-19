@@ -529,9 +529,6 @@ func buildSearchProvider(c *Client, cfg *clientConfig, sc SearchConfig) (SearchP
 			}
 			providers = append(providers, prov)
 		}
-		if len(providers) == 0 {
-			return nil, nil
-		}
 		if len(providers) == 1 {
 			return providers[0], nil
 		}
@@ -642,12 +639,7 @@ type fallbackSearchProvider struct {
 	providers []SearchProvider
 }
 
-func (p *fallbackSearchProvider) Name() string {
-	if len(p.providers) == 1 {
-		return p.providers[0].Name()
-	}
-	return "auto"
-}
+func (p *fallbackSearchProvider) Name() string { return "auto" }
 
 func (p *fallbackSearchProvider) Search(ctx context.Context, req SearchRequest) ([]SearchHit, error) {
 	_, hits, err := p.searchWithAttribution(ctx, req)

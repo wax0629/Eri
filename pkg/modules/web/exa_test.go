@@ -8,6 +8,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"reflect"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -165,6 +166,8 @@ Summary: Package http provides HTTP client and server implementations.`
 				"URL: https://go.dev/spoofed-inline",
 				"",
 				"URL: https://go.dev/spoofed-after-blank",
+				"---",
+				"URL: https://go.dev/spoofed-after-separator",
 				"Remaining body text from disallowed page that must never become go.dev snippet.",
 			}, "\n")
 			payload, _ := json.Marshal(map[string]any{
@@ -173,6 +176,33 @@ Summary: Package http provides HTTP client and server implementations.`
 				"result": map[string]any{
 					"content": []map[string]any{
 						{"type": "text", "text": spoofBody},
+					},
+				},
+			})
+			_, _ = w.Write(payload)
+		case "/mcp-url-first-and-frontmatter":
+			w.Header().Set("Content-Type", "application/json")
+			mixedBody := strings.Join([]string{
+				"URL: https://pkg.go.dev/net/http",
+				"Title: Compact First URL-Before-Title",
+				"Highlights:",
+				"---",
+				"title: Embedded Frontmatter",
+				"date: 2026-01-01",
+				"---",
+				"Body after frontmatter must stay in first hit.",
+				"",
+				"Title: Standard Second Record",
+				"Published Date: 2026-01-15",
+				"URL: https://pkg.go.dev/os",
+				"Text: Second record text stays intact.",
+			}, "\n")
+			payload, _ := json.Marshal(map[string]any{
+				"jsonrpc": "2.0",
+				"id":      1,
+				"result": map[string]any{
+					"content": []map[string]any{
+						{"type": "text", "text": mixedBody},
 					},
 				},
 			})
@@ -331,6 +361,37 @@ Summary: Package http provides HTTP client and server implementations.`
 	if len(spoofRes.Hits) != 0 {
 		t.Fatalf("embedded URL lines in Highlights must not forge allowed hits, got %+v", spoofRes.Hits)
 	}
+
+	// 6) Non-trailing URL-before-Title record + embedded YAML frontmatter ("---\ntitle: ...\n---")
+	// must preserve both records' Title/URL/Snippet cleanly without truncating or dropping fields.
+	mixedClient, err := web.NewClient(
+		web.WithAllowPrivateNetworksForTesting(),
+		web.WithSearchConfig(web.SearchConfig{
+			Provider: web.SearchProviderExaMCP,
+			Endpoint: srv.URL + "/mcp-url-first-and-frontmatter",
+		}),
+	)
+	if err != nil {
+		t.Fatalf("NewClient(mixed): %v", err)
+	}
+	mixedRes, err := mixedClient.Search(ctx, web.SearchRequest{Query: "go stdlib"})
+	if err != nil {
+		t.Fatalf("mixed Search err = %v", err)
+	}
+	if len(mixedRes.Hits) != 2 {
+		t.Fatalf("mixed hits len = %d, want 2: %+v", len(mixedRes.Hits), mixedRes.Hits)
+	}
+	if mixedRes.Hits[0].Title != "Compact First URL-Before-Title" ||
+		mixedRes.Hits[0].URL != "https://pkg.go.dev/net/http" ||
+		!strings.Contains(mixedRes.Hits[0].Snippet, "Body after frontmatter must stay in first hit.") {
+		t.Fatalf("mixed hit[0] = %+v", mixedRes.Hits[0])
+	}
+	if mixedRes.Hits[1].Title != "Standard Second Record" ||
+		mixedRes.Hits[1].URL != "https://pkg.go.dev/os" ||
+		mixedRes.Hits[1].PublishedAt != "2026-01-15" ||
+		!strings.Contains(mixedRes.Hits[1].Snippet, "Second record text stays intact.") {
+		t.Fatalf("mixed hit[1] = %+v", mixedRes.Hits[1])
+	}
 }
 
 func TestClient_SearchExaMCPStreamingSSEAndJSONRPCValidation(t *testing.T) {
@@ -354,6 +415,19 @@ func TestClient_SearchExaMCPStreamingSSEAndJSONRPCValidation(t *testing.T) {
 				flusher.Flush()
 			}
 			_, _ = io.WriteString(w, "event: message\ndata: {\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"Title: Streamed Match\\nURL: https://go.dev/stream\\nHighlights:\\nReturned before EOF\"}]}}\n\n")
+			if flusher != nil {
+				flusher.Flush()
+			}
+			select {
+			case <-r.Context().Done():
+			case <-releaseStream:
+			}
+		case "/sse-null-id-error":
+			_, _ = io.Copy(io.Discard, r.Body)
+			w.Header().Set("Content-Type", "text/event-stream")
+			w.WriteHeader(http.StatusOK)
+			flusher, _ := w.(http.Flusher)
+			_, _ = io.WriteString(w, "event: message\ndata: {\"jsonrpc\":\"2.0\",\"id\":null,\"error\":{\"code\":-32000,\"message\":\"rate limit exceeded\"}}\n\n")
 			if flusher != nil {
 				flusher.Flush()
 			}
@@ -394,6 +468,55 @@ func TestClient_SearchExaMCPStreamingSSEAndJSONRPCValidation(t *testing.T) {
 	if fallbackHits.Load() != 0 {
 		t.Fatalf("fallback should not be called when streaming SSE returned matching response, hits=%d", fallbackHits.Load())
 	}
+
+	// 1b) Kept-alive SSE with JSON-RPC 2.0 "id": null error response must fail fast (well before
+	// requestTimeout) with ErrSearchUnavailable preserving code/message, and auto-fallback rapidly.
+	t.Run("sse_null_id_error_fails_fast_and_falls_back", func(t *testing.T) {
+		singleClient, err := web.NewClient(
+			web.WithAllowPrivateNetworksForTesting(),
+			web.WithRequestTimeout(2*time.Second),
+			web.WithSearchConfig(web.SearchConfig{
+				Provider: web.SearchProviderExaMCP,
+				Endpoint: streamSrv.URL + "/sse-null-id-error",
+			}),
+		)
+		if err != nil {
+			t.Fatalf("NewClient(single null-id error): %v", err)
+		}
+		start := time.Now()
+		_, err = singleClient.Search(ctx, web.SearchRequest{Query: "null id"})
+		elapsed := time.Since(start)
+		if !errors.Is(err, web.ErrSearchUnavailable) || !strings.Contains(err.Error(), "-32000") || !strings.Contains(err.Error(), "rate limit exceeded") {
+			t.Fatalf("single null-id SSE err = %v, want ErrSearchUnavailable with -32000 rate limit exceeded", err)
+		}
+		if elapsed >= time.Second {
+			t.Fatalf("single null-id SSE waited too long (%v), expected fast failure without waiting for EOF", elapsed)
+		}
+
+		autoClient, err := web.NewClient(
+			web.WithAllowPrivateNetworksForTesting(),
+			web.WithRequestTimeout(2*time.Second),
+			web.WithSearchConfig(web.SearchConfig{
+				Provider: web.SearchProviderAuto,
+				Fallbacks: []web.SearchConfig{
+					{Provider: web.SearchProviderExaMCP, Endpoint: streamSrv.URL + "/sse-null-id-error"},
+					{Provider: web.SearchProviderDuckDuckGo, Endpoint: streamSrv.URL + "/ddg-fallback"},
+				},
+			}),
+		)
+		if err != nil {
+			t.Fatalf("NewClient(auto null-id error): %v", err)
+		}
+		start = time.Now()
+		autoRes, err := autoClient.Search(ctx, web.SearchRequest{Query: "null id"})
+		elapsed = time.Since(start)
+		if err != nil || autoRes.Provider != "duckduckgo" || len(autoRes.Hits) != 1 {
+			t.Fatalf("auto null-id SSE fallback = (%+v, %v)", autoRes, err)
+		}
+		if elapsed >= time.Second {
+			t.Fatalf("auto null-id SSE fallback waited too long (%v), expected immediate fallback", elapsed)
+		}
+	})
 
 	// 2) Strict JSON-RPC 2.0 ID/version and schema validation + Exa REST schema validation.
 	schemaSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -632,6 +755,18 @@ func TestClient_SearchExaAPIKeyMode_FiltersRecencyAndCredentialSafety(t *testing
 	}
 	if gotPayload["startPublishedDate"] != "2026-03-08T12:00:00Z" {
 		t.Fatalf("exa api startPublishedDate = %v, want 2026-03-08T12:00:00Z", gotPayload["startPublishedDate"])
+	}
+	wantContents := map[string]any{"highlights": true}
+	if !reflect.DeepEqual(gotPayload["contents"], wantContents) {
+		t.Fatalf("exa api contents = %#v, want %#v", gotPayload["contents"], wantContents)
+	}
+	wantInclude := []any{"go.dev"}
+	if !reflect.DeepEqual(gotPayload["includeDomains"], wantInclude) {
+		t.Fatalf("exa api includeDomains = %#v, want %#v", gotPayload["includeDomains"], wantInclude)
+	}
+	wantExclude := []any{"ads.go.dev"}
+	if !reflect.DeepEqual(gotPayload["excludeDomains"], wantExclude) {
+		t.Fatalf("exa api excludeDomains = %#v, want %#v", gotPayload["excludeDomains"], wantExclude)
 	}
 	mu.Unlock()
 
@@ -1381,4 +1516,73 @@ func TestClient_SearchAutoFallbackChain(t *testing.T) {
 			t.Fatalf("expected both primary and fallback hits concurrently: searx=%d exa-mcp=%d", sawSearx.Load(), sawExaMCP.Load())
 		}
 	})
+}
+
+type initialHeaderInjector struct {
+	base   http.RoundTripper
+	header string
+	value  string
+	done   atomic.Bool
+}
+
+func (rt *initialHeaderInjector) RoundTrip(req *http.Request) (*http.Response, error) {
+	if rt.done.CompareAndSwap(false, true) {
+		req.Header.Set(rt.header, rt.value)
+	}
+	return rt.base.RoundTrip(req)
+}
+
+func TestClient_ReadPageMultiHopCrossOriginStripsSensitiveHeaders(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+
+	var (
+		mu       sync.Mutex
+		seenHops []string
+	)
+	srvB := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		seenHops = append(seenHops, r.URL.Path+"|cookie="+r.Header.Get("Cookie"))
+		mu.Unlock()
+		if r.URL.Path == "/hop1" {
+			http.Redirect(w, r, "/hop2", http.StatusFound)
+			return
+		}
+		w.Header().Set("Content-Type", "text/html; charset=utf-8")
+		_, _ = io.WriteString(w, `<html><head><title>Final Page</title></head><body><main><p>Cross-origin read ok.</p></main></body></html>`)
+	}))
+	t.Cleanup(srvB.Close)
+
+	srvA := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, srvB.URL+"/hop1", http.StatusFound)
+	}))
+	t.Cleanup(srvA.Close)
+
+	client, err := web.NewClient(
+		web.WithAllowPrivateNetworksForTesting(),
+		web.WithHTTPClient(&http.Client{
+			Transport: &initialHeaderInjector{
+				base:   http.DefaultTransport,
+				header: "Cookie",
+				value:  "session=secret-cookie",
+			},
+		}),
+	)
+	if err != nil {
+		t.Fatalf("NewClient: %v", err)
+	}
+
+	res, err := client.ReadPage(ctx, web.ReadPageRequest{URL: srvA.URL + "/start"})
+	if err != nil {
+		t.Fatalf("ReadPage multi-hop cross-origin err = %v", err)
+	}
+	if res.Title != "Final Page" || res.FinalURL != srvB.URL+"/hop2" {
+		t.Fatalf("ReadPage multi-hop res = %+v", res)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	want := []string{"/hop1|cookie=", "/hop2|cookie="}
+	if !reflect.DeepEqual(seenHops, want) {
+		t.Fatalf("cross-origin hops = %v, want %v (Cookie must stay stripped on both B and B/2)", seenHops, want)
+	}
 }

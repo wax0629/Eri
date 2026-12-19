@@ -716,6 +716,9 @@ func (c *Client) openBoundedRequest(
 	if c.hasProxy {
 		reqCtx = withProxyRouteState(reqCtx)
 	}
+	if rejectAccepted202 && hasCustomSearchAuthHeader(headers) {
+		reqCtx = withBlockCrossOriginRedirect(reqCtx)
+	}
 
 	req, err := http.NewRequestWithContext(reqCtx, method, parsedURL.String(), reqBody)
 	if err != nil {

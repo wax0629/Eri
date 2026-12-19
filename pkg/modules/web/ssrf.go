@@ -372,9 +372,23 @@ func sameURLOrigin(a, b *url.URL) bool {
 		effectiveURLPort(a) == effectiveURLPort(b)
 }
 
-func hasSensitiveAuthHeader(h http.Header) bool {
-	for name, vals := range h {
-		if len(vals) == 0 {
+type blockCrossOriginRedirectKey struct{}
+
+func withBlockCrossOriginRedirect(ctx context.Context) context.Context {
+	return context.WithValue(ctx, blockCrossOriginRedirectKey{}, true)
+}
+
+func shouldBlockCrossOriginRedirect(ctx context.Context) bool {
+	if ctx == nil {
+		return false
+	}
+	v, _ := ctx.Value(blockCrossOriginRedirectKey{}).(bool)
+	return v
+}
+
+func hasCustomSearchAuthHeader(headers map[string]string) bool {
+	for name, val := range headers {
+		if strings.TrimSpace(val) == "" {
 			continue
 		}
 		switch http.CanonicalHeaderKey(name) {
@@ -424,9 +438,10 @@ func makeCheckRedirect(maxRedirects int, allowPrivate bool, trusted *trustedOrig
 				// Always strip credentials once any hop leaves the initial origin so Go's
 				// net/http header copying from via[0] cannot re-attach secrets on multi-hop chains.
 				stripSensitiveHeaders(req.Header)
-				// Refuse cross-origin redirects for authenticated or non-GET/body-bearing requests
-				// (preventing 302/307/308 credential or search payload replay to third-party origins).
-				if hasSensitiveAuthHeader(initialReq.Header) ||
+				// Refuse cross-origin redirects for authenticated search requests or non-GET/body-bearing
+				// requests (preventing 302/307/308 credential or search payload replay to third-party origins),
+				// while allowing ordinary ReadPage GET redirects with sensitive headers stripped.
+				if shouldBlockCrossOriginRedirect(initialReq.Context()) ||
 					req.Body != nil ||
 					req.GetBody != nil ||
 					(initialReq.Method != "" && initialReq.Method != http.MethodGet && initialReq.Method != http.MethodHead) {
