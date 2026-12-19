@@ -28,6 +28,7 @@ var telemetryMigrations = []string{
 
 	CREATE TABLE IF NOT EXISTS telemetry_wire_calls (
 		id                     TEXT PRIMARY KEY,
+		capture_seq            INTEGER NOT NULL UNIQUE CHECK (capture_seq >= 1),
 		session_id             TEXT NOT NULL DEFAULT '',
 		run_id                 TEXT NOT NULL DEFAULT '',
 		step_no                INTEGER NOT NULL DEFAULT 0 CHECK (step_no >= 0),
@@ -54,9 +55,9 @@ var telemetryMigrations = []string{
 		created_at             TEXT NOT NULL
 	);
 	CREATE INDEX IF NOT EXISTS idx_telemetry_wire_calls_session
-		ON telemetry_wire_calls(session_id, created_at, id);
+		ON telemetry_wire_calls(session_id, capture_seq);
 	CREATE INDEX IF NOT EXISTS idx_telemetry_wire_calls_run_step
-		ON telemetry_wire_calls(run_id, step_no, attempt, created_at, id);
+		ON telemetry_wire_calls(run_id, step_no, attempt, capture_seq);
 	CREATE TRIGGER IF NOT EXISTS trg_telemetry_wire_calls_immutable
 	BEFORE UPDATE ON telemetry_wire_calls
 	BEGIN SELECT RAISE(ABORT, 'telemetry wire calls are immutable'); END;

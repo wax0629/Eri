@@ -10,8 +10,9 @@ import (
 	"maps"
 	"net/http"
 	"slices"
+	"strconv"
 	"strings"
-	"sync/atomic"
+	"sync"
 	"time"
 
 	"github.com/wax0629/eri/pkg/core/model"
@@ -20,6 +21,8 @@ import (
 
 const (
 	settingKeyDetailCaptureEnabled = "detail_capture_enabled"
+	settingKeyDetailCaptureEpoch   = "detail_capture_epoch"
+	settingKeyCaptureSeq           = "capture_seq"
 	fixedRFC3339NanoUTC            = "2006-01-02T15:04:05.000000000Z"
 	chunkExistsBatchSize           = 200
 )
@@ -59,12 +62,15 @@ func WithRedactedSecrets(secrets ...string) RecorderOption {
 }
 
 // WithTokenEstimator overrides the local token estimation function (defaults to EstimateTokens).
+// The callback always receives a defensive copy of chunk bytes so it cannot mutate persisted data.
 func WithTokenEstimator(fn func([]byte) int) RecorderOption {
 	return func(cfg *recorderConfig) error {
 		if fn == nil {
 			return fmt.Errorf("%w: token estimator function is nil", ErrInvalidConfig)
 		}
-		cfg.tokenEstimator = fn
+		cfg.tokenEstimator = func(raw []byte) int {
+			return fn(bytes.Clone(raw))
+		}
 		return nil
 	}
 }
@@ -72,18 +78,23 @@ func WithTokenEstimator(fn func([]byte) int) RecorderOption {
 // Recorder persists immutable actual wire-call snapshots, ContextManifest block references,
 // content-addressed SHA-256 deduplicated chunks, and the persistent detail-capture toggle (#7 U6).
 //
-// Recorder is safe for concurrent use by multiple goroutines. Closing a Recorder never closes
-// the caller-owned *store.Store.
+// Recorder is safe for concurrent use by multiple goroutines. Closing a Recorder waits for any
+// in-flight database operations to finish and never closes the caller-owned *store.Store.
 type Recorder struct {
-	store          *store.Store
-	now            func() time.Time
-	secrets        []string
-	tokenEstimator func([]byte) int
-	closed         atomic.Bool
+	store              *store.Store
+	now                func() time.Time
+	secrets            []string
+	tokenEstimator     func([]byte) int
+	unmigratedReadOnly bool
+
+	opMu   sync.RWMutex
+	closed bool
 }
 
 // NewRecorder constructs a concurrency-safe Recorder backed by st.
 // For writable stores, telemetry SQLite migrations are idempotently applied during construction.
+// For read-only stores that have not yet been migrated with telemetry tables, Recorder enters an
+// empty-history read-only compatibility mode rather than failing queries with "no such table".
 func NewRecorder(st *store.Store, opts ...RecorderOption) (*Recorder, error) {
 	if st == nil {
 		return nil, fmt.Errorf("%w: store is nil", ErrInvalidConfig)
@@ -100,39 +111,118 @@ func NewRecorder(st *store.Store, opts ...RecorderOption) (*Recorder, error) {
 			return nil, err
 		}
 	}
+
+	unmigratedRO := false
 	if !st.ReadOnly() {
 		if err := RegisterMigrations(st); err != nil {
 			return nil, fmt.Errorf("register telemetry migrations: %w", err)
 		}
+	} else {
+		migrated, err := inspectReadOnlyTelemetrySchema(context.Background(), st)
+		if err != nil {
+			return nil, err
+		}
+		unmigratedRO = !migrated
 	}
+
 	return &Recorder{
-		store:          st,
-		now:            cfg.now,
-		secrets:        prepareSecrets(cfg.secrets, nil),
-		tokenEstimator: cfg.tokenEstimator,
+		store:              st,
+		now:                cfg.now,
+		secrets:            prepareSecrets(cfg.secrets, nil),
+		tokenEstimator:     cfg.tokenEstimator,
+		unmigratedReadOnly: unmigratedRO,
 	}, nil
 }
 
-// Close marks the Recorder closed without closing the underlying *store.Store.
-// Calling Close more than once is a no-op.
+func inspectReadOnlyTelemetrySchema(ctx context.Context, st *store.Store) (bool, error) {
+	required := []string{
+		"telemetry_settings",
+		"telemetry_content_chunks",
+		"telemetry_wire_calls",
+		"telemetry_manifest_blocks",
+	}
+	found := 0
+	err := st.WithReadTx(ctx, func(tx *sql.Tx) error {
+		rows, err := tx.QueryContext(ctx,
+			`SELECT name FROM sqlite_master
+			 WHERE type = 'table'
+			   AND name IN ('telemetry_settings', 'telemetry_content_chunks', 'telemetry_wire_calls', 'telemetry_manifest_blocks')`,
+		)
+		if err != nil {
+			return err
+		}
+		defer func() { _ = rows.Close() }()
+		for rows.Next() {
+			var name string
+			if err := rows.Scan(&name); err != nil {
+				return err
+			}
+			found++
+		}
+		return rows.Err()
+	})
+	if err != nil {
+		return false, err
+	}
+	switch found {
+	case 0:
+		return false, nil
+	case len(required):
+		return true, nil
+	default:
+		return false, fmt.Errorf("%w: read-only store has incomplete telemetry schema (%d/%d tables)", ErrCorruptSnapshot, found, len(required))
+	}
+}
+
+// Close marks the Recorder closed, waits for any in-flight database operations to finish,
+// and never closes the underlying *store.Store. Calling Close more than once is a no-op.
 func (r *Recorder) Close(context.Context) error {
 	if r == nil {
 		return nil
 	}
-	r.closed.Store(true)
+	r.opMu.Lock()
+	r.closed = true
+	r.opMu.Unlock()
 	return nil
 }
 
-// DetailCaptureEnabled reports whether detailed wire-request capture is currently enabled (#7 U6).
-// When unset in telemetry_settings, detailed capture defaults to enabled (true).
-func (r *Recorder) DetailCaptureEnabled(ctx context.Context) (bool, error) {
-	if r == nil || r.closed.Load() {
-		return false, ErrRecorderClosed
+func (r *Recorder) acquireOp() error {
+	if r == nil {
+		return ErrRecorderClosed
 	}
+	r.opMu.RLock()
+	if r.closed {
+		r.opMu.RUnlock()
+		return ErrRecorderClosed
+	}
+	return nil
+}
+
+func (r *Recorder) releaseOp() {
+	r.opMu.RUnlock()
+}
+
+// DetailCaptureEnabled reports whether detailed wire-request capture is currently enabled (#7 U6).
+// When unset in telemetry_settings (or on an unmigrated read-only store), detailed capture defaults
+// to enabled (true).
+func (r *Recorder) DetailCaptureEnabled(ctx context.Context) (bool, error) {
+	if err := r.acquireOp(); err != nil {
+		return false, err
+	}
+	defer r.releaseOp()
+
+	c := ctxOrBG(ctx)
+	if err := c.Err(); err != nil {
+		return false, err
+	}
+	if r.unmigratedReadOnly {
+		return true, nil
+	}
+
 	var enabled bool
-	err := r.store.WithReadTx(ctxOrBG(ctx), func(tx *sql.Tx) error {
+	err := r.store.WithReadTx(c, func(tx *sql.Tx) error {
 		var err error
-		enabled, err = detailCaptureEnabledTx(ctxOrBG(ctx), tx)
+		enabled, _, err = detailCaptureStateTx(c, tx)
 		return err
 	})
 	if err != nil {
@@ -141,49 +231,77 @@ func (r *Recorder) DetailCaptureEnabled(ctx context.Context) (bool, error) {
 	return enabled, nil
 }
 
-// SetDetailCaptureEnabled persists the independent detailed capture switch (#7 U6).
+// SetDetailCaptureEnabled persists the independent detailed capture switch (#7 U6) and bumps
+// the persisted switch epoch so in-flight captures from an earlier epoch cannot slip through.
 // Disabling detailed capture stops new snapshot/manifest/chunk writes immediately while keeping
 // previously recorded snapshots readable and leaving core usage/history/recovery unaffected.
 func (r *Recorder) SetDetailCaptureEnabled(ctx context.Context, enabled bool) error {
-	if r == nil || r.closed.Load() {
-		return ErrRecorderClosed
+	if err := r.acquireOp(); err != nil {
+		return err
 	}
+	defer r.releaseOp()
+
+	c := ctxOrBG(ctx)
+	if err := c.Err(); err != nil {
+		return err
+	}
+	if r.unmigratedReadOnly {
+		return store.ErrReadOnly
+	}
+
 	val := "false"
 	if enabled {
 		val = "true"
 	}
 	nowStr := formatTime(r.now())
-	c := ctxOrBG(ctx)
 	return r.store.WithTx(c, func(tx *sql.Tx) error {
-		_, err := tx.ExecContext(c,
+		if _, err := tx.ExecContext(c,
 			`INSERT INTO telemetry_settings (key, value, updated_at)
 			 VALUES (?, ?, ?)
 			 ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at`,
 			settingKeyDetailCaptureEnabled, val, nowStr,
+		); err != nil {
+			return err
+		}
+		_, err := tx.ExecContext(c,
+			`INSERT INTO telemetry_settings (key, value, updated_at)
+			 VALUES (?, '1', ?)
+			 ON CONFLICT(key) DO UPDATE SET
+			   value = CAST(CAST(telemetry_settings.value AS INTEGER) + 1 AS TEXT),
+			   updated_at = excluded.updated_at`,
+			settingKeyDetailCaptureEpoch, nowStr,
 		)
 		return err
 	})
 }
 
 // RecordWireCall sanitizes, chunks, deduplicates, and persists one actual outbound model request.
-// When detailed capture is disabled (#7 U6), RecordWireCall returns RecordResult{Skipped: true}, nil
-// with zero database writes and without returning an error.
+// When detailed capture is disabled (#7 U6), RecordWireCall skips immediately with zero database
+// writes, zero body copying, and no validation error, returning RecordResult{Skipped: true}, nil.
 func (r *Recorder) RecordWireCall(ctx context.Context, in WireCallInput) (RecordResult, error) {
-	if r == nil || r.closed.Load() {
-		return RecordResult{}, ErrRecorderClosed
-	}
 	c := ctxOrBG(ctx)
 	if err := c.Err(); err != nil {
 		return RecordResult{}, err
 	}
 
-	normalized, err := normalizeWireCallInput(in, r.now)
-	if err != nil {
+	// Fast-path toggle & epoch check BEFORE input validation, body cloning, or chunking (#7 U6).
+	if err := r.acquireOp(); err != nil {
 		return RecordResult{}, err
 	}
-
-	// Fast-path toggle check before sanitization/chunking or write-lock acquisition (#7 U6).
-	enabled, err := r.DetailCaptureEnabled(c)
+	if r.unmigratedReadOnly {
+		r.releaseOp()
+		return RecordResult{}, store.ErrReadOnly
+	}
+	var (
+		enabled       bool
+		capturedEpoch int64
+	)
+	err := r.store.WithReadTx(c, func(tx *sql.Tx) error {
+		var err error
+		enabled, capturedEpoch, err = detailCaptureStateTx(c, tx)
+		return err
+	})
+	r.releaseOp()
 	if err != nil {
 		return RecordResult{}, err
 	}
@@ -191,13 +309,43 @@ func (r *Recorder) RecordWireCall(ctx context.Context, in WireCallInput) (Record
 		return RecordResult{Skipped: true}, nil
 	}
 
+	normalized, err := normalizeWireCallInput(in, r.now)
+	if err != nil {
+		return RecordResult{}, err
+	}
+
 	secrets := prepareSecrets(r.secrets, normalized.Secrets)
+	if err := validateNoSecretInIdentifiers(secrets, normalized.ID, normalized.SessionID, normalized.RunID); err != nil {
+		return RecordResult{}, err
+	}
+
+	cleanProvider, providerNotes := sanitizeTextField("provider", normalized.Provider, secrets)
+	cleanModel, modelNotes := sanitizeTextField("model", normalized.Model, secrets)
+	cleanPurpose, purposeNotes := sanitizeTextField("purpose", normalized.Purpose, secrets)
+	cleanMethod, methodNotes := sanitizeTextField("method", normalized.Method, secrets)
+	cleanWireAPI, wireAPINotes := sanitizeTextField("wire_api", string(normalized.WireAPI), secrets)
+	normalized.Provider = cleanProvider
+	normalized.Model = cleanModel
+	normalized.Purpose = cleanPurpose
+	normalized.Method = cleanMethod
+	normalized.WireAPI = model.WireAPI(cleanWireAPI)
+
 	cleanHeaders, headerNotes := sanitizeHeaders(normalized.Headers, secrets)
 	cleanURL, urlNotes := sanitizeURL(normalized.URL, secrets)
 	cleanMeta, metaNotes := sanitizeMetadata(normalized.Metadata, secrets)
 	cleanBody, bodyNotes := sanitizeBody(normalized.Body, secrets)
 
-	notes := collectRedactionNotes(headerNotes, urlNotes, metaNotes, bodyNotes, normalized.MissingFields)
+	fieldNotes := slices.Concat(providerNotes, modelNotes, purposeNotes, methodNotes, wireAPINotes)
+	notes := collectRedactionNotes(
+		secrets,
+		headerNotes,
+		urlNotes,
+		metaNotes,
+		fieldNotes,
+		bodyNotes,
+		normalized.MissingFields,
+		normalized.RedactedFields,
+	)
 	chunked := chunkWireBody(cleanBody, normalized.WireAPI, normalized.LayerHints, r.tokenEstimator)
 
 	headersJSON, err := marshalJSONNoEscape(cleanHeaders)
@@ -216,17 +364,24 @@ func (r *Recorder) RecordWireCall(ctx context.Context, in WireCallInput) (Record
 		}
 	}
 
+	// Re-acquire op lock before opening the write transaction so Close() deterministically drains
+	// all active commits and prevents any post-Close writes.
+	if err := r.acquireOp(); err != nil {
+		return RecordResult{}, err
+	}
+	defer r.releaseOp()
+
 	createdStr := formatTime(normalized.CreatedAt)
 	var result RecordResult
 
 	err = r.store.WithTx(c, func(tx *sql.Tx) error {
-		// Re-check the switch inside the serialized write transaction so a concurrent disable
-		// never races with an in-flight capture.
-		stillEnabled, err := detailCaptureEnabledTx(c, tx)
+		// Re-check both enabled state and persisted switch epoch inside the serialized write tx
+		// so a concurrent disable or disable->re-enable cycle never allows stale captures to commit.
+		stillEnabled, currentEpoch, err := detailCaptureStateTx(c, tx)
 		if err != nil {
 			return err
 		}
-		if !stillEnabled {
+		if !stillEnabled || currentEpoch != capturedEpoch {
 			result = RecordResult{Skipped: true}
 			return nil
 		}
@@ -240,6 +395,24 @@ func (r *Recorder) RecordWireCall(ctx context.Context, in WireCallInput) (Record
 		diffJSON, err := marshalJSONNoEscape(diff)
 		if err != nil {
 			return fmt.Errorf("marshal request diff: %w", err)
+		}
+
+		if err := assertNoExplicitSecretsBeforeWrite(
+			secrets,
+			normalized,
+			cleanURL,
+			headersJSON,
+			notesJSON,
+			diffJSON,
+			metaJSON,
+			chunked,
+		); err != nil {
+			return err
+		}
+
+		captureSeq, err := nextCaptureSeqTx(c, tx, createdStr)
+		if err != nil {
+			return err
 		}
 
 		existingHashes, err := loadExistingChunkHashesTx(c, tx, chunked.Blocks)
@@ -275,14 +448,14 @@ func (r *Recorder) RecordWireCall(ctx context.Context, in WireCallInput) (Record
 
 		if _, err := tx.ExecContext(c,
 			`INSERT INTO telemetry_wire_calls (
-				id, session_id, run_id, step_no, purpose, attempt,
+				id, capture_seq, session_id, run_id, step_no, purpose, attempt,
 				provider, wire_api, model, method, url,
 				headers_json, redaction_notes_json,
 				body_format, body_suffix, body_sha256, body_bytes,
 				estimated_input_tokens, dedup_reused_blocks, dedup_total_blocks, dedup_reused_bytes,
 				manifest_version, request_diff_json, metadata_json, created_at
-			) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-			normalized.ID, normalized.SessionID, normalized.RunID, normalized.StepNo, normalized.Purpose, normalized.Attempt,
+			) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+			normalized.ID, captureSeq, normalized.SessionID, normalized.RunID, normalized.StepNo, normalized.Purpose, normalized.Attempt,
 			normalized.Provider, string(normalized.WireAPI), normalized.Model, normalized.Method, cleanURL,
 			headersJSON, notesJSON,
 			chunked.Format, nonNilBytes(chunked.BodySuffix), chunked.BodySHA256, chunked.BodyBytes,
@@ -332,15 +505,24 @@ func (r *Recorder) RecordWireCall(ctx context.Context, in WireCallInput) (Record
 
 // GetWireCall loads the persisted metadata record for callID.
 func (r *Recorder) GetWireCall(ctx context.Context, callID string) (WireCallRecord, error) {
-	if r == nil || r.closed.Load() {
-		return WireCallRecord{}, ErrRecorderClosed
+	if err := r.acquireOp(); err != nil {
+		return WireCallRecord{}, err
 	}
+	defer r.releaseOp()
+
 	trimmed := strings.TrimSpace(callID)
 	if trimmed == "" {
 		return WireCallRecord{}, fmt.Errorf("%w: call_id is required", ErrInvalidInput)
 	}
-	var out WireCallRecord
 	c := ctxOrBG(ctx)
+	if err := c.Err(); err != nil {
+		return WireCallRecord{}, err
+	}
+	if r.unmigratedReadOnly {
+		return WireCallRecord{}, ErrNotFound
+	}
+
+	var out WireCallRecord
 	err := r.store.WithReadTx(c, func(tx *sql.Tx) error {
 		rec, _, err := getWireCallTx(c, tx, trimmed)
 		if err != nil {
@@ -352,11 +534,13 @@ func (r *Recorder) GetWireCall(ctx context.Context, callID string) (WireCallReco
 	return out, err
 }
 
-// ListWireCalls returns persisted wire-call metadata matching filter.
+// ListWireCalls returns persisted wire-call metadata matching filter ordered by monotonic capture_seq.
 func (r *Recorder) ListWireCalls(ctx context.Context, filter ListWireCallsFilter) ([]WireCallRecord, error) {
-	if r == nil || r.closed.Load() {
-		return nil, ErrRecorderClosed
+	if err := r.acquireOp(); err != nil {
+		return nil, err
 	}
+	defer r.releaseOp()
+
 	limit := filter.Limit
 	if limit == 0 {
 		limit = DefaultListLimit
@@ -366,6 +550,13 @@ func (r *Recorder) ListWireCalls(ctx context.Context, filter ListWireCallsFilter
 	}
 	if filter.StepNo != nil && *filter.StepNo < 0 {
 		return nil, fmt.Errorf("%w: step_no must be >= 0, got %d", ErrInvalidInput, *filter.StepNo)
+	}
+	c := ctxOrBG(ctx)
+	if err := c.Err(); err != nil {
+		return nil, err
+	}
+	if r.unmigratedReadOnly {
+		return []WireCallRecord{}, nil
 	}
 
 	var qb strings.Builder
@@ -401,14 +592,13 @@ func (r *Recorder) ListWireCalls(ctx context.Context, filter ListWireCallsFilter
 		qb.WriteString(strings.Join(conds, ` AND `))
 	}
 	if filter.OrderDesc {
-		qb.WriteString(` ORDER BY created_at DESC, id DESC LIMIT ?`)
+		qb.WriteString(` ORDER BY capture_seq DESC LIMIT ?`)
 	} else {
-		qb.WriteString(` ORDER BY created_at ASC, id ASC LIMIT ?`)
+		qb.WriteString(` ORDER BY capture_seq ASC LIMIT ?`)
 	}
 	args = append(args, limit)
 
 	var out []WireCallRecord
-	c := ctxOrBG(ctx)
 	err := r.store.WithReadTx(c, func(tx *sql.Tx) error {
 		rows, err := tx.QueryContext(c, qb.String(), args...)
 		if err != nil {
@@ -435,15 +625,24 @@ func (r *Recorder) ListWireCalls(ctx context.Context, filter ListWireCallsFilter
 
 // GetContextManifest loads the ordered ContextManifest for callID without loading chunk bodies.
 func (r *Recorder) GetContextManifest(ctx context.Context, callID string) (ContextManifest, error) {
-	if r == nil || r.closed.Load() {
-		return ContextManifest{}, ErrRecorderClosed
+	if err := r.acquireOp(); err != nil {
+		return ContextManifest{}, err
 	}
+	defer r.releaseOp()
+
 	trimmed := strings.TrimSpace(callID)
 	if trimmed == "" {
 		return ContextManifest{}, fmt.Errorf("%w: call_id is required", ErrInvalidInput)
 	}
-	var out ContextManifest
 	c := ctxOrBG(ctx)
+	if err := c.Err(); err != nil {
+		return ContextManifest{}, err
+	}
+	if r.unmigratedReadOnly {
+		return ContextManifest{}, ErrNotFound
+	}
+
+	var out ContextManifest
 	err := r.store.WithReadTx(c, func(tx *sql.Tx) error {
 		rec, _, err := getWireCallTx(c, tx, trimmed)
 		if err != nil {
@@ -462,15 +661,24 @@ func (r *Recorder) GetContextManifest(ctx context.Context, callID string) (Conte
 // ReconstructWireCall reconstructs the exact sanitized HTTP request (method, URL, headers, body)
 // and ContextManifest for callID strictly from immutable persisted snapshots and content chunks.
 func (r *Recorder) ReconstructWireCall(ctx context.Context, callID string) (ReconstructedWireCall, error) {
-	if r == nil || r.closed.Load() {
-		return ReconstructedWireCall{}, ErrRecorderClosed
+	if err := r.acquireOp(); err != nil {
+		return ReconstructedWireCall{}, err
 	}
+	defer r.releaseOp()
+
 	trimmed := strings.TrimSpace(callID)
 	if trimmed == "" {
 		return ReconstructedWireCall{}, fmt.Errorf("%w: call_id is required", ErrInvalidInput)
 	}
-	var out ReconstructedWireCall
 	c := ctxOrBG(ctx)
+	if err := c.Err(); err != nil {
+		return ReconstructedWireCall{}, err
+	}
+	if r.unmigratedReadOnly {
+		return ReconstructedWireCall{}, ErrNotFound
+	}
+
+	var out ReconstructedWireCall
 	err := r.store.WithReadTx(c, func(tx *sql.Tx) error {
 		rec, bodySuffix, err := getWireCallTx(c, tx, trimmed)
 		if err != nil {
@@ -556,15 +764,24 @@ func (r *Recorder) ReconstructWireCall(ctx context.Context, callID string) (Reco
 
 // GetChunk loads an immutable content-addressed chunk by its 64-character lowercase hex SHA-256 hash.
 func (r *Recorder) GetChunk(ctx context.Context, hash string) (ContentChunk, error) {
-	if r == nil || r.closed.Load() {
-		return ContentChunk{}, ErrRecorderClosed
+	if err := r.acquireOp(); err != nil {
+		return ContentChunk{}, err
 	}
+	defer r.releaseOp()
+
 	trimmed := strings.TrimSpace(hash)
 	if len(trimmed) != 64 {
 		return ContentChunk{}, fmt.Errorf("%w: invalid sha256 hash %q", ErrInvalidInput, hash)
 	}
-	var out ContentChunk
 	c := ctxOrBG(ctx)
+	if err := c.Err(); err != nil {
+		return ContentChunk{}, err
+	}
+	if r.unmigratedReadOnly {
+		return ContentChunk{}, ErrNotFound
+	}
+
+	var out ContentChunk
 	err := r.store.WithReadTx(c, func(tx *sql.Tx) error {
 		var createdRaw string
 		err := tx.QueryRowContext(c,
@@ -592,13 +809,22 @@ func (r *Recorder) GetChunk(ctx context.Context, hash string) (ContentChunk, err
 
 // StorageStats returns aggregate call, chunk deduplication, and toggle statistics from SQLite.
 func (r *Recorder) StorageStats(ctx context.Context) (StorageStats, error) {
-	if r == nil || r.closed.Load() {
-		return StorageStats{}, ErrRecorderClosed
+	if err := r.acquireOp(); err != nil {
+		return StorageStats{}, err
 	}
-	var out StorageStats
+	defer r.releaseOp()
+
 	c := ctxOrBG(ctx)
+	if err := c.Err(); err != nil {
+		return StorageStats{}, err
+	}
+	if r.unmigratedReadOnly {
+		return StorageStats{DetailCaptureEnabled: true}, nil
+	}
+
+	var out StorageStats
 	err := r.store.WithReadTx(c, func(tx *sql.Tx) error {
-		enabled, err := detailCaptureEnabledTx(c, tx)
+		enabled, _, err := detailCaptureStateTx(c, tx)
 		if err != nil {
 			return err
 		}
@@ -627,7 +853,90 @@ func (r *Recorder) StorageStats(ctx context.Context) (StorageStats, error) {
 	return out, err
 }
 
-const wireCallSelectCols = `id, session_id, run_id, step_no, purpose, attempt,
+// DeleteSessionCalls permanently deletes all wire-call snapshots and manifest blocks belonging to
+// sessionID, and in the same SQLite transaction prunes any content chunks no longer referenced by
+// any remaining snapshot. Chunks still shared with other sessions remain intact.
+func (r *Recorder) DeleteSessionCalls(ctx context.Context, sessionID string) (DeleteSessionResult, error) {
+	if err := r.acquireOp(); err != nil {
+		return DeleteSessionResult{}, err
+	}
+	defer r.releaseOp()
+
+	trimmed := strings.TrimSpace(sessionID)
+	if trimmed == "" {
+		return DeleteSessionResult{}, fmt.Errorf("%w: session_id is required", ErrInvalidInput)
+	}
+	c := ctxOrBG(ctx)
+	if err := c.Err(); err != nil {
+		return DeleteSessionResult{}, err
+	}
+	if r.unmigratedReadOnly {
+		return DeleteSessionResult{}, store.ErrReadOnly
+	}
+
+	var out DeleteSessionResult
+	err := r.store.WithTx(c, func(tx *sql.Tx) error {
+		res, err := tx.ExecContext(c, `DELETE FROM telemetry_wire_calls WHERE session_id = ?`, trimmed)
+		if err != nil {
+			return err
+		}
+		deletedCalls, err := res.RowsAffected()
+		if err != nil {
+			return err
+		}
+		prunedChunks, err := pruneOrphanChunksTx(c, tx)
+		if err != nil {
+			return err
+		}
+		out = DeleteSessionResult{
+			DeletedCalls: deletedCalls,
+			PrunedChunks: prunedChunks,
+		}
+		return nil
+	})
+	return out, err
+}
+
+// PruneOrphanChunks deletes content chunks that are no longer referenced by any manifest block.
+// Chunks referenced by any persisted snapshot are never deleted.
+func (r *Recorder) PruneOrphanChunks(ctx context.Context) (int64, error) {
+	if err := r.acquireOp(); err != nil {
+		return 0, err
+	}
+	defer r.releaseOp()
+
+	c := ctxOrBG(ctx)
+	if err := c.Err(); err != nil {
+		return 0, err
+	}
+	if r.unmigratedReadOnly {
+		return 0, store.ErrReadOnly
+	}
+
+	var pruned int64
+	err := r.store.WithTx(c, func(tx *sql.Tx) error {
+		var err error
+		pruned, err = pruneOrphanChunksTx(c, tx)
+		return err
+	})
+	return pruned, err
+}
+
+func pruneOrphanChunksTx(ctx context.Context, tx *sql.Tx) (int64, error) {
+	res, err := tx.ExecContext(ctx,
+		`DELETE FROM telemetry_content_chunks
+		 WHERE NOT EXISTS (
+			SELECT 1 FROM telemetry_manifest_blocks b
+			WHERE b.content_hash = telemetry_content_chunks.sha256
+		 )`,
+	)
+	if err != nil {
+		return 0, err
+	}
+	return res.RowsAffected()
+}
+
+const wireCallSelectCols = `id, capture_seq, session_id, run_id, step_no, purpose, attempt,
 	provider, wire_api, model, method, url,
 	headers_json, redaction_notes_json,
 	body_format, body_suffix, body_sha256, body_bytes,
@@ -659,7 +968,7 @@ func scanWireCallRow(sc rowScanner) (WireCallRecord, []byte, error) {
 		createdRaw  string
 	)
 	err := sc.Scan(
-		&rec.ID, &rec.SessionID, &rec.RunID, &rec.StepNo, &rec.Purpose, &rec.Attempt,
+		&rec.ID, &rec.CaptureSeq, &rec.SessionID, &rec.RunID, &rec.StepNo, &rec.Purpose, &rec.Attempt,
 		&rec.Provider, &wireAPIStr, &rec.Model, &rec.Method, &rec.URL,
 		&headersJSON, &notesJSON,
 		&rec.BodyFormat, &bodySuffix, &rec.BodySHA256, &rec.BodyBytes,
@@ -756,23 +1065,69 @@ func buildManifest(rec WireCallRecord, blocks []ManifestBlock) ContextManifest {
 	}
 }
 
-func detailCaptureEnabledTx(ctx context.Context, tx *sql.Tx) (bool, error) {
+func detailCaptureStateTx(ctx context.Context, tx *sql.Tx) (bool, int64, error) {
+	enabled := true
+	var epoch int64
+
+	var rawEnabled string
+	err := tx.QueryRowContext(ctx, `SELECT value FROM telemetry_settings WHERE key = ?`, settingKeyDetailCaptureEnabled).Scan(&rawEnabled)
+	if err != nil && !errors.Is(err, sql.ErrNoRows) {
+		return false, 0, err
+	}
+	if err == nil {
+		switch strings.ToLower(strings.TrimSpace(rawEnabled)) {
+		case "true", "1":
+			enabled = true
+		case "false", "0":
+			enabled = false
+		default:
+			return false, 0, fmt.Errorf("%w: invalid %s value %q", ErrCorruptSnapshot, settingKeyDetailCaptureEnabled, rawEnabled)
+		}
+	}
+
+	var rawEpoch string
+	err = tx.QueryRowContext(ctx, `SELECT value FROM telemetry_settings WHERE key = ?`, settingKeyDetailCaptureEpoch).Scan(&rawEpoch)
+	if err != nil && !errors.Is(err, sql.ErrNoRows) {
+		return false, 0, err
+	}
+	if err == nil {
+		parsed, parseErr := strconv.ParseInt(strings.TrimSpace(rawEpoch), 10, 64)
+		if parseErr != nil || parsed < 0 {
+			return false, 0, fmt.Errorf("%w: invalid %s value %q", ErrCorruptSnapshot, settingKeyDetailCaptureEpoch, rawEpoch)
+		}
+		epoch = parsed
+	}
+	return enabled, epoch, nil
+}
+
+func nextCaptureSeqTx(ctx context.Context, tx *sql.Tx, updatedAt string) (int64, error) {
+	var current int64
 	var raw string
-	err := tx.QueryRowContext(ctx, `SELECT value FROM telemetry_settings WHERE key = ?`, settingKeyDetailCaptureEnabled).Scan(&raw)
-	if errors.Is(err, sql.ErrNoRows) {
-		return true, nil
+	err := tx.QueryRowContext(ctx, `SELECT value FROM telemetry_settings WHERE key = ?`, settingKeyCaptureSeq).Scan(&raw)
+	if err != nil && !errors.Is(err, sql.ErrNoRows) {
+		return 0, err
 	}
-	if err != nil {
-		return false, err
+	if err == nil {
+		parsed, parseErr := strconv.ParseInt(strings.TrimSpace(raw), 10, 64)
+		if parseErr != nil || parsed < 0 {
+			return 0, fmt.Errorf("%w: invalid %s value %q", ErrCorruptSnapshot, settingKeyCaptureSeq, raw)
+		}
+		current = parsed
+	} else {
+		if err := tx.QueryRowContext(ctx, `SELECT COALESCE(MAX(capture_seq), 0) FROM telemetry_wire_calls`).Scan(&current); err != nil {
+			return 0, err
+		}
 	}
-	switch strings.ToLower(strings.TrimSpace(raw)) {
-	case "true", "1":
-		return true, nil
-	case "false", "0":
-		return false, nil
-	default:
-		return false, fmt.Errorf("%w: invalid %s value %q", ErrCorruptSnapshot, settingKeyDetailCaptureEnabled, raw)
+	next := current + 1
+	if _, err := tx.ExecContext(ctx,
+		`INSERT INTO telemetry_settings (key, value, updated_at)
+		 VALUES (?, ?, ?)
+		 ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at`,
+		settingKeyCaptureSeq, strconv.FormatInt(next, 10), updatedAt,
+	); err != nil {
+		return 0, err
 	}
+	return next, nil
 }
 
 type previousCallSnapshot struct {
@@ -804,7 +1159,7 @@ func loadPreviousSessionCallTx(ctx context.Context, tx *sql.Tx, sessionID string
 		`SELECT id, model, wire_api, request_diff_json
 		 FROM telemetry_wire_calls
 		 WHERE session_id = ?
-		 ORDER BY created_at DESC, id DESC
+		 ORDER BY capture_seq DESC
 		 LIMIT 1`,
 		sessionID,
 	).Scan(&prevID, &prevMod, &prevWire, &diffJSON)
@@ -900,16 +1255,30 @@ func computeVersionsAndDiff(in WireCallInput, chunked chunkedBody, prev *previou
 		}
 	}
 
+	// Compare wire parameters by full content SHA-256 hash so changes beyond the 256-byte
+	// preview are never missed and identical multi-byte UTF-8 previews never false-positive.
 	paramChanges := make(map[string]ParamChange)
-	for k, toVal := range chunked.Params {
-		fromVal, existed := prev.Params[k]
-		if !existed || fromVal != toVal {
-			paramChanges[k] = ParamChange{From: fromVal, To: toVal}
+	for k, toPreview := range chunked.Params {
+		fromPreview, existed := prev.Params[k]
+		prevSlot, hasPrevHash := prev.SlotState[k]
+		currHash, hasCurrHash := chunked.ParamHashes[k]
+		if !existed {
+			paramChanges[k] = ParamChange{From: "", To: toPreview}
+			continue
+		}
+		if hasPrevHash && hasCurrHash {
+			if prevSlot.Hash != currHash {
+				paramChanges[k] = ParamChange{From: fromPreview, To: toPreview}
+			}
+			continue
+		}
+		if fromPreview != toPreview {
+			paramChanges[k] = ParamChange{From: fromPreview, To: toPreview}
 		}
 	}
-	for k, fromVal := range prev.Params {
+	for k, fromPreview := range prev.Params {
 		if _, stillPresent := chunked.Params[k]; !stillPresent {
-			paramChanges[k] = ParamChange{From: fromVal, To: ""}
+			paramChanges[k] = ParamChange{From: fromPreview, To: ""}
 		}
 	}
 	if len(paramChanges) > 0 {
@@ -917,6 +1286,49 @@ func computeVersionsAndDiff(in WireCallInput, chunked chunkedBody, prev *previou
 	}
 
 	return versions, diff
+}
+
+func assertNoExplicitSecretsBeforeWrite(
+	secrets []string,
+	in WireCallInput,
+	cleanURL, headersJSON, notesJSON, diffJSON, metaJSON string,
+	chunked chunkedBody,
+) error {
+	if len(secrets) == 0 {
+		return nil
+	}
+	for _, pair := range []struct {
+		name string
+		val  string
+	}{
+		{"id", in.ID},
+		{"session_id", in.SessionID},
+		{"run_id", in.RunID},
+		{"purpose", in.Purpose},
+		{"provider", in.Provider},
+		{"wire_api", string(in.WireAPI)},
+		{"model", in.Model},
+		{"method", in.Method},
+		{"url", cleanURL},
+		{"headers_json", headersJSON},
+		{"redaction_notes_json", notesJSON},
+		{"request_diff_json", diffJSON},
+		{"metadata_json", metaJSON},
+	} {
+		if containsExplicitSecret(pair.val, secrets) {
+			return fmt.Errorf("%w: residual explicit secret detected in %s", ErrInvalidInput, pair.name)
+		}
+	}
+	if containsExplicitSecretBytes(chunked.BodySuffix, secrets) {
+		return fmt.Errorf("%w: residual explicit secret detected in body_suffix", ErrInvalidInput)
+	}
+	for _, blk := range chunked.Blocks {
+		if containsExplicitSecret(blk.FieldPath, secrets) || containsExplicitSecret(blk.Label, secrets) ||
+			containsExplicitSecretBytes(blk.Prefix, secrets) || containsExplicitSecretBytes(blk.RawBytes, secrets) {
+			return fmt.Errorf("%w: residual explicit secret detected in block %s", ErrInvalidInput, blk.FieldPath)
+		}
+	}
+	return nil
 }
 
 func loadExistingChunkHashesTx(ctx context.Context, tx *sql.Tx, blocks []scannedBlock) (map[string]bool, error) {
@@ -1001,6 +1413,7 @@ func normalizeWireCallInput(in WireCallInput, now func() time.Time) (WireCallInp
 	out.Body = bytes.Clone(in.Body)
 	out.Metadata = maps.Clone(in.Metadata)
 	out.MissingFields = slices.Clone(in.MissingFields)
+	out.RedactedFields = slices.Clone(in.RedactedFields)
 	out.LayerHints = in.LayerHints.Clone()
 	out.Secrets = slices.Clone(in.Secrets)
 
@@ -1026,41 +1439,75 @@ func normalizeWireCallInput(in WireCallInput, now func() time.Time) (WireCallInp
 	return out, nil
 }
 
-func collectRedactionNotes(headerNotes, urlNotes, metaNotes, bodyNotes []RedactionNote, missingFields []string) []RedactionNote {
-	total := len(headerNotes) + len(urlNotes) + len(metaNotes) + len(bodyNotes) + len(missingFields)
+func collectRedactionNotes(
+	secrets []string,
+	headerNotes, urlNotes, metaNotes, fieldNotes, bodyNotes []RedactionNote,
+	missingFields, redactedFields []string,
+) []RedactionNote {
+	total := len(headerNotes) + len(urlNotes) + len(metaNotes) + len(fieldNotes) + len(bodyNotes) + len(missingFields) + len(redactedFields)
 	if total == 0 {
 		return []RedactionNote{}
 	}
 	out := make([]RedactionNote, 0, total)
 	seen := make(map[RedactionNote]struct{}, total)
-	appendUnique := func(list []RedactionNote) {
-		for _, n := range list {
-			if _, ok := seen[n]; !ok {
-				seen[n] = struct{}{}
-				out = append(out, n)
-			}
+	redactedLocations := make(map[string]struct{}, total)
+
+	appendClean := func(n RedactionNote) {
+		n.Location, _ = scrubIdentifierText(n.Location, secrets)
+		n.Reason, _ = scrubIdentifierText(n.Reason, secrets)
+		if _, ok := seen[n]; ok {
+			return
+		}
+		seen[n] = struct{}{}
+		out = append(out, n)
+		if n.Status == RedactionStatusRedacted {
+			redactedLocations[strings.ToLower(n.Location)] = struct{}{}
 		}
 	}
-	appendUnique(headerNotes)
-	appendUnique(urlNotes)
-	appendUnique(metaNotes)
-	appendUnique(bodyNotes)
+	for _, list := range [][]RedactionNote{headerNotes, urlNotes, metaNotes, fieldNotes, bodyNotes} {
+		for _, n := range list {
+			appendClean(n)
+		}
+	}
+	for _, loc := range redactedFields {
+		trimmed := strings.TrimSpace(loc)
+		if trimmed == "" {
+			continue
+		}
+		cleanLoc, _ := scrubIdentifierText(normalizeUpstreamRedactionLocation(trimmed), secrets)
+		if _, already := redactedLocations[strings.ToLower(cleanLoc)]; already {
+			continue
+		}
+		appendClean(RedactionNote{
+			Location: cleanLoc,
+			Status:   RedactionStatusRedacted,
+			Reason:   "upstream_redacted",
+		})
+	}
 	for _, loc := range missingFields {
 		trimmed := strings.TrimSpace(loc)
 		if trimmed == "" {
 			continue
 		}
-		n := RedactionNote{
-			Location: trimmed,
+		cleanLoc, _ := scrubIdentifierText(trimmed, secrets)
+		appendClean(RedactionNote{
+			Location: cleanLoc,
 			Status:   RedactionStatusMissing,
 			Reason:   "omitted_by_caller",
-		}
-		if _, ok := seen[n]; !ok {
-			seen[n] = struct{}{}
-			out = append(out, n)
-		}
+		})
 	}
 	return out
+}
+
+func normalizeUpstreamRedactionLocation(loc string) string {
+	switch {
+	case strings.HasPrefix(loc, "query:"):
+		return "url.query:" + strings.TrimPrefix(loc, "query:")
+	case strings.HasPrefix(loc, "url:"):
+		return "url." + strings.TrimPrefix(loc, "url:")
+	default:
+		return loc
+	}
 }
 
 func marshalJSONNoEscape(v any) (string, error) {

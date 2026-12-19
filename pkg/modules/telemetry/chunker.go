@@ -35,6 +35,10 @@ type scannedBlock struct {
 	RawBytes        []byte
 	spanStart       int
 	spanEnd         int
+	msgIndex        int
+	partIndex       int
+	msgRole         string
+	explicitLayer   bool
 }
 
 type chunkedBody struct {
@@ -45,6 +49,7 @@ type chunkedBody struct {
 	Blocks          []scannedBlock
 	BodySuffix      []byte
 	Params          map[string]string
+	ParamHashes     map[string]string
 }
 
 // EstimateTokens computes a deterministic, conservative local token estimate for raw UTF-8/JSON bytes.
@@ -97,7 +102,8 @@ func chunkWireBody(body []byte, wireAPI model.WireAPI, hints *LayerHints, estima
 }
 
 func buildRawChunkedBody(body []byte, bodyHash string, estimator func([]byte) int) chunkedBody {
-	est := max(estimator(body), 0)
+	cloned := bytes.Clone(body)
+	est := max(estimator(cloned), 0)
 	return chunkedBody{
 		Format:          bodyFormatRaw,
 		BodySHA256:      bodyHash,
@@ -113,9 +119,11 @@ func buildRawChunkedBody(body []byte, bodyHash string, estimator func([]byte) in
 				ContentHash:     bodyHash,
 				ByteSize:        len(body),
 				EstimatedTokens: est,
-				RawBytes:        bytes.Clone(body),
+				RawBytes:        cloned,
 				spanStart:       0,
 				spanEnd:         len(body),
+				msgIndex:        -1,
+				partIndex:       -1,
 			},
 		},
 	}
@@ -159,26 +167,32 @@ func tryChunkJSONObject(body []byte, bodyHash string, wireAPI model.WireAPI, hin
 				if ok && len(elems) > 0 {
 					for i, elem := range elems {
 						blocks = append(blocks, scannedBlock{
-							Layer:       Layer1Static,
-							Kind:        BlockKindSystem,
-							FieldPath:   fmt.Sprintf("%s[%d]", m.key, i),
-							Label:       m.key,
-							ContentType: "application/json",
-							spanStart:   elem.start,
-							spanEnd:     elem.end,
+							Layer:         Layer1Static,
+							Kind:          BlockKindSystem,
+							FieldPath:     fmt.Sprintf("%s[%d]", m.key, i),
+							Label:         m.key,
+							ContentType:   "application/json",
+							spanStart:     elem.start,
+							spanEnd:       elem.end,
+							msgIndex:      -1,
+							partIndex:     -1,
+							explicitLayer: true,
 						})
 					}
 					continue
 				}
 			}
 			blocks = append(blocks, scannedBlock{
-				Layer:       Layer1Static,
-				Kind:        BlockKindSystem,
-				FieldPath:   m.key,
-				Label:       m.key,
-				ContentType: "application/json",
-				spanStart:   m.valStart,
-				spanEnd:     m.valEnd,
+				Layer:         Layer1Static,
+				Kind:          BlockKindSystem,
+				FieldPath:     m.key,
+				Label:         m.key,
+				ContentType:   "application/json",
+				spanStart:     m.valStart,
+				spanEnd:       m.valEnd,
+				msgIndex:      -1,
+				partIndex:     -1,
+				explicitLayer: true,
 			})
 
 		case "tools":
@@ -189,38 +203,47 @@ func tryChunkJSONObject(body []byte, bodyHash string, wireAPI model.WireAPI, hin
 						if decls, matched := scanGeminiFunctionDeclarations(body, elem.start, elem.end); matched {
 							for j, decl := range decls {
 								blocks = append(blocks, scannedBlock{
-									Layer:       Layer1Static,
-									Kind:        BlockKindTool,
-									FieldPath:   fmt.Sprintf("tools[%d].functionDeclarations[%d]", i, j),
-									Label:       extractToolLabel(body[decl.start:decl.end]),
-									ContentType: "application/json",
-									spanStart:   decl.start,
-									spanEnd:     decl.end,
+									Layer:         Layer1Static,
+									Kind:          BlockKindTool,
+									FieldPath:     fmt.Sprintf("tools[%d].functionDeclarations[%d]", i, j),
+									Label:         extractToolLabel(body[decl.start:decl.end]),
+									ContentType:   "application/json",
+									spanStart:     decl.start,
+									spanEnd:       decl.end,
+									msgIndex:      -1,
+									partIndex:     -1,
+									explicitLayer: true,
 								})
 							}
 							continue
 						}
 						blocks = append(blocks, scannedBlock{
-							Layer:       Layer1Static,
-							Kind:        BlockKindTool,
-							FieldPath:   fmt.Sprintf("tools[%d]", i),
-							Label:       extractToolLabel(body[elem.start:elem.end]),
-							ContentType: "application/json",
-							spanStart:   elem.start,
-							spanEnd:     elem.end,
+							Layer:         Layer1Static,
+							Kind:          BlockKindTool,
+							FieldPath:     fmt.Sprintf("tools[%d]", i),
+							Label:         extractToolLabel(body[elem.start:elem.end]),
+							ContentType:   "application/json",
+							spanStart:     elem.start,
+							spanEnd:       elem.end,
+							msgIndex:      -1,
+							partIndex:     -1,
+							explicitLayer: true,
 						})
 					}
 					continue
 				}
 			}
 			blocks = append(blocks, scannedBlock{
-				Layer:       Layer1Static,
-				Kind:        BlockKindTool,
-				FieldPath:   "tools",
-				Label:       "tools",
-				ContentType: "application/json",
-				spanStart:   m.valStart,
-				spanEnd:     m.valEnd,
+				Layer:         Layer1Static,
+				Kind:          BlockKindTool,
+				FieldPath:     "tools",
+				Label:         "tools",
+				ContentType:   "application/json",
+				spanStart:     m.valStart,
+				spanEnd:       m.valEnd,
+				msgIndex:      -1,
+				partIndex:     -1,
+				explicitLayer: true,
 			})
 
 		case "messages", "contents", "input":
@@ -228,15 +251,39 @@ func tryChunkJSONObject(body []byte, bodyHash string, wireAPI model.WireAPI, hin
 				elems, ok := scanJSONArrayElements(body, m.valStart, m.valEnd)
 				if ok && len(elems) > 0 {
 					for i, elem := range elems {
-						kind, layer, label := classifyMessageBlock(wireAPI, i, body[elem.start:elem.end], hints)
+						role, elemType := extractMessageMeta(body[elem.start:elem.end])
+						if subField, subElems, matched := scanMessageSubBlocks(body, elem.start, elem.end); matched {
+							for j, sub := range subElems {
+								kind, layer, label, explicit := classifyMessagePart(wireAPI, i, j, role, elemType, body[sub.start:sub.end], hints)
+								blocks = append(blocks, scannedBlock{
+									Layer:         layer,
+									Kind:          kind,
+									FieldPath:     fmt.Sprintf("%s[%d].%s[%d]", m.key, i, subField, j),
+									Label:         label,
+									ContentType:   "application/json",
+									spanStart:     sub.start,
+									spanEnd:       sub.end,
+									msgIndex:      i,
+									partIndex:     j,
+									msgRole:       role,
+									explicitLayer: explicit,
+								})
+							}
+							continue
+						}
+						kind, layer, label, explicit := classifyMessagePart(wireAPI, i, -1, role, elemType, body[elem.start:elem.end], hints)
 						blocks = append(blocks, scannedBlock{
-							Layer:       layer,
-							Kind:        kind,
-							FieldPath:   fmt.Sprintf("%s[%d]", m.key, i),
-							Label:       label,
-							ContentType: "application/json",
-							spanStart:   elem.start,
-							spanEnd:     elem.end,
+							Layer:         layer,
+							Kind:          kind,
+							FieldPath:     fmt.Sprintf("%s[%d]", m.key, i),
+							Label:         label,
+							ContentType:   "application/json",
+							spanStart:     elem.start,
+							spanEnd:       elem.end,
+							msgIndex:      i,
+							partIndex:     -1,
+							msgRole:       role,
+							explicitLayer: explicit,
 						})
 					}
 					continue
@@ -250,17 +297,22 @@ func tryChunkJSONObject(body []byte, bodyHash string, wireAPI model.WireAPI, hin
 				ContentType: "application/json",
 				spanStart:   m.valStart,
 				spanEnd:     m.valEnd,
+				msgIndex:    -1,
+				partIndex:   -1,
 			})
 
 		default:
 			blocks = append(blocks, scannedBlock{
-				Layer:       LayerWireParam,
-				Kind:        BlockKindParam,
-				FieldPath:   m.key,
-				Label:       m.key,
-				ContentType: "application/json",
-				spanStart:   m.valStart,
-				spanEnd:     m.valEnd,
+				Layer:         LayerWireParam,
+				Kind:          BlockKindParam,
+				FieldPath:     m.key,
+				Label:         m.key,
+				ContentType:   "application/json",
+				spanStart:     m.valStart,
+				spanEnd:       m.valEnd,
+				msgIndex:      -1,
+				partIndex:     -1,
+				explicitLayer: true,
 			})
 			params[m.key] = compactParamPreview(val)
 		}
@@ -269,6 +321,7 @@ func tryChunkJSONObject(body []byte, bodyHash string, wireAPI model.WireAPI, hin
 	// Stitch exact lossless prefix/suffix slices and compute per-block hashes & token estimates.
 	cursor := 0
 	totalTokens := 0
+	paramHashes := make(map[string]string, len(params))
 	for i := range blocks {
 		if blocks[i].spanStart < cursor || blocks[i].spanEnd < blocks[i].spanStart || blocks[i].spanEnd > len(body) {
 			return chunkedBody{}, false
@@ -280,12 +333,18 @@ func tryChunkJSONObject(body []byte, bodyHash string, wireAPI model.WireAPI, hin
 		blocks[i].ByteSize = len(raw)
 		blocks[i].EstimatedTokens = max(estimator(raw), 0)
 		totalTokens += blocks[i].EstimatedTokens
+		if blocks[i].Kind == BlockKindParam {
+			paramHashes[blocks[i].FieldPath] = blocks[i].ContentHash
+		}
 		cursor = blocks[i].spanEnd
 	}
 	suffix := bytes.Clone(body[cursor:])
 
+	applyTextLayerHints(blocks, hints)
+
 	if len(params) == 0 {
 		params = nil
+		paramHashes = nil
 	}
 	return chunkedBody{
 		Format:          bodyFormatJSONObject,
@@ -295,34 +354,148 @@ func tryChunkJSONObject(body []byte, bodyHash string, wireAPI model.WireAPI, hin
 		Blocks:          blocks,
 		BodySuffix:      suffix,
 		Params:          params,
+		ParamHashes:     paramHashes,
 	}, true
 }
 
-func classifyMessageBlock(wireAPI model.WireAPI, idx int, raw []byte, hints *LayerHints) (BlockKind, ContextLayer, string) {
+func extractMessageMeta(raw []byte) (string, string) {
 	var meta struct {
 		Role string `json:"role"`
 		Type string `json:"type"`
 	}
 	_ = json.Unmarshal(raw, &meta)
-	label := strings.TrimSpace(meta.Role)
+	return strings.TrimSpace(meta.Role), strings.TrimSpace(meta.Type)
+}
+
+func scanMessageSubBlocks(body []byte, objStart, objEnd int) (string, []jsonSpan, bool) {
+	if objStart >= objEnd || body[objStart] != '{' {
+		return "", nil, false
+	}
+	members, ok := scanJSONObjectMembers(body, objStart, objEnd)
+	if !ok {
+		return "", nil, false
+	}
+	for _, m := range members {
+		if m.key != "content" && m.key != "parts" {
+			continue
+		}
+		if m.valStart >= m.valEnd || body[m.valStart] != '[' {
+			continue
+		}
+		elems, ok := scanJSONArrayElements(body, m.valStart, m.valEnd)
+		if !ok || len(elems) == 0 {
+			continue
+		}
+		return m.key, elems, true
+	}
+	return "", nil, false
+}
+
+func classifyMessagePart(wireAPI model.WireAPI, msgIdx, partIdx int, msgRole, msgType string, raw []byte, hints *LayerHints) (BlockKind, ContextLayer, string, bool) {
+	label := msgRole
 	if label == "" {
-		label = strings.TrimSpace(meta.Type)
+		label = msgType
+	}
+	if partIdx >= 0 && label == "" {
+		var partMeta struct {
+			Type string `json:"type"`
+		}
+		_ = json.Unmarshal(raw, &partMeta)
+		label = strings.TrimSpace(partMeta.Type)
 	}
 
 	// OpenAI Chat Completions puts Layer 1 system instructions in messages[0] with role system/developer.
-	if (meta.Role == "system" || meta.Role == "developer") &&
-		(wireAPI == "" || wireAPI == model.WireAPIOpenAICompletions || idx == 0) {
-		return BlockKindSystem, Layer1Static, label
+	if (msgRole == "system" || msgRole == "developer") &&
+		(wireAPI == "" || wireAPI == model.WireAPIOpenAICompletions || msgIdx == 0) {
+		return BlockKindSystem, Layer1Static, label, true
 	}
+
 	if hints != nil {
-		if slices.Contains(hints.SummaryIndexes, idx) {
-			return BlockKindSummary, Layer2Summary, label
+		if partIdx >= 0 {
+			ref := SubBlockRef{MessageIndex: msgIdx, PartIndex: partIdx}
+			if slices.Contains(hints.SummarySubBlocks, ref) {
+				return BlockKindSummary, Layer2Summary, label, true
+			}
+			if slices.Contains(hints.DynamicTailSubBlocks, ref) {
+				return BlockKindDynamicTail, Layer4Tail, label, true
+			}
 		}
-		if slices.Contains(hints.DynamicTailIndexes, idx) {
-			return BlockKindDynamicTail, Layer4Tail, label
+		if slices.Contains(hints.SummaryIndexes, msgIdx) {
+			return BlockKindSummary, Layer2Summary, label, true
+		}
+		if slices.Contains(hints.DynamicTailIndexes, msgIdx) {
+			return BlockKindDynamicTail, Layer4Tail, label, true
 		}
 	}
-	return BlockKindMessage, Layer3History, label
+	return BlockKindMessage, Layer3History, label, false
+}
+
+func applyTextLayerHints(blocks []scannedBlock, hints *LayerHints) {
+	if hints == nil || (len(hints.SummaryTexts) == 0 && len(hints.DynamicTailTexts) == 0) {
+		return
+	}
+
+	// Layer 2 anchored summaries appear near the front of user messages/sub-blocks.
+	for _, rawWant := range hints.SummaryTexts {
+		want := strings.TrimSpace(rawWant)
+		if want == "" {
+			continue
+		}
+		for i := range blocks {
+			if blocks[i].msgIndex < 0 || blocks[i].explicitLayer || !isUserLikeRole(blocks[i].msgRole) {
+				continue
+			}
+			if strings.TrimSpace(extractBlockText(blocks[i].RawBytes)) == want {
+				blocks[i].Layer = Layer2Summary
+				blocks[i].Kind = BlockKindSummary
+				blocks[i].explicitLayer = true
+				break
+			}
+		}
+	}
+
+	// Layer 4 dynamic tail prompts appear at the end of user messages/sub-blocks.
+	for j := len(hints.DynamicTailTexts) - 1; j >= 0; j-- {
+		want := strings.TrimSpace(hints.DynamicTailTexts[j])
+		if want == "" {
+			continue
+		}
+		for i := len(blocks) - 1; i >= 0; i-- {
+			if blocks[i].msgIndex < 0 || blocks[i].explicitLayer || !isUserLikeRole(blocks[i].msgRole) {
+				continue
+			}
+			if strings.TrimSpace(extractBlockText(blocks[i].RawBytes)) == want {
+				blocks[i].Layer = Layer4Tail
+				blocks[i].Kind = BlockKindDynamicTail
+				blocks[i].explicitLayer = true
+				break
+			}
+		}
+	}
+}
+
+func isUserLikeRole(role string) bool {
+	return role == "" || role == "user"
+}
+
+func extractBlockText(raw []byte) string {
+	var probe struct {
+		Text    *string         `json:"text"`
+		Content json.RawMessage `json:"content"`
+	}
+	if err := json.Unmarshal(raw, &probe); err != nil {
+		return ""
+	}
+	if probe.Text != nil {
+		return *probe.Text
+	}
+	if len(probe.Content) > 0 && probe.Content[0] == '"' {
+		var s string
+		if err := json.Unmarshal(probe.Content, &s); err == nil {
+			return s
+		}
+	}
+	return ""
 }
 
 func extractToolLabel(raw []byte) string {
@@ -353,7 +526,16 @@ func compactParamPreview(raw []byte) string {
 	if len(trimmed) <= maxParamPreview {
 		return trimmed
 	}
-	return trimmed[:maxParamPreview] + "..."
+	cut := 0
+	for i := 0; i < len(trimmed); {
+		_, size := utf8.DecodeRuneInString(trimmed[i:])
+		if i+size > maxParamPreview {
+			break
+		}
+		i += size
+		cut = i
+	}
+	return trimmed[:cut] + "..."
 }
 
 func scanGeminiFunctionDeclarations(body []byte, objStart, objEnd int) ([]jsonSpan, bool) {

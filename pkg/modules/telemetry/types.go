@@ -95,8 +95,20 @@ type RedactionNote struct {
 	Reason   string          `json:"reason"`
 }
 
+// SubBlockRef identifies a 0-based sub-block inside a wire message/content array,
+// such as Anthropic messages[MessageIndex].content[PartIndex] or Gemini
+// contents[MessageIndex].parts[PartIndex].
+type SubBlockRef struct {
+	MessageIndex int
+	PartIndex    int
+}
+
 // LayerHints optionally supplies caller-known Layer 2 / Layer 4 boundary hints when the wire body
 // alone cannot distinguish a compaction summary or dynamic tail from regular messages.
+//
+// Precedence: explicit sub-block coordinates (SummarySubBlocks / DynamicTailSubBlocks) take
+// precedence over message-element indices (SummaryIndexes / DynamicTailIndexes), which in turn
+// take precedence over protocol-agnostic text hints (SummaryTexts / DynamicTailTexts).
 type LayerHints struct {
 	// SummaryIndexes lists 0-based indices within the wire messages/contents/input array
 	// that represent Layer 2 anchored compaction summaries.
@@ -104,6 +116,19 @@ type LayerHints struct {
 	// DynamicTailIndexes lists 0-based indices within the wire messages/contents/input array
 	// that represent Layer 4 dynamic environment / per-step tail prompts.
 	DynamicTailIndexes []int
+	// SummarySubBlocks lists 0-based (message, part) coordinates for sub-blocks that represent
+	// Layer 2 anchored compaction summaries inside coalesced provider turns.
+	SummarySubBlocks []SubBlockRef
+	// DynamicTailSubBlocks lists 0-based (message, part) coordinates for sub-blocks that represent
+	// Layer 4 dynamic environment / per-step tail prompts inside coalesced provider turns.
+	DynamicTailSubBlocks []SubBlockRef
+	// SummaryTexts supplies decoded Layer 2 summary texts (e.g. from ContextBuilder) so the
+	// chunker can classify matching user blocks/sub-blocks across all wire protocols without
+	// requiring callers to re-implement provider turn coalescing.
+	SummaryTexts []string
+	// DynamicTailTexts supplies decoded Layer 4 dynamic tail texts (e.g. from ContextBuilder) so
+	// the chunker can classify matching trailing user blocks/sub-blocks across all wire protocols.
+	DynamicTailTexts []string
 }
 
 // Clone returns a deep copy of h, or nil if h is nil.
@@ -112,31 +137,36 @@ func (h *LayerHints) Clone() *LayerHints {
 		return nil
 	}
 	return &LayerHints{
-		SummaryIndexes:     slices.Clone(h.SummaryIndexes),
-		DynamicTailIndexes: slices.Clone(h.DynamicTailIndexes),
+		SummaryIndexes:       slices.Clone(h.SummaryIndexes),
+		DynamicTailIndexes:   slices.Clone(h.DynamicTailIndexes),
+		SummarySubBlocks:     slices.Clone(h.SummarySubBlocks),
+		DynamicTailSubBlocks: slices.Clone(h.DynamicTailSubBlocks),
+		SummaryTexts:         slices.Clone(h.SummaryTexts),
+		DynamicTailTexts:     slices.Clone(h.DynamicTailTexts),
 	}
 }
 
 // WireCallInput describes one actual serialized outbound model request to capture.
 type WireCallInput struct {
-	ID            string
-	SessionID     string
-	RunID         string
-	StepNo        int
-	Purpose       string
-	Attempt       int
-	Provider      string
-	WireAPI       model.WireAPI
-	Model         string
-	Method        string
-	URL           string
-	Headers       http.Header
-	Body          []byte
-	Metadata      map[string]string
-	MissingFields []string
-	LayerHints    *LayerHints
-	Secrets       []string
-	CreatedAt     time.Time
+	ID             string
+	SessionID      string
+	RunID          string
+	StepNo         int
+	Purpose        string
+	Attempt        int
+	Provider       string
+	WireAPI        model.WireAPI
+	Model          string
+	Method         string
+	URL            string
+	Headers        http.Header
+	Body           []byte
+	Metadata       map[string]string
+	MissingFields  []string
+	RedactedFields []string
+	LayerHints     *LayerHints
+	Secrets        []string
+	CreatedAt      time.Time
 }
 
 // RecordResult reports the outcome and deduplication metrics of RecordWireCall.
@@ -200,6 +230,7 @@ func (d RequestDiff) Clone() RequestDiff {
 // WireCallRecord is the immutable metadata persisted for one actual outbound model call.
 type WireCallRecord struct {
 	ID                   string            `json:"id"`
+	CaptureSeq           int64             `json:"capture_seq"`
 	SessionID            string            `json:"session_id,omitempty"`
 	RunID                string            `json:"run_id,omitempty"`
 	StepNo               int               `json:"step_no"`
@@ -322,6 +353,13 @@ type StorageStats struct {
 	TotalReusedBlocks    int64 `json:"total_reused_blocks"`
 	TotalLogicalBytes    int64 `json:"total_logical_bytes"`
 	TotalReusedBytes     int64 `json:"total_reused_bytes"`
+}
+
+// DeleteSessionResult reports the number of wire-call snapshots and newly orphaned chunks
+// removed by DeleteSessionCalls.
+type DeleteSessionResult struct {
+	DeletedCalls int64 `json:"deleted_calls"`
+	PrunedChunks int64 `json:"pruned_chunks"`
 }
 
 // HeadersFromMap builds an http.Header from a single-value header map.
