@@ -922,6 +922,7 @@ func TestRunControlRoutesEnvelopeHardeningAndClosedRuntime(t *testing.T) {
 		{"steer", http.MethodPost, "/api/sessions/" + sess.ID + "/steer", `{"text":"hi"}`},
 		{"abort sess", http.MethodPost, "/api/sessions/" + sess.ID + "/abort", ""},
 		{"abort run", http.MethodPost, "/api/runs/" + run.ID + "/abort", ""},
+		{"resolve action", http.MethodPost, "/api/actions/act_missing/resolve", `{"decision":"accepted"}`},
 	}
 	for _, target := range writeEndpoints {
 		rec403 := serveWriteReq(handler, target, "127.0.0.1:8080", map[string][]string{
@@ -1022,5 +1023,214 @@ func TestRunResponsesPreserveUsageWithoutCostStatus(t *testing.T) {
 		if got.ID != run.ID || !reflect.DeepEqual(got.UsageTotal, usage) {
 			t.Fatalf("run usage = %+v, want %+v", got, usage)
 		}
+	}
+}
+
+func TestResolveActionEndpoint(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	_, rt, handler := newRunControlTestServer(t, nil)
+
+	sess := mustCreateTestSession(t, rt, store.Session{Title: "unknown-resolve"})
+	run, err := rt.Store().CreateRun(ctx, store.Run{
+		SessionID:   sess.ID,
+		ToolProfile: string(core.ToolProfileFull),
+		Status:      store.RunStatusQueued,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	run, err = rt.Store().AcquireRunLease(ctx, run.ID, run.Epoch)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, acts, err := rt.Store().CommitAssistantStepActions(ctx, store.CommitStepActionsParams{
+		RunID:         run.ID,
+		ExpectedEpoch: run.Epoch,
+		StepNo:        1,
+		Message: store.StoredMessage{
+			Role: model.RoleAssistant,
+			Content: []model.ContentBlock{
+				{Type: model.BlockTypeToolUse, ToolUseID: "call_1", ToolName: "write"},
+				{Type: model.BlockTypeToolUse, ToolUseID: "call_2", ToolName: "write"},
+				{Type: model.BlockTypeToolUse, ToolUseID: "call_3", ToolName: "write"},
+				{Type: model.BlockTypeToolUse, ToolUseID: "call_4", ToolName: "read"},
+				{Type: model.BlockTypeToolUse, ToolUseID: "call_5", ToolName: "bash"},
+			},
+		},
+		Actions: []store.Action{
+			{ToolUseID: "call_1", ToolName: "write", ResolvedTarget: "a.txt", ArgsJSON: json.RawMessage(`{"path":"a.txt"}`), SideEffect: true},
+			{ToolUseID: "call_2", ToolName: "write", ResolvedTarget: "b.txt", ArgsJSON: json.RawMessage(`{"path":"b.txt"}`), SideEffect: true},
+			{ToolUseID: "call_3", ToolName: "write", ResolvedTarget: "c.txt", ArgsJSON: json.RawMessage(`{"path":"c.txt"}`), SideEffect: true},
+			{ToolUseID: "call_4", ToolName: "read", ResolvedTarget: "d.txt", ArgsJSON: json.RawMessage(`{"path":"d.txt"}`), SideEffect: false},
+			{ToolUseID: "call_5", ToolName: "bash", ResolvedTarget: "echo hi", ArgsJSON: json.RawMessage(`{"command":"echo hi"}`), SideEffect: true},
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	transitionAction := func(act store.Action, states ...store.ActionState) store.Action {
+		t.Helper()
+		cur := act
+		for _, to := range states {
+			var err error
+			cur, err = rt.Store().TransitionActionState(ctx, store.TransitionActionParams{
+				ActionID:      cur.ID,
+				ExpectedEpoch: run.Epoch,
+				ToState:       to,
+				ErrorMessage:  "interrupted",
+			})
+			if err != nil {
+				t.Fatalf("TransitionActionState(%s -> %s): %v", cur.ID, to, err)
+			}
+		}
+		return cur
+	}
+
+	actAccept := transitionAction(acts[0], store.ActionStateRunning, store.ActionStateUnknown)
+	actDiscard := transitionAction(acts[1], store.ActionStateRunning, store.ActionStateUnknown)
+	actDefaultNote := transitionAction(acts[2], store.ActionStateRunning, store.ActionStateUnknown)
+	actPending := acts[3]
+	actRunning := transitionAction(acts[4], store.ActionStateRunning)
+
+	// Subscribe to EventBus before resolving to verify EventActionUpdated broadcasts.
+	sub, err := rt.Events().Subscribe(ctx, core.SubscribeOptions{SessionID: sess.ID, BufferSize: 32})
+	if err != nil {
+		t.Fatalf("Subscribe: %v", err)
+	}
+	t.Cleanup(func() { _ = sub.Close() })
+
+	// 1. Strict request body and path validation -> 400 invalid_input.
+	invalidBodies := []struct {
+		name      string
+		body      string
+		wantField string
+	}{
+		{name: "empty body", body: ""},
+		{name: "top-level null", body: "null"},
+		{name: "malformed json", body: "{"},
+		{name: "unknown field", body: `{"decision":"accepted","extra":true}`},
+		{name: "trailing token", body: `{"decision":"accepted"}{}`},
+		{name: "missing decision", body: `{"note":"ok"}`, wantField: "decision"},
+		{name: "null decision", body: `{"decision":null}`, wantField: "decision"},
+		{name: "empty decision", body: `{"decision":""}`, wantField: "decision"},
+		{name: "whitespace padded decision", body: `{"decision":" accepted "}`, wantField: "decision"},
+		{name: "uppercase decision", body: `{"decision":"ACCEPTED"}`, wantField: "decision"},
+		{name: "unsupported decision", body: `{"decision":"retry"}`, wantField: "decision"},
+		{name: "wrong decision type", body: `{"decision":123}`, wantField: "decision"},
+		{name: "null note", body: `{"decision":"accepted","note":null}`, wantField: "note"},
+		{name: "nul byte in note", body: `{"decision":"accepted","note":"bad\u0000note"}`, wantField: "note"},
+	}
+	for _, tc := range invalidBodies {
+		rec := doSessionRequest(handler, http.MethodPost, "/api/actions/"+actAccept.ID+"/resolve", tc.body)
+		env := assertAPIError(t, rec, http.StatusBadRequest, ErrCodeInvalidInput)
+		assertSnapshotHeaders(t, rec)
+		if tc.wantField != "" && env.Error.Details["field"] != tc.wantField {
+			t.Fatalf("%s: details = %v, want field=%q", tc.name, env.Error.Details, tc.wantField)
+		}
+	}
+
+	// Invalid action_id path parameter -> 400 invalid_input.
+	recBadID := doSessionRequest(handler, http.MethodPost, "/api/actions/bad%20id/resolve", `{"decision":"accepted"}`)
+	envBadID := assertAPIError(t, recBadID, http.StatusBadRequest, ErrCodeInvalidInput)
+	if envBadID.Error.Details["field"] != "action_id" {
+		t.Fatalf("bad action_id details = %v, want field=action_id", envBadID.Error.Details)
+	}
+
+	// Wrong HTTP method -> 405 method_not_allowed.
+	rec405 := doSessionRequest(handler, http.MethodGet, "/api/actions/"+actAccept.ID+"/resolve", "")
+	assertAPIError(t, rec405, http.StatusMethodNotAllowed, ErrCodeMethodNotAllowed)
+
+	// 2. Non-existent action -> 404 not_found.
+	rec404 := doSessionRequest(handler, http.MethodPost, "/api/actions/act_does_not_exist/resolve", `{"decision":"accepted"}`)
+	assertAPIError(t, rec404, http.StatusNotFound, ErrCodeNotFound)
+
+	// 3. Non-UNKNOWN actions (pending, running) -> 409 invalid_transition.
+	for _, nonUnknown := range []store.Action{actPending, actRunning} {
+		rec := doSessionRequest(handler, http.MethodPost, "/api/actions/"+nonUnknown.ID+"/resolve", `{"decision":"accepted"}`)
+		assertAPIError(t, rec, http.StatusConflict, ErrCodeInvalidTransition)
+	}
+
+	// 4. Resolve UNKNOWN -> ACCEPTED with custom note.
+	recAccept := doSessionRequest(handler, http.MethodPost, "/api/actions/"+actAccept.ID+"/resolve", `{"decision":"accepted","note":"  verified output on disk  "}`)
+	if recAccept.Code != http.StatusOK {
+		t.Fatalf("resolve accepted status = %d body=%s", recAccept.Code, recAccept.Body.String())
+	}
+	assertSnapshotHeaders(t, recAccept)
+	gotAccept := decodeBodyJSON[actionResponse](t, recAccept)
+	if gotAccept.ID != actAccept.ID || gotAccept.State != store.ActionStateAccepted || gotAccept.ResultIsError {
+		t.Fatalf("accepted action DTO = %+v", gotAccept)
+	}
+	if gotAccept.ResultSummary != "verified output on disk" || gotAccept.ErrorMessage != "" || gotAccept.ResultContent != "verified output on disk" {
+		t.Fatalf("accepted action fields = %+v", gotAccept)
+	}
+	if gotAccept.ResultMetadata["resolution_decision"] != "accepted" ||
+		gotAccept.ResultMetadata["resolution_note"] != "verified output on disk" ||
+		gotAccept.ResultMetadata["resolved_at"] == "" {
+		t.Fatalf("accepted action metadata = %+v", gotAccept.ResultMetadata)
+	}
+
+	// Repeating resolution on already-ACCEPTED action -> 409 invalid_transition.
+	recRepeatAccept := doSessionRequest(handler, http.MethodPost, "/api/actions/"+actAccept.ID+"/resolve", `{"decision":"discarded"}`)
+	assertAPIError(t, recRepeatAccept, http.StatusConflict, ErrCodeInvalidTransition)
+
+	// 5. Resolve UNKNOWN -> BLOCKED (discarded) with custom note.
+	recDiscard := doSessionRequest(handler, http.MethodPost, "/api/actions/"+actDiscard.ID+"/resolve", `{"decision":"discarded","note":"reverted partial edit"}`)
+	if recDiscard.Code != http.StatusOK {
+		t.Fatalf("resolve discarded status = %d body=%s", recDiscard.Code, recDiscard.Body.String())
+	}
+	gotDiscard := decodeBodyJSON[actionResponse](t, recDiscard)
+	if gotDiscard.ID != actDiscard.ID || gotDiscard.State != store.ActionStateBlocked || !gotDiscard.ResultIsError {
+		t.Fatalf("discarded action DTO = %+v", gotDiscard)
+	}
+	if gotDiscard.ErrorMessage != "reverted partial edit" || gotDiscard.ResultSummary != "" || gotDiscard.ResultContent != "reverted partial edit" {
+		t.Fatalf("discarded action fields = %+v", gotDiscard)
+	}
+	if gotDiscard.ResultMetadata["resolution_decision"] != "discarded" ||
+		gotDiscard.ResultMetadata["resolution_note"] != "reverted partial edit" ||
+		gotDiscard.ResultMetadata["resolved_at"] == "" {
+		t.Fatalf("discarded action metadata = %+v", gotDiscard.ResultMetadata)
+	}
+
+	// Repeating resolution on already-BLOCKED action -> 409 invalid_transition.
+	recRepeatDiscard := doSessionRequest(handler, http.MethodPost, "/api/actions/"+actDiscard.ID+"/resolve", `{"decision":"accepted"}`)
+	assertAPIError(t, recRepeatDiscard, http.StatusConflict, ErrCodeInvalidTransition)
+
+	// 6. Resolve UNKNOWN -> ACCEPTED with omitted note uses default summary and omits resolution_note.
+	recDef := doSessionRequest(handler, http.MethodPost, "/api/actions/"+actDefaultNote.ID+"/resolve", `{"decision":"accepted"}`)
+	if recDef.Code != http.StatusOK {
+		t.Fatalf("resolve default note status = %d body=%s", recDef.Code, recDef.Body.String())
+	}
+	gotDef := decodeBodyJSON[actionResponse](t, recDef)
+	if gotDef.State != store.ActionStateAccepted || gotDef.ResultSummary == "" {
+		t.Fatalf("default-note resolved action = %+v", gotDef)
+	}
+	if _, hasNote := gotDef.ResultMetadata["resolution_note"]; hasNote {
+		t.Fatalf("expected resolution_note omitted when note is empty, got %+v", gotDef.ResultMetadata)
+	}
+
+	// 7. Verify all three resolutions published EventActionUpdated via EventBus.
+	seenResolved := map[string]store.ActionState{}
+	deadline := time.After(2 * time.Second)
+	for len(seenResolved) < 3 {
+		select {
+		case ev := <-sub.Events():
+			if ev.Type != core.EventActionUpdated {
+				continue
+			}
+			var data core.ActionEventData
+			if err := json.Unmarshal(ev.Data, &data); err != nil {
+				t.Fatalf("unmarshal ActionEventData: %v", err)
+			}
+			seenResolved[data.ActionID] = data.State
+		case <-deadline:
+			t.Fatalf("timed out waiting for EventActionUpdated broadcasts, got %+v", seenResolved)
+		}
+	}
+	if seenResolved[actAccept.ID] != store.ActionStateAccepted ||
+		seenResolved[actDiscard.ID] != store.ActionStateBlocked ||
+		seenResolved[actDefaultNote.ID] != store.ActionStateAccepted {
+		t.Fatalf("broadcast states = %+v", seenResolved)
 	}
 }

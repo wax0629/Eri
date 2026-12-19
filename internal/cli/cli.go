@@ -8,6 +8,7 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"math"
 	"net"
 	"net/http"
 	"os"
@@ -69,19 +70,27 @@ func runServe(ctx context.Context, args []string, stdout, stderr io.Writer) (cod
 
 	homeFlag := fs.String("home", "", "override runtime home directory (default $ERI_HOME or ~/.eri)")
 	addrFlag := fs.String("addr", defaultListenAddr, "HTTP listen address")
+	maxStepsFlag := fs.Int("max-steps", 0, "optional explicit maximum steps per Run (> 0; default 0 unlimited)")
+	maxBudgetFlag := fs.Float64("max-budget", 0, "optional explicit maximum USD budget per Run (> 0; default 0 unlimited)")
 
 	if err := fs.Parse(args); err != nil {
 		return 2
 	}
 
-	homeExplicit := false
+	visited := make(map[string]bool, 4)
 	fs.Visit(func(f *flag.Flag) {
-		if f.Name == "home" {
-			homeExplicit = true
-		}
+		visited[f.Name] = true
 	})
-	if homeExplicit && strings.TrimSpace(*homeFlag) == "" {
+	if visited["home"] && strings.TrimSpace(*homeFlag) == "" {
 		_, _ = fmt.Fprintln(stderr, "flag --home requires a non-empty directory path")
+		return 2
+	}
+	if visited["max-steps"] && *maxStepsFlag <= 0 {
+		_, _ = fmt.Fprintln(stderr, "flag --max-steps must be a positive integer")
+		return 2
+	}
+	if visited["max-budget"] && (math.IsNaN(*maxBudgetFlag) || math.IsInf(*maxBudgetFlag, 0) || *maxBudgetFlag <= 0) {
+		_, _ = fmt.Fprintln(stderr, "flag --max-budget must be a positive finite USD amount")
 		return 2
 	}
 
@@ -112,7 +121,15 @@ func runServe(ctx context.Context, args []string, stdout, stderr io.Writer) (cod
 		}
 	}
 	ready := make(chan struct{})
-	host, err = NewHostRuntime(homeDir, core.WithSchedulerLock(schedLock), core.WithSchedulerReady(ready))
+	var hostOpts HostOptions
+	if *maxBudgetFlag > 0 {
+		hostOpts.WatchdogConfig.MaxBudgetUSD = *maxBudgetFlag
+	}
+	rtOpts := []core.Option{core.WithSchedulerLock(schedLock), core.WithSchedulerReady(ready)}
+	if *maxStepsFlag > 0 {
+		rtOpts = append(rtOpts, core.WithMaxSteps(*maxStepsFlag))
+	}
+	host, err = NewHostRuntimeWithOptions(homeDir, hostOpts, rtOpts...)
 	if err != nil {
 		_, _ = fmt.Fprintf(stderr, "init runtime failed: %v\n", err)
 		return 1

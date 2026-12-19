@@ -604,6 +604,23 @@ func TestRunServeFailureLeavesNoServerJSONAndReleasesLock(t *testing.T) {
 			t.Fatalf("serve --home '' code = %d, want 2 (stderr=%q)", code, stderr.String())
 		}
 	})
+
+	t.Run("invalid --max-steps and --max-budget flags are rejected", func(t *testing.T) {
+		t.Parallel()
+		for _, args := range [][]string{
+			{"serve", "--max-steps", "0"},
+			{"serve", "--max-steps", "-2"},
+			{"serve", "--max-budget", "0"},
+			{"serve", "--max-budget", "-1.5"},
+			{"serve", "--max-budget", "NaN"},
+			{"serve", "--max-budget", "Inf"},
+		} {
+			var stdout, stderr bytes.Buffer
+			if code := cli.Run(context.Background(), args, &stdout, &stderr); code != 2 {
+				t.Fatalf("serve %v code = %d, want 2 (stderr=%q)", args, code, stderr.String())
+			}
+		}
+	})
 }
 
 func hasRestartFrame(body []byte) bool {

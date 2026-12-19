@@ -10,6 +10,7 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"math"
 	"net"
 	"net/http"
 	"os"
@@ -26,13 +27,15 @@ import (
 
 const (
 	runUsageText = `Usage:
-  eri run [--home <dir>] [--session <id>] [--project <id>] [--model <ref>] [--json] [<prompt>]
+  eri run [--home <dir>] [--session <id>] [--project <id>] [--model <ref>] [--max-steps <n>] [--max-budget <usd>] [--json] [<prompt>]
 Flags:
-  --home <dir>      override runtime home directory (default $ERI_HOME or ~/.eri)
-  --session <id>    continue an existing session instead of creating a new one
-  --project <id>    associate a newly created session with a project ID
-  --model <ref>     initial active model for a new session (must match existing session if --session is set)
-  --json            stream core events as NDJSON
+  --home <dir>        override runtime home directory (default $ERI_HOME or ~/.eri)
+  --session <id>      continue an existing session instead of creating a new one
+  --project <id>      associate a newly created session with a project ID
+  --model <ref>       initial active model for a new session (must match existing session if --session is set)
+  --max-steps <n>     optional explicit maximum steps per Run (> 0; standalone mode only)
+  --max-budget <usd>  optional explicit maximum USD budget per Run (> 0; standalone mode only)
+  --json              stream core events as NDJSON
 `
 	healthProbeTimeout    = 1 * time.Second
 	abortWaitTimeout      = 5 * time.Second
@@ -41,12 +44,14 @@ Flags:
 )
 
 type runOptions struct {
-	home       string
-	sessionID  string
-	projectID  string
-	modelRef   string
-	jsonOutput bool
-	prompt     string
+	home         string
+	sessionID    string
+	projectID    string
+	modelRef     string
+	maxSteps     int
+	maxBudgetUSD float64
+	jsonOutput   bool
+	prompt       string
 }
 
 func runRun(ctx context.Context, args []string, stdin io.Reader, stdout, stderr io.Writer) int {
@@ -108,9 +113,11 @@ func parseRunArgs(ctx context.Context, args []string, stdin io.Reader, stderr io
 	fs.StringVar(&opts.sessionID, "session", "", "")
 	fs.StringVar(&opts.projectID, "project", "", "")
 	fs.StringVar(&opts.modelRef, "model", "", "")
+	fs.IntVar(&opts.maxSteps, "max-steps", 0, "")
+	fs.Float64Var(&opts.maxBudgetUSD, "max-budget", 0, "")
 	fs.BoolVar(&opts.jsonOutput, "json", false, "")
 
-	positional, err := parseInterleavedFlagsGuard(fs, args, "home", "session", "project", "model")
+	positional, err := parseInterleavedFlagsGuard(fs, args, "home", "session", "project", "model", "max-steps", "max-budget")
 	if err != nil {
 		if errors.Is(err, flag.ErrHelp) {
 			return runOptions{}, true, nil
@@ -118,7 +125,7 @@ func parseRunArgs(ctx context.Context, args []string, stdin io.Reader, stderr io
 		return runOptions{}, false, errFlagHandled
 	}
 
-	visited := make(map[string]bool, 5)
+	visited := make(map[string]bool, 7)
 	fs.Visit(func(f *flag.Flag) { visited[f.Name] = true })
 
 	opts.home = strings.TrimSpace(opts.home)
@@ -141,6 +148,12 @@ func parseRunArgs(ctx context.Context, args []string, stdin io.Reader, stderr io
 		if err := validateModelRefSyntax(opts.modelRef); err != nil {
 			return runOptions{}, false, fmt.Errorf("flag --model: %w", err)
 		}
+	}
+	if visited["max-steps"] && opts.maxSteps <= 0 {
+		return runOptions{}, false, errors.New("flag --max-steps must be a positive integer")
+	}
+	if visited["max-budget"] && (math.IsNaN(opts.maxBudgetUSD) || math.IsInf(opts.maxBudgetUSD, 0) || opts.maxBudgetUSD <= 0) {
+		return runOptions{}, false, errors.New("flag --max-budget must be a positive finite USD amount")
 	}
 
 	prompt, err := readRunPrompt(ctx, positional, stdin)
@@ -309,6 +322,10 @@ func checkServerInstanceMatch(expected, actual string) error {
 }
 
 func runViaServer(ctx context.Context, baseURL, expectedInstanceID string, opts runOptions, stdout, stderr io.Writer) int {
+	if opts.maxSteps > 0 || opts.maxBudgetUSD > 0 {
+		_, _ = fmt.Fprintln(stderr, "flags --max-steps and --max-budget are only supported in standalone mode; configure them on eri serve instead")
+		return 1
+	}
 	client := newCLIAPIClient(baseURL)
 
 	var (
@@ -856,13 +873,20 @@ func runStandalone(ctx context.Context, absHome string, opts runOptions, stdout,
 		}
 	}()
 
+	var hostOpts HostOptions
+	if opts.maxBudgetUSD > 0 {
+		hostOpts.WatchdogConfig.MaxBudgetUSD = opts.maxBudgetUSD
+	}
 	rtOpts := []core.Option{
 		core.WithSchedulerLock(schedLock),
 		core.WithSchedulerSession(targetSessionID),
 		core.WithWorkerCount(1),
 	}
+	if opts.maxSteps > 0 {
+		rtOpts = append(rtOpts, core.WithMaxSteps(opts.maxSteps))
+	}
 	rtOpts = append(rtOpts, extraOpts...)
-	host, err = NewHostRuntime(absHome, rtOpts...)
+	host, err = NewHostRuntimeWithOptions(absHome, hostOpts, rtOpts...)
 	if err != nil {
 		_, _ = fmt.Fprintf(stderr, "init runtime failed: %v\n", err)
 		return 1

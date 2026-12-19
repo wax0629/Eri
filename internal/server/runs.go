@@ -131,6 +131,11 @@ type runActionsResponse struct {
 	Actions []actionResponse `json:"actions"`
 }
 
+type resolveActionRequest struct {
+	Decision patchField[string] `json:"decision"`
+	Note     patchField[string] `json:"note"`
+}
+
 func (s *Server) registerRunRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("POST /api/sessions/{session_id}/messages", s.handleSendSessionMessage)
 	mux.HandleFunc("GET /api/inbox/{event_id}", s.handleGetInboxEvent)
@@ -144,6 +149,7 @@ func (s *Server) registerRunRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("GET /api/runs/{run_id}", s.handleGetRun)
 	mux.HandleFunc("POST /api/runs/{run_id}/abort", s.handleAbortRun)
 	mux.HandleFunc("GET /api/runs/{run_id}/actions", s.handleListRunActions)
+	mux.HandleFunc("POST /api/actions/{action_id}/resolve", s.handleResolveAction)
 }
 
 func (s *Server) handleSendSessionMessage(w http.ResponseWriter, r *http.Request) {
@@ -469,6 +475,47 @@ func (s *Server) handleListRunActions(w http.ResponseWriter, r *http.Request) {
 		RunID:   run.ID,
 		Actions: dtos,
 	})
+}
+
+func (s *Server) handleResolveAction(w http.ResponseWriter, r *http.Request) {
+	actionID, err := pathIDParam(r, "action_id")
+	if err != nil {
+		writeAPIError(w, err)
+		return
+	}
+	req, err := decodeJSONObject[resolveActionRequest](w, r)
+	if err != nil {
+		writeAPIError(w, err)
+		return
+	}
+	if !req.Decision.set || req.Decision.null {
+		writeAPIError(w, invalidFieldError("decision", "decision is required and must be \"accepted\" or \"discarded\""))
+		return
+	}
+	decision := core.UnknownActionDecision(req.Decision.value)
+	if !decision.IsValid() {
+		writeAPIError(w, invalidFieldError("decision", "decision must be \"accepted\" or \"discarded\""))
+		return
+	}
+	if req.Note.set && req.Note.null {
+		writeAPIError(w, invalidFieldError("note", "note must not be null"))
+		return
+	}
+	if strings.ContainsRune(req.Note.value, '\x00') {
+		writeAPIError(w, invalidFieldError("note", "note must not contain NUL bytes"))
+		return
+	}
+
+	updated, err := s.runtime.ResolveUnknownAction(r.Context(), core.ResolveUnknownActionParams{
+		ActionID: actionID,
+		Decision: decision,
+		Note:     req.Note.value,
+	})
+	if err != nil {
+		writeAPIError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, toActionResponse(updated))
 }
 
 func pathIDParam(r *http.Request, name string) (string, error) {

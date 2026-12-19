@@ -30,6 +30,7 @@ import (
 	"github.com/wax0629/eri/pkg/core"
 	"github.com/wax0629/eri/pkg/core/model"
 	"github.com/wax0629/eri/pkg/core/store"
+	"github.com/wax0629/eri/pkg/modules/reliability"
 	"github.com/wax0629/eri/pkg/modules/web"
 	"github.com/wax0629/eri/pkg/modules/workspace"
 )
@@ -169,7 +170,7 @@ func waitE2ERunTerminalWithTimeout(t *testing.T, api *e2eAPIClient, sessionID, e
 }
 
 // TestE2EPreview2CodingLoopWorktreeBashGit exercises the complete Preview 2 offline $0 coding loop:
-//  1. Real `eri serve` declares ["core", "pkg/modules/web", "pkg/modules/workspace"] and mounts
+//  1. Real `eri serve` declares ["core", "pkg/modules/reliability", "pkg/modules/web", "pkg/modules/workspace"] and mounts
 //     Git, Worktree, and Tasks endpoints;
 //  2. ReplayProvider + isolated managed Git worktree: read failing test -> bash reproduces failure ->
 //     edit fixes code -> bash re-runs `go test ./...` and passes while keeping main repo untouched;
@@ -215,7 +216,7 @@ func TestE2EPreview2CodingLoopWorktreeBashGit(t *testing.T) {
 		api := newE2EAPIClient("http://" + ep.Addr)
 		rawCaps, _ := api.doJSON(t, http.MethodGet, "/api/capabilities", nil, http.StatusOK)
 		caps := mustDecodeJSON[server.Capabilities](t, rawCaps)
-		wantMods := []string{"core", web.CapabilityModule, workspace.CapabilityModule}
+		wantMods := []string{"core", reliability.CapabilityModule, web.CapabilityModule, workspace.CapabilityModule}
 		if !slices.Equal(caps.Modules, wantMods) {
 			t.Fatalf("real eri serve GET /api/capabilities modules = %v, want %v", caps.Modules, wantMods)
 		}
@@ -316,6 +317,13 @@ func TestE2EPreview2CodingLoopWorktreeBashGit(t *testing.T) {
 					{Type: model.StreamEventDone, StopReason: model.StopReasonStop},
 				},
 			},
+			// Run 2 Step 3: confirm blocker in response to CompletionChecker follow-up (converges on unchanged gap).
+			{
+				Events: []model.StreamEvent{
+					{Type: model.StreamEventTextDelta, Delta: "Blocker: dedicated worktree is missing on disk; refusing fallback."},
+					{Type: model.StreamEventDone, StopReason: model.StopReasonStop},
+				},
+			},
 		}),
 	}
 
@@ -363,7 +371,7 @@ func TestE2EPreview2CodingLoopWorktreeBashGit(t *testing.T) {
 	// 1. Capabilities check.
 	rawCaps, _ := api.doJSON(t, http.MethodGet, "/api/capabilities", nil, http.StatusOK)
 	caps := mustDecodeJSON[server.Capabilities](t, rawCaps)
-	wantMods := []string{"core", web.CapabilityModule, workspace.CapabilityModule}
+	wantMods := []string{"core", reliability.CapabilityModule, web.CapabilityModule, workspace.CapabilityModule}
 	if !slices.Equal(caps.Modules, wantMods) {
 		t.Fatalf("GET /api/capabilities modules = %v, want %v", caps.Modules, wantMods)
 	}
@@ -513,8 +521,8 @@ func TestE2EPreview2CodingLoopWorktreeBashGit(t *testing.T) {
 
 	// 7. Invariant #5: Layer 1 system prompt and sorted 6 tools stay byte-identical across all turns.
 	reqs := replay.Requests()
-	if len(reqs) != 7 {
-		t.Fatalf("observed %d LLM requests, want 7", len(reqs))
+	if len(reqs) != 8 {
+		t.Fatalf("observed %d LLM requests, want 8", len(reqs))
 	}
 	wantToolOrder := []string{"bash", "edit", "read", "search", "task", "write"}
 	var baselineTools []byte
@@ -1048,6 +1056,13 @@ func TestE2EWebSearchAndReadOfflineResearchLoop(t *testing.T) {
 		{
 			Events: []model.StreamEvent{
 				{Type: model.StreamEventTextDelta, Delta: "Web research completed with verified sources and failure attributions."},
+				{Type: model.StreamEventDone, StopReason: model.StopReasonStop},
+			},
+		},
+		// Step 6: confirm expected external URL errors in response to CompletionChecker follow-up.
+		{
+			Events: []model.StreamEvent{
+				{Type: model.StreamEventTextDelta, Delta: "Blocker: /missing (404), /slow (timeout), and /binary.bin (unsupported media) are non-recoverable external errors."},
 				{Type: model.StreamEventDone, StopReason: model.StopReasonStop},
 			},
 		},
