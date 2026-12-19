@@ -29,6 +29,7 @@ Eri 是零 CGO 的单二进制 Go Agent 微内核（SDK 与 Runtime），提供�
 ## 工程边界
 
 - 设计提案、评审记录和临时计划留在 GitHub Issues。#5、#6、#7 保持常开，只用 `Refs` 引用。仅完整解决具体执行子 Issue 时用 `Closes`。
+- 文档防漂移按写入边界分工：`docs/api/`、包内 `doc.go` 与 CLI 说明由对应任务在同 PR 同步（受 `scripts/checkdocs` 门禁校验）；父 Issue 进度表由合入后的 `tracking-sync` 单一写入者自动刷新，不在开发 PR 中手改；`README.md` 仅在 Slice/Preview 关单收口时统一更新。
 - 主仓库保持在干净的 `main`，不在主分支开发或直接推送。每个 PR 独占 `.worktrees/pr<N>-<slug>`，不改动其他并行工作树。
 - 公开 Go 包只放在 `pkg/`。依赖从上层指向下层，基础到入口依次为 `pkg/core/model` → `pkg/core/store` → `pkg/core`（含工具契约）→ 平级 `pkg/tools` 与八个 `pkg/modules/*` → `internal/{cli,server,webui,builtin}` → `cmd/eri`。具体白名单见 [checkdeps](scripts/checkdeps/)。
 - `pkg/core` 通过 `core.WithTools` 与 `core.Option` 接入工具与模块，不导入 `pkg/tools` 或 `pkg/modules/*`。`pkg/tools` 与各 `pkg/modules/*` 保持 Headless，不互相导入、不跨模块导入且不依赖 `internal/*`。生产代码不引入 `internal/testkit`。`cmd/eri/main.go` 只做入口装配。
@@ -41,4 +42,4 @@ Eri 是零 CGO 的单二进制 Go Agent 微内核（SDK 与 Runtime），提供�
 
 提交 PR 前在本工作树通过 `task check` 和 `git diff --check`。覆盖率下限为 `pkg/core/...` 80%，`pkg/tools/...`、`pkg/modules/...` 与 `internal/{cli,server,builtin}` 70%。报告实际结果和未验证项，偶发失败需查明原因。
 
-用 `task` 查看命令。`task dev:api` 启动隔离后端，`task dev` 用于全栈联调，`task build:api` 与 `task build` 分别验证两条构建路径。
+用 `task` 查看命令。`task status` 一键聚合远端 Slice 进度、本地工作树与模块代码实装率（支持 `-- --json` / `--offline`）；`task dev:api` 启动隔离后端，`task dev` 用于全栈联调，`task build:api` 与 `task build` 分别验证两条构建路径。

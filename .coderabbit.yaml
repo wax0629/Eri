@@ -27,6 +27,7 @@ reviews:
         重点审查：
         1. 纯 Headless（零 UI 假设）、仅依赖 pkg/core/... 与自身子树（禁引 pkg/modules/* 与 internal/*）、目标级 CallClassifier 分类与错误链使用 errors.Is/errors.As。
         2. 业务合理性与简洁度（反过度设计/防御）：排查脱离当前需求的冗余抽象、重复造轮子及内部可信路径上的过度防御/静默兜底代码。
+        3. 文档防漂移：若新增或变更标准工具参数、返回结构或约束语义，核查对应包内 doc.go 或对外文档是否同步更新。
     - path: "pkg/modules/**/*.go"
       instructions: |
         重点审查：
@@ -37,6 +38,7 @@ reviews:
         重点审查：
         1. 薄装配与职责边界：确保 CLI/Server/Builtin 仅做入口装配与协议适配，不反向侵入核心领域逻辑，严禁生产代码引用 internal/testkit。
         2. 业务合理性与简洁度（反过度设计/防御）：指出偏离当前需求的过度封装、重复逻辑及内部可信路径上的冗余防御/静默兜底代码。
+        3. 文档防漂移：若修改 internal/server/ 请求响应字段、状态码、SSE 事件或 internal/cli/ 命令参数，核查 docs/api/*.md 与 CLI 帮助文本是否同步更新（不仅是路由名存在，语义也要一致）。
     - path: "**/*_test.go"
       instructions: |
         按仓库 testing-workflow 规范审查测试有效性，重点抓假绿测试与逃逸变异：
