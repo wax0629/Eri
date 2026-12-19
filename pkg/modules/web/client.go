@@ -236,10 +236,13 @@ func WithSearchProvider(p SearchProvider) ClientOption {
 	}
 }
 
-// WithSearchConfig configures the built-in HTTP search provider (Tavily, Brave, SearXNG, generic JSON,
-// keyless DuckDuckGo HTML fallback, or disabled).
+// WithSearchConfig configures the built-in HTTP search provider (auto fallback chain, Tavily,
+// Brave, Exa API/MCP, SearXNG, generic JSON, keyless DuckDuckGo HTML, or disabled).
 func WithSearchConfig(sc SearchConfig) ClientOption {
 	cp := sc
+	if len(sc.Fallbacks) > 0 {
+		cp.Fallbacks = append([]SearchConfig(nil), sc.Fallbacks...)
+	}
 	return func(cfg *clientConfig) error {
 		cfg.searchConfig = &cp
 		return nil
@@ -302,7 +305,7 @@ func WithAllowedCIDRs(cidrs ...string) ClientOption {
 type Client struct {
 	httpClient           *http.Client
 	searchHTTPClient     *http.Client
-	searchTrusted        *trustedOrigin
+	searchTrusted        trustedOriginSet
 	hasProxy             bool
 	allowedCIDRs         []netip.Prefix
 	requestTimeout       time.Duration
@@ -311,6 +314,7 @@ type Client struct {
 	defaultPageMaxBytes  int
 	userAgent            string
 	allowPrivateNetworks bool
+	now                  func() time.Time
 	cache                *pageCache
 	searchProvider       SearchProvider
 }
@@ -318,7 +322,8 @@ type Client struct {
 // NewClient constructs a configured web Client. By default it enforces SSRF blocking on private,
 // loopback, link-local, and reserved addresses, caps redirects at DefaultMaxRedirects, caps response
 // bodies at DefaultMaxBodyBytes, caches extracted pages in a bounded LRU+TTL cache, and uses the
-// built-in keyless DuckDuckGo HTML search fallback unless another provider or SearchConfig is supplied.
+// built-in SearchProviderAuto fallback chain (keyless Exa MCP -> keyless DuckDuckGo HTML) unless
+// another provider or SearchConfig is supplied.
 //
 // Outbound proxy routing is resolved from WithProxyConfig / WithProxyURL when supplied, or otherwise
 // from process proxy environment variables (ERI_WEB_PROXY, HTTPS_PROXY, HTTP_PROXY, ALL_PROXY,
@@ -394,6 +399,7 @@ func NewClient(opts ...ClientOption) (*Client, error) {
 		defaultPageMaxBytes:  cfg.defaultPageMaxBytes,
 		userAgent:            cfg.userAgent,
 		allowPrivateNetworks: cfg.allowPrivateNetworks,
+		now:                  cfg.now,
 		cache: newPageCache(
 			cfg.cacheMaxEntries,
 			cfg.cacheMaxEntryBytes,
@@ -406,7 +412,7 @@ func NewClient(opts ...ClientOption) (*Client, error) {
 	if cfg.searchProvider != nil {
 		c.searchProvider = cfg.searchProvider
 	} else {
-		sc := SearchConfig{Provider: SearchProviderDuckDuckGo}
+		sc := SearchConfig{Provider: SearchProviderAuto}
 		if cfg.searchConfig != nil {
 			sc = *cfg.searchConfig
 		}
@@ -416,13 +422,11 @@ func NewClient(opts ...ClientOption) (*Client, error) {
 		}
 		c.searchProvider = provider
 		// Allow operator-configured explicit search endpoints (e.g. local/LAN/Tailscale SearXNG)
-		// on their exact origin while keeping ReadPage and cross-origin redirects strictly guarded.
+		// on their exact origins while keeping ReadPage and cross-origin redirects strictly guarded.
 		if !cfg.allowPrivateNetworks && provider != nil {
-			if ep := strings.TrimSpace(sc.Endpoint); ep != "" {
-				if origin, originErr := parseTrustedOrigin(ep); originErr == nil {
-					c.searchTrusted = origin
-					c.searchHTTPClient = buildHTTPClient(cfg, origin)
-				}
+			if origins := collectTrustedSearchOrigins(sc); len(origins) > 0 {
+				c.searchTrusted = origins
+				c.searchHTTPClient = buildHTTPClient(cfg, origins)
 			}
 		}
 	}
@@ -430,7 +434,14 @@ func NewClient(opts ...ClientOption) (*Client, error) {
 	return c, nil
 }
 
-func newDefaultTransport(cfg *clientConfig, trusted *trustedOrigin) *http.Transport {
+func (c *Client) nowTime() time.Time {
+	if c != nil && c.now != nil {
+		return c.now()
+	}
+	return time.Now()
+}
+
+func newDefaultTransport(cfg *clientConfig, trusted trustedOriginSet) *http.Transport {
 	dialTimeout := min(cfg.requestTimeout, 10*time.Second)
 	return &http.Transport{
 		Proxy:                 cfg.resolvedProxy.proxyFunc(trusted),
@@ -444,7 +455,7 @@ func newDefaultTransport(cfg *clientConfig, trusted *trustedOrigin) *http.Transp
 	}
 }
 
-func buildHTTPClient(cfg *clientConfig, trusted *trustedOrigin) *http.Client {
+func buildHTTPClient(cfg *clientConfig, trusted trustedOriginSet) *http.Client {
 	checkRedirect := makeCheckRedirect(cfg.maxRedirects, cfg.allowPrivateNetworks, trusted, cfg.allowedCIDRs)
 	if cfg.httpClient != nil {
 		cp := *cfg.httpClient
@@ -633,7 +644,7 @@ func (c *Client) doSearchRequest(
 func (c *Client) doBoundedRequestWithClient(
 	ctx context.Context,
 	hc *http.Client,
-	trusted *trustedOrigin,
+	trusted trustedOriginSet,
 	method string,
 	rawURL string,
 	reqBody io.Reader,

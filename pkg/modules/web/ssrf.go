@@ -111,6 +111,30 @@ func (o *trustedOrigin) matchesHostPort(host, port string) bool {
 	return normalizeHostname(host) == o.host && port == o.port
 }
 
+// trustedOriginSet is an immutable list of operator-configured trusted search origins.
+type trustedOriginSet []*trustedOrigin
+
+func (s trustedOriginSet) matchesURL(u *url.URL) bool {
+	if u == nil {
+		return false
+	}
+	for _, o := range s {
+		if o.matchesURL(u) {
+			return true
+		}
+	}
+	return false
+}
+
+func (s trustedOriginSet) matchesHostPort(host, port string) bool {
+	for _, o := range s {
+		if o.matchesHostPort(host, port) {
+			return true
+		}
+	}
+	return false
+}
+
 func mustParsePrefixes(raw []string) []netip.Prefix {
 	out := make([]netip.Prefix, 0, len(raw))
 	for _, s := range raw {
@@ -123,7 +147,7 @@ func validateHTTPURL(raw string, allowPrivate bool, allowedCIDRs []netip.Prefix)
 	return validateHTTPURLWithTrust(raw, allowPrivate, nil, allowedCIDRs)
 }
 
-func validateHTTPURLWithTrust(raw string, allowPrivate bool, trusted *trustedOrigin, allowedCIDRs []netip.Prefix) (*url.URL, string, error) {
+func validateHTTPURLWithTrust(raw string, allowPrivate bool, trusted trustedOriginSet, allowedCIDRs []netip.Prefix) (*url.URL, string, error) {
 	if !utf8.ValidString(raw) {
 		return nil, "", fmt.Errorf("%w: URL must be valid UTF-8", ErrInvalidURL)
 	}
@@ -151,7 +175,7 @@ func validateHTTPURLWithTrust(raw string, allowPrivate bool, trusted *trustedOri
 	return parsed, cacheKey, nil
 }
 
-func validateParsedHTTPURL(u *url.URL, allowPrivate bool, trusted *trustedOrigin, allowedCIDRs []netip.Prefix) error {
+func validateParsedHTTPURL(u *url.URL, allowPrivate bool, trusted trustedOriginSet, allowedCIDRs []netip.Prefix) error {
 	if u == nil {
 		return fmt.Errorf("%w: URL is nil", ErrInvalidURL)
 	}
@@ -259,7 +283,7 @@ func defaultLookupIP(ctx context.Context, host string) ([]netip.Addr, error) {
 	return net.DefaultResolver.LookupNetIP(ctx, "ip", host)
 }
 
-func newSafeDialContext(allowPrivate bool, trusted *trustedOrigin, proxy *resolvedProxy, allowedCIDRs []netip.Prefix, dialTimeout time.Duration, lookup lookupIPFunc) func(ctx context.Context, network, addr string) (net.Conn, error) {
+func newSafeDialContext(allowPrivate bool, trusted trustedOriginSet, proxy *resolvedProxy, allowedCIDRs []netip.Prefix, dialTimeout time.Duration, lookup lookupIPFunc) func(ctx context.Context, network, addr string) (net.Conn, error) {
 	dialer := &net.Dialer{
 		Timeout:   dialTimeout,
 		KeepAlive: 30 * time.Second,
@@ -363,7 +387,7 @@ func dialFirstAddr(ctx context.Context, dialer *net.Dialer, network, port string
 	return nil, lastErr
 }
 
-func makeCheckRedirect(maxRedirects int, allowPrivate bool, trusted *trustedOrigin, allowedCIDRs []netip.Prefix) func(req *http.Request, via []*http.Request) error {
+func makeCheckRedirect(maxRedirects int, allowPrivate bool, trusted trustedOriginSet, allowedCIDRs []netip.Prefix) func(req *http.Request, via []*http.Request) error {
 	return func(req *http.Request, via []*http.Request) error {
 		if err := validateParsedHTTPURL(req.URL, allowPrivate, trusted, allowedCIDRs); err != nil {
 			return err
