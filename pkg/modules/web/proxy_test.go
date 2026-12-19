@@ -606,7 +606,7 @@ func TestClient_DirectFakeIPBlockedWithActionableGuidance(t *testing.T) {
 				t.Fatalf("%s err = %v, want ErrBlockedHost", tc.name, err)
 			}
 			msg := err.Error()
-			for _, want := range []string{"198.18.0.128", "198.18.0.0/15", web.EnvProxy, "HTTPS_PROXY", "fake-ip-filter", "redir-host"} {
+			for _, want := range []string{"198.18.0.128", "198.18.0.0/15", web.EnvProxy, web.EnvAllowCIDRs, "HTTPS_PROXY", "fake-ip-filter", "redir-host"} {
 				if !strings.Contains(msg, want) {
 					t.Errorf("%s error message missing guidance %q: %s", tc.name, want, msg)
 				}
@@ -691,7 +691,7 @@ func TestClient_ProcessEnvProxyPrecedenceAndDirectOverride(t *testing.T) {
 		}
 	})
 
-	t.Run("eri_web_proxy_direct_ignores_standard_proxy", func(t *testing.T) {
+	t.Run("eri_web_proxy_direct_ignores_standard_and_system_proxy", func(t *testing.T) {
 		clearProxyEnv(t)
 		t.Setenv("HTTP_PROXY", fx.proxySrv.URL)
 		t.Setenv("HTTPS_PROXY", fx.proxySrv.URL)
@@ -701,7 +701,118 @@ func TestClient_ProcessEnvProxyPrecedenceAndDirectOverride(t *testing.T) {
 		if !got.Direct || got.HTTPProxy != "" || got.HTTPSProxy != "" {
 			t.Fatalf("ProxyConfigFromEnv() = %+v, want Direct=true", got)
 		}
+		gotSys := web.ProxyConfigFromEnvOrSystem()
+		if !gotSys.Direct || gotSys.HTTPProxy != "" || gotSys.HTTPSProxy != "" {
+			t.Fatalf("ProxyConfigFromEnvOrSystem() = %+v, want Direct=true", gotSys)
+		}
 	})
+}
+
+func TestClient_AllowedCIDRsSupportsFakeIPAndPreservesOtherSSRFGuards(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+
+	// 1) Invalid CIDR / IP entries fail construction cleanly with ErrInvalidConfig.
+	for _, bad := range [][]string{
+		{""},
+		{"not-a-cidr"},
+		{"198.18.0.0/99"},
+	} {
+		if _, err := web.NewClient(web.WithAllowedCIDRs(bad...)); !errors.Is(err, web.ErrInvalidConfig) {
+			t.Fatalf("NewClient(WithAllowedCIDRs(%v)) err = %v, want ErrInvalidConfig", bad, err)
+		}
+	}
+
+	// 2) AllowedCIDRsFromEnvWithLookup parses comma-separated entries cleanly.
+	parsed := web.AllowedCIDRsFromEnvWithLookup(func(k string) string {
+		if k == web.EnvAllowCIDRs {
+			return " 198.18.0.0/15 , 10.20.30.40 "
+		}
+		return ""
+	})
+	if len(parsed) != 2 || parsed[0] != "198.18.0.0/15" || parsed[1] != "10.20.30.40" {
+		t.Fatalf("AllowedCIDRsFromEnvWithLookup() = %v", parsed)
+	}
+
+	// 3) Allowing a specific loopback IP (127.0.0.1/32) via WithAllowedCIDRs lets a local httptest
+	// server be reached directly while still blocking localhost, *.local, RFC1918, metadata,
+	// 198.18.0.0/15, and redirects to non-exempt private IPs.
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/ok":
+			w.Header().Set("Content-Type", "text/html; charset=utf-8")
+			_, _ = io.WriteString(w, `<html><head><title>CIDR Allowed</title></head><body><p>Reached via allowed CIDR.</p></body></html>`)
+		case "/redir-metadata":
+			http.Redirect(w, r, "http://169.254.169.254/latest/meta-data/", http.StatusFound)
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	t.Cleanup(srv.Close)
+
+	cidrClient, err := web.NewClient(
+		web.WithProxyConfig(web.ProxyConfig{Direct: true}),
+		web.WithAllowedCIDRs("127.0.0.1/32", "198.18.0.0/15"),
+		web.WithLookupIP(func(_ context.Context, host string) ([]netip.Addr, error) {
+			switch host {
+			case "fakeip-public.example":
+				return []netip.Addr{netip.MustParseAddr("127.0.0.1")}, nil
+			case "metadata-rebind.example":
+				return []netip.Addr{netip.MustParseAddr("169.254.169.254")}, nil
+			default:
+				return []netip.Addr{netip.MustParseAddr("10.0.0.1")}, nil
+			}
+		}),
+	)
+	if err != nil {
+		t.Fatalf("NewClient(WithAllowedCIDRs): %v", err)
+	}
+	t.Cleanup(func() { _ = cidrClient.Close(ctx) })
+
+	// Direct IP literal and DNS-resolved host inside the allowed CIDR succeed.
+	res, err := cidrClient.ReadPage(ctx, web.ReadPageRequest{URL: srv.URL + "/ok"})
+	if err != nil || res.Title != "CIDR Allowed" {
+		t.Fatalf("ReadPage(allowed CIDR) = (%+v, %v)", res, err)
+	}
+	_, port, _ := net.SplitHostPort(strings.TrimPrefix(srv.URL, "http://"))
+	resDNS, err := cidrClient.ReadPage(ctx, web.ReadPageRequest{URL: "http://fakeip-public.example:" + port + "/ok"})
+	if err != nil || resDNS.Title != "CIDR Allowed" {
+		t.Fatalf("ReadPage(DNS -> allowed CIDR) = (%+v, %v)", resDNS, err)
+	}
+
+	// Non-exempt private/link-local targets, localhost/.local/.internal hostnames, DNS rebinding to
+	// metadata IP, and redirects to metadata IP all remain strictly blocked.
+	for _, blocked := range []string{
+		"http://localhost:" + port + "/ok",
+		"http://service.local/health",
+		"http://metadata.internal/latest",
+		"http://10.0.0.1/",
+		"http://192.168.1.1/",
+		"http://169.254.169.254/latest/meta-data/",
+		"http://metadata-rebind.example/test",
+		srv.URL + "/redir-metadata",
+	} {
+		if _, err := cidrClient.ReadPage(ctx, web.ReadPageRequest{URL: blocked}); !errors.Is(err, web.ErrBlockedHost) {
+			t.Fatalf("ReadPage(%q) with limited CIDR allowlist err = %v, want ErrBlockedHost", blocked, err)
+		}
+	}
+
+	// Verify 198.18.0.0/15 exemption specifically unblocks 198.18.0.128 from ErrBlockedHost
+	// (connection fails with timeout/unreachable instead of SSRF block).
+	fakeIPOnlyClient, err := web.NewClient(
+		web.WithProxyConfig(web.ProxyConfig{Direct: true}),
+		web.WithAllowedCIDRs("198.18.0.0/15"),
+		web.WithRequestTimeout(150*time.Millisecond),
+		web.WithLookupIP(func(_ context.Context, _ string) ([]netip.Addr, error) {
+			return []netip.Addr{netip.MustParseAddr("198.18.0.128")}, nil
+		}),
+	)
+	if err != nil {
+		t.Fatalf("NewClient(198.18.0.0/15): %v", err)
+	}
+	if _, err := fakeIPOnlyClient.ReadPage(ctx, web.ReadPageRequest{URL: "http://fakeip-exempt.example/"}); errors.Is(err, web.ErrBlockedHost) {
+		t.Fatalf("198.18.0.128 should be exempt from ErrBlockedHost when 198.18.0.0/15 is allowed, got %v", err)
+	}
 }
 
 func TestClient_ConcurrentProxyAndSSRFRequests(t *testing.T) {

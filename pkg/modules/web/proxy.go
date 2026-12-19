@@ -23,6 +23,10 @@ const (
 	// EnvNoProxy overrides the comma-separated host/CIDR bypass list for outbound web proxy routing
 	// (falls back to NO_PROXY / no_proxy when unset).
 	EnvNoProxy = "ERI_WEB_NO_PROXY"
+	// EnvAllowCIDRs configures an optional comma-separated list of IP addresses or CIDR ranges
+	// explicitly exempted from SSRF IP blocking (e.g. "198.18.0.0/15" when using a local TUN proxy
+	// in Fake-IP mode without configuring an HTTP/HTTPS proxy).
+	EnvAllowCIDRs = "ERI_WEB_ALLOW_CIDRS"
 )
 
 // ProxyConfig configures optional trusted outbound proxy routing for Client.
@@ -47,9 +51,39 @@ func ProxyConfigFromEnv() ProxyConfig {
 }
 
 // ProxyConfigFromEnvWithLookup builds a ProxyConfig using a custom environment lookup function.
+// It inspects environment variables only and never probes OS system proxy settings.
 func ProxyConfigFromEnvWithLookup(lookup func(string) string) ProxyConfig {
-	if lookup == nil {
+	pc, _, _ := proxyConfigFromEnvWithLookup(lookup)
+	return pc
+}
+
+// ProxyConfigFromEnvOrSystem resolves proxy settings from process environment variables first
+// (ERI_WEB_PROXY, HTTP_PROXY, HTTPS_PROXY, ALL_PROXY, ERI_WEB_NO_PROXY, NO_PROXY), falling back
+// to OS system proxy settings (macOS scutil --proxy, Windows Internet Settings) only when no
+// proxy environment variable is configured and ERI_WEB_PROXY is not set to "direct"/"none"/"off".
+func ProxyConfigFromEnvOrSystem() ProxyConfig {
+	return proxyConfigFromEnvOrSystemWith(os.Getenv, detectSystemProxy)
+}
+
+func proxyConfigFromEnvOrSystemWith(lookup func(string) string, systemFn func() ProxyConfig) ProxyConfig {
+	pc, explicit, envNoProxy := proxyConfigFromEnvWithLookup(lookup)
+	if explicit {
+		return pc
+	}
+	if systemFn == nil {
 		return ProxyConfig{Direct: true}
+	}
+	sys := systemFn()
+	if sys.Direct || (strings.TrimSpace(sys.HTTPProxy) == "" && strings.TrimSpace(sys.HTTPSProxy) == "") {
+		return ProxyConfig{Direct: true}
+	}
+	sys.NoProxy = mergeNoProxyLists(sys.NoProxy, envNoProxy)
+	return sys
+}
+
+func proxyConfigFromEnvWithLookup(lookup func(string) string) (pc ProxyConfig, explicit bool, envNoProxy string) {
+	if lookup == nil {
+		return ProxyConfig{Direct: true}, false, ""
 	}
 	get := func(keys ...string) string {
 		for _, k := range keys {
@@ -61,15 +95,15 @@ func ProxyConfigFromEnvWithLookup(lookup func(string) string) ProxyConfig {
 	}
 
 	noProxy := get(EnvNoProxy, "NO_PROXY", "no_proxy")
-	if explicit := get(EnvProxy); explicit != "" {
-		if isDirectProxySentinel(explicit) {
-			return ProxyConfig{Direct: true}
+	if explicitProxy := get(EnvProxy); explicitProxy != "" {
+		if isDirectProxySentinel(explicitProxy) {
+			return ProxyConfig{Direct: true}, true, noProxy
 		}
 		return ProxyConfig{
-			HTTPProxy:  explicit,
-			HTTPSProxy: explicit,
+			HTTPProxy:  explicitProxy,
+			HTTPSProxy: explicitProxy,
 			NoProxy:    noProxy,
-		}
+		}, true, noProxy
 	}
 
 	allProxy := get("ALL_PROXY", "all_proxy")
@@ -82,13 +116,70 @@ func ProxyConfigFromEnvWithLookup(lookup func(string) string) ProxyConfig {
 		httpsProxy = allProxy
 	}
 	if httpProxy == "" && httpsProxy == "" {
-		return ProxyConfig{Direct: true}
+		return ProxyConfig{Direct: true}, false, noProxy
 	}
 	return ProxyConfig{
 		HTTPProxy:  httpProxy,
 		HTTPSProxy: httpsProxy,
 		NoProxy:    noProxy,
+	}, true, noProxy
+}
+
+// AllowedCIDRsFromEnv parses ERI_WEB_ALLOW_CIDRS into a slice of trimmed IP/CIDR entries.
+func AllowedCIDRsFromEnv() []string {
+	return AllowedCIDRsFromEnvWithLookup(os.Getenv)
+}
+
+// AllowedCIDRsFromEnvWithLookup parses ERI_WEB_ALLOW_CIDRS using a custom lookup function.
+func AllowedCIDRsFromEnvWithLookup(lookup func(string) string) []string {
+	if lookup == nil {
+		return nil
 	}
+	raw := strings.TrimSpace(lookup(EnvAllowCIDRs))
+	if raw == "" {
+		return nil
+	}
+	var out []string
+	for _, entry := range strings.Split(raw, ",") {
+		if trimmed := strings.TrimSpace(entry); trimmed != "" {
+			out = append(out, trimmed)
+		}
+	}
+	return out
+}
+
+func parseAllowedCIDRs(entries []string) ([]netip.Prefix, error) {
+	if len(entries) == 0 {
+		return nil, nil
+	}
+	out := make([]netip.Prefix, 0, len(entries))
+	for _, raw := range entries {
+		trimmed := strings.TrimSpace(raw)
+		if trimmed == "" {
+			return nil, fmt.Errorf("%w: allowed CIDR entry must not be empty", ErrInvalidConfig)
+		}
+		if strings.Contains(trimmed, "/") {
+			prefix, err := netip.ParsePrefix(trimmed)
+			if err != nil {
+				return nil, fmt.Errorf("%w: invalid allowed CIDR %q: %w", ErrInvalidConfig, trimmed, err)
+			}
+			// Normalize IPv4-mapped IPv6 prefixes and mask host bits cleanly.
+			addr := prefix.Addr().Unmap()
+			bits := prefix.Bits()
+			if prefix.Addr().Is4In6() && bits >= 96 {
+				bits -= 96
+			}
+			out = append(out, netip.PrefixFrom(addr, bits).Masked())
+			continue
+		}
+		addr, err := netip.ParseAddr(trimmed)
+		if err != nil {
+			return nil, fmt.Errorf("%w: invalid allowed IP/CIDR %q: %w", ErrInvalidConfig, trimmed, err)
+		}
+		addr = addr.Unmap()
+		out = append(out, netip.PrefixFrom(addr, addr.BitLen()))
+	}
+	return out, nil
 }
 
 func isDirectProxySentinel(v string) bool {
@@ -318,8 +409,9 @@ type noProxyRule struct {
 }
 
 type noProxyMatcher struct {
-	matchAll bool
-	rules    []noProxyRule
+	matchAll    bool
+	matchSimple bool
+	rules       []noProxyRule
 }
 
 func parseNoProxy(raw string) noProxyMatcher {
@@ -333,7 +425,15 @@ func parseNoProxy(raw string) noProxyMatcher {
 			m.matchAll = true
 			return m
 		}
+		if e == "<local>" {
+			m.matchSimple = true
+			continue
+		}
 		if prefix, err := netip.ParsePrefix(e); err == nil {
+			m.rules = append(m.rules, noProxyRule{prefix: prefix, hasNet: true})
+			continue
+		}
+		if prefix, ok := parseWildcardIPv4Prefix(e); ok {
 			m.rules = append(m.rules, noProxyRule{prefix: prefix, hasNet: true})
 			continue
 		}
@@ -349,7 +449,8 @@ func parseNoProxy(raw string) noProxyMatcher {
 			m.rules = append(m.rules, noProxyRule{ip: ip.Unmap(), hasIP: true, port: portPart})
 			continue
 		}
-		domain := strings.TrimPrefix(strings.TrimSuffix(hostPart, "."), ".")
+		domain := strings.TrimPrefix(hostPart, "*.")
+		domain = strings.TrimPrefix(strings.TrimSuffix(domain, "."), ".")
 		if domain == "" {
 			continue
 		}
@@ -358,14 +459,39 @@ func parseNoProxy(raw string) noProxyMatcher {
 	return m
 }
 
+// parseWildcardIPv4Prefix converts Windows/macOS wildcard IPv4 bypass entries such as
+// "10.*", "192.168.*", or "172.16.1.*" into equivalent netip.Prefix CIDR rules.
+func parseWildcardIPv4Prefix(entry string) (netip.Prefix, bool) {
+	if !strings.HasSuffix(entry, ".*") {
+		return netip.Prefix{}, false
+	}
+	stem := strings.TrimSuffix(entry, ".*")
+	parts := strings.Split(stem, ".")
+	if len(parts) < 1 || len(parts) > 3 {
+		return netip.Prefix{}, false
+	}
+	var octets [4]byte
+	for i, p := range parts {
+		n, err := strconv.Atoi(p)
+		if err != nil || n < 0 || n > 255 {
+			return netip.Prefix{}, false
+		}
+		octets[i] = byte(n)
+	}
+	return netip.PrefixFrom(netip.AddrFrom4(octets), len(parts)*8), true
+}
+
 func (m noProxyMatcher) matches(host, port string) bool {
 	if m.matchAll {
+		return true
+	}
+	normHost := normalizeHostname(host)
+	if m.matchSimple && !strings.Contains(normHost, ".") && !strings.Contains(normHost, ":") {
 		return true
 	}
 	if len(m.rules) == 0 {
 		return false
 	}
-	normHost := normalizeHostname(host)
 	ip, parseErr := netip.ParseAddr(normHost)
 	isIP := parseErr == nil
 	if isIP {

@@ -91,6 +91,9 @@ type clientConfig struct {
 	searchConfig         *SearchConfig
 	proxyConfig          *ProxyConfig
 	resolvedProxy        *resolvedProxy
+	allowedCIDRsSet      bool
+	allowedCIDRsRaw      []string
+	allowedCIDRs         []netip.Prefix
 }
 
 // WithRequestTimeout sets the per-request timeout applied to every fetch and search HTTP call.
@@ -278,6 +281,20 @@ func WithProxyURL(rawURL string) ClientOption {
 	}
 }
 
+// WithAllowedCIDRs explicitly exempts the given IP addresses or CIDR ranges from SSRF IP blocking
+// (for example, "198.18.0.0/15" when using a local TUN proxy in Fake-IP mode without configuring an
+// HTTP/HTTPS proxy), overriding ERI_WEB_ALLOW_CIDRS. Local/internal hostnames (localhost, *.local,
+// *.internal), non-http(s) schemes, and all non-exempt private/loopback/reserved IP ranges remain
+// strictly blocked. Passing no arguments disables CIDR exemptions.
+func WithAllowedCIDRs(cidrs ...string) ClientOption {
+	copied := append([]string(nil), cidrs...)
+	return func(cfg *clientConfig) error {
+		cfg.allowedCIDRsSet = true
+		cfg.allowedCIDRsRaw = copied
+		return nil
+	}
+}
+
 // Client provides SSRF-hardened webpage reading, pure-stdlib HTML main-content extraction,
 // bounded LRU+TTL paginated caching, and pluggable web search. It is safe for concurrent use.
 type Client struct {
@@ -285,6 +302,7 @@ type Client struct {
 	searchHTTPClient     *http.Client
 	searchTrusted        *trustedOrigin
 	hasProxy             bool
+	allowedCIDRs         []netip.Prefix
 	requestTimeout       time.Duration
 	maxBodyBytes         int64
 	defaultPageLines     int
@@ -302,10 +320,13 @@ type Client struct {
 //
 // Outbound proxy routing is resolved from WithProxyConfig / WithProxyURL when supplied, or otherwise
 // from process proxy environment variables (ERI_WEB_PROXY, HTTPS_PROXY, HTTP_PROXY, ALL_PROXY,
-// ERI_WEB_NO_PROXY, NO_PROXY) unless WithAllowPrivateNetworksForTesting, WithHTTPClient, or
-// WithLookupIP is used without an explicit proxy option. Even when routed through a trusted proxy,
-// URL scheme/host/private-IP-literal checks, per-hop redirect validation, redirect limits, cross-origin
-// credential header stripping, and body size/type limits remain strictly enforced.
+// ERI_WEB_NO_PROXY, NO_PROXY) with automatic fallback to OS system proxy settings (macOS scutil
+// --proxy, Windows Internet Settings) unless WithAllowPrivateNetworksForTesting, WithHTTPClient, or
+// WithLookupIP is used without an explicit proxy option. Optional CIDR exemptions are resolved from
+// WithAllowedCIDRs or ERI_WEB_ALLOW_CIDRS (for example "198.18.0.0/15" for TUN Fake-IP). Even when
+// routed through a trusted proxy, URL scheme/host/private-IP-literal checks, per-hop redirect
+// validation, redirect limits, cross-origin credential header stripping, and body size/type limits
+// remain strictly enforced.
 func NewClient(opts ...ClientOption) (*Client, error) {
 	cfg := &clientConfig{
 		requestTimeout:      DefaultRequestTimeout,
@@ -336,7 +357,7 @@ func NewClient(opts ...ClientOption) (*Client, error) {
 	case cfg.allowPrivateNetworks || cfg.httpClient != nil || cfg.lookupIP != nil:
 		pc = ProxyConfig{Direct: true}
 	default:
-		pc = ProxyConfigFromEnv()
+		pc = ProxyConfigFromEnvOrSystem()
 	}
 	rp, err := resolveProxyConfig(pc)
 	if err != nil {
@@ -344,11 +365,27 @@ func NewClient(opts ...ClientOption) (*Client, error) {
 	}
 	cfg.resolvedProxy = rp
 
+	var rawCIDRs []string
+	switch {
+	case cfg.allowedCIDRsSet:
+		rawCIDRs = cfg.allowedCIDRsRaw
+	case cfg.allowPrivateNetworks || cfg.httpClient != nil || cfg.lookupIP != nil:
+		rawCIDRs = nil
+	default:
+		rawCIDRs = AllowedCIDRsFromEnv()
+	}
+	allowedCIDRs, err := parseAllowedCIDRs(rawCIDRs)
+	if err != nil {
+		return nil, err
+	}
+	cfg.allowedCIDRs = allowedCIDRs
+
 	httpClient := buildHTTPClient(cfg, nil)
 	c := &Client{
 		httpClient:           httpClient,
 		searchHTTPClient:     httpClient,
 		hasProxy:             rp != nil,
+		allowedCIDRs:         allowedCIDRs,
 		requestTimeout:       cfg.requestTimeout,
 		maxBodyBytes:         cfg.maxBodyBytes,
 		defaultPageLines:     cfg.defaultPageLines,
@@ -395,7 +432,7 @@ func newDefaultTransport(cfg *clientConfig, trusted *trustedOrigin) *http.Transp
 	dialTimeout := min(cfg.requestTimeout, 10*time.Second)
 	return &http.Transport{
 		Proxy:                 cfg.resolvedProxy.proxyFunc(trusted),
-		DialContext:           newSafeDialContext(cfg.allowPrivateNetworks, trusted, cfg.resolvedProxy, dialTimeout, cfg.lookupIP),
+		DialContext:           newSafeDialContext(cfg.allowPrivateNetworks, trusted, cfg.resolvedProxy, cfg.allowedCIDRs, dialTimeout, cfg.lookupIP),
 		ForceAttemptHTTP2:     true,
 		MaxIdleConns:          32,
 		MaxIdleConnsPerHost:   8,
@@ -406,7 +443,7 @@ func newDefaultTransport(cfg *clientConfig, trusted *trustedOrigin) *http.Transp
 }
 
 func buildHTTPClient(cfg *clientConfig, trusted *trustedOrigin) *http.Client {
-	checkRedirect := makeCheckRedirect(cfg.maxRedirects, cfg.allowPrivateNetworks, trusted)
+	checkRedirect := makeCheckRedirect(cfg.maxRedirects, cfg.allowPrivateNetworks, trusted, cfg.allowedCIDRs)
 	if cfg.httpClient != nil {
 		cp := *cfg.httpClient
 		cp.CheckRedirect = checkRedirect
@@ -422,7 +459,7 @@ func buildHTTPClient(cfg *clientConfig, trusted *trustedOrigin) *http.Client {
 				if tr == http.DefaultTransport || (tr.DialContext == nil && tr.Dial == nil) {
 					cloned := tr.Clone()
 					dialTimeout := min(cfg.requestTimeout, 10*time.Second)
-					cloned.DialContext = newSafeDialContext(false, trusted, cfg.resolvedProxy, dialTimeout, cfg.lookupIP)
+					cloned.DialContext = newSafeDialContext(false, trusted, cfg.resolvedProxy, cfg.allowedCIDRs, dialTimeout, cfg.lookupIP)
 					cloned.Proxy = cfg.resolvedProxy.proxyFunc(trusted)
 					cp.Transport = cloned
 				}
@@ -472,7 +509,7 @@ func (c *Client) ReadPage(ctx context.Context, req ReadPageRequest) (ReadPageRes
 		return ReadPageResult{}, fmt.Errorf("%w: offset, limit, and max_bytes must be >= 0", ErrInvalidConfig)
 	}
 
-	parsedURL, cacheKey, err := validateHTTPURL(req.URL, c.allowPrivateNetworks)
+	parsedURL, cacheKey, err := validateHTTPURL(req.URL, c.allowPrivateNetworks, c.allowedCIDRs)
 	if err != nil {
 		return ReadPageResult{}, err
 	}
@@ -601,7 +638,7 @@ func (c *Client) doBoundedRequestWithClient(
 	headers map[string]string,
 	earlyContentCheck bool,
 ) (*fetchedHTTPResponse, error) {
-	parsedURL, _, err := validateHTTPURLWithTrust(rawURL, c.allowPrivateNetworks, trusted)
+	parsedURL, _, err := validateHTTPURLWithTrust(rawURL, c.allowPrivateNetworks, trusted, c.allowedCIDRs)
 	if err != nil {
 		return nil, err
 	}
