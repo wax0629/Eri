@@ -151,7 +151,9 @@ func (p *AnthropicMessagesProvider) Stream(ctx context.Context, req *GenerateReq
 	headers := buildAnthropicHeaders(p.headers, req.Model.Compat, firstNonEmpty(p.version, DefaultAnthropicVersion))
 	stream, err := OpenSSEStream(ctx, p.streamCfg, HTTPStreamRequest{
 		Provider: provName, Method: http.MethodPost, URL: endpointURL,
-		WireAPI: WireAPIAnthropicMessages, Headers: headers, Body: body, Auth: p.auth,
+		WireAPI: WireAPIAnthropicMessages, Model: req.Model.Model,
+		Purpose: usagePurposeFromMetadata(req.Metadata), Metadata: req.Metadata,
+		Headers: headers, Body: body, Auth: p.auth,
 	})
 	if err != nil {
 		return nil, err

@@ -602,6 +602,8 @@ func (p *ReplayProvider) Stream(ctx context.Context, req *GenerateRequest) (<-ch
 	})
 	p.mu.Unlock()
 
+	emitReplayWireRequest(ctx, p.Name(), req)
+
 	initialDelay := p.initialDelay
 	if turn.InitialDelay > 0 {
 		initialDelay = turn.InitialDelay

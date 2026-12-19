@@ -3,7 +3,10 @@ package core
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"fmt"
+	"slices"
+	"strconv"
 	"strings"
 	"time"
 
@@ -30,8 +33,18 @@ type BuildRequestInput struct {
 	Run             store.Run
 	StepNo          int
 	ModelSpec       model.ModelSpec
+	Provider        model.Provider
 	DesiredThinking model.ThinkingLevel
 	Layer4Prompts   []string
+}
+
+// BuildRequestResult holds the assembled model.GenerateRequest together with any auxiliary
+// model.UsageRecord items (such as purpose="compaction" summary calls) returned by ContextHooks
+// and ordered MessageLayers describing the Layer 2/3/4 origin of each message in Request.Messages.
+type BuildRequestResult struct {
+	Request           model.GenerateRequest
+	ExtraUsageRecords []model.UsageRecord
+	MessageLayers     []model.MessageLayerSpan
 }
 
 // ContextBuilder assembles a 4-layer model.GenerateRequest before each inference step
@@ -81,6 +94,17 @@ func NewContextBuilder(cfg ContextBuilderConfig) (*ContextBuilder, error) {
 }
 
 // Build assembles a provider-safe model.GenerateRequest for the current step.
+// Callers that also need auxiliary ContextHook usage records (such as compaction calls)
+// should use BuildWithResult.
+func (b *ContextBuilder) Build(ctx context.Context, in BuildRequestInput) (model.GenerateRequest, error) {
+	res, err := b.BuildWithResult(ctx, in)
+	return res.Request, err
+}
+
+// BuildWithResult assembles a provider-safe model.GenerateRequest for the current step
+// and collects any ExtraUsageRecords emitted by ContextHooks. Even if a hook returns an
+// error (such as ErrContextExhausted after a compaction call), any ExtraUsageRecords
+// produced before or alongside the failure are preserved in the returned result.
 //
 // Assembly order:
 //   - Layer 1: base SystemPrompt + non-empty ContextHook.Layer1Segments joined by "\n\n"
@@ -94,28 +118,28 @@ func NewContextBuilder(cfg ContextBuilderConfig) (*ContextBuilder, error) {
 //   - Layer 4: non-empty ContextHook.Layer4Entries (in hook registration order) followed by
 //     non-empty in.Layer4Prompts (in input order), joined by "\n\n" and appended as a single
 //     user message at the tail of GenerateRequest.Messages.
-func (b *ContextBuilder) Build(ctx context.Context, in BuildRequestInput) (model.GenerateRequest, error) {
+func (b *ContextBuilder) BuildWithResult(ctx context.Context, in BuildRequestInput) (BuildRequestResult, error) {
 	if b == nil || b.store == nil {
-		return model.GenerateRequest{}, fmt.Errorf("%w: context builder is nil", ErrInvalidConfig)
+		return BuildRequestResult{}, fmt.Errorf("%w: context builder is nil", ErrInvalidConfig)
 	}
 	if ctx == nil {
 		ctx = context.Background()
 	}
 	if err := ctx.Err(); err != nil {
-		return model.GenerateRequest{}, err
+		return BuildRequestResult{}, err
 	}
 	if err := validateBuildInput(in); err != nil {
-		return model.GenerateRequest{}, err
+		return BuildRequestResult{}, err
 	}
 
 	tools, err := b.filterTools(ToolProfile(in.Run.ToolProfile))
 	if err != nil {
-		return model.GenerateRequest{}, err
+		return BuildRequestResult{}, err
 	}
 
 	storedMsgs, err := b.store.ListMessages(ctx, in.Session.ID)
 	if err != nil {
-		return model.GenerateRequest{}, fmt.Errorf("list session messages: %w", err)
+		return BuildRequestResult{}, fmt.Errorf("list session messages: %w", err)
 	}
 	layer3 := make([]model.Message, len(storedMsgs))
 	for i := range storedMsgs {
@@ -125,21 +149,31 @@ func (b *ContextBuilder) Build(ctx context.Context, in BuildRequestInput) (model
 	layer1 := appendNonEmpty(nil, b.systemPrompt)
 	var layer2 []string
 	var layer4 []string
+	var extraUsage []model.UsageRecord
 	targetSpec := in.ModelSpec.Clone()
 
 	for i, hook := range b.hooks {
 		if err := ctx.Err(); err != nil {
-			return model.GenerateRequest{}, err
+			return BuildRequestResult{ExtraUsageRecords: extraUsage}, err
 		}
+		hookLayer4 := appendNonEmpty(slices.Clone(layer4), in.Layer4Prompts...)
 		contrib, err := hook.BuildContext(ctx, ContextHookInput{
-			Session:   cloneSession(in.Session),
-			Run:       cloneRun(in.Run),
-			StepNo:    in.StepNo,
-			ModelSpec: targetSpec.Clone(),
-			Messages:  model.CloneMessages(layer3),
+			Session:        cloneSession(in.Session),
+			Run:            cloneRun(in.Run),
+			StepNo:         in.StepNo,
+			ModelSpec:      targetSpec.Clone(),
+			Provider:       in.Provider,
+			Messages:       model.CloneMessages(layer3),
+			StoredMessages: cloneStoredMessages(storedMsgs),
+			Layer1System:   strings.Join(layer1, contextSectionSeparator),
+			Tools:          cloneToolDefinitions(tools),
+			Layer4Prompts:  hookLayer4,
 		})
+		for _, rec := range contrib.ExtraUsageRecords {
+			extraUsage = append(extraUsage, rec.Clone())
+		}
 		if err != nil {
-			return model.GenerateRequest{}, fmt.Errorf("context hook[%d]: %w", i, err)
+			return BuildRequestResult{ExtraUsageRecords: extraUsage}, fmt.Errorf("context hook[%d]: %w", i, err)
 		}
 		layer1 = appendNonEmpty(layer1, contrib.Layer1Segments...)
 		layer2 = appendNonEmpty(layer2, contrib.Layer2Summary)
@@ -152,24 +186,126 @@ func (b *ContextBuilder) Build(ctx context.Context, in BuildRequestInput) (model
 
 	transformed := model.TransformMessages(layer3, targetSpec)
 	messages := make([]model.Message, 0, len(transformed)+2)
+	messageLayers := make([]model.MessageLayerSpan, 0, len(transformed)+2)
 	if len(layer2) > 0 {
-		messages = append(messages, textUserMessage(strings.Join(layer2, contextSectionSeparator)))
+		msg := textUserMessage(strings.Join(layer2, contextSectionSeparator))
+		messageLayers = append(messageLayers, model.MessageLayerSpan{
+			Index: len(messages), Layer: 2, Role: msg.Role, BlockCount: len(msg.Content),
+		})
+		messages = append(messages, msg)
 	}
-	messages = append(messages, transformed...)
+	for _, msg := range transformed {
+		messageLayers = append(messageLayers, model.MessageLayerSpan{
+			Index: len(messages), Layer: 3, Role: msg.Role, BlockCount: len(msg.Content),
+		})
+		messages = append(messages, msg)
+	}
 	if len(layer4) > 0 {
-		messages = append(messages, textUserMessage(strings.Join(layer4, contextSectionSeparator)))
+		msg := textUserMessage(strings.Join(layer4, contextSectionSeparator))
+		messageLayers = append(messageLayers, model.MessageLayerSpan{
+			Index: len(messages), Layer: 4, Role: msg.Role, BlockCount: len(msg.Content),
+		})
+		messages = append(messages, msg)
 	}
 
-	return model.GenerateRequest{
-		Model:         targetSpec,
-		System:        strings.Join(layer1, contextSectionSeparator),
-		Messages:      messages,
-		Tools:         tools,
-		ThinkingLevel: model.ClampThinkingLevel(targetSpec, in.DesiredThinking),
-		Metadata: map[string]string{
-			model.MetadataKeyPurpose: string(model.UsagePurposeMain),
+	meta := map[string]string{
+		model.MetadataKeyPurpose: string(model.UsagePurposeMain),
+	}
+	if in.Session.ID != "" {
+		meta[model.MetadataKeySessionID] = in.Session.ID
+	}
+	if in.Run.ID != "" {
+		meta[model.MetadataKeyRunID] = in.Run.ID
+	}
+	if in.StepNo > 0 {
+		meta[model.MetadataKeyStepNo] = strconv.Itoa(in.StepNo)
+	}
+	if rawLayerMap := encodeMessageLayerMap(messageLayers); rawLayerMap != "" {
+		meta[model.MetadataKeyLayerMap] = rawLayerMap
+	}
+
+	return BuildRequestResult{
+		Request: model.GenerateRequest{
+			Model:         targetSpec,
+			System:        strings.Join(layer1, contextSectionSeparator),
+			Messages:      messages,
+			Tools:         tools,
+			ThinkingLevel: model.ClampThinkingLevel(targetSpec, in.DesiredThinking),
+			Metadata:      meta,
 		},
+		ExtraUsageRecords: extraUsage,
+		MessageLayers:     messageLayers,
 	}, nil
+}
+
+func encodeMessageLayerMap(spans []model.MessageLayerSpan) string {
+	if len(spans) == 0 {
+		return ""
+	}
+	raw, err := json.Marshal(spans)
+	if err != nil {
+		return ""
+	}
+	return string(raw)
+}
+
+func appendLayer4PromptsToRequest(req *model.GenerateRequest, spans []model.MessageLayerSpan, prompts []string) {
+	cleaned := appendNonEmpty(nil, prompts...)
+	if req == nil || len(cleaned) == 0 {
+		return
+	}
+
+	// Preserve the single trailing Layer 4 user message invariant and deduplicate repeated
+	// notices (such as WatchdogUnknownCostWarn emitted in both BeforeStep and AfterContextBuild).
+	if len(spans) > 0 && spans[len(spans)-1].Layer == 4 && len(req.Messages) == len(spans) {
+		lastIdx := len(req.Messages) - 1
+		if req.Messages[lastIdx].Role == model.RoleUser &&
+			len(req.Messages[lastIdx].Content) > 0 &&
+			req.Messages[lastIdx].Content[0].Type == model.BlockTypeText {
+			existingText := req.Messages[lastIdx].Content[0].Text
+			seen := make(map[string]struct{})
+			for _, part := range strings.Split(existingText, contextSectionSeparator) {
+				if trimmed := strings.TrimSpace(part); trimmed != "" {
+					seen[trimmed] = struct{}{}
+				}
+			}
+			var additions []string
+			for _, p := range cleaned {
+				if _, dup := seen[p]; dup {
+					continue
+				}
+				seen[p] = struct{}{}
+				additions = append(additions, p)
+			}
+			if len(additions) == 0 {
+				return
+			}
+			req.Messages[lastIdx].Content[0].Text = existingText + contextSectionSeparator + strings.Join(additions, contextSectionSeparator)
+			return
+		}
+	}
+
+	seen := make(map[string]struct{}, len(cleaned))
+	unique := make([]string, 0, len(cleaned))
+	for _, p := range cleaned {
+		if _, dup := seen[p]; dup {
+			continue
+		}
+		seen[p] = struct{}{}
+		unique = append(unique, p)
+	}
+	msg := textUserMessage(strings.Join(unique, contextSectionSeparator))
+	updatedSpans := slices.Clone(spans)
+	updatedSpans = append(updatedSpans, model.MessageLayerSpan{
+		Index: len(req.Messages), Layer: 4, Role: msg.Role, BlockCount: len(msg.Content),
+	})
+	req.Messages = append(req.Messages, msg)
+	if req.Metadata == nil {
+		req.Metadata = make(map[string]string)
+	}
+	if rawLayerMap := encodeMessageLayerMap(updatedSpans); rawLayerMap != "" {
+		req.Metadata[model.MetadataKeyLayerMap] = rawLayerMap
+	}
 }
 
 func (b *ContextBuilder) filterTools(profile ToolProfile) ([]model.ToolDefinition, error) {
@@ -242,4 +378,36 @@ func cloneTimePtr(t *time.Time) *time.Time {
 	}
 	cp := *t
 	return &cp
+}
+
+func cloneStoredMessages(src []store.StoredMessage) []store.StoredMessage {
+	if len(src) == 0 {
+		return nil
+	}
+	dst := make([]store.StoredMessage, len(src))
+	for i := range src {
+		cp := src[i]
+		if src[i].Content != nil {
+			cp.Content = make([]model.ContentBlock, len(src[i].Content))
+			for j := range src[i].Content {
+				cp.Content[j] = src[i].Content[j].Clone()
+			}
+		}
+		cp.Usage = src[i].Usage.Clone()
+		cp.Cost = src[i].Cost.Clone()
+		cp.Metadata = bytes.Clone(src[i].Metadata)
+		dst[i] = cp
+	}
+	return dst
+}
+
+func cloneToolDefinitions(src []model.ToolDefinition) []model.ToolDefinition {
+	if len(src) == 0 {
+		return nil
+	}
+	dst := make([]model.ToolDefinition, len(src))
+	for i := range src {
+		dst[i] = src[i].Clone()
+	}
+	return dst
 }

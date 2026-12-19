@@ -142,9 +142,24 @@ func (p *OpenAIResponsesProvider) buildStreamRequest(req *GenerateRequest) (HTTP
 	if targetSpec.WireAPI == "" {
 		targetSpec.WireAPI = WireAPIOpenAIResponses
 	}
+	rawBody, err := buildOpenAIResponsesBody(prov, req, targetSpec)
+	if err != nil {
+		return HTTPStreamRequest{}, err
+	}
+	return HTTPStreamRequest{
+		Provider: prov, Method: http.MethodPost, URL: endpointURL, WireAPI: WireAPIOpenAIResponses,
+		Model: req.Model.Model, Purpose: usagePurposeFromMetadata(req.Metadata), Metadata: req.Metadata,
+		Headers: mergeResponsesHeaders(p.headers, req.Model.Compat), Body: rawBody, Auth: p.auth,
+	}, nil
+}
+
+func buildOpenAIResponsesBody(prov string, req *GenerateRequest, targetSpec ModelSpec) ([]byte, error) {
+	if targetSpec.WireAPI == "" {
+		targetSpec.WireAPI = WireAPIOpenAIResponses
+	}
 	tools, err := encodeResponsesTools(req.Tools)
 	if err != nil {
-		return HTTPStreamRequest{}, newResponsesErr(prov, ProviderErrorInvalidInput, err.Error(), nil)
+		return nil, newResponsesErr(prov, ProviderErrorInvalidInput, err.Error(), nil)
 	}
 	payload := responsesCreateReq{
 		Model: req.Model.Model, Instructions: req.System,
@@ -160,12 +175,9 @@ func (p *OpenAIResponsesProvider) buildStreamRequest(req *GenerateRequest) (HTTP
 	payload.Reasoning, payload.Include = resolveResponsesReasoning(targetSpec, req.ThinkingLevel, compat, supportsStore)
 	rawBody, err := json.Marshal(payload)
 	if err != nil {
-		return HTTPStreamRequest{}, newResponsesErr(prov, ProviderErrorInvalidInput, "marshal openai-responses request", err)
+		return nil, newResponsesErr(prov, ProviderErrorInvalidInput, "marshal openai-responses request", err)
 	}
-	return HTTPStreamRequest{
-		Provider: prov, Method: http.MethodPost, URL: endpointURL, WireAPI: WireAPIOpenAIResponses,
-		Headers: mergeResponsesHeaders(p.headers, compat), Body: rawBody, Auth: p.auth,
-	}, nil
+	return rawBody, nil
 }
 
 func resolveResponsesReasoning(spec ModelSpec, desired ThinkingLevel, compat *CompatConfig, supportsStore bool) (*responsesReasoningParam, []string) {

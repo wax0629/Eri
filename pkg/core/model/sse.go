@@ -199,6 +199,9 @@ type StreamClientConfig struct {
 type HTTPStreamRequest struct {
 	Provider, Method, URL string
 	WireAPI               WireAPI
+	Model                 string
+	Purpose               UsagePurpose
+	Metadata              map[string]string
 	Headers               map[string]string
 	Body                  []byte
 	Auth                  AuthProvider
@@ -224,11 +227,24 @@ func OpenSSEStream(ctx context.Context, cfg StreamClientConfig, req HTTPStreamRe
 	if err := ctx.Err(); err != nil {
 		return nil, classifyTransportError(req.Provider, req.WireAPI, "stream request canceled", err)
 	}
-	httpReq, err := buildStreamHTTPRequest(ctx, req, cfg.AllowInsecureHTTP)
+	httpReq, authHints, err := buildStreamHTTPRequest(ctx, req, cfg.AllowInsecureHTTP)
 	if err != nil {
 		return nil, err
 	}
 	client, ownedTransport := wrapStreamHTTPClient(cfg.HTTPClient, cfg.ResponseHeaderTimeout)
+	if obs := WireObserverFromContext(ctx); obs != nil {
+		baseTr := client.Transport
+		if baseTr == nil {
+			baseTr = http.DefaultTransport
+		}
+		client.Transport = &wireObservingRoundTripper{
+			base:      baseTr,
+			observer:  obs,
+			streamReq: req,
+			authHints: authHints,
+			attempt:   wireAttemptFromContext(ctx),
+		}
+	}
 	closeOwned := func() {
 		if ownedTransport != nil {
 			ownedTransport.CloseIdleConnections()
@@ -317,16 +333,16 @@ func (s *SSEStream) Close() error {
 	return err
 }
 
-func buildStreamHTTPRequest(ctx context.Context, req HTTPStreamRequest, allowInsecureHTTP bool) (*http.Request, error) {
+func buildStreamHTTPRequest(ctx context.Context, req HTTPStreamRequest, allowInsecureHTTP bool) (*http.Request, authRedactionHints, error) {
 	invalid := func(msg string, err error) error {
 		return &ProviderError{Kind: ProviderErrorInvalidInput, Provider: req.Provider, WireAPI: req.WireAPI, Message: msg, Err: err}
 	}
 	u, err := url.Parse(strings.TrimSpace(req.URL))
 	if err != nil || u.String() == "" || u.User != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
-		return nil, invalid("expected valid http(s) stream endpoint URL without userinfo", nil)
+		return nil, authRedactionHints{}, invalid("expected valid http(s) stream endpoint URL without userinfo", nil)
 	}
 	if u.Scheme == "http" && !allowInsecureHTTP && hasRequestCredentials(req, u) && !isLoopbackHost(u.Hostname()) {
-		return nil, invalid("refusing to send credentials over plaintext http to non-loopback host (set AllowInsecureHTTP to override)", nil)
+		return nil, authRedactionHints{}, invalid("refusing to send credentials over plaintext http to non-loopback host (set AllowInsecureHTTP to override)", nil)
 	}
 	method := req.Method
 	if method == "" {
@@ -338,7 +354,7 @@ func buildStreamHTTPRequest(ctx context.Context, req HTTPStreamRequest, allowIns
 	}
 	httpReq, err := http.NewRequestWithContext(ctx, method, u.String(), bodyReader)
 	if err != nil {
-		return nil, invalid("build HTTP request", err)
+		return nil, authRedactionHints{}, invalid("build HTTP request", err)
 	}
 	httpReq.Header.Set("Accept", "text/event-stream")
 	httpReq.Header.Set("Cache-Control", "no-cache")
@@ -347,19 +363,66 @@ func buildStreamHTTPRequest(ctx context.Context, req HTTPStreamRequest, allowIns
 	}
 	for k, v := range req.Headers {
 		if !isValidHTTPHeaderName(k) || strings.ContainsAny(v, "\r\n") {
-			return nil, invalid(fmt.Sprintf("invalid HTTP header %q", k), nil)
+			return nil, authRedactionHints{}, invalid(fmt.Sprintf("invalid HTTP header %q", k), nil)
 		}
 		httpReq.Header.Set(k, v)
 	}
+	var hints authRedactionHints
 	if req.Auth != nil {
+		observe := WireObserverFromContext(ctx) != nil
+		var (
+			preHeaders  http.Header
+			preQuery    url.Values
+			preDeclared AuthRedactionHints
+		)
+		if observe {
+			preHeaders = httpReq.Header.Clone()
+			if httpReq.URL != nil && httpReq.URL.RawQuery != "" {
+				preQuery = httpReq.URL.Query()
+			}
+			if desc, ok := req.Auth.(AuthRedactionDescriber); ok {
+				preDeclared = desc.RedactionHints()
+			}
+		}
+		origBody := httpReq.Body
 		if err := req.Auth.Apply(ctx, httpReq); err != nil {
 			if ctx.Err() != nil {
-				return nil, classifyTransportError(req.Provider, req.WireAPI, "auth interrupted", ctx.Err())
+				return nil, authRedactionHints{}, classifyTransportError(req.Provider, req.WireAPI, "auth interrupted", ctx.Err())
 			}
-			return nil, &ProviderError{Kind: ProviderErrorAuth, Provider: req.Provider, WireAPI: req.WireAPI, Message: "apply auth credentials", Err: err}
+			return nil, authRedactionHints{}, &ProviderError{Kind: ProviderErrorAuth, Provider: req.Provider, WireAPI: req.WireAPI, Message: "apply auth credentials", Err: err}
+		}
+		if httpReq.Body != origBody {
+			if err := normalizeMutatedRequestBody(httpReq); err != nil {
+				return nil, authRedactionHints{}, &ProviderError{Kind: ProviderErrorAuth, Provider: req.Provider, WireAPI: req.WireAPI, Message: "read auth-mutated request body", Err: err}
+			}
+		}
+		if observe {
+			hints = collectAuthRedactionHints(req.Auth, preDeclared, preHeaders, preQuery, httpReq)
 		}
 	}
-	return httpReq, nil
+	return httpReq, hints, nil
+}
+
+func normalizeMutatedRequestBody(httpReq *http.Request) error {
+	if httpReq == nil {
+		return nil
+	}
+	if httpReq.Body == nil || httpReq.Body == http.NoBody {
+		httpReq.GetBody = nil
+		httpReq.ContentLength = 0
+		return nil
+	}
+	raw, err := io.ReadAll(httpReq.Body)
+	_ = httpReq.Body.Close()
+	if err != nil {
+		return err
+	}
+	httpReq.Body = io.NopCloser(bytes.NewReader(raw))
+	httpReq.ContentLength = int64(len(raw))
+	httpReq.GetBody = func() (io.ReadCloser, error) {
+		return io.NopCloser(bytes.NewReader(raw)), nil
+	}
+	return nil
 }
 
 func hasRequestCredentials(req HTTPStreamRequest, u *url.URL) bool {
@@ -464,6 +527,38 @@ func wrapStreamHTTPClient(base *http.Client, headerTimeout time.Duration) (*http
 	}
 	installSameOriginRedirectGuard(&client, maxStreamRedirects)
 	return &client, ownedTransport
+}
+
+type wireObservingRoundTripper struct {
+	base      http.RoundTripper
+	observer  WireObserver
+	streamReq HTTPStreamRequest
+	authHints authRedactionHints
+	attempt   int
+}
+
+func (rt *wireObservingRoundTripper) RoundTrip(req *http.Request) (*http.Response, error) {
+	if req == nil {
+		return rt.base.RoundTrip(req)
+	}
+	outReq := req
+	var bodyBytes []byte
+	if req.Body != nil && req.Body != http.NoBody {
+		var err error
+		bodyBytes, err = io.ReadAll(req.Body)
+		_ = req.Body.Close()
+		if err != nil {
+			return nil, err
+		}
+		outReq = req.Clone(req.Context())
+		outReq.Body = io.NopCloser(bytes.NewReader(bodyBytes))
+		outReq.ContentLength = int64(len(bodyBytes))
+		outReq.GetBody = func() (io.ReadCloser, error) {
+			return io.NopCloser(bytes.NewReader(bodyBytes)), nil
+		}
+	}
+	emitHTTPWireRequest(outReq.Context(), rt.observer, rt.streamReq, outReq, bodyBytes, rt.attempt, rt.authHints)
+	return rt.base.RoundTrip(outReq)
 }
 
 type headerTimeoutRoundTripper struct {

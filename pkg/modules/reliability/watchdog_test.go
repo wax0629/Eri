@@ -1627,3 +1627,281 @@ func TestWatchdogBeforeRunEndContinuationPreservesStallState(t *testing.T) {
 		}
 	})
 }
+
+type wdContextHookFunc func(context.Context, core.ContextHookInput) (core.ContextContribution, error)
+
+func (f wdContextHookFunc) BuildContext(ctx context.Context, in core.ContextHookInput) (core.ContextContribution, error) {
+	return f(ctx, in)
+}
+
+func TestWatchdog_PostContextCompactionBudgetGuardrails(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+
+	// $1.00 / 1M input -> 20,000 input tokens = $0.02 exact.
+	pricing := testkit.Pricing(model.PricingSourceConfigured, 1.0, 0.1, 0.2, 2.0)
+	spec := testkit.Spec("wd-replay", model.WireAPIOpenAICompletions, "test-model")
+	spec.Pricing = pricing
+
+	t.Run("halts_before_main_inference_when_compaction_exceeds_budget", func(t *testing.T) {
+		t.Parallel()
+
+		homeDir := t.TempDir()
+		st, err := store.Open(filepath.Join(homeDir, "state.db"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = st.Close() })
+
+		wd, err := reliability.NewWatchdog(reliability.WatchdogConfig{
+			Store:        st,
+			MaxBudgetUSD: 0.01,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		compRec := model.NewUsageRecord(
+			model.UsagePurposeCompaction,
+			&model.Usage{UncachedInputTokens: 20000, OutputTokens: 0}, // $0.02 > $0.01 budget
+			pricing,
+		)
+		replay := model.NewReplayProvider([]model.ReplayTurn{{
+			Events: []model.StreamEvent{
+				{Type: model.StreamEventTextDelta, Delta: "should never run"},
+				{Type: model.StreamEventUsage, Usage: &model.Usage{UncachedInputTokens: 20000, OutputTokens: 0}},
+				{Type: model.StreamEventDone, StopReason: model.StopReasonStop},
+			},
+		}}, model.WithReplayName("wd-replay"))
+
+		rt, err := core.New(
+			core.WithHome(homeDir),
+			core.WithStore(st),
+			core.WithLoopHooks(wd),
+			core.WithContextHooks(wdContextHookFunc(func(_ context.Context, _ core.ContextHookInput) (core.ContextContribution, error) {
+				return core.ContextContribution{ExtraUsageRecords: []model.UsageRecord{compRec}}, nil
+			})),
+			core.WithProvider("*", replay),
+			core.WithModelSpec("wd-replay/test-model", spec),
+			core.WithDefaultModel("wd-replay/test-model"),
+		)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = rt.Close() }()
+
+		sess, run := wdCreateSessionAndRun(t, st, "compaction exceeds budget")
+		out, err := rt.ExecuteRun(ctx, run, core.RunExecOptions{})
+		if err != nil {
+			t.Fatalf("ExecuteRun: %v", err)
+		}
+		if out.Status != store.RunStatusFailed {
+			t.Fatalf("status = %q, want failed (err=%q)", out.Status, out.ErrorMessage)
+		}
+		if !strings.Contains(out.ErrorMessage, "budget") {
+			t.Fatalf("ErrorMessage = %q, want budget circuit-breaker reason", out.ErrorMessage)
+		}
+		if len(replay.Calls()) != 0 {
+			t.Fatalf("main provider called %d times, want 0 after compaction exhausted budget", len(replay.Calls()))
+		}
+		if out.UsageTotal.CallCount != 1 || out.UsageTotal.Cost.CostUSD == nil ||
+			math.IsNaN(*out.UsageTotal.Cost.CostUSD) || math.IsInf(*out.UsageTotal.Cost.CostUSD, 0) ||
+			math.Abs(*out.UsageTotal.Cost.CostUSD-0.02) > 1e-9 {
+			t.Fatalf("UsageTotal = %+v, want CallCount=1 finite CostUSD=0.02", out.UsageTotal)
+		}
+		_ = sess
+	})
+
+	t.Run("unknown_cost_policy_halt_and_warn_on_compaction_usage", func(t *testing.T) {
+		t.Parallel()
+
+		unknownCompRec := model.NewUsageRecord(
+			model.UsagePurposeCompaction,
+			&model.Usage{UncachedInputTokens: 5000, OutputTokens: 200},
+			nil, // unknown pricing -> CostStatusUnknown
+		)
+
+		// 1. UnknownCostHalt must halt before main inference.
+		homeHalt := t.TempDir()
+		stHalt, err := store.Open(filepath.Join(homeHalt, "state.db"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = stHalt.Close() })
+		wdHalt, err := reliability.NewWatchdog(reliability.WatchdogConfig{
+			Store:             stHalt,
+			MaxBudgetUSD:      1.00,
+			UnknownCostPolicy: reliability.WatchdogUnknownCostHalt,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		replayHalt := model.NewReplayProvider([]model.ReplayTurn{{
+			Events: []model.StreamEvent{{Type: model.StreamEventTextDelta, Delta: "never"}, {Type: model.StreamEventDone, StopReason: model.StopReasonStop}},
+		}}, model.WithReplayName("wd-replay"))
+		rtHalt, err := core.New(
+			core.WithHome(homeHalt),
+			core.WithStore(stHalt),
+			core.WithLoopHooks(wdHalt),
+			core.WithContextHooks(wdContextHookFunc(func(_ context.Context, _ core.ContextHookInput) (core.ContextContribution, error) {
+				return core.ContextContribution{ExtraUsageRecords: []model.UsageRecord{unknownCompRec}}, nil
+			})),
+			core.WithProvider("*", replayHalt),
+			core.WithModelSpec("wd-replay/test-model", spec),
+			core.WithDefaultModel("wd-replay/test-model"),
+		)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = rtHalt.Close() }()
+
+		_, runHalt := wdCreateSessionAndRun(t, stHalt, "unknown halt")
+		outHalt, err := rtHalt.ExecuteRun(ctx, runHalt, core.RunExecOptions{})
+		if err != nil {
+			t.Fatalf("ExecuteRun(halt): %v", err)
+		}
+		if outHalt.Status != store.RunStatusFailed || len(replayHalt.Calls()) != 0 {
+			t.Fatalf("unknown halt = (status=%q, calls=%d), want (failed, 0)", outHalt.Status, len(replayHalt.Calls()))
+		}
+
+		// 2. UnknownCostWarn must inject a Layer 4 budget notice and allow main inference to proceed.
+		homeWarn := t.TempDir()
+		stWarn, err := store.Open(filepath.Join(homeWarn, "state.db"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = stWarn.Close() })
+		wdWarn, err := reliability.NewWatchdog(reliability.WatchdogConfig{
+			Store:             stWarn,
+			MaxBudgetUSD:      1.00,
+			UnknownCostPolicy: reliability.WatchdogUnknownCostWarn,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		replayWarn := model.NewReplayProvider([]model.ReplayTurn{{
+			Events: []model.StreamEvent{
+				{Type: model.StreamEventTextDelta, Delta: "ok"},
+				{Type: model.StreamEventUsage, Usage: &model.Usage{UncachedInputTokens: 1000, OutputTokens: 100}},
+				{Type: model.StreamEventDone, StopReason: model.StopReasonStop},
+			},
+		}}, model.WithReplayName("wd-replay"))
+		rtWarn, err := core.New(
+			core.WithHome(homeWarn),
+			core.WithStore(stWarn),
+			core.WithLoopHooks(wdWarn),
+			core.WithContextHooks(wdContextHookFunc(func(_ context.Context, _ core.ContextHookInput) (core.ContextContribution, error) {
+				return core.ContextContribution{ExtraUsageRecords: []model.UsageRecord{unknownCompRec}}, nil
+			})),
+			core.WithProvider("*", replayWarn),
+			core.WithModelSpec("wd-replay/test-model", spec),
+			core.WithDefaultModel("wd-replay/test-model"),
+		)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = rtWarn.Close() }()
+
+		_, runWarn := wdCreateSessionAndRun(t, stWarn, "unknown warn")
+		outWarn, err := rtWarn.ExecuteRun(ctx, runWarn, core.RunExecOptions{})
+		if err != nil {
+			t.Fatalf("ExecuteRun(warn): %v", err)
+		}
+		if outWarn.Status != store.RunStatusCompleted || len(replayWarn.Calls()) != 1 {
+			t.Fatalf("unknown warn = (status=%q, calls=%d), want (completed, 1)", outWarn.Status, len(replayWarn.Calls()))
+		}
+		reqMsgs := replayWarn.Calls()[0].Request.Messages
+		lastMsg := reqMsgs[len(reqMsgs)-1]
+		if lastMsg.Role != model.RoleUser || len(lastMsg.Content) == 0 || !strings.Contains(lastMsg.Content[0].Text, "unknown") {
+			t.Fatalf("expected Layer 4 unknown-cost warning injected into main request, got %+v", lastMsg)
+		}
+	})
+
+	t.Run("deduplicates_and_merges_layer4_unknown_cost_warn_across_before_step_and_after_context", func(t *testing.T) {
+		t.Parallel()
+
+		homeDir := t.TempDir()
+		st, err := store.Open(filepath.Join(homeDir, "state.db"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = st.Close() })
+		wd, err := reliability.NewWatchdog(reliability.WatchdogConfig{
+			Store:             st,
+			MaxBudgetUSD:      1.00,
+			UnknownCostPolicy: reliability.WatchdogUnknownCostWarn,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		unknownCompRec := model.NewUsageRecord(
+			model.UsagePurposeCompaction,
+			&model.Usage{UncachedInputTokens: 5000, OutputTokens: 100},
+			nil,
+		)
+		replay := model.NewReplayProvider([]model.ReplayTurn{{
+			Events: []model.StreamEvent{
+				{Type: model.StreamEventTextDelta, Delta: "ok"},
+				{Type: model.StreamEventDone, StopReason: model.StopReasonStop},
+			},
+		}}, model.WithReplayName("wd-replay"))
+		rt, err := core.New(
+			core.WithHome(homeDir),
+			core.WithStore(st),
+			core.WithLoopHooks(wd),
+			core.WithContextHooks(wdContextHookFunc(func(_ context.Context, _ core.ContextHookInput) (core.ContextContribution, error) {
+				return core.ContextContribution{
+					Layer4Entries:     []string{"env snapshot"},
+					ExtraUsageRecords: []model.UsageRecord{unknownCompRec},
+				}, nil
+			})),
+			core.WithProvider("*", replay),
+			core.WithModelSpec("wd-replay/test-model", spec),
+			core.WithDefaultModel("wd-replay/test-model"),
+		)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = rt.Close() }()
+
+		sess, run := wdCreateSessionAndRun(t, st, "dedup warn")
+		if _, err := st.AppendMessage(ctx, store.StoredMessage{
+			SessionID: sess.ID, Role: model.RoleUser,
+			Content: []model.ContentBlock{testkit.TextBlock("hello")},
+		}); err != nil {
+			t.Fatal(err)
+		}
+		// Seed Run.UsageTotal with prior unknown cost so BOTH BeforeStep and AfterContextBuild
+		// emit the WatchdogUnknownCostWarn notice on step 1.
+		run.UsageTotal.Add(unknownCompRec)
+		run, err = st.AcquireRunLease(ctx, run.ID, run.Epoch)
+		if err != nil {
+			t.Fatal(err)
+		}
+		run, err = st.UpdateRunProgress(ctx, run.ID, run.Epoch, 0, run.UsageTotal)
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		out, err := rt.ExecuteRun(ctx, run, core.RunExecOptions{})
+		if err != nil || out.Status != store.RunStatusCompleted {
+			t.Fatalf("ExecuteRun = (%+v, %v), want completed", out, err)
+		}
+		if len(replay.Calls()) != 1 {
+			t.Fatalf("calls = %d, want 1", len(replay.Calls()))
+		}
+		req := replay.Calls()[0].Request
+		// Expect exactly 2 messages: [Layer 3 "hello", single merged Layer 4 user message].
+		if len(req.Messages) != 2 {
+			t.Fatalf("messages count = %d, want 2 (no split second Layer 4 message): %+v", len(req.Messages), req.Messages)
+		}
+		layer4Text := req.Messages[1].Content[0].Text
+		if !strings.Contains(layer4Text, "env snapshot") {
+			t.Fatalf("Layer 4 missing env snapshot: %q", layer4Text)
+		}
+		if got := strings.Count(layer4Text, "[Watchdog Budget Notice]"); got != 1 {
+			t.Fatalf("Watchdog Budget Notice count = %d, want 1 (deduplicated); text=%q", got, layer4Text)
+		}
+	})
+}

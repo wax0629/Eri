@@ -108,7 +108,10 @@ type Watchdog struct {
 	runs     map[string]*wdRunState
 }
 
-var _ core.LoopHook = (*Watchdog)(nil)
+var (
+	_ core.LoopHook        = (*Watchdog)(nil)
+	_ core.PostContextHook = (*Watchdog)(nil)
+)
 
 type wdRunState struct {
 	lastProcessedStep      int
@@ -295,6 +298,34 @@ func (w *Watchdog) BeforeStep(ctx context.Context, info core.StepHookContext) (c
 		return core.ContinueWithPromptDecision(budget.message), nil
 	}
 	return core.ProceedDecision(), nil
+}
+
+// AfterContextBuild enforces MaxBudgetUSD and UnknownCostPolicy after auxiliary
+// context-building calls (such as compaction summaries) update Run.UsageTotal,
+// without re-running stateful stall detection.
+func (w *Watchdog) AfterContextBuild(ctx context.Context, info core.StepHookContext) (core.LoopDecision, error) {
+	if w == nil || w.maxBudgetUSD <= 0 {
+		return core.ProceedDecision(), nil
+	}
+	if ctx != nil {
+		if err := ctx.Err(); err != nil {
+			return core.LoopDecision{}, err
+		}
+	}
+	budget := wdInspectBudget(info.Run.UsageTotal, w.maxBudgetUSD, w.unknownCostPolicy)
+	switch budget.outcome {
+	case wdBudgetExceeded, wdBudgetUnknownHalt:
+		progressSummary := w.wdTakeProgressSummaryAndForget(info.Run.ID)
+		reason := budget.message
+		if progressSummary != "" {
+			reason = reason + "; " + progressSummary
+		}
+		return core.HaltDecision(reason), nil
+	case wdBudgetUnknownWarn:
+		return core.ContinueWithPromptDecision(budget.message), nil
+	default:
+		return core.ProceedDecision(), nil
+	}
 }
 
 // BeforeRunEnd marks per-run tracking state as retired (excluded from active TrackedRuns

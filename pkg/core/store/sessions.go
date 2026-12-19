@@ -1,6 +1,7 @@
 package store
 
 import (
+	"bytes"
 	"context"
 	"database/sql"
 	"encoding/json"
@@ -356,12 +357,37 @@ func (s *Store) ForkSession(ctx context.Context, p ForkSessionParams) (Session, 
 				}
 			}
 		}
-		return Session{
+		newSession := Session{
 			ID: newIDVal, ProjectID: src.ProjectID, ParentSessionID: src.ID,
 			ForkedUpToSeq: upToSeq, Title: title, ActiveModel: activeModel, ThinkingLevel: thinkingLevel,
-			Version: 1, Metadata: src.Metadata, CreatedAt: now, UpdatedAt: now,
-		}, nil
+			Version: 1, Metadata: bytes.Clone(src.Metadata), CreatedAt: now, UpdatedAt: now,
+		}
+		if hooks := s.snapshotForkHooks(); len(hooks) > 0 {
+			for i, hook := range hooks {
+				ev := ForkSessionEvent{
+					SourceSessionID: src.ID,
+					NewSessionID:    newIDVal,
+					UpToSeq:         upToSeq,
+					SourceSession:   cloneStoreSession(src),
+					NewSession:      cloneStoreSession(newSession),
+				}
+				if err := hook(c, tx, ev); err != nil {
+					return Session{}, fmt.Errorf("fork hook[%d]: %w", i, err)
+				}
+			}
+		}
+		return newSession, nil
 	})
+}
+
+func cloneStoreSession(s Session) Session {
+	cp := s
+	cp.Metadata = bytes.Clone(s.Metadata)
+	if s.ArchivedAt != nil {
+		t := *s.ArchivedAt
+		cp.ArchivedAt = &t
+	}
+	return cp
 }
 
 func scanProject(s rowScanner) (Project, error) {

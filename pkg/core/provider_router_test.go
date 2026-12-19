@@ -381,8 +381,8 @@ func TestProviderRouterOverridesAndPriority(t *testing.T) {
 			ref, wantProv, wantModel string
 			wantCtx                  int
 		}{
-			{"", "replay", "demo", 0},
-			{"standalone-model", "offline-replay", "standalone-model", 0},
+			{"", "replay", "demo", model.DefaultContextWindow},
+			{"standalone-model", "offline-replay", "standalone-model", model.DefaultContextWindow},
 			{"bare-spec", "offline-replay", "bare-spec", 32000},
 			{"custom/meta-model", "custom", "meta-model", 64000},
 			{"meta-model", "custom", "meta-model", 64000},

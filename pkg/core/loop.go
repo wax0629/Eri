@@ -63,6 +63,7 @@ type RunEventData struct {
 	CurrentStep  int                `json:"current_step"`
 	Epoch        int64              `json:"epoch"`
 	StopReason   model.StopReason   `json:"stop_reason,omitempty"`
+	ErrorCode    string             `json:"error_code,omitempty"`
 	ErrorMessage string             `json:"error_message,omitempty"`
 	UsageTotal   model.UsageSummary `json:"usage_total"`
 }
@@ -216,13 +217,39 @@ func (r *Runtime) executeStep(ctx context.Context, run store.Run, maxSteps int, 
 		return out, false, ferr
 	}
 
-	req, err := r.ctxBuilder.Build(ctx, BuildRequestInput{
-		Session: sess, Run: run, StepNo: stepNo, ModelSpec: spec,
+	buildRes, err := r.ctxBuilder.BuildWithResult(ctx, BuildRequestInput{
+		Session: sess, Run: run, StepNo: stepNo, ModelSpec: spec, Provider: prov,
 		DesiredThinking: cmp.Or(opts.DesiredThinking, sess.ThinkingLevel), Layer4Prompts: layer4Prompts,
 	})
+	for _, rec := range buildRes.ExtraUsageRecords {
+		run.UsageTotal.Add(rec)
+	}
 	if err != nil {
+		if errors.Is(err, ErrContextExhausted) {
+			out, ferr := r.failRun(ctx, run, model.StopReasonError, formatContextExhaustedMessage(err), nil, nil)
+			return out, false, ferr
+		}
 		out, ferr := r.abortOrFail(ctx, run, "", nil, nil, err)
 		return out, false, ferr
+	}
+	req := buildRes.Request
+	if len(buildRes.ExtraUsageRecords) > 0 {
+		// Durably persist auxiliary context-building usage (e.g. compaction summaries) under
+		// ExpectedEpoch fencing before dispatching main inference so crash recovery never loses cost.
+		updatedRun, perr := r.store.UpdateRunProgress(ctx, run.ID, run.Epoch, run.CurrentStep, run.UsageTotal)
+		if perr != nil {
+			out, ferr := r.abortOrFail(ctx, run, "", nil, nil, perr)
+			return out, false, ferr
+		}
+		run = updatedRun
+
+		postPrompts, outRun, halted, herr := r.runPostContextHooks(ctx, sess, run, stepNo, maxSteps)
+		if herr != nil || halted {
+			return outRun, false, herr
+		}
+		if len(postPrompts) > 0 {
+			appendLayer4PromptsToRequest(&req, buildRes.MessageLayers, postPrompts)
+		}
 	}
 
 	r.publishJSON(EventRunStepStarted, run.SessionID, run.ID, stepNo, RunStepEventData{
@@ -319,6 +346,39 @@ func (r *Runtime) runBeforeStepHooks(ctx context.Context, sess store.Session, ru
 			return nil, out, true, ferr
 		default:
 			out, ferr := r.failRun(ctx, run, "", fmt.Sprintf("before step hook[%d]: invalid decision %q", i, dec.Kind), nil, nil)
+			return nil, out, true, ferr
+		}
+	}
+	return prompts, store.Run{}, false, nil
+}
+
+func (r *Runtime) runPostContextHooks(ctx context.Context, sess store.Session, run store.Run, stepNo, maxSteps int) ([]string, store.Run, bool, error) {
+	if len(r.loopHooks) == 0 {
+		return nil, store.Run{}, false, nil
+	}
+	hookCtx := StepHookContext{Session: cloneSession(sess), Run: cloneRun(run), StepNo: stepNo, MaxSteps: maxSteps}
+	var prompts []string
+	for i, hook := range r.loopHooks {
+		postHook, ok := hook.(PostContextHook)
+		if !ok {
+			continue
+		}
+		dec, err := postHook.AfterContextBuild(ctx, hookCtx)
+		if err != nil || ctx.Err() != nil {
+			out, ferr := r.abortOrFail(ctx, run, "", nil, nil, cmp.Or(err, ctx.Err()))
+			return nil, out, true, ferr
+		}
+		switch dec.Kind {
+		case LoopDecisionProceed:
+		case LoopDecisionContinueWithPrompt:
+			if strings.TrimSpace(dec.Prompt) != "" {
+				prompts = append(prompts, dec.Prompt)
+			}
+		case LoopDecisionHalt:
+			out, ferr := r.failRun(ctx, run, "", cmp.Or(strings.TrimSpace(dec.Reason), "halted by post context hook"), nil, nil)
+			return nil, out, true, ferr
+		default:
+			out, ferr := r.failRun(ctx, run, "", fmt.Sprintf("post context hook[%d]: invalid decision %q", i, dec.Kind), nil, nil)
 			return nil, out, true, ferr
 		}
 	}
@@ -892,10 +952,30 @@ func (r *Runtime) publishDiscardedInboxEvents(sessionID, runID string, eventIDs 
 }
 
 func (r *Runtime) publishRunEvent(evType EventType, run store.Run) {
+	errCode := ""
+	if run.Status == store.RunStatusFailed && IsContextExhaustedMessage(run.ErrorMessage) {
+		errCode = ErrorCodeContextExhausted
+	}
 	r.publishJSON(evType, run.SessionID, run.ID, 0, RunEventData{
 		RunID: run.ID, SessionID: run.SessionID, Status: run.Status, CurrentStep: run.CurrentStep,
-		Epoch: run.Epoch, StopReason: run.StopReason, ErrorMessage: run.ErrorMessage, UsageTotal: run.UsageTotal.Clone(),
+		Epoch: run.Epoch, StopReason: run.StopReason, ErrorCode: errCode, ErrorMessage: run.ErrorMessage,
+		UsageTotal: run.UsageTotal.Clone(),
 	})
+}
+
+func formatContextExhaustedMessage(err error) string {
+	var ce *ContextExhaustedError
+	if errors.As(err, &ce) && ce != nil {
+		return ce.Error()
+	}
+	msg := strings.TrimSpace(errString(err))
+	if idx := strings.Index(msg, ErrorCodeContextExhausted); idx >= 0 {
+		return msg[idx:]
+	}
+	if msg == "" {
+		return ErrorCodeContextExhausted
+	}
+	return ErrorCodeContextExhausted + ": " + msg
 }
 
 func (r *Runtime) publishMessageAppended(m store.StoredMessage) {

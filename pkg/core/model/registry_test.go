@@ -580,7 +580,7 @@ func TestInferModelConfigAndValidation(t *testing.T) {
 		{id: "deepseek-reasoner", wireAPI: model.WireAPIOpenAICompletions, wantReasoning: true, wantMinCtx: 131072},
 		{id: "deepseek-chat", wireAPI: model.WireAPIOpenAICompletions, wantReasoning: false, wantMinCtx: 131072},
 		{id: "gemini-3-pro", wireAPI: model.WireAPIGoogleGemini, wantReasoning: true, wantMinCtx: 1048576},
-		{id: "custom-model", wireAPI: model.WireAPIGoogleGemini, wantReasoning: false, wantMinCtx: 128000},
+		{id: "custom-model", wireAPI: model.WireAPIGoogleGemini, wantReasoning: false, wantMinCtx: model.DefaultContextWindow},
 	}
 	for _, tc := range inferCases {
 		t.Run(tc.id, func(t *testing.T) {
@@ -608,6 +608,23 @@ func TestInferModelConfigAndValidation(t *testing.T) {
 		carbon.ThinkingLevelMap[model.ThinkingLevelXHigh] != nil ||
 		carbon.ThinkingLevelMap[model.ThinkingLevelOff] != nil {
 		t.Fatalf("InferModelConfig(gemini-4-carbon) = %#v", carbon)
+	}
+
+	// Verify unknown models default to exactly 272K while explicit small/large windows take precedence.
+	if model.DefaultContextWindow != 272000 {
+		t.Fatalf("DefaultContextWindow = %d, want 272000", model.DefaultContextWindow)
+	}
+	unknown := model.InferModelConfig(model.WireAPIOpenAIResponses, model.MetadataHint{ID: "acme-unknown-v1"})
+	if unknown.ContextWindow != model.DefaultContextWindow {
+		t.Fatalf("unknown model default context_window = %d, want %d", unknown.ContextWindow, model.DefaultContextWindow)
+	}
+	explicitSmall := model.InferModelConfig(model.WireAPIOpenAIResponses, model.MetadataHint{ID: "acme-unknown-v1", ContextWindow: 32000})
+	if explicitSmall.ContextWindow != 32000 {
+		t.Fatalf("explicit small context_window = %d, want 32000", explicitSmall.ContextWindow)
+	}
+	explicitLarge := model.InferModelConfig(model.WireAPIOpenAIResponses, model.MetadataHint{ID: "acme-unknown-v1", ContextWindow: 1000000})
+	if explicitLarge.ContextWindow != 1000000 {
+		t.Fatalf("explicit large context_window = %d, want 1000000", explicitLarge.ContextWindow)
 	}
 
 	reg, err := model.OpenModelRegistry(filepath.Join(t.TempDir(), "models.json"))
@@ -683,5 +700,66 @@ func TestInferModelConfigAndValidation(t *testing.T) {
 		}),
 	)); err != nil {
 		t.Fatalf("UpsertProvider with finite zero pricing failed: %v", err)
+	}
+}
+
+func TestModelRegistry_Default272KContextWindowAcrossResolutionPaths(t *testing.T) {
+	t.Parallel()
+
+	cfgPath := filepath.Join(t.TempDir(), "models.json")
+	reg, err := model.OpenModelRegistry(cfgPath)
+	if err != nil {
+		t.Fatalf("OpenModelRegistry: %v", err)
+	}
+
+	// Register an unknown model omitting context_window alongside explicit small & large models.
+	if err := reg.UpsertProvider("acme", model.ProviderConfig{
+		Name:    "Acme",
+		WireAPI: model.WireAPIOpenAIResponses,
+		BaseURL: "https://acme.example.com/v1",
+		Models: []model.ModelConfig{
+			{ID: "acme-omitted-window"},
+			{ID: "acme-small-32k", ContextWindow: 32000},
+			{ID: "acme-large-1m", ContextWindow: 1000000},
+		},
+	}); err != nil {
+		t.Fatalf("UpsertProvider: %v", err)
+	}
+
+	// Reopen from disk to verify config-load resolution path also fills DefaultContextWindow (272000).
+	reopened, err := model.OpenModelRegistry(cfgPath)
+	if err != nil {
+		t.Fatalf("reopen OpenModelRegistry: %v", err)
+	}
+
+	resolvedOmitted, err := reopened.Resolve("acme/acme-omitted-window")
+	if err != nil {
+		t.Fatalf("Resolve(omitted): %v", err)
+	}
+	if resolvedOmitted.ContextWindow != model.DefaultContextWindow {
+		t.Fatalf("Resolve(omitted).ContextWindow = %d, want %d", resolvedOmitted.ContextWindow, model.DefaultContextWindow)
+	}
+
+	modelLookup, ok := reopened.Model("acme", "acme-omitted-window")
+	if !ok || modelLookup.ContextWindow != model.DefaultContextWindow {
+		t.Fatalf("Model(omitted) = (%+v, %v), want ContextWindow=%d", modelLookup, ok, model.DefaultContextWindow)
+	}
+
+	smallSpec, err := reopened.Resolve("acme/acme-small-32k")
+	if err != nil || smallSpec.ContextWindow != 32000 {
+		t.Fatalf("Resolve(small) = (%+v, %v), want ContextWindow=32000", smallSpec, err)
+	}
+	largeSpec, err := reopened.Resolve("acme/acme-large-1m")
+	if err != nil || largeSpec.ContextWindow != 1000000 {
+		t.Fatalf("Resolve(large) = (%+v, %v), want ContextWindow=1000000", largeSpec, err)
+	}
+
+	// GroupedModels & Models listings must also surface 272K for omitted window entries.
+	grouped := reopened.GroupedModels()
+	if len(grouped.Providers) != 1 || len(grouped.Providers[0].Models) != 3 {
+		t.Fatalf("GroupedModels = %+v", grouped)
+	}
+	if grouped.Providers[0].Models[0].Spec.ContextWindow != model.DefaultContextWindow {
+		t.Fatalf("GroupedModels omitted ContextWindow = %d, want %d", grouped.Providers[0].Models[0].Spec.ContextWindow, model.DefaultContextWindow)
 	}
 }
