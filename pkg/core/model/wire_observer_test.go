@@ -8,6 +8,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"path/filepath"
 	"slices"
 	"strings"
 	"sync"
@@ -457,4 +458,225 @@ func TestWireObserver_ReplayProviderAndRedaction(t *testing.T) {
 		}
 		assertNoSecretLeak(t, ev, urlKeySecret, headerKeySecret, userPassSecret)
 	}
+}
+
+func TestWireObserver_SameValueCustomAuthHeaderRedacted(t *testing.T) {
+	t.Parallel()
+
+	const (
+		customHeader = "X-Vendor-Slot"
+		plainSecret  = "vendor-slot-opaque-value-9988"
+	)
+
+	authStore, err := model.OpenAuthStore(filepath.Join(t.TempDir(), "auth.json"))
+	if err != nil {
+		t.Fatalf("OpenAuthStore: %v", err)
+	}
+	if err := authStore.SetCredential("anthropic-custom", model.AuthCredential{
+		Type:   model.AuthTypeAPIKey,
+		Key:    plainSecret,
+		Header: customHeader,
+	}); err != nil {
+		t.Fatalf("SetCredential: %v", err)
+	}
+	authProv, err := authStore.AuthProvider("anthropic-custom", model.WireAPIAnthropicMessages)
+	if err != nil {
+		t.Fatalf("AuthProvider: %v", err)
+	}
+
+	var receivedHeader string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		receivedHeader = r.Header.Get(customHeader)
+		w.Header().Set("Content-Type", "text/event-stream")
+		_, _ = io.WriteString(w, "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":5}}}\n\n")
+		_, _ = io.WriteString(w, "event: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":2}}\n\n")
+		_, _ = io.WriteString(w, "event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n")
+	}))
+	defer srv.Close()
+
+	prov := model.NewAnthropicMessagesProvider(
+		model.WithAnthropicName("anthropic-custom"),
+		model.WithAnthropicBaseURL(srv.URL),
+		model.WithAnthropicAuth(authProv),
+	)
+
+	var events []model.WireRequestEvent
+	ctx := model.WithWireObserver(context.Background(), model.WireObserverFunc(func(_ context.Context, ev model.WireRequestEvent) {
+		events = append(events, ev)
+	}))
+
+	// Compat.Headers intentionally carries the exact same custom auth header and plaintext secret
+	// that AuthStore.Apply will overwrite with the identical value.
+	ch, err := prov.Stream(ctx, &model.GenerateRequest{
+		Model: model.ModelSpec{
+			Provider: "anthropic-custom",
+			Model:    "claude-sonnet-4-5",
+			WireAPI:  model.WireAPIAnthropicMessages,
+			Compat: &model.CompatConfig{
+				Headers: map[string]string{
+					customHeader:   plainSecret,
+					"X-Plain-Meta": "keep-me",
+				},
+			},
+		},
+		Messages: []model.Message{
+			{Role: model.RoleUser, Content: []model.ContentBlock{{Type: model.BlockTypeText, Text: "ping"}}},
+		},
+	})
+	if err != nil {
+		t.Fatalf("Stream err = %v", err)
+	}
+	_ = drainStreamEvents(t, ch)
+
+	if receivedHeader != plainSecret {
+		t.Fatalf("upstream received %s=%q, want %q", customHeader, receivedHeader, plainSecret)
+	}
+	if len(events) != 1 {
+		t.Fatalf("observed %d events, want 1", len(events))
+	}
+	ev := events[0]
+	if ev.Headers[customHeader] != "[REDACTED]" {
+		t.Fatalf("observed %s = %q, want [REDACTED]", customHeader, ev.Headers[customHeader])
+	}
+	if ev.Headers["X-Plain-Meta"] != "keep-me" {
+		t.Fatalf("X-Plain-Meta = %q, want keep-me", ev.Headers["X-Plain-Meta"])
+	}
+	if !slices.Contains(ev.Redactions, "header:"+customHeader) {
+		t.Fatalf("Redactions = %v, want to contain header:%s", ev.Redactions, customHeader)
+	}
+	assertNoSecretLeak(t, ev, plainSecret)
+}
+
+func TestWireObserver_TransportBoundaryObservesRedirectsAndAuthMutatedBody(t *testing.T) {
+	t.Parallel()
+
+	t.Run("same_origin_307_redirect_records_both_hops", func(t *testing.T) {
+		t.Parallel()
+
+		var mu sync.Mutex
+		var seenPaths []string
+		var seenBodies [][]byte
+
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			raw, _ := io.ReadAll(r.Body)
+			mu.Lock()
+			seenPaths = append(seenPaths, r.URL.Path)
+			seenBodies = append(seenBodies, raw)
+			mu.Unlock()
+
+			if r.URL.Path == "/v1/messages" {
+				w.Header().Set("Location", "/v2/messages")
+				w.WriteHeader(http.StatusTemporaryRedirect)
+				return
+			}
+			w.Header().Set("Content-Type", "text/event-stream")
+			_, _ = io.WriteString(w, "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":5}}}\n\n")
+			_, _ = io.WriteString(w, "event: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":2}}\n\n")
+			_, _ = io.WriteString(w, "event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n")
+		}))
+		defer srv.Close()
+
+		prov := model.NewAnthropicMessagesProvider(
+			model.WithAnthropicName("anthropic-redir"),
+			model.WithAnthropicBaseURL(srv.URL),
+			model.WithAnthropicAuth(model.NewAPIKeyAuthProvider("x-api-key", "sk-ant-redir-secret")),
+		)
+
+		var events []model.WireRequestEvent
+		ctx := model.WithWireObserver(context.Background(), model.WireObserverFunc(func(_ context.Context, ev model.WireRequestEvent) {
+			events = append(events, ev)
+		}))
+
+		ch, err := prov.Stream(ctx, &model.GenerateRequest{
+			Model: model.ModelSpec{
+				Provider: "anthropic-redir",
+				Model:    "claude-sonnet-4-5",
+				WireAPI:  model.WireAPIAnthropicMessages,
+			},
+			Messages: []model.Message{
+				{Role: model.RoleUser, Content: []model.ContentBlock{{Type: model.BlockTypeText, Text: "follow 307"}}},
+			},
+		})
+		if err != nil {
+			t.Fatalf("Stream err = %v", err)
+		}
+		_ = drainStreamEvents(t, ch)
+
+		if len(seenPaths) != 2 || len(events) != 2 {
+			t.Fatalf("upstream hops=%v, observed events=%d, want 2 each", seenPaths, len(events))
+		}
+		if !strings.HasSuffix(events[0].URL, "/v1/messages") || !strings.HasSuffix(events[1].URL, "/v2/messages") {
+			t.Fatalf("observed URLs = [%q, %q], want /v1/messages then /v2/messages", events[0].URL, events[1].URL)
+		}
+		for i := range 2 {
+			if events[i].Attempt != 1 || events[i].Method != http.MethodPost {
+				t.Fatalf("event[%d] attempt/method = (%d, %q), want (1, POST)", i, events[i].Attempt, events[i].Method)
+			}
+			if !bytes.Equal(events[i].Body, seenBodies[i]) {
+				t.Fatalf("event[%d] body mismatch:\ngot:  %s\nwant: %s", i, string(events[i].Body), string(seenBodies[i]))
+			}
+			assertNoSecretLeak(t, events[i], "sk-ant-redir-secret")
+		}
+	})
+
+	t.Run("auth_mutated_body_matches_actual_upstream_payload", func(t *testing.T) {
+		t.Parallel()
+
+		const mutatedPayload = `{"signed_envelope":"after"}`
+		var upstreamBody []byte
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			upstreamBody, _ = io.ReadAll(r.Body)
+			w.Header().Set("Content-Type", "text/event-stream")
+			_, _ = io.WriteString(w, "data: {\"choices\":[{\"delta\":{\"content\":\"ok\"},\"finish_reason\":\"stop\"}]}\n\n")
+			_, _ = io.WriteString(w, "data: [DONE]\n\n")
+		}))
+		defer srv.Close()
+
+		prov := model.NewOpenAICompletionsProvider(model.OpenAICompletionsConfig{
+			Name:    "openai-mutated",
+			BaseURL: srv.URL,
+			Auth: staticTestAuth{
+				authType: "signed",
+				applyFn: func(r *http.Request) {
+					r.Header.Set("Authorization", "Bearer sk-signed-secret")
+					// Deliberately replace Body without touching GetBody to verify transport-boundary capture.
+					r.Body = io.NopCloser(strings.NewReader(mutatedPayload))
+					r.ContentLength = int64(len(mutatedPayload))
+				},
+			},
+		})
+
+		var events []model.WireRequestEvent
+		ctx := model.WithWireObserver(context.Background(), model.WireObserverFunc(func(_ context.Context, ev model.WireRequestEvent) {
+			events = append(events, ev)
+		}))
+
+		ch, err := prov.Stream(ctx, &model.GenerateRequest{
+			Model: model.ModelSpec{
+				Provider: "openai-mutated",
+				Model:    "gpt-4o",
+				WireAPI:  model.WireAPIOpenAICompletions,
+			},
+			Messages: []model.Message{
+				{Role: model.RoleUser, Content: []model.ContentBlock{{Type: model.BlockTypeText, Text: "before"}}},
+			},
+		})
+		if err != nil {
+			t.Fatalf("Stream err = %v", err)
+		}
+		_ = drainStreamEvents(t, ch)
+
+		if string(upstreamBody) != mutatedPayload {
+			t.Fatalf("upstream received %q, want %q", string(upstreamBody), mutatedPayload)
+		}
+		if len(events) != 1 || string(events[0].Body) != mutatedPayload {
+			t.Fatalf("observed body = %q (count=%d), want %q", func() string {
+				if len(events) == 0 {
+					return ""
+				}
+				return string(events[0].Body)
+			}(), len(events), mutatedPayload)
+		}
+		assertNoSecretLeak(t, events[0], "sk-signed-secret")
+	})
 }

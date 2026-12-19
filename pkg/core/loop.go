@@ -233,6 +233,24 @@ func (r *Runtime) executeStep(ctx context.Context, run store.Run, maxSteps int, 
 		return out, false, ferr
 	}
 	req := buildRes.Request
+	if len(buildRes.ExtraUsageRecords) > 0 {
+		// Durably persist auxiliary context-building usage (e.g. compaction summaries) under
+		// ExpectedEpoch fencing before dispatching main inference so crash recovery never loses cost.
+		updatedRun, perr := r.store.UpdateRunProgress(ctx, run.ID, run.Epoch, run.CurrentStep, run.UsageTotal)
+		if perr != nil {
+			out, ferr := r.abortOrFail(ctx, run, "", nil, nil, perr)
+			return out, false, ferr
+		}
+		run = updatedRun
+
+		postPrompts, outRun, halted, herr := r.runPostContextHooks(ctx, sess, run, stepNo, maxSteps)
+		if herr != nil || halted {
+			return outRun, false, herr
+		}
+		if len(postPrompts) > 0 {
+			appendLayer4PromptsToRequest(&req, buildRes.MessageLayers, postPrompts)
+		}
+	}
 
 	r.publishJSON(EventRunStepStarted, run.SessionID, run.ID, stepNo, RunStepEventData{
 		RunID: run.ID, SessionID: run.SessionID, StepNo: stepNo,
@@ -328,6 +346,39 @@ func (r *Runtime) runBeforeStepHooks(ctx context.Context, sess store.Session, ru
 			return nil, out, true, ferr
 		default:
 			out, ferr := r.failRun(ctx, run, "", fmt.Sprintf("before step hook[%d]: invalid decision %q", i, dec.Kind), nil, nil)
+			return nil, out, true, ferr
+		}
+	}
+	return prompts, store.Run{}, false, nil
+}
+
+func (r *Runtime) runPostContextHooks(ctx context.Context, sess store.Session, run store.Run, stepNo, maxSteps int) ([]string, store.Run, bool, error) {
+	if len(r.loopHooks) == 0 {
+		return nil, store.Run{}, false, nil
+	}
+	hookCtx := StepHookContext{Session: cloneSession(sess), Run: cloneRun(run), StepNo: stepNo, MaxSteps: maxSteps}
+	var prompts []string
+	for i, hook := range r.loopHooks {
+		postHook, ok := hook.(PostContextHook)
+		if !ok {
+			continue
+		}
+		dec, err := postHook.AfterContextBuild(ctx, hookCtx)
+		if err != nil || ctx.Err() != nil {
+			out, ferr := r.abortOrFail(ctx, run, "", nil, nil, cmp.Or(err, ctx.Err()))
+			return nil, out, true, ferr
+		}
+		switch dec.Kind {
+		case LoopDecisionProceed:
+		case LoopDecisionContinueWithPrompt:
+			if strings.TrimSpace(dec.Prompt) != "" {
+				prompts = append(prompts, dec.Prompt)
+			}
+		case LoopDecisionHalt:
+			out, ferr := r.failRun(ctx, run, "", cmp.Or(strings.TrimSpace(dec.Reason), "halted by post context hook"), nil, nil)
+			return nil, out, true, ferr
+		default:
+			out, ferr := r.failRun(ctx, run, "", fmt.Sprintf("post context hook[%d]: invalid decision %q", i, dec.Kind), nil, nil)
 			return nil, out, true, ferr
 		}
 	}

@@ -363,14 +363,14 @@ func (s *Store) ForkSession(ctx context.Context, p ForkSessionParams) (Session, 
 			Version: 1, Metadata: bytes.Clone(src.Metadata), CreatedAt: now, UpdatedAt: now,
 		}
 		if hooks := s.snapshotForkHooks(); len(hooks) > 0 {
-			ev := ForkSessionEvent{
-				SourceSessionID: src.ID,
-				NewSessionID:    newIDVal,
-				UpToSeq:         upToSeq,
-				SourceSession:   cloneStoreSession(src),
-				NewSession:      cloneStoreSession(newSession),
-			}
 			for i, hook := range hooks {
+				ev := ForkSessionEvent{
+					SourceSessionID: src.ID,
+					NewSessionID:    newIDVal,
+					UpToSeq:         upToSeq,
+					SourceSession:   cloneStoreSession(src),
+					NewSession:      cloneStoreSession(newSession),
+				}
 				if err := hook(c, tx, ev); err != nil {
 					return Session{}, fmt.Errorf("fork hook[%d]: %w", i, err)
 				}

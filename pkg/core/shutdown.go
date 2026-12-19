@@ -127,7 +127,14 @@ func (r *Runtime) runShutdown(callerCtx context.Context, done chan struct{}) {
 	}
 	r.notifyShutdownStage(shutdownStageAfterCloseEventBus)
 
-	// Step 4: Close runtime-owned Store after all in-flight writes finish, then release/return lock.
+	// Step 4: Unregister any fork hooks attached to an external Store, close any runtime-owned
+	// Store after all in-flight writes finish, then release/return lock.
+	for _, unregister := range r.forkHookUnregisters {
+		if unregister != nil {
+			unregister()
+		}
+	}
+	r.forkHookUnregisters = nil
 	if r.ownedStore && r.store != nil {
 		if err := r.store.Close(); err != nil {
 			errs = append(errs, fmt.Errorf("close store: %w", err))

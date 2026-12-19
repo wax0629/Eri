@@ -390,6 +390,33 @@ func (p *storeAuthProvider) Apply(ctx context.Context, req *http.Request) error 
 	}
 }
 
+func (p *storeAuthProvider) RedactionHints() AuthRedactionHints {
+	p.store.mu.RLock()
+	cred, ok := p.store.cfg.Providers[p.providerID]
+	p.store.mu.RUnlock()
+	if !ok {
+		return AuthRedactionHints{
+			HeaderNames: []string{"Authorization", p.defaultHeader},
+		}
+	}
+	switch cred.Type {
+	case AuthTypeBearer:
+		return AuthRedactionHints{HeaderNames: []string{"Authorization"}}
+	case AuthTypeAPIKey:
+		hdr := strings.TrimSpace(cred.Header)
+		if hdr == "" {
+			hdr = p.defaultHeader
+		}
+		return AuthRedactionHints{HeaderNames: []string{hdr}}
+	default:
+		hdrs := []string{"Authorization", p.defaultHeader}
+		if h := strings.TrimSpace(cred.Header); h != "" {
+			hdrs = append(hdrs, h)
+		}
+		return AuthRedactionHints{HeaderNames: hdrs}
+	}
+}
+
 func (p *storeAuthProvider) Refresh(ctx context.Context) error {
 	if ctx != nil {
 		if err := ctx.Err(); err != nil {
@@ -520,6 +547,15 @@ func (p *APIKeyAuthProvider) Apply(ctx context.Context, req *http.Request) error
 	return nil
 }
 
+// RedactionHints declares the HTTP header name carrying the API key for wire observation redaction.
+func (p *APIKeyAuthProvider) RedactionHints() AuthRedactionHints {
+	hdr := strings.TrimSpace(p.header)
+	if hdr == "" {
+		hdr = defaultHeaderXAPIKey
+	}
+	return AuthRedactionHints{HeaderNames: []string{hdr}}
+}
+
 // Refresh verifies the API key credential is configured.
 func (p *APIKeyAuthProvider) Refresh(ctx context.Context) error {
 	if ctx != nil {
@@ -576,6 +612,11 @@ func (p *BearerAuthProvider) Apply(ctx context.Context, req *http.Request) error
 	}
 	req.Header.Set("Authorization", "Bearer "+token)
 	return nil
+}
+
+// RedactionHints declares the Authorization header for wire observation redaction.
+func (p *BearerAuthProvider) RedactionHints() AuthRedactionHints {
+	return AuthRedactionHints{HeaderNames: []string{"Authorization"}}
 }
 
 // Refresh verifies the bearer token credential is configured.

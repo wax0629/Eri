@@ -64,11 +64,12 @@ type Runtime struct {
 	ownedSchedLock     *SchedulerLock
 	borrowedExtLock    bool
 
-	loopHooks     []LoopHook
-	wireObservers []model.WireObserver
-	capabilities  RuntimeCapabilities
-	closers       []capabilityCloser
-	reapers       []func(context.Context) error
+	loopHooks           []LoopHook
+	wireObservers       []model.WireObserver
+	forkHookUnregisters []func()
+	capabilities        RuntimeCapabilities
+	closers             []capabilityCloser
+	reapers             []func(context.Context) error
 
 	schedStarted       bool
 	schedulerReady     <-chan struct{}
@@ -149,15 +150,21 @@ func New(opts ...Option) (*Runtime, error) {
 	}
 
 	var (
-		st            *store.Store
-		ownedStore    bool
-		bus           *EventBus
-		ownedEventBus bool
-		success       bool
+		st                  *store.Store
+		ownedStore          bool
+		forkHookUnregisters []func()
+		bus                 *EventBus
+		ownedEventBus       bool
+		success             bool
 	)
 	defer func() {
 		if success {
 			return
+		}
+		for _, unregister := range forkHookUnregisters {
+			if unregister != nil {
+				unregister()
+			}
 		}
 		if ownedEventBus && bus != nil {
 			_ = bus.Close()
@@ -176,9 +183,11 @@ func New(opts ...Option) (*Runtime, error) {
 			}
 		}
 		for i, fh := range cfg.forkHooks {
-			if err := st.RegisterForkHook(fh); err != nil {
+			unregister, err := st.RegisterForkHook(fh)
+			if err != nil {
 				return nil, fmt.Errorf("register store fork hook[%d]: %w", i, err)
 			}
+			forkHookUnregisters = append(forkHookUnregisters, unregister)
 		}
 	} else {
 		storeOpts := make([]store.Option, 0, len(cfg.storeMigrations)+len(cfg.forkHooks))
@@ -254,37 +263,38 @@ func New(opts ...Option) (*Runtime, error) {
 	}
 
 	rt := &Runtime{
-		homeDir:            homeDir,
-		store:              st,
-		ownedStore:         ownedStore,
-		models:             models,
-		auth:               auth,
-		tools:              toolsReg,
-		policies:           policies,
-		events:             bus,
-		ownedEventBus:      ownedEventBus,
-		router:             router,
-		executor:           executor,
-		ctxBuilder:         ctxBuilder,
-		defaultModel:       cfg.defaultModel,
-		systemPrompt:       cfg.systemPrompt,
-		maxSteps:           cfg.maxSteps,
-		workerCount:        cfg.workerCount,
-		pollInterval:       cfg.pollInterval,
-		coalesceLimit:      cfg.coalesceLimit,
-		defaultToolProfile: cfg.defaultToolProfile,
-		extSchedLock:       cfg.schedulerLock,
-		schedulerReady:     cfg.schedulerReady,
-		schedulerSessionID: cfg.schedulerSessionID,
-		directRuns:         make(map[context.Context]context.CancelFunc),
-		loopHooks:          slices.Clone(cfg.loopHooks),
-		wireObservers:      slices.Clone(cfg.wireObservers),
-		capabilities:       caps,
-		closers:            closers,
-		reapers:            slices.Clone(cfg.subprocessReapers),
-		wakeupCh:           make(chan struct{}, 1),
-		activeRuns:         make(map[string]*activeSessionSlot),
-		closeDone:          make(chan struct{}),
+		homeDir:             homeDir,
+		store:               st,
+		ownedStore:          ownedStore,
+		models:              models,
+		auth:                auth,
+		tools:               toolsReg,
+		policies:            policies,
+		events:              bus,
+		ownedEventBus:       ownedEventBus,
+		router:              router,
+		executor:            executor,
+		ctxBuilder:          ctxBuilder,
+		defaultModel:        cfg.defaultModel,
+		systemPrompt:        cfg.systemPrompt,
+		maxSteps:            cfg.maxSteps,
+		workerCount:         cfg.workerCount,
+		pollInterval:        cfg.pollInterval,
+		coalesceLimit:       cfg.coalesceLimit,
+		defaultToolProfile:  cfg.defaultToolProfile,
+		extSchedLock:        cfg.schedulerLock,
+		schedulerReady:      cfg.schedulerReady,
+		schedulerSessionID:  cfg.schedulerSessionID,
+		directRuns:          make(map[context.Context]context.CancelFunc),
+		loopHooks:           slices.Clone(cfg.loopHooks),
+		wireObservers:       slices.Clone(cfg.wireObservers),
+		forkHookUnregisters: forkHookUnregisters,
+		capabilities:        caps,
+		closers:             closers,
+		reapers:             slices.Clone(cfg.subprocessReapers),
+		wakeupCh:            make(chan struct{}, 1),
+		activeRuns:          make(map[string]*activeSessionSlot),
+		closeDone:           make(chan struct{}),
 	}
 	success = true
 	return rt, nil

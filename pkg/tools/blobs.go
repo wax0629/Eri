@@ -2,7 +2,9 @@ package tools
 
 import (
 	"bufio"
+	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -14,10 +16,48 @@ import (
 	"github.com/wax0629/eri/pkg/core/store"
 )
 
+const (
+	// SessionMetadataKeyHandoffUpToSeq is the optional sessions.metadata_json integer key
+	// recording the inclusive parent-session message sequence boundary authorized for blob://
+	// readback by a /handoff child session when sessions.forked_up_to_seq is 0.
+	SessionMetadataKeyHandoffUpToSeq = "handoff_up_to_seq"
+
+	maxBlobLineageDepth = 64
+)
+
 // ErrBlobMissingLocally indicates an action exists in SQLite with an externalized blob_path
-// (>= 64 KiB output), but the corresponding file is missing on this machine (e.g., cross-device
+// (> 64 KiB output), but the corresponding file is missing on this machine (e.g., cross-device
 // continuation or external cleanup).
 var ErrBlobMissingLocally = errors.New("原文仅存于原执行设备")
+
+// ErrBlobUnavailable indicates an action exists in SQLite but has no immutable original tool
+// execution output available for blob:// readback (for example pending/running/UNKNOWN actions,
+// policy-blocked actions, or UNKNOWN actions resolved only with a manual note).
+var ErrBlobUnavailable = errors.New("action output unavailable as immutable blob")
+
+// BlobUnavailableError provides structured diagnostics when an action cannot be read as an
+// immutable tool output blob. It unwraps to ErrBlobUnavailable.
+type BlobUnavailableError struct {
+	ActionID string
+	State    store.ActionState
+	Reason   string
+}
+
+// Error implements the error interface.
+func (e *BlobUnavailableError) Error() string {
+	if e == nil {
+		return ErrBlobUnavailable.Error()
+	}
+	if e.Reason != "" {
+		return fmt.Sprintf("action %q (state=%s) has no immutable original tool output: %s", e.ActionID, e.State, e.Reason)
+	}
+	return fmt.Sprintf("action %q (state=%s) has no immutable original tool output", e.ActionID, e.State)
+}
+
+// Unwrap allows matching with errors.Is(err, ErrBlobUnavailable).
+func (e *BlobUnavailableError) Unwrap() error {
+	return ErrBlobUnavailable
+}
 
 // BlobMissingLocallyError provides structured diagnostics when an externalized action blob file
 // is absent locally. It unwraps to both ErrBlobMissingLocally and ErrNotFound.
@@ -165,13 +205,17 @@ func (r *FSBlobReader) readBlobFile(ctx context.Context, actionID, fileName stri
 }
 
 // UnifiedBlobReader implements BlobReader across both Eri action output storage tiers:
-//   - Inline outputs (< 64 KiB, blob_path == "") are read and paginated directly from the
-//     immutable SQLite actions record (result_content, falling back to error_message/result_summary).
-//   - Externalized outputs (>= 64 KiB, blob_path != "") are read via FSBlobReader from
+//   - Inline outputs (<= 64 KiB, blob_path == "") are read and paginated directly from the
+//     immutable SQLite actions record (result_content) for completed ACCEPTED tool executions.
+//   - Externalized outputs (> 64 KiB, blob_path != "") are read via FSBlobReader from
 //     <blobsDir>/<blob_path>. If the local file is missing (for example on another device after
 //     sync or after external cleanup), UnifiedBlobReader returns *BlobMissingLocallyError
 //     wrapping ErrBlobMissingLocally ("原文仅存于原执行设备").
-//   - If an action ID is not present in SQLite (or store is nil), it falls back to FSBlobReader.
+//   - When SessionID is provided and store is configured, access is strictly scoped to actions
+//     belonging to SessionID or to an ancestor session within every hop's inclusive Fork/Handoff
+//     sequence boundary (never bypassing session isolation via filesystem fallback).
+//   - Non-terminal actions (pending, running, UNKNOWN), policy-blocked actions, and manually
+//     resolved UNKNOWN actions without original execution output return *BlobUnavailableError.
 //
 // It is safe for concurrent use.
 type UnifiedBlobReader struct {
@@ -193,7 +237,7 @@ func NewUnifiedBlobReader(st *store.Store, blobsDir string, opts ...BlobReaderOp
 	}
 }
 
-// ReadBlob resolves action output from SQLite (< 64 KiB) or local blob storage (>= 64 KiB)
+// ReadBlob resolves action output from SQLite (<= 64 KiB) or local blob storage (> 64 KiB)
 // and returns a bounded, UTF-8-safe paginated slice.
 func (r *UnifiedBlobReader) ReadBlob(ctx context.Context, req ReadBlobRequest) (ReadBlobResult, error) {
 	if ctx == nil {
@@ -224,13 +268,23 @@ func (r *UnifiedBlobReader) ReadBlob(ctx context.Context, req ReadBlobRequest) (
 		limit = r.defaultLimit
 	}
 
+	sessionID := strings.TrimSpace(req.SessionID)
 	if r.store != nil {
 		act, err := r.store.GetAction(ctx, req.ActionID)
 		if err == nil {
+			if sessionID != "" {
+				if authErr := r.authorizeActionAccess(ctx, sessionID, act); authErr != nil {
+					return ReadBlobResult{}, authErr
+				}
+			}
 			return r.readFromActionRecord(ctx, act, offset, limit)
 		}
 		if !errors.Is(err, store.ErrNotFound) {
 			return ReadBlobResult{}, fmt.Errorf("lookup action %q: %w", req.ActionID, err)
+		}
+		// Session-scoped lookups must never bypass SQLite authorization by falling back to FS.
+		if sessionID != "" {
+			return ReadBlobResult{}, fmt.Errorf("%w: blob %q not found", ErrNotFound, req.ActionID)
 		}
 	}
 
@@ -240,7 +294,99 @@ func (r *UnifiedBlobReader) ReadBlob(ctx context.Context, req ReadBlobRequest) (
 	return ReadBlobResult{}, fmt.Errorf("%w: blob %q not found", ErrNotFound, req.ActionID)
 }
 
+func (r *UnifiedBlobReader) authorizeActionAccess(ctx context.Context, requesterSessionID string, act store.Action) error {
+	if act.SessionID == requesterSessionID {
+		return nil
+	}
+	if act.SessionID == "" || act.MessageID == "" {
+		return fmt.Errorf("%w: blob %q not found", ErrNotFound, act.ID)
+	}
+
+	visited := map[string]struct{}{requesterSessionID: {}}
+	curID := requesterSessionID
+	var (
+		effectiveBound int64
+		hasBound       bool
+	)
+
+	for depth := 0; depth < maxBlobLineageDepth; depth++ {
+		sess, err := r.store.GetSession(ctx, curID)
+		if err != nil {
+			if errors.Is(err, store.ErrNotFound) {
+				return fmt.Errorf("%w: blob %q not found", ErrNotFound, act.ID)
+			}
+			return fmt.Errorf("lookup session %q for blob %q: %w", curID, act.ID, err)
+		}
+		if sess.ParentSessionID == "" {
+			return fmt.Errorf("%w: blob %q not found", ErrNotFound, act.ID)
+		}
+
+		hopBound, ok := sessionParentAccessBound(sess)
+		if !ok {
+			return fmt.Errorf("%w: blob %q not found", ErrNotFound, act.ID)
+		}
+		if !hasBound || hopBound < effectiveBound {
+			effectiveBound = hopBound
+			hasBound = true
+		}
+
+		parentID := sess.ParentSessionID
+		if parentID == act.SessionID {
+			msg, err := r.store.GetMessage(ctx, act.MessageID)
+			if err != nil {
+				if errors.Is(err, store.ErrNotFound) {
+					return fmt.Errorf("%w: blob %q not found", ErrNotFound, act.ID)
+				}
+				return fmt.Errorf("lookup action message %q for blob %q: %w", act.MessageID, act.ID, err)
+			}
+			if msg.SessionID != act.SessionID || msg.Seq <= 0 || msg.Seq > effectiveBound {
+				return fmt.Errorf("%w: blob %q not found", ErrNotFound, act.ID)
+			}
+			return nil
+		}
+
+		if _, seen := visited[parentID]; seen {
+			return fmt.Errorf("%w: blob %q not found", ErrNotFound, act.ID)
+		}
+		visited[parentID] = struct{}{}
+		curID = parentID
+	}
+
+	return fmt.Errorf("%w: blob %q not found", ErrNotFound, act.ID)
+}
+
+func sessionParentAccessBound(sess store.Session) (int64, bool) {
+	if sess.ForkedUpToSeq > 0 {
+		return sess.ForkedUpToSeq, true
+	}
+	trimmed := bytes.TrimSpace(sess.Metadata)
+	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("{}")) || bytes.Equal(trimmed, []byte("null")) {
+		return 0, false
+	}
+	var meta map[string]json.RawMessage
+	if err := json.Unmarshal(trimmed, &meta); err != nil {
+		return 0, false
+	}
+	raw, ok := meta[SessionMetadataKeyHandoffUpToSeq]
+	if !ok {
+		return 0, false
+	}
+	var seq int64
+	if err := json.Unmarshal(raw, &seq); err != nil || seq <= 0 {
+		return 0, false
+	}
+	return seq, true
+}
+
 func (r *UnifiedBlobReader) readFromActionRecord(ctx context.Context, act store.Action, offset, limit int) (ReadBlobResult, error) {
+	if !act.State.IsTerminal() {
+		return ReadBlobResult{}, &BlobUnavailableError{
+			ActionID: act.ID,
+			State:    act.State,
+			Reason:   "action has not reached a completed terminal state",
+		}
+	}
+
 	if blobPath := strings.TrimSpace(act.BlobPath); blobPath != "" {
 		if !isSafeSingleBlobFileName(blobPath) {
 			return ReadBlobResult{}, fmt.Errorf("%w: unsafe action blob_path %q", ErrInvalidResourceTarget, blobPath)
@@ -258,17 +404,22 @@ func (r *UnifiedBlobReader) readFromActionRecord(ctx context.Context, act store.
 		return res, nil
 	}
 
-	content := act.ResultContent
-	if content == "" {
-		if !act.State.IsTerminal() && act.ErrorMessage == "" && act.ResultSummary == "" {
-			return ReadBlobResult{}, fmt.Errorf("%w: action %q has no completed output (state=%s)", ErrNotFound, act.ID, act.State)
-		}
-		if act.ResultIsError {
-			content = act.ErrorMessage
-		} else {
-			content = act.ResultSummary
+	if act.State == store.ActionStateBlocked {
+		return ReadBlobResult{}, &BlobUnavailableError{
+			ActionID: act.ID,
+			State:    act.State,
+			Reason:   "blocked action has no original tool execution output",
 		}
 	}
+	if strings.TrimSpace(act.ResultMetadata["resolution_decision"]) != "" {
+		return ReadBlobResult{}, &BlobUnavailableError{
+			ActionID: act.ID,
+			State:    act.State,
+			Reason:   "manually resolved UNKNOWN action has no immutable original tool output",
+		}
+	}
+
+	content := act.ResultContent
 	return readBoundedBlobLines(ctx, strings.NewReader(content), act.ID, int64(len(content)), offset, limit, r.maxBytes)
 }
 

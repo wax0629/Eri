@@ -93,6 +93,11 @@ func WithForkHook(fn ForkHook) Option {
 	}
 }
 
+type forkHookEntry struct {
+	id uint64
+	fn ForkHook
+}
+
 // Store owns the pure-Go SQLite WAL pool, core 6-table schema, transactions, and extension migrations.
 type Store struct {
 	db                            *sql.DB
@@ -101,7 +106,8 @@ type Store struct {
 	legacySessionsNoThinkingLevel bool
 	writeSem                      chan struct{}
 	forkHooksMu                   sync.RWMutex
-	forkHooks                     []ForkHook
+	nextForkHookID                uint64
+	forkHooks                     []forkHookEntry
 	closed                        atomic.Bool
 }
 
@@ -260,11 +266,16 @@ func Open(path string, opts ...Option) (*Store, error) {
 		_ = db.Close()
 		return nil, err
 	}
+	initialForkHooks := make([]forkHookEntry, 0, len(cfg.forkHooks))
+	for i, fn := range cfg.forkHooks {
+		initialForkHooks = append(initialForkHooks, forkHookEntry{id: uint64(i + 1), fn: fn})
+	}
 	s := &Store{
-		db:        db,
-		path:      absPath,
-		writeSem:  make(chan struct{}, 1),
-		forkHooks: slices.Clone(cfg.forkHooks),
+		db:             db,
+		path:           absPath,
+		writeSem:       make(chan struct{}, 1),
+		nextForkHookID: uint64(len(initialForkHooks)),
+		forkHooks:      initialForkHooks,
 	}
 	if err := s.applyMigrations(ctx, coreMigrationNamespace, coreMigrations); err != nil {
 		_ = s.Close()
@@ -457,24 +468,41 @@ func (s *Store) WithReadTx(ctx context.Context, fn func(tx *sql.Tx) error) error
 	return fn(tx)
 }
 
-// RegisterForkHook appends a ForkHook executed inside subsequent Store.ForkSession write transactions.
-func (s *Store) RegisterForkHook(fn ForkHook) error {
+// RegisterForkHook appends a ForkHook executed inside subsequent Store.ForkSession write transactions
+// and returns an idempotent unregister function that removes only this registration.
+func (s *Store) RegisterForkHook(fn ForkHook) (func(), error) {
 	if s == nil || s.closed.Load() {
-		return ErrClosed
+		return nil, ErrClosed
 	}
 	if s.readOnly {
-		return ErrReadOnly
+		return nil, ErrReadOnly
 	}
 	if fn == nil {
-		return fmt.Errorf("%w: nil fork hook", ErrInvalidInput)
+		return nil, fmt.Errorf("%w: nil fork hook", ErrInvalidInput)
 	}
 	s.forkHooksMu.Lock()
 	defer s.forkHooksMu.Unlock()
 	if s.closed.Load() {
-		return ErrClosed
+		return nil, ErrClosed
 	}
-	s.forkHooks = append(s.forkHooks, fn)
-	return nil
+	s.nextForkHookID++
+	hookID := s.nextForkHookID
+	s.forkHooks = append(s.forkHooks, forkHookEntry{id: hookID, fn: fn})
+
+	var once sync.Once
+	unregister := func() {
+		once.Do(func() {
+			s.forkHooksMu.Lock()
+			defer s.forkHooksMu.Unlock()
+			for i := range s.forkHooks {
+				if s.forkHooks[i].id == hookID {
+					s.forkHooks = slices.Delete(s.forkHooks, i, i+1)
+					return
+				}
+			}
+		})
+	}
+	return unregister, nil
 }
 
 func (s *Store) snapshotForkHooks() []ForkHook {
@@ -486,7 +514,11 @@ func (s *Store) snapshotForkHooks() []ForkHook {
 	if len(s.forkHooks) == 0 {
 		return nil
 	}
-	return slices.Clone(s.forkHooks)
+	out := make([]ForkHook, len(s.forkHooks))
+	for i, entry := range s.forkHooks {
+		out[i] = entry.fn
+	}
+	return out
 }
 
 // RegisterMigration idempotently applies versioned SQL migrations for an extension namespace.

@@ -422,15 +422,17 @@ func TestForkSession_WithForkHookAtomicCommitAndRollback(t *testing.T) {
 	}
 	t.Cleanup(func() { _ = st.Close() })
 
-	if err := st.RegisterForkHook(func(_ context.Context, _ *sql.Tx, _ store.ForkSessionEvent) error {
+	unregisterHook2, err := st.RegisterForkHook(func(_ context.Context, _ *sql.Tx, _ store.ForkSessionEvent) error {
 		hookOrder = append(hookOrder, "hook2")
 		if shouldFailHook2 {
 			return hook2Err
 		}
 		return nil
-	}); err != nil {
+	})
+	if err != nil {
 		t.Fatalf("RegisterForkHook: %v", err)
 	}
+	defer unregisterHook2()
 
 	// Reject nil hook registration & read-only store fork hooks.
 	if _, err := store.Open(filepath.Join(t.TempDir(), "bad.db"), store.WithForkHook(nil)); !errors.Is(err, store.ErrInvalidInput) {
@@ -520,5 +522,90 @@ func TestForkSession_WithForkHookAtomicCommitAndRollback(t *testing.T) {
 	}
 	if leakedCount != 0 {
 		t.Fatalf("hook1 writes were not rolled back: count=%d", leakedCount)
+	}
+}
+
+func TestStoreForkHook_UnregisterAndEventIsolation(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+
+	st, err := store.Open(filepath.Join(t.TempDir(), "fork-iso.db"))
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+
+	archivedAt := time.Date(2026, 5, 1, 12, 0, 0, 0, time.UTC)
+	src, err := st.CreateSession(ctx, store.Session{
+		Title:      "Source",
+		ArchivedAt: &archivedAt,
+		Metadata:   json.RawMessage(`{"origin":"original"}`),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.AppendMessage(ctx, store.StoredMessage{
+		SessionID: src.ID, Role: model.RoleUser,
+		Content: []model.ContentBlock{{Type: model.BlockTypeText, Text: "hi"}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	var hook1Calls, hook2Calls int
+	var hook2SawSrcMeta, hook2SawNewMeta string
+	var hook2SawArchivedBefore time.Time
+
+	unreg1, err := st.RegisterForkHook(func(_ context.Context, _ *sql.Tx, ev store.ForkSessionEvent) error {
+		hook1Calls++
+		// Deliberately mutate slice backing bytes and pointer targets to verify isolation.
+		if len(ev.SourceSession.Metadata) > 0 {
+			ev.SourceSession.Metadata[0] = 'X'
+		}
+		if len(ev.NewSession.Metadata) > 0 {
+			ev.NewSession.Metadata[0] = 'Y'
+		}
+		if ev.SourceSession.ArchivedAt != nil {
+			*ev.SourceSession.ArchivedAt = time.Date(1999, 1, 1, 0, 0, 0, 0, time.UTC)
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("RegisterForkHook 1: %v", err)
+	}
+	unreg2, err := st.RegisterForkHook(func(_ context.Context, _ *sql.Tx, ev store.ForkSessionEvent) error {
+		hook2Calls++
+		hook2SawSrcMeta = string(ev.SourceSession.Metadata)
+		hook2SawNewMeta = string(ev.NewSession.Metadata)
+		if ev.SourceSession.ArchivedAt != nil {
+			hook2SawArchivedBefore = *ev.SourceSession.ArchivedAt
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("RegisterForkHook 2: %v", err)
+	}
+	defer unreg2()
+
+	if _, err := st.ForkSession(ctx, store.ForkSessionParams{SourceSessionID: src.ID, UpToSeq: 1}); err != nil {
+		t.Fatalf("ForkSession 1: %v", err)
+	}
+	if hook1Calls != 1 || hook2Calls != 1 {
+		t.Fatalf("calls = (%d, %d), want (1, 1)", hook1Calls, hook2Calls)
+	}
+	if hook2SawSrcMeta != `{"origin":"original"}` || hook2SawNewMeta != `{"origin":"original"}` {
+		t.Fatalf("hook2 saw mutated metadata: src=%q new=%q", hook2SawSrcMeta, hook2SawNewMeta)
+	}
+	if hook2SawArchivedBefore.Year() == 1999 || hook2SawArchivedBefore.IsZero() {
+		t.Fatalf("hook2 saw mutated ArchivedAt: %v", hook2SawArchivedBefore)
+	}
+
+	// Unregistering hook1 is idempotent and must not affect hook2.
+	unreg1()
+	unreg1()
+	if _, err := st.ForkSession(ctx, store.ForkSessionParams{SourceSessionID: src.ID, UpToSeq: 1}); err != nil {
+		t.Fatalf("ForkSession 2: %v", err)
+	}
+	if hook1Calls != 1 || hook2Calls != 2 {
+		t.Fatalf("after unregister hook1, calls = (%d, %d), want (1, 2)", hook1Calls, hook2Calls)
 	}
 }

@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"math"
+	"os"
 	"path/filepath"
 	"strings"
 	"sync/atomic"
@@ -1507,14 +1508,16 @@ func TestExecuteRun_ContextExhaustedTerminalConvergenceNoRetry(t *testing.T) {
 		core.WithDefaultModel("anthropic/claude-sonnet-4-5"),
 		core.WithContextHooks(loopCtxHookFunc(func(_ context.Context, _ core.ContextHookInput) (core.ContextContribution, error) {
 			hookCalls.Add(1)
-			return core.ContextContribution{
-					ExtraUsageRecords: []model.UsageRecord{failedCompRec},
-				}, &core.ContextExhaustedError{
-					Reason:          "compaction produced no net token savings",
-					EstimatedTokens: 280000,
-					HardLimitTokens: 272000,
-					Suggestion:      "run /handoff to continue in a fresh session",
-				}
+			contrib := core.ContextContribution{
+				ExtraUsageRecords: []model.UsageRecord{failedCompRec},
+			}
+			exhaustedErr := &core.ContextExhaustedError{
+				Reason:          "compaction produced no net token savings",
+				EstimatedTokens: 280000,
+				HardLimitTokens: 272000,
+				Suggestion:      "run /handoff to continue in a fresh session",
+			}
+			return contrib, exhaustedErr
 		})),
 	)
 	if err != nil {
@@ -1625,5 +1628,242 @@ func TestRuntime_WithForkHookOption(t *testing.T) {
 	}
 	if _, err := rt.Store().GetSession(ctx, rbSessionID); !errors.Is(err, store.ErrNotFound) {
 		t.Fatalf("rolled-back session still exists: %v", err)
+	}
+}
+
+func TestRuntimeWithExternalStore_ForkHookCleanupOnInitFailureAndClose(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+
+	st, err := store.Open(filepath.Join(t.TempDir(), "shared.db"))
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+
+	src, err := st.CreateSession(ctx, store.Session{Title: "SharedSource"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.AppendMessage(ctx, store.StoredMessage{
+		SessionID: src.ID, Role: model.RoleUser,
+		Content: []model.ContentBlock{testkit.TextBlock("hello")},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Failed core.New (corrupted models.json) must unregister its ForkHook from the external Store.
+	badHome := t.TempDir()
+	if err := os.WriteFile(filepath.Join(badHome, "models.json"), []byte("{not-json"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	var failedInitHookCalls atomic.Int32
+	if _, err := core.New(
+		core.WithHome(badHome),
+		core.WithStore(st),
+		core.WithForkHook(func(_ context.Context, _ *sql.Tx, _ store.ForkSessionEvent) error {
+			failedInitHookCalls.Add(1)
+			return errors.New("failed runtime hook leaked")
+		}),
+	); err == nil {
+		t.Fatal("expected core.New to fail on corrupted models.json")
+	}
+	if _, err := st.ForkSession(ctx, store.ForkSessionParams{SourceSessionID: src.ID, UpToSeq: 1}); err != nil {
+		t.Fatalf("ForkSession after failed core.New failed: %v", err)
+	}
+	if failedInitHookCalls.Load() != 0 {
+		t.Fatalf("failed runtime fork hook called %d times, want 0", failedInitHookCalls.Load())
+	}
+
+	// 2. Two runtimes sharing one external Store: closing rt1 unregisters only rt1's hook while rt2 remains active.
+	var rt1Calls, rt2Calls atomic.Int32
+	rt1, err := core.New(
+		core.WithHome(t.TempDir()),
+		core.WithStore(st),
+		core.WithForkHook(func(_ context.Context, _ *sql.Tx, _ store.ForkSessionEvent) error {
+			rt1Calls.Add(1)
+			return nil
+		}),
+	)
+	if err != nil {
+		t.Fatalf("core.New rt1: %v", err)
+	}
+	rt2, err := core.New(
+		core.WithHome(t.TempDir()),
+		core.WithStore(st),
+		core.WithForkHook(func(_ context.Context, _ *sql.Tx, _ store.ForkSessionEvent) error {
+			rt2Calls.Add(1)
+			return nil
+		}),
+	)
+	if err != nil {
+		_ = rt1.Close()
+		t.Fatalf("core.New rt2: %v", err)
+	}
+	defer func() { _ = rt2.Close() }()
+
+	if _, err := st.ForkSession(ctx, store.ForkSessionParams{SourceSessionID: src.ID, UpToSeq: 1}); err != nil {
+		t.Fatalf("ForkSession with rt1+rt2: %v", err)
+	}
+	if rt1Calls.Load() != 1 || rt2Calls.Load() != 1 {
+		t.Fatalf("calls with rt1+rt2 = (%d, %d), want (1, 1)", rt1Calls.Load(), rt2Calls.Load())
+	}
+
+	if err := rt1.Close(); err != nil {
+		t.Fatalf("rt1.Close: %v", err)
+	}
+	if _, err := st.ForkSession(ctx, store.ForkSessionParams{SourceSessionID: src.ID, UpToSeq: 1}); err != nil {
+		t.Fatalf("ForkSession after rt1.Close: %v", err)
+	}
+	if rt1Calls.Load() != 1 || rt2Calls.Load() != 2 {
+		t.Fatalf("calls after rt1.Close = (%d, %d), want (1, 2)", rt1Calls.Load(), rt2Calls.Load())
+	}
+}
+
+type inspectAndSnapshotProvider struct {
+	name     string
+	onStream func(ctx context.Context, req *model.GenerateRequest)
+	inner    model.Provider
+}
+
+func (p *inspectAndSnapshotProvider) Name() string { return p.name }
+
+func (p *inspectAndSnapshotProvider) Stream(ctx context.Context, req *model.GenerateRequest) (<-chan model.StreamEvent, error) {
+	if p.onStream != nil {
+		p.onStream(ctx, req)
+	}
+	return p.inner.Stream(ctx, req)
+}
+
+func TestExecuteRun_CompactionUsagePersistedBeforeMainDispatchAndCrashRecovery(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+
+	// $1.00 / 1M input -> 20,000 uncached input tokens = $0.02 exact.
+	pricing := testkit.Pricing(model.PricingSourceConfigured, 1.0, 0.1, 0.2, 2.0)
+	spec := testkit.Spec("anthropic", model.WireAPIAnthropicMessages, "claude-sonnet-4-5")
+	spec.Pricing = pricing
+
+	compRec := model.NewUsageRecord(
+		model.UsagePurposeCompaction,
+		&model.Usage{UncachedInputTokens: 20000, OutputTokens: 0},
+		pricing,
+	)
+
+	homeDir := t.TempDir()
+	crashHome := t.TempDir()
+	crashDBPath := filepath.Join(crashHome, "state.db")
+
+	var (
+		rtRef       *core.Runtime
+		runID       string
+		inFlightRun store.Run
+		snapshotErr error
+	)
+
+	replay := model.NewReplayProvider([]model.ReplayTurn{{
+		Events: []model.StreamEvent{
+			{Type: model.StreamEventTextDelta, Delta: "done"},
+			{Type: model.StreamEventUsage, Usage: &model.Usage{UncachedInputTokens: 10000, OutputTokens: 0}}, // $0.01
+			{Type: model.StreamEventDone, StopReason: model.StopReasonStop},
+		},
+	}}, model.WithReplayName("anthropic"))
+
+	prov := &inspectAndSnapshotProvider{
+		name:  "anthropic",
+		inner: replay,
+		onStream: func(c context.Context, _ *model.GenerateRequest) {
+			// At the exact moment main inference dispatches, compaction usage must ALREADY
+			// be persisted in SQLite with CurrentStep unchanged (0).
+			var err error
+			inFlightRun, err = rtRef.Store().GetRun(c, runID)
+			if err != nil {
+				snapshotErr = err
+				return
+			}
+			// Take a consistent point-in-time copy of state.db simulating an abrupt crash
+			// mid-inference before main model completion.
+			_, snapshotErr = rtRef.Store().DB().ExecContext(c, `VACUUM INTO ?`, crashDBPath)
+		},
+	}
+
+	rt, err := core.New(
+		core.WithHome(homeDir),
+		core.WithProvider("*", prov),
+		core.WithModelSpec("anthropic/claude-sonnet-4-5", spec),
+		core.WithDefaultModel("anthropic/claude-sonnet-4-5"),
+		core.WithContextHooks(loopCtxHookFunc(func(_ context.Context, _ core.ContextHookInput) (core.ContextContribution, error) {
+			return core.ContextContribution{
+				ExtraUsageRecords: []model.UsageRecord{compRec},
+			}, nil
+		})),
+	)
+	if err != nil {
+		t.Fatalf("core.New: %v", err)
+	}
+	rtRef = rt
+	defer func() { _ = rt.Close() }()
+
+	sess, err := rt.Store().CreateSession(ctx, store.Session{Title: "CrashBilling"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := rt.Store().AppendMessage(ctx, store.StoredMessage{
+		SessionID: sess.ID, Role: model.RoleUser,
+		Content: []model.ContentBlock{testkit.TextBlock("hello")},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	run, err := rt.Store().CreateRun(ctx, store.Run{SessionID: sess.ID, Status: store.RunStatusQueued})
+	if err != nil {
+		t.Fatal(err)
+	}
+	runID = run.ID
+
+	completed, err := rt.ExecuteRun(ctx, run, core.RunExecOptions{})
+	if err != nil {
+		t.Fatalf("ExecuteRun: %v", err)
+	}
+	if snapshotErr != nil {
+		t.Fatalf("snapshot during main dispatch failed: %v", snapshotErr)
+	}
+
+	// 1. Verify pre-dispatch durable persistence (step not advanced, compaction $0.02 saved).
+	if inFlightRun.CurrentStep != 0 || inFlightRun.UsageTotal.CallCount != 1 ||
+		inFlightRun.UsageTotal.Cost.Status != model.CostStatusExact ||
+		inFlightRun.UsageTotal.Cost.CostUSD == nil ||
+		math.Abs(*inFlightRun.UsageTotal.Cost.CostUSD-0.02) > 1e-9 {
+		t.Fatalf("in-flight persisted run = %+v, want step=0 call_count=1 exact $0.02", inFlightRun)
+	}
+
+	// 2. Verify normal completion did NOT double-count compaction usage ($0.02 + $0.01 = $0.03, CallCount=2).
+	if completed.Status != store.RunStatusCompleted || completed.UsageTotal.CallCount != 2 ||
+		completed.UsageTotal.Cost.CostUSD == nil ||
+		math.Abs(*completed.UsageTotal.Cost.CostUSD-0.03) > 1e-9 {
+		t.Fatalf("completed run usage = %+v, want CallCount=2 CostUSD=0.03", completed.UsageTotal)
+	}
+
+	// 3. Reopen crash snapshot with a new Runtime and trigger orphan recovery:
+	// recovered failed Run must retain CallCount=1 and exact $0.02 compaction spend.
+	recoveredRT, err := core.New(core.WithHome(crashHome))
+	if err != nil {
+		t.Fatalf("core.New(crashHome): %v", err)
+	}
+	defer func() { _ = recoveredRT.Close() }()
+	if err := recoveredRT.Start(ctx); err != nil {
+		t.Fatalf("recoveredRT.Start: %v", err)
+	}
+	recoveredRun, err := recoveredRT.Store().GetRun(ctx, runID)
+	if err != nil {
+		t.Fatalf("GetRun(recovered): %v", err)
+	}
+	if recoveredRun.Status != store.RunStatusFailed {
+		t.Fatalf("recovered status = %q, want failed", recoveredRun.Status)
+	}
+	if recoveredRun.UsageTotal.CallCount != 1 ||
+		recoveredRun.UsageTotal.Cost.Status != model.CostStatusExact ||
+		recoveredRun.UsageTotal.Cost.CostUSD == nil ||
+		math.Abs(*recoveredRun.UsageTotal.Cost.CostUSD-0.02) > 1e-9 {
+		t.Fatalf("recovered usage = %+v, want CallCount=1 CostStatus=exact CostUSD=0.02", recoveredRun.UsageTotal)
 	}
 }

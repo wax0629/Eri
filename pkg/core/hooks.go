@@ -133,6 +133,14 @@ type LoopHook interface {
 	BeforeRunEnd(ctx context.Context, info RunEndHookContext) (LoopDecision, error)
 }
 
+// PostContextHook is an optional extension interface that a LoopHook may implement
+// to enforce pre-inference guardrails (such as budget limits after auxiliary compaction
+// calls update Run.UsageTotal) without re-running stateful BeforeStep checks like
+// stall detection.
+type PostContextHook interface {
+	AfterContextBuild(ctx context.Context, info StepHookContext) (LoopDecision, error)
+}
+
 // ContextHookInput carries read-only session, run, model, provider, static prompt/tool,
 // and deep-copied message state presented to ContextHook.BuildContext implementations.
 type ContextHookInput struct {

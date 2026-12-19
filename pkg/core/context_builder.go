@@ -3,6 +3,7 @@ package core
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"fmt"
 	"slices"
 	"strconv"
@@ -38,10 +39,12 @@ type BuildRequestInput struct {
 }
 
 // BuildRequestResult holds the assembled model.GenerateRequest together with any auxiliary
-// model.UsageRecord items (such as purpose="compaction" summary calls) returned by ContextHooks.
+// model.UsageRecord items (such as purpose="compaction" summary calls) returned by ContextHooks
+// and ordered MessageLayers describing the Layer 2/3/4 origin of each message in Request.Messages.
 type BuildRequestResult struct {
 	Request           model.GenerateRequest
 	ExtraUsageRecords []model.UsageRecord
+	MessageLayers     []model.MessageLayerSpan
 }
 
 // ContextBuilder assembles a 4-layer model.GenerateRequest before each inference step
@@ -183,12 +186,26 @@ func (b *ContextBuilder) BuildWithResult(ctx context.Context, in BuildRequestInp
 
 	transformed := model.TransformMessages(layer3, targetSpec)
 	messages := make([]model.Message, 0, len(transformed)+2)
+	messageLayers := make([]model.MessageLayerSpan, 0, len(transformed)+2)
 	if len(layer2) > 0 {
-		messages = append(messages, textUserMessage(strings.Join(layer2, contextSectionSeparator)))
+		msg := textUserMessage(strings.Join(layer2, contextSectionSeparator))
+		messageLayers = append(messageLayers, model.MessageLayerSpan{
+			Index: len(messages), Layer: 2, Role: msg.Role, BlockCount: len(msg.Content),
+		})
+		messages = append(messages, msg)
 	}
-	messages = append(messages, transformed...)
+	for _, msg := range transformed {
+		messageLayers = append(messageLayers, model.MessageLayerSpan{
+			Index: len(messages), Layer: 3, Role: msg.Role, BlockCount: len(msg.Content),
+		})
+		messages = append(messages, msg)
+	}
 	if len(layer4) > 0 {
-		messages = append(messages, textUserMessage(strings.Join(layer4, contextSectionSeparator)))
+		msg := textUserMessage(strings.Join(layer4, contextSectionSeparator))
+		messageLayers = append(messageLayers, model.MessageLayerSpan{
+			Index: len(messages), Layer: 4, Role: msg.Role, BlockCount: len(msg.Content),
+		})
+		messages = append(messages, msg)
 	}
 
 	meta := map[string]string{
@@ -203,6 +220,9 @@ func (b *ContextBuilder) BuildWithResult(ctx context.Context, in BuildRequestInp
 	if in.StepNo > 0 {
 		meta[model.MetadataKeyStepNo] = strconv.Itoa(in.StepNo)
 	}
+	if rawLayerMap := encodeMessageLayerMap(messageLayers); rawLayerMap != "" {
+		meta[model.MetadataKeyLayerMap] = rawLayerMap
+	}
 
 	return BuildRequestResult{
 		Request: model.GenerateRequest{
@@ -214,7 +234,38 @@ func (b *ContextBuilder) BuildWithResult(ctx context.Context, in BuildRequestInp
 			Metadata:      meta,
 		},
 		ExtraUsageRecords: extraUsage,
+		MessageLayers:     messageLayers,
 	}, nil
+}
+
+func encodeMessageLayerMap(spans []model.MessageLayerSpan) string {
+	if len(spans) == 0 {
+		return ""
+	}
+	raw, err := json.Marshal(spans)
+	if err != nil {
+		return ""
+	}
+	return string(raw)
+}
+
+func appendLayer4PromptsToRequest(req *model.GenerateRequest, spans []model.MessageLayerSpan, prompts []string) {
+	cleaned := appendNonEmpty(nil, prompts...)
+	if req == nil || len(cleaned) == 0 {
+		return
+	}
+	msg := textUserMessage(strings.Join(cleaned, contextSectionSeparator))
+	updatedSpans := slices.Clone(spans)
+	updatedSpans = append(updatedSpans, model.MessageLayerSpan{
+		Index: len(req.Messages), Layer: 4, Role: msg.Role, BlockCount: len(msg.Content),
+	})
+	req.Messages = append(req.Messages, msg)
+	if req.Metadata == nil {
+		req.Metadata = make(map[string]string)
+	}
+	if rawLayerMap := encodeMessageLayerMap(updatedSpans); rawLayerMap != "" {
+		req.Metadata[model.MetadataKeyLayerMap] = rawLayerMap
+	}
 }
 
 func (b *ContextBuilder) filterTools(profile ToolProfile) ([]model.ToolDefinition, error) {

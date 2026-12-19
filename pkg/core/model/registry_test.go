@@ -702,3 +702,64 @@ func TestInferModelConfigAndValidation(t *testing.T) {
 		t.Fatalf("UpsertProvider with finite zero pricing failed: %v", err)
 	}
 }
+
+func TestModelRegistry_Default272KContextWindowAcrossResolutionPaths(t *testing.T) {
+	t.Parallel()
+
+	cfgPath := filepath.Join(t.TempDir(), "models.json")
+	reg, err := model.OpenModelRegistry(cfgPath)
+	if err != nil {
+		t.Fatalf("OpenModelRegistry: %v", err)
+	}
+
+	// Register an unknown model omitting context_window alongside explicit small & large models.
+	if err := reg.UpsertProvider("acme", model.ProviderConfig{
+		Name:    "Acme",
+		WireAPI: model.WireAPIOpenAIResponses,
+		BaseURL: "https://acme.example.com/v1",
+		Models: []model.ModelConfig{
+			{ID: "acme-omitted-window"},
+			{ID: "acme-small-32k", ContextWindow: 32000},
+			{ID: "acme-large-1m", ContextWindow: 1000000},
+		},
+	}); err != nil {
+		t.Fatalf("UpsertProvider: %v", err)
+	}
+
+	// Reopen from disk to verify config-load resolution path also fills DefaultContextWindow (272000).
+	reopened, err := model.OpenModelRegistry(cfgPath)
+	if err != nil {
+		t.Fatalf("reopen OpenModelRegistry: %v", err)
+	}
+
+	resolvedOmitted, err := reopened.Resolve("acme/acme-omitted-window")
+	if err != nil {
+		t.Fatalf("Resolve(omitted): %v", err)
+	}
+	if resolvedOmitted.ContextWindow != model.DefaultContextWindow {
+		t.Fatalf("Resolve(omitted).ContextWindow = %d, want %d", resolvedOmitted.ContextWindow, model.DefaultContextWindow)
+	}
+
+	modelLookup, ok := reopened.Model("acme", "acme-omitted-window")
+	if !ok || modelLookup.ContextWindow != model.DefaultContextWindow {
+		t.Fatalf("Model(omitted) = (%+v, %v), want ContextWindow=%d", modelLookup, ok, model.DefaultContextWindow)
+	}
+
+	smallSpec, err := reopened.Resolve("acme/acme-small-32k")
+	if err != nil || smallSpec.ContextWindow != 32000 {
+		t.Fatalf("Resolve(small) = (%+v, %v), want ContextWindow=32000", smallSpec, err)
+	}
+	largeSpec, err := reopened.Resolve("acme/acme-large-1m")
+	if err != nil || largeSpec.ContextWindow != 1000000 {
+		t.Fatalf("Resolve(large) = (%+v, %v), want ContextWindow=1000000", largeSpec, err)
+	}
+
+	// GroupedModels & Models listings must also surface 272K for omitted window entries.
+	grouped := reopened.GroupedModels()
+	if len(grouped.Providers) != 1 || len(grouped.Providers[0].Models) != 3 {
+		t.Fatalf("GroupedModels = %+v", grouped)
+	}
+	if grouped.Providers[0].Models[0].Spec.ContextWindow != model.DefaultContextWindow {
+		t.Fatalf("GroupedModels omitted ContextWindow = %d, want %d", grouped.Providers[0].Models[0].Spec.ContextWindow, model.DefaultContextWindow)
+	}
+}

@@ -154,6 +154,10 @@ const (
 	MetadataKeyRunID = "run_id"
 	// MetadataKeyStepNo is the conventional GenerateRequest.Metadata key carrying the 1-based step number.
 	MetadataKeyStepNo = "step_no"
+	// MetadataKeyLayerMap is the conventional GenerateRequest.Metadata key carrying a JSON array of
+	// MessageLayerSpan entries describing the 4-layer attribution (Layer 2 / 3 / 4) and content-block
+	// counts of GenerateRequest.Messages for wire observers (never transmitted to LLM endpoints).
+	MetadataKeyLayerMap = "layer_map"
 
 	// UsagePurposeMain marks primary agent-loop inference calls included in main cache hit rate.
 	UsagePurposeMain UsagePurpose = "main"
@@ -161,6 +165,17 @@ const (
 	// but excluded from main-loop cache hit rate.
 	UsagePurposeCompaction UsagePurpose = "compaction"
 )
+
+// MessageLayerSpan records the 4-layer prompt origin (2, 3, or 4) and content-block count of a
+// single Canonical IR message in GenerateRequest.Messages. Downstream wire observers can combine
+// this ordered span list with provider message-merging rules (such as Anthropic adjacent-role
+// concatenation) to recover exact content-block layer attribution.
+type MessageLayerSpan struct {
+	Index      int  `json:"index"`
+	Layer      int  `json:"layer"`
+	Role       Role `json:"role"`
+	BlockCount int  `json:"blocks"`
+}
 
 // IsValid reports whether p is a supported UsagePurpose.
 func (p UsagePurpose) IsValid() bool {

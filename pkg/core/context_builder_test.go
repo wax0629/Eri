@@ -697,6 +697,19 @@ func TestContextBuilder_CompactionHookInputIsolationAndExtraUsage(t *testing.T) 
 		buildRes.Request.Metadata[model.MetadataKeyStepNo] != "2" {
 		t.Fatalf("unexpected request metadata: %+v", buildRes.Request.Metadata)
 	}
+	if len(buildRes.MessageLayers) != 4 ||
+		buildRes.MessageLayers[0].Layer != 2 || buildRes.MessageLayers[0].BlockCount != 1 ||
+		buildRes.MessageLayers[1].Layer != 3 || buildRes.MessageLayers[2].Layer != 3 ||
+		buildRes.MessageLayers[3].Layer != 4 || buildRes.MessageLayers[3].BlockCount != 1 {
+		t.Fatalf("unexpected MessageLayers: %+v", buildRes.MessageLayers)
+	}
+	var decodedSpans []model.MessageLayerSpan
+	if err := json.Unmarshal([]byte(buildRes.Request.Metadata[model.MetadataKeyLayerMap]), &decodedSpans); err != nil {
+		t.Fatalf("unmarshal layer_map metadata %q: %v", buildRes.Request.Metadata[model.MetadataKeyLayerMap], err)
+	}
+	if !slices.Equal(decodedSpans, buildRes.MessageLayers) {
+		t.Fatalf("decoded layer_map = %+v, want %+v", decodedSpans, buildRes.MessageLayers)
+	}
 
 	// Verify ExtraUsageRecords returned alongside ErrContextExhausted are preserved.
 	exhaustedCB := mustNewContextBuilder(t, core.ContextBuilderConfig{

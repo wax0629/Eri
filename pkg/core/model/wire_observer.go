@@ -142,13 +142,55 @@ func usagePurposeFromMetadata(meta map[string]string) UsagePurpose {
 	return UsagePurpose(strings.TrimSpace(meta[MetadataKeyPurpose]))
 }
 
+// AuthRedactionHints declares HTTP header names and URL query parameter keys that carry
+// credentials applied by an AuthProvider, ensuring wire observers redact them even when the
+// request already contained the same header/query value prior to Auth.Apply.
+type AuthRedactionHints struct {
+	HeaderNames []string
+	QueryKeys   []string
+}
+
+// AuthRedactionDescriber is an optional interface that an AuthProvider may implement
+// to explicitly report credential-bearing header names and query parameter keys
+// independently of before/after value diffs.
+type AuthRedactionDescriber interface {
+	RedactionHints() AuthRedactionHints
+}
+
 type authRedactionHints struct {
 	headerKeys map[string]struct{}
 	queryKeys  map[string]struct{}
 }
 
-func collectAuthRedactionHints(preHeaders http.Header, preQuery url.Values, httpReq *http.Request) authRedactionHints {
+func (h *authRedactionHints) addDeclared(declared AuthRedactionHints) {
+	for _, name := range declared.HeaderNames {
+		trimmed := strings.TrimSpace(name)
+		if trimmed == "" {
+			continue
+		}
+		if h.headerKeys == nil {
+			h.headerKeys = make(map[string]struct{})
+		}
+		h.headerKeys[http.CanonicalHeaderKey(trimmed)] = struct{}{}
+	}
+	for _, key := range declared.QueryKeys {
+		trimmed := strings.TrimSpace(key)
+		if trimmed == "" {
+			continue
+		}
+		if h.queryKeys == nil {
+			h.queryKeys = make(map[string]struct{})
+		}
+		h.queryKeys[trimmed] = struct{}{}
+	}
+}
+
+func collectAuthRedactionHints(auth AuthProvider, preDeclared AuthRedactionHints, preHeaders http.Header, preQuery url.Values, httpReq *http.Request) authRedactionHints {
 	var hints authRedactionHints
+	hints.addDeclared(preDeclared)
+	if desc, ok := auth.(AuthRedactionDescriber); ok {
+		hints.addDeclared(desc.RedactionHints())
+	}
 	if httpReq == nil {
 		return hints
 	}
@@ -175,10 +217,12 @@ func collectAuthRedactionHints(preHeaders http.Header, preQuery url.Values, http
 	return hints
 }
 
-func emitHTTPWireRequest(ctx context.Context, req HTTPStreamRequest, httpReq *http.Request, hints authRedactionHints) {
-	obs := WireObserverFromContext(ctx)
+func emitHTTPWireRequest(ctx context.Context, obs WireObserver, req HTTPStreamRequest, httpReq *http.Request, body []byte, attempt int, hints authRedactionHints) {
 	if obs == nil || httpReq == nil {
 		return
+	}
+	if attempt < 1 {
+		attempt = 1
 	}
 	var rawURL string
 	if httpReq.URL != nil {
@@ -206,11 +250,11 @@ func emitHTTPWireRequest(ctx context.Context, req HTTPStreamRequest, httpReq *ht
 		WireAPI:    req.WireAPI,
 		Model:      req.Model,
 		Purpose:    purpose,
-		Attempt:    wireAttemptFromContext(ctx),
+		Attempt:    attempt,
 		Method:     httpReq.Method,
 		URL:        sanitizedURL,
 		Headers:    sanitizedHeaders,
-		Body:       bytes.Clone(req.Body),
+		Body:       bytes.Clone(body),
 		Metadata:   sanitizedMeta,
 		Redactions: redactions,
 	}

@@ -211,13 +211,17 @@ func (m ModelConfig) ToSpec(providerID string, prov ProviderConfig) ModelSpec {
 	if wireAPI == "" {
 		wireAPI = prov.WireAPI
 	}
+	contextWindow := m.ContextWindow
+	if contextWindow <= 0 {
+		contextWindow = DefaultContextWindow
+	}
 	return ModelSpec{
 		Provider:          providerID,
 		Model:             m.ID,
 		WireAPI:           wireAPI,
 		BaseURL:           prov.BaseURL,
 		DisplayName:       m.DisplayName,
-		ContextWindow:     m.ContextWindow,
+		ContextWindow:     contextWindow,
 		MaxOutput:         m.MaxOutput,
 		SupportsTools:     boolValue(m.SupportsTools),
 		Inputs:            cloneSlice(m.Inputs),

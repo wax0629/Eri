@@ -209,6 +209,13 @@ func (r *ProviderRouter) enrichSpecFromRegistryProvider(spec *model.ModelSpec) {
 	}
 }
 
+func normalizeResolvedSpec(spec model.ModelSpec) model.ModelSpec {
+	if spec.ContextWindow <= 0 {
+		spec.ContextWindow = model.DefaultContextWindow
+	}
+	return spec
+}
+
 func (r *ProviderRouter) resolveMinimalOverride(ref string) (model.ModelSpec, model.Provider, error) {
 	provID, modID, _, valid := splitModelRef(ref)
 	if !valid {
@@ -222,10 +229,11 @@ func (r *ProviderRouter) resolveMinimalOverride(ref string) (model.ModelSpec, mo
 	if candidate.Provider == "" {
 		candidate.Provider = strings.TrimSpace(override.Name())
 	}
-	return candidate, override, nil
+	return normalizeResolvedSpec(candidate), override, nil
 }
 
 func (r *ProviderRouter) resolveProviderForSpec(spec model.ModelSpec) (model.ModelSpec, model.Provider, error) {
+	spec = normalizeResolvedSpec(spec)
 	if override, ok := r.matchOverride(spec); ok {
 		out := spec.Clone()
 		if out.Provider == "" {
