@@ -65,10 +65,10 @@ tasks:
       - printf '✓ [fmt] Go 代码格式化完成\n'
 
   lint:go:
-    desc: Go 静态检查（gofmt + golangci-lint + 5 层依赖与零 CGO 白名单）
+    desc: Go 静态检查（gofmt + golangci-lint + 5 层依赖白名单 + API 文档防漂移）
     cmds:
       - |
-        printf '==> [lint:go] 1/3 检查 gofmt 格式...\n'
+        printf '==> [lint:go] 1/4 检查 gofmt 格式...\n'
         UNFORMATTED=$(gofmt -l cmd pkg internal scripts)
         if [ -n "$UNFORMATTED" ]; then
           printf '\n✖ [lint:go] 以下 Go 文件未格式化：\n' >&2
@@ -79,7 +79,7 @@ tasks:
           exit 1
         fi
       - |
-        printf '==> [lint:go] 2/3 运行 golangci-lint (--build-tags e2e)...\n'
+        printf '==> [lint:go] 2/4 运行 golangci-lint (--build-tags e2e)...\n'
         if ! command -v golangci-lint >/dev/null 2>&1; then
           printf '\n✖ [lint:go] 未在 PATH 中找到 golangci-lint\n' >&2
           printf '  HINT: 请安装 golangci-lint v2.15.0（版本见 .github/workflows/ci.yml）\n\n' >&2
@@ -90,10 +90,17 @@ tasks:
           exit 1
         fi
       - |
-        printf '==> [lint:go] 3/3 校验 5 层包依赖白名单与零 CGO 禁令...\n'
+        printf '==> [lint:go] 3/4 校验 5 层包依赖白名单与零 CGO 禁令...\n'
         if ! go run ./scripts/checkdeps; then
           printf '\n✖ [lint:go] 依赖方向或零 CGO 校验未通过\n' >&2
           printf '  HINT: 核对 Issue #6 §2.2 的 5 层单向依赖白名单（pkg/core 禁引 pkg/tools 与 pkg/modules/*，tools 与 modules 彼此零互引）\n\n' >&2
+          exit 1
+        fi
+      - |
+        printf '==> [lint:go] 4/4 校验 API 路由、错误码与文档相对链接防漂移...\n'
+        if ! go run ./scripts/checkdocs; then
+          printf '\n✖ [lint:go] 文档防漂移校验未通过（详见上方差异项）\n' >&2
+          printf '  HINT: 修改 internal/server/ 路由或错误码须同 PR 同步 docs/api/*.md；清理失效相对链接后重跑\n\n' >&2
           exit 1
         fi
 
@@ -209,6 +216,11 @@ tasks:
     desc: 手动重置本地开发环境目录（默认主仓 .runtime/dev，持有 runtime.lock 保护且绝不触碰 ~/.eri）
     cmds:
       - go run ./scripts/devrunner reset --home '{{.DEV_HOME}}'
+
+  status:
+    desc: 只读聚合全局进度（GitHub Slices + 本地 Worktrees/PRs + 模块代码实装率，支持 -- --json / --offline）
+    cmds:
+      - go run ./scripts/status {{.CLI_ARGS}}
 
   pack:
     desc: 跨平台打包代码/PR/Issue 上下文供 Gemini 网页端 Carbon 评审（例：task pack -- review --pr 118 --open）

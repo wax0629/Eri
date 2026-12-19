@@ -34,6 +34,8 @@ jobs:
           args: --build-tags e2e ./...
       - name: Check 5-layer package dependency whitelist
         run: go run ./scripts/checkdeps
+      - name: Check API docs & markdown links (anti-drift)
+        run: go run ./scripts/checkdocs
       - uses: actions/setup-node@v4
         with:
           node-version: "22"

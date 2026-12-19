@@ -1,0 +1,193 @@
+name: Tracking Sync
+
+on:
+  issues:
+    types: [opened, closed, reopened]
+  pull_request:
+    types: [closed]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  issues: write
+
+concurrency:
+  group: tracking-sync
+  cancel-in-progress: false
+
+jobs:
+  sync:
+    name: Sync Parent Issue Progress & Acceptance Alerts
+    if: github.event_name != 'pull_request' || github.event.pull_request.merged == true
+    runs-on: ubuntu-latest
+    steps:
+      - name: Sync auto-progress blocks and ready-for-acceptance alerts
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const START_MARKER = '<!-- eri:auto-progress:start -->';
+            const END_MARKER = '<!-- eri:auto-progress:end -->';
+            const ACCEPT_LABEL = 'ready-for-acceptance';
+            const ACCEPT_COMMENT_MARKER = '<!-- eri:ready-for-acceptance -->';
+
+            const { owner, repo } = context.repo;
+
+            const query = `
+              query($owner: String!, $repo: String!) {
+                repository(owner: $owner, name: $repo) {
+                  issues(states: OPEN, first: 100, orderBy: {field: CREATED_AT, direction: ASC}) {
+                    nodes {
+                      number
+                      title
+                      body
+                      labels(first: 20) {
+                        nodes { name }
+                      }
+                      subIssuesSummary {
+                        total
+                        completed
+                        percentCompleted
+                      }
+                      subIssues(first: 100) {
+                        nodes {
+                          number
+                          title
+                          state
+                          milestone { title }
+                          subIssuesSummary {
+                            total
+                            completed
+                            percentCompleted
+                          }
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            `;
+
+            const data = await github.graphql(query, { owner, repo });
+            const openIssues = data.repository.issues.nodes || [];
+
+            async function ensureAcceptLabel() {
+              try {
+                await github.rest.issues.getLabel({ owner, repo, name: ACCEPT_LABEL });
+              } catch (err) {
+                if (err.status !== 404) throw err;
+                await github.rest.issues.createLabel({
+                  owner,
+                  repo,
+                  name: ACCEPT_LABEL,
+                  color: '0e8a16',
+                  description: '全部 Sub-Issues 已合入关闭，待人工按验收判据终审关单',
+                });
+              }
+            }
+
+            function renderProgressBlock(issue) {
+              const summary = issue.subIssuesSummary;
+              const subs = [...(issue.subIssues.nodes || [])].sort((a, b) => a.number - b.number);
+              const lines = [
+                START_MARKER,
+                `> 自动同步进度：**${summary.completed}/${summary.total}（${summary.percentCompleted}%）**（由 \`tracking-sync\` 在合入/关单后单一写入，请勿手工修改本区块）`,
+                '',
+                '| Sub-Issue | 标题 | 里程碑 | 状态 |',
+                '| :---: | :--- | :---: | :---: |',
+              ];
+              for (const sub of subs) {
+                const ms = sub.milestone ? sub.milestone.title : '-';
+                let stateText = sub.state === 'CLOSED' ? '✅ 已完成' : '🚧 进行中';
+                if (sub.state !== 'CLOSED' && sub.subIssuesSummary && sub.subIssuesSummary.total > 0) {
+                  const s = sub.subIssuesSummary;
+                  if (s.completed === s.total) {
+                    stateText = `🟢 ${s.completed}/${s.total} (100% 待验收)`;
+                  } else {
+                    stateText = `🚧 ${s.completed}/${s.total} (${s.percentCompleted}%)`;
+                  }
+                }
+                const safeTitle = sub.title.replace(/\|/g, '\\|');
+                lines.push(`| #${sub.number} | ${safeTitle} | ${ms} | ${stateText} |`);
+              }
+              lines.push(END_MARKER);
+              return lines.join('\n');
+            }
+
+            let ensuredLabel = false;
+            let updatedCount = 0;
+
+            for (const issue of openIssues) {
+              const summary = issue.subIssuesSummary;
+              if (!summary || summary.total === 0) continue;
+
+              const body = issue.body || '';
+              const startIdx = body.indexOf(START_MARKER);
+              const endIdx = body.indexOf(END_MARKER);
+              if (startIdx !== -1 && endIdx !== -1 && endIdx > startIdx) {
+                const newBlock = renderProgressBlock(issue);
+                const oldBlock = body.slice(startIdx, endIdx + END_MARKER.length);
+                if (newBlock !== oldBlock) {
+                  const nextBody = body.slice(0, startIdx) + newBlock + body.slice(endIdx + END_MARKER.length);
+                  await github.rest.issues.update({
+                    owner,
+                    repo,
+                    issue_number: issue.number,
+                    body: nextBody,
+                  });
+                  updatedCount++;
+                  core.info(`Updated auto-progress block on #${issue.number}`);
+                }
+              }
+
+              const labels = (issue.labels.nodes || []).map((l) => l.name);
+              // Permanent baseline proposals (e.g. #5/#6/#7 with Resolution label) stay open forever.
+              if (labels.includes('Resolution')) continue;
+
+              const hasAcceptLabel = labels.includes(ACCEPT_LABEL);
+              const isAllDone = summary.completed === summary.total;
+
+              if (isAllDone && !hasAcceptLabel) {
+                if (!ensuredLabel) {
+                  await ensureAcceptLabel();
+                  ensuredLabel = true;
+                }
+                await github.rest.issues.addLabels({
+                  owner,
+                  repo,
+                  issue_number: issue.number,
+                  labels: [ACCEPT_LABEL],
+                });
+
+                const comments = await github.paginate(github.rest.issues.listComments, {
+                  owner,
+                  repo,
+                  issue_number: issue.number,
+                  per_page: 100,
+                });
+                const alreadyCommented = comments.some((c) => (c.body || '').includes(ACCEPT_COMMENT_MARKER));
+                if (!alreadyCommented) {
+                  await github.rest.issues.createComment({
+                    owner,
+                    repo,
+                    issue_number: issue.number,
+                    body: [
+                      ACCEPT_COMMENT_MARKER,
+                      `🎉 **本切片下全部 ${summary.total} 个关联 Sub-Issues 已合入关闭（100%）。**`,
+                      '',
+                      '请主理人对照正文整体验收判据完成终审并手动关闭本 Issue（如需同步顶层说明，可在关单收口时统一更新 `README.md`）。',
+                    ].join('\n'),
+                  });
+                }
+                core.info(`Marked #${issue.number} as ${ACCEPT_LABEL}`);
+              } else if (!isAllDone && hasAcceptLabel) {
+                await github.rest.issues.removeLabel({
+                  owner,
+                  repo,
+                  issue_number: issue.number,
+                  name: ACCEPT_LABEL,
+                });
+                core.info(`Removed stale ${ACCEPT_LABEL} from #${issue.number}`);
+              }
+            }
+
+            core.info(`Tracking sync finished: updated ${updatedCount} issue(s).`);
