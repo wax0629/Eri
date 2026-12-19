@@ -932,3 +932,103 @@ func TestRunTaskWaitClearedByAcquireLeaseAndNonTerminalCommit(t *testing.T) {
 		t.Fatalf("non-terminal CommitRunStep lost unrelated metadata: %s (err=%v)", committed.Run.Metadata, err)
 	}
 }
+
+func TestSafeMessageBoundaryPrimitives(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+
+	msgs := []store.StoredMessage{
+		{Seq: 1, RunID: "run_1", StepNo: 1, Role: model.RoleUser, Content: []model.ContentBlock{{Type: model.BlockTypeText, Text: "start"}}},
+		{Seq: 2, RunID: "run_1", StepNo: 1, Role: model.RoleAssistant, Content: []model.ContentBlock{
+			{Type: model.BlockTypeToolUse, ToolUseID: "tu_1", ToolName: "read"},
+			{Type: model.BlockTypeToolUse, ToolUseID: "tu_2", ToolName: "search"},
+		}},
+		{Seq: 3, RunID: "run_1", StepNo: 1, Role: model.RoleToolResult, Content: []model.ContentBlock{
+			{Type: model.BlockTypeToolResult, ToolUseID: "tu_1", ToolOutput: "out1"},
+		}},
+		{Seq: 4, RunID: "run_1", StepNo: 1, Role: model.RoleToolResult, Content: []model.ContentBlock{
+			{Type: model.BlockTypeToolResult, ToolUseID: "tu_2", ToolOutput: "out2"},
+		}},
+		{Seq: 5, RunID: "run_1", StepNo: 2, Role: model.RoleAssistant, Content: []model.ContentBlock{{Type: model.BlockTypeText, Text: "done"}}},
+	}
+
+	// Safe cuts: 0, 1, 4, 5. Unsafe cuts: 2 (both unpaired), 3 (tu_2 still unpaired).
+	for _, seq := range []int64{0, 1, 4, 5} {
+		if err := store.ValidateSafeMessageBoundary(msgs, seq); err != nil {
+			t.Fatalf("ValidateSafeMessageBoundary(seq=%d) unexpected err = %v", seq, err)
+		}
+	}
+	for _, seq := range []int64{2, 3} {
+		err := store.ValidateSafeMessageBoundary(msgs, seq)
+		assertErrIs(t, err, store.ErrIncompleteStep)
+	}
+
+	// FindSafeBoundarySeq never splits a tool_use/tool_result group and handles unsorted input.
+	unsorted := []store.StoredMessage{msgs[4], msgs[2], msgs[0], msgs[3], msgs[1]}
+	findCases := []struct {
+		maxSeq    int64
+		wantSeq   int64
+		wantFound bool
+	}{
+		{maxSeq: 0, wantSeq: 0, wantFound: false},
+		{maxSeq: 1, wantSeq: 1, wantFound: true},
+		{maxSeq: 2, wantSeq: 1, wantFound: true},
+		{maxSeq: 3, wantSeq: 1, wantFound: true},
+		{maxSeq: 4, wantSeq: 4, wantFound: true},
+		{maxSeq: 5, wantSeq: 5, wantFound: true},
+		{maxSeq: 99, wantSeq: 5, wantFound: true},
+	}
+	for _, tc := range findCases {
+		got, ok := store.FindSafeBoundarySeq(unsorted, tc.maxSeq)
+		if got != tc.wantSeq || ok != tc.wantFound {
+			t.Fatalf("FindSafeBoundarySeq(maxSeq=%d) = (%d, %v), want (%d, %v)", tc.maxSeq, got, ok, tc.wantSeq, tc.wantFound)
+		}
+	}
+	// Verify caller slice was not mutated in place.
+	if unsorted[0].Seq != 5 {
+		t.Fatalf("FindSafeBoundarySeq mutated caller slice order: first seq=%d", unsorted[0].Seq)
+	}
+
+	// No safe cut when the very first message is an unpaired tool_use.
+	if seq, ok := store.FindSafeBoundarySeq(msgs[1:], 3); ok || seq != 0 {
+		t.Fatalf("FindSafeBoundarySeq(no safe cut) = (%d, %v), want (0, false)", seq, ok)
+	}
+
+	// Store.ValidateForkBoundary enforces both DB unfinished-action check and shared safe boundary check.
+	st := openTestStore(t)
+	sess, err := st.CreateSession(ctx, store.Session{Title: "BoundaryCheck"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	run, err := st.CreateRun(ctx, store.Run{SessionID: sess.ID, Status: store.RunStatusQueued})
+	if err != nil {
+		t.Fatal(err)
+	}
+	run, err = st.AcquireRunLease(ctx, run.ID, run.Epoch)
+	if err != nil {
+		t.Fatal(err)
+	}
+	uMsg, err := st.AppendMessage(ctx, store.StoredMessage{
+		SessionID: sess.ID, Role: model.RoleUser,
+		Content: []model.ContentBlock{{Type: model.BlockTypeText, Text: "go"}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	aMsg, _, err := st.CommitAssistantStepActions(ctx, store.CommitStepActionsParams{
+		RunID: run.ID, ExpectedEpoch: run.Epoch, StepNo: 1,
+		Message: store.StoredMessage{
+			Role: model.RoleAssistant, StopReason: model.StopReasonToolUse,
+			Content: []model.ContentBlock{{Type: model.BlockTypeToolUse, ToolUseID: "tu_db", ToolName: "read"}},
+		},
+		Actions: []store.Action{{ToolUseID: "tu_db", ToolName: "read"}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := st.ValidateForkBoundary(ctx, sess.ID, uMsg.Seq); err != nil {
+		t.Fatalf("ValidateForkBoundary(user seq) err = %v", err)
+	}
+	assertErrIs(t, st.ValidateForkBoundary(ctx, sess.ID, aMsg.Seq), store.ErrIncompleteStep)
+	assertErrIs(t, st.ValidateForkBoundary(ctx, "", 1), store.ErrInvalidInput)
+}

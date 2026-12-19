@@ -50,6 +50,7 @@ type Config struct {
 
 	store              *store.Store
 	storeMigrations    []storeMigration
+	forkHooks          []store.ForkHook
 	models             *model.ModelRegistry
 	auth               *model.AuthStore
 	tools              []Tool
@@ -73,6 +74,7 @@ type Config struct {
 	modelSpecs         map[string]model.ModelSpec
 	loopHooks          []LoopHook
 	contextHooks       []ContextHook
+	wireObservers      []model.WireObserver
 	capabilities       []CapabilityRegistration
 	subprocessReapers  []func(context.Context) error
 }
@@ -118,6 +120,18 @@ func WithStoreMigration(namespace string, sqls []string) Option {
 			namespace: namespace,
 			sqls:      slices.Clone(copied),
 		})
+		return nil
+	}
+}
+
+// WithForkHook registers a store.ForkHook executed atomically inside Store.ForkSession's
+// SQLite write transaction, whether the store is opened by Runtime or injected via WithStore.
+func WithForkHook(fn store.ForkHook) Option {
+	return func(c *Config) error {
+		if fn == nil {
+			return fmt.Errorf("%w: fork hook is nil", ErrInvalidConfig)
+		}
+		c.forkHooks = append(c.forkHooks, fn)
 		return nil
 	}
 }
@@ -398,6 +412,20 @@ func WithContextHooks(hooks ...ContextHook) Option {
 		for _, h := range copied {
 			if !isNilValue(h) {
 				c.contextHooks = append(c.contextHooks, h)
+			}
+		}
+		return nil
+	}
+}
+
+// WithWireObservers registers model.WireObserver callbacks attached to every provider resolved
+// through Runtime.ResolveProvider (covering main loop, compaction, and background calls; nil ignored).
+func WithWireObservers(observers ...model.WireObserver) Option {
+	copied := slices.Clone(observers)
+	return func(c *Config) error {
+		for _, obs := range copied {
+			if !isNilValue(obs) {
+				c.wireObservers = append(c.wireObservers, obs)
 			}
 		}
 		return nil

@@ -1,12 +1,14 @@
 package store
 
 import (
+	"cmp"
 	"context"
 	"database/sql"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"maps"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -798,6 +800,125 @@ func resolveForkSeqTx(ctx context.Context, db dbRunner, sessionID, runID string,
 	return maxSeq.Int64, nil
 }
 
+// ValidateForkBoundary checks that slicing sessionID at upToSeq yields a self-consistent history
+// with no unfinished step actions and no unpaired tool_use blocks.
+func (s *Store) ValidateForkBoundary(ctx context.Context, sessionID string, upToSeq int64) error {
+	if s == nil || s.closed.Load() {
+		return ErrClosed
+	}
+	if sessionID == "" || upToSeq < 0 {
+		return fmt.Errorf("%w: invalid fork boundary parameters", ErrInvalidInput)
+	}
+	return validateForkBoundaryTx(ctxOrBG(ctx), s.db, sessionID, upToSeq)
+}
+
+type safeToolUseKey struct {
+	runID     string
+	stepNo    int
+	toolUseID string
+}
+
+func orderedMessagesBySeq(msgs []StoredMessage) []StoredMessage {
+	if len(msgs) <= 1 {
+		return msgs
+	}
+	sorted := true
+	for i := 1; i < len(msgs); i++ {
+		if msgs[i].Seq < msgs[i-1].Seq {
+			sorted = false
+			break
+		}
+	}
+	if sorted {
+		return msgs
+	}
+	cp := slices.Clone(msgs)
+	slices.SortStableFunc(cp, func(a, b StoredMessage) int {
+		return cmp.Compare(a.Seq, b.Seq)
+	})
+	return cp
+}
+
+func applyMessageToolPairs(unmatched map[safeToolUseKey]int, m StoredMessage) {
+	for _, blk := range m.Content {
+		switch blk.Type {
+		case model.BlockTypeToolUse:
+			if m.Role == model.RoleAssistant && blk.ToolUseID != "" {
+				key := safeToolUseKey{runID: m.RunID, stepNo: m.StepNo, toolUseID: blk.ToolUseID}
+				unmatched[key]++
+			}
+		case model.BlockTypeToolResult:
+			if blk.ToolUseID != "" {
+				key := safeToolUseKey{runID: m.RunID, stepNo: m.StepNo, toolUseID: blk.ToolUseID}
+				if count := unmatched[key]; count > 1 {
+					unmatched[key] = count - 1
+				} else {
+					delete(unmatched, key)
+				}
+			}
+		}
+	}
+}
+
+// ValidateSafeMessageBoundary checks that slicing msgs at inclusive sequence upToSeq never splits
+// an assistant tool_use block from its matching tool_result block. Shared by ForkSession and
+// level-2 context compaction so both enforce the exact same message boundary invariant.
+func ValidateSafeMessageBoundary(msgs []StoredMessage, upToSeq int64) error {
+	if upToSeq <= 0 {
+		return nil
+	}
+	ordered := orderedMessagesBySeq(msgs)
+	unmatched := make(map[safeToolUseKey]int)
+	for _, m := range ordered {
+		if m.Seq > upToSeq {
+			break
+		}
+		applyMessageToolPairs(unmatched, m)
+	}
+	if len(unmatched) > 0 {
+		remaining := 0
+		for _, count := range unmatched {
+			remaining += count
+		}
+		return fmt.Errorf("%w: %d unpaired tool_use block(s) exist at seq %d", ErrIncompleteStep, remaining, upToSeq)
+	}
+	return nil
+}
+
+// FindSafeBoundarySeq finds the largest message Seq <= maxSeq in msgs that forms a safe boundary
+// (zero unpaired tool_use blocks, never splitting a tool_use/tool_result pair).
+// Returns (0, false) if no message with 0 < Seq <= maxSeq forms a safe boundary.
+func FindSafeBoundarySeq(msgs []StoredMessage, maxSeq int64) (int64, bool) {
+	if maxSeq <= 0 || len(msgs) == 0 {
+		return 0, false
+	}
+	ordered := orderedMessagesBySeq(msgs)
+	unmatched := make(map[safeToolUseKey]int)
+	var (
+		bestSeq int64
+		found   bool
+	)
+	for i := 0; i < len(ordered); i++ {
+		m := ordered[i]
+		if m.Seq <= 0 {
+			continue
+		}
+		if m.Seq > maxSeq {
+			break
+		}
+		applyMessageToolPairs(unmatched, m)
+		// If multiple synthetic rows share the same Seq, evaluate safety at the end of the group.
+		if i+1 < len(ordered) && ordered[i+1].Seq == m.Seq {
+			continue
+		}
+		if len(unmatched) == 0 {
+			bestSeq = m.Seq
+			found = true
+		}
+	}
+	return bestSeq, found
+}
+
 // validateForkBoundaryTx ensures slicing sessionID at upToSeq yields a self-consistent history
 // with no unfinished step actions and no unpaired tool_use blocks.
 func validateForkBoundaryTx(ctx context.Context, db dbRunner, sessionID string, upToSeq int64) error {
@@ -824,40 +945,7 @@ func validateForkBoundaryTx(ctx context.Context, db dbRunner, sessionID string, 
 	if err != nil {
 		return err
 	}
-	type forkToolUseKey struct {
-		runID     string
-		stepNo    int
-		toolUseID string
-	}
-	unmatched := make(map[forkToolUseKey]int)
-	for _, m := range msgs {
-		for _, blk := range m.Content {
-			switch blk.Type {
-			case model.BlockTypeToolUse:
-				if m.Role == model.RoleAssistant && blk.ToolUseID != "" {
-					key := forkToolUseKey{runID: m.RunID, stepNo: m.StepNo, toolUseID: blk.ToolUseID}
-					unmatched[key]++
-				}
-			case model.BlockTypeToolResult:
-				if blk.ToolUseID != "" {
-					key := forkToolUseKey{runID: m.RunID, stepNo: m.StepNo, toolUseID: blk.ToolUseID}
-					if count := unmatched[key]; count > 1 {
-						unmatched[key] = count - 1
-					} else {
-						delete(unmatched, key)
-					}
-				}
-			}
-		}
-	}
-	if len(unmatched) > 0 {
-		remaining := 0
-		for _, count := range unmatched {
-			remaining += count
-		}
-		return fmt.Errorf("%w: %d unpaired tool_use block(s) exist at seq %d", ErrIncompleteStep, remaining, upToSeq)
-	}
-	return nil
+	return ValidateSafeMessageBoundary(msgs, upToSeq)
 }
 
 // CommitAssistantStepActions atomically persists an assistant message and its step actions

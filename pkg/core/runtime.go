@@ -64,10 +64,11 @@ type Runtime struct {
 	ownedSchedLock     *SchedulerLock
 	borrowedExtLock    bool
 
-	loopHooks    []LoopHook
-	capabilities RuntimeCapabilities
-	closers      []capabilityCloser
-	reapers      []func(context.Context) error
+	loopHooks     []LoopHook
+	wireObservers []model.WireObserver
+	capabilities  RuntimeCapabilities
+	closers       []capabilityCloser
+	reapers       []func(context.Context) error
 
 	schedStarted       bool
 	schedulerReady     <-chan struct{}
@@ -174,11 +175,19 @@ func New(opts ...Option) (*Runtime, error) {
 				return nil, fmt.Errorf("register store migration %q: %w", m.namespace, err)
 			}
 		}
+		for i, fh := range cfg.forkHooks {
+			if err := st.RegisterForkHook(fh); err != nil {
+				return nil, fmt.Errorf("register store fork hook[%d]: %w", i, err)
+			}
+		}
 	} else {
-		storeOpts := make([]store.Option, 0, len(cfg.storeMigrations))
+		storeOpts := make([]store.Option, 0, len(cfg.storeMigrations)+len(cfg.forkHooks))
 		for i := range cfg.storeMigrations {
 			m := cfg.storeMigrations[i]
 			storeOpts = append(storeOpts, store.WithMigration(m.namespace, m.sqls))
+		}
+		for _, fh := range cfg.forkHooks {
+			storeOpts = append(storeOpts, store.WithForkHook(fh))
 		}
 		st, err = store.Open(filepath.Join(homeDir, "state.db"), storeOpts...)
 		if err != nil {
@@ -269,6 +278,7 @@ func New(opts ...Option) (*Runtime, error) {
 		schedulerSessionID: cfg.schedulerSessionID,
 		directRuns:         make(map[context.Context]context.CancelFunc),
 		loopHooks:          slices.Clone(cfg.loopHooks),
+		wireObservers:      slices.Clone(cfg.wireObservers),
 		capabilities:       caps,
 		closers:            closers,
 		reapers:            slices.Clone(cfg.subprocessReapers),
@@ -298,7 +308,28 @@ func (r *Runtime) ResolveProvider(modelRef string) (model.ModelSpec, model.Provi
 	if r == nil {
 		return model.ModelSpec{}, nil, fmt.Errorf("%w: runtime is nil", ErrInvalidProviderRouterConfig)
 	}
-	return r.router.Resolve(modelRef)
+	spec, prov, err := r.router.Resolve(modelRef)
+	if err != nil || prov == nil || len(r.wireObservers) == 0 {
+		return spec, prov, err
+	}
+	return spec, &wireObserverProvider{inner: prov, observers: r.wireObservers}, nil
+}
+
+type wireObserverProvider struct {
+	inner     model.Provider
+	observers []model.WireObserver
+}
+
+func (p *wireObserverProvider) Name() string {
+	return p.inner.Name()
+}
+
+func (p *wireObserverProvider) Stream(ctx context.Context, req *model.GenerateRequest) (<-chan model.StreamEvent, error) {
+	obsCtx := ctx
+	for _, obs := range p.observers {
+		obsCtx = model.WithWireObserver(obsCtx, obs)
+	}
+	return p.inner.Stream(obsCtx, req)
 }
 
 func (r *Runtime) beginOp() error {

@@ -110,7 +110,7 @@ func (r *RetryProvider) openWithRetry(
 	ctx context.Context, req *GenerateRequest, startAttempt int,
 ) (<-chan StreamEvent, context.CancelFunc, int, error) {
 	for attempt := startAttempt; ; attempt++ {
-		attemptCtx, attemptCancel := context.WithCancel(ctx)
+		attemptCtx, attemptCancel := context.WithCancel(withWireAttempt(ctx, attempt+1))
 		inCh, err := r.inner.Stream(attemptCtx, req.Clone())
 		if err == nil {
 			return inCh, attemptCancel, attempt, nil

@@ -580,7 +580,7 @@ func TestInferModelConfigAndValidation(t *testing.T) {
 		{id: "deepseek-reasoner", wireAPI: model.WireAPIOpenAICompletions, wantReasoning: true, wantMinCtx: 131072},
 		{id: "deepseek-chat", wireAPI: model.WireAPIOpenAICompletions, wantReasoning: false, wantMinCtx: 131072},
 		{id: "gemini-3-pro", wireAPI: model.WireAPIGoogleGemini, wantReasoning: true, wantMinCtx: 1048576},
-		{id: "custom-model", wireAPI: model.WireAPIGoogleGemini, wantReasoning: false, wantMinCtx: 128000},
+		{id: "custom-model", wireAPI: model.WireAPIGoogleGemini, wantReasoning: false, wantMinCtx: model.DefaultContextWindow},
 	}
 	for _, tc := range inferCases {
 		t.Run(tc.id, func(t *testing.T) {
@@ -608,6 +608,23 @@ func TestInferModelConfigAndValidation(t *testing.T) {
 		carbon.ThinkingLevelMap[model.ThinkingLevelXHigh] != nil ||
 		carbon.ThinkingLevelMap[model.ThinkingLevelOff] != nil {
 		t.Fatalf("InferModelConfig(gemini-4-carbon) = %#v", carbon)
+	}
+
+	// Verify unknown models default to exactly 272K while explicit small/large windows take precedence.
+	if model.DefaultContextWindow != 272000 {
+		t.Fatalf("DefaultContextWindow = %d, want 272000", model.DefaultContextWindow)
+	}
+	unknown := model.InferModelConfig(model.WireAPIOpenAIResponses, model.MetadataHint{ID: "acme-unknown-v1"})
+	if unknown.ContextWindow != model.DefaultContextWindow {
+		t.Fatalf("unknown model default context_window = %d, want %d", unknown.ContextWindow, model.DefaultContextWindow)
+	}
+	explicitSmall := model.InferModelConfig(model.WireAPIOpenAIResponses, model.MetadataHint{ID: "acme-unknown-v1", ContextWindow: 32000})
+	if explicitSmall.ContextWindow != 32000 {
+		t.Fatalf("explicit small context_window = %d, want 32000", explicitSmall.ContextWindow)
+	}
+	explicitLarge := model.InferModelConfig(model.WireAPIOpenAIResponses, model.MetadataHint{ID: "acme-unknown-v1", ContextWindow: 1000000})
+	if explicitLarge.ContextWindow != 1000000 {
+		t.Fatalf("explicit large context_window = %d, want 1000000", explicitLarge.ContextWindow)
 	}
 
 	reg, err := model.OpenModelRegistry(filepath.Join(t.TempDir(), "models.json"))

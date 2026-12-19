@@ -199,6 +199,9 @@ type StreamClientConfig struct {
 type HTTPStreamRequest struct {
 	Provider, Method, URL string
 	WireAPI               WireAPI
+	Model                 string
+	Purpose               UsagePurpose
+	Metadata              map[string]string
 	Headers               map[string]string
 	Body                  []byte
 	Auth                  AuthProvider
@@ -224,10 +227,11 @@ func OpenSSEStream(ctx context.Context, cfg StreamClientConfig, req HTTPStreamRe
 	if err := ctx.Err(); err != nil {
 		return nil, classifyTransportError(req.Provider, req.WireAPI, "stream request canceled", err)
 	}
-	httpReq, err := buildStreamHTTPRequest(ctx, req, cfg.AllowInsecureHTTP)
+	httpReq, authHints, err := buildStreamHTTPRequest(ctx, req, cfg.AllowInsecureHTTP)
 	if err != nil {
 		return nil, err
 	}
+	emitHTTPWireRequest(ctx, req, httpReq, authHints)
 	client, ownedTransport := wrapStreamHTTPClient(cfg.HTTPClient, cfg.ResponseHeaderTimeout)
 	closeOwned := func() {
 		if ownedTransport != nil {
@@ -317,16 +321,16 @@ func (s *SSEStream) Close() error {
 	return err
 }
 
-func buildStreamHTTPRequest(ctx context.Context, req HTTPStreamRequest, allowInsecureHTTP bool) (*http.Request, error) {
+func buildStreamHTTPRequest(ctx context.Context, req HTTPStreamRequest, allowInsecureHTTP bool) (*http.Request, authRedactionHints, error) {
 	invalid := func(msg string, err error) error {
 		return &ProviderError{Kind: ProviderErrorInvalidInput, Provider: req.Provider, WireAPI: req.WireAPI, Message: msg, Err: err}
 	}
 	u, err := url.Parse(strings.TrimSpace(req.URL))
 	if err != nil || u.String() == "" || u.User != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
-		return nil, invalid("expected valid http(s) stream endpoint URL without userinfo", nil)
+		return nil, authRedactionHints{}, invalid("expected valid http(s) stream endpoint URL without userinfo", nil)
 	}
 	if u.Scheme == "http" && !allowInsecureHTTP && hasRequestCredentials(req, u) && !isLoopbackHost(u.Hostname()) {
-		return nil, invalid("refusing to send credentials over plaintext http to non-loopback host (set AllowInsecureHTTP to override)", nil)
+		return nil, authRedactionHints{}, invalid("refusing to send credentials over plaintext http to non-loopback host (set AllowInsecureHTTP to override)", nil)
 	}
 	method := req.Method
 	if method == "" {
@@ -338,7 +342,7 @@ func buildStreamHTTPRequest(ctx context.Context, req HTTPStreamRequest, allowIns
 	}
 	httpReq, err := http.NewRequestWithContext(ctx, method, u.String(), bodyReader)
 	if err != nil {
-		return nil, invalid("build HTTP request", err)
+		return nil, authRedactionHints{}, invalid("build HTTP request", err)
 	}
 	httpReq.Header.Set("Accept", "text/event-stream")
 	httpReq.Header.Set("Cache-Control", "no-cache")
@@ -347,19 +351,32 @@ func buildStreamHTTPRequest(ctx context.Context, req HTTPStreamRequest, allowIns
 	}
 	for k, v := range req.Headers {
 		if !isValidHTTPHeaderName(k) || strings.ContainsAny(v, "\r\n") {
-			return nil, invalid(fmt.Sprintf("invalid HTTP header %q", k), nil)
+			return nil, authRedactionHints{}, invalid(fmt.Sprintf("invalid HTTP header %q", k), nil)
 		}
 		httpReq.Header.Set(k, v)
 	}
+	var hints authRedactionHints
 	if req.Auth != nil {
+		observe := WireObserverFromContext(ctx) != nil
+		var preHeaders http.Header
+		var preQuery url.Values
+		if observe {
+			preHeaders = httpReq.Header.Clone()
+			if httpReq.URL != nil && httpReq.URL.RawQuery != "" {
+				preQuery = httpReq.URL.Query()
+			}
+		}
 		if err := req.Auth.Apply(ctx, httpReq); err != nil {
 			if ctx.Err() != nil {
-				return nil, classifyTransportError(req.Provider, req.WireAPI, "auth interrupted", ctx.Err())
+				return nil, authRedactionHints{}, classifyTransportError(req.Provider, req.WireAPI, "auth interrupted", ctx.Err())
 			}
-			return nil, &ProviderError{Kind: ProviderErrorAuth, Provider: req.Provider, WireAPI: req.WireAPI, Message: "apply auth credentials", Err: err}
+			return nil, authRedactionHints{}, &ProviderError{Kind: ProviderErrorAuth, Provider: req.Provider, WireAPI: req.WireAPI, Message: "apply auth credentials", Err: err}
+		}
+		if observe {
+			hints = collectAuthRedactionHints(preHeaders, preQuery, httpReq)
 		}
 	}
-	return httpReq, nil
+	return httpReq, hints, nil
 }
 
 func hasRequestCredentials(req HTTPStreamRequest, u *url.URL) bool {

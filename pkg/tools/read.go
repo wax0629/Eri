@@ -197,6 +197,9 @@ func (t *ReadTool) execBlobRead(ctx context.Context, call core.Call, in readInpu
 		if ctxErr := ctx.Err(); ctxErr != nil {
 			return core.Result{}, ctxErr
 		}
+		if errors.Is(err, ErrBlobMissingLocally) {
+			return errorResult("blob_missing_locally", target.ResolvedTarget, err.Error(), "resource_kind", string(target.Kind)), nil
+		}
 		if errors.Is(err, ErrNotFound) || errors.Is(err, fs.ErrNotExist) {
 			msg := fmt.Sprintf("action output blob %s was not found on this machine (it may only exist on the original execution device or have no externalized blob)", target.ResolvedTarget)
 			if strings.HasSuffix(target.Locator, ".txt") {

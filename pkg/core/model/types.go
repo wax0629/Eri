@@ -148,6 +148,12 @@ type UsagePurpose string
 const (
 	// MetadataKeyPurpose is the conventional GenerateRequest.Metadata key carrying a UsagePurpose value.
 	MetadataKeyPurpose = "purpose"
+	// MetadataKeySessionID is the conventional GenerateRequest.Metadata key carrying the session ID.
+	MetadataKeySessionID = "session_id"
+	// MetadataKeyRunID is the conventional GenerateRequest.Metadata key carrying the run ID.
+	MetadataKeyRunID = "run_id"
+	// MetadataKeyStepNo is the conventional GenerateRequest.Metadata key carrying the 1-based step number.
+	MetadataKeyStepNo = "step_no"
 
 	// UsagePurposeMain marks primary agent-loop inference calls included in main cache hit rate.
 	UsagePurposeMain UsagePurpose = "main"

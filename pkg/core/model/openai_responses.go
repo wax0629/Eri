@@ -164,6 +164,7 @@ func (p *OpenAIResponsesProvider) buildStreamRequest(req *GenerateRequest) (HTTP
 	}
 	return HTTPStreamRequest{
 		Provider: prov, Method: http.MethodPost, URL: endpointURL, WireAPI: WireAPIOpenAIResponses,
+		Model: req.Model.Model, Purpose: usagePurposeFromMetadata(req.Metadata), Metadata: req.Metadata,
 		Headers: mergeResponsesHeaders(p.headers, compat), Body: rawBody, Auth: p.auth,
 	}, nil
 }

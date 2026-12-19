@@ -1342,3 +1342,288 @@ func TestExecuteRun_TerminalBranchesCostAndEpochFence(t *testing.T) {
 		}
 	})
 }
+
+type loopCtxHookFunc func(context.Context, core.ContextHookInput) (core.ContextContribution, error)
+
+func (f loopCtxHookFunc) BuildContext(ctx context.Context, in core.ContextHookInput) (core.ContextContribution, error) {
+	return f(ctx, in)
+}
+
+func TestExecuteRun_CompactionExtraUsageAccountingAndWireObserver(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+
+	// Matches Issue #5 §4.1 standard billing example:
+	//   main call: uncached=15000, cache_read=100000, cache_write=4000, output=1500 -> $0.1125
+	//     main cache hit rate = 100000 / 119000 = 84.0336%
+	//   compaction call: uncached=20000, cache_read=0 (HasCacheBreakdown=true), output=800 -> $0.0720
+	//   total cost = $0.1845, main cache hit rate stays strictly 100000/119000 (unpolluted by compaction!).
+	pricing := &model.Pricing{
+		Source:             model.PricingSourceConfigured,
+		InputUncachedPer1M: testkit.Ptr(3.0),
+		CacheReadPer1M:     testkit.Ptr(0.3),
+		CacheWritePer1M:    testkit.Ptr(3.75),
+		OutputPer1M:        testkit.Ptr(15.0),
+	}
+	spec := testkit.Spec("anthropic", model.WireAPIAnthropicMessages, "claude-sonnet-4-5")
+	spec.Pricing = pricing
+
+	replay := model.NewReplayProvider([]model.ReplayTurn{
+		// Turn 0: invoked by ContextHook for compaction summary via in.Provider.
+		{
+			Events: []model.StreamEvent{
+				{Type: model.StreamEventTextDelta, Delta: "## Goal\nFinish task"},
+				{Type: model.StreamEventUsage, Usage: &model.Usage{
+					UncachedInputTokens: 20000, CacheReadTokens: 0, OutputTokens: 800, HasCacheBreakdown: true,
+				}},
+				{Type: model.StreamEventDone, StopReason: model.StopReasonStop},
+			},
+		},
+		// Turn 1: invoked by main loop for purpose="main".
+		{
+			Events: []model.StreamEvent{
+				{Type: model.StreamEventTextDelta, Delta: "all done"},
+				{Type: model.StreamEventUsage, Usage: &model.Usage{
+					UncachedInputTokens: 15000, CacheReadTokens: 100000, CacheWriteTokens: 4000, OutputTokens: 1500, HasCacheBreakdown: true,
+				}},
+				{Type: model.StreamEventDone, StopReason: model.StopReasonStop},
+			},
+		},
+	}, model.WithReplayName("anthropic"))
+
+	var wireEvents []model.WireRequestEvent
+	rt, err := core.New(
+		core.WithHome(t.TempDir()),
+		core.WithProvider("*", replay),
+		core.WithModelSpec("anthropic/claude-sonnet-4-5", spec),
+		core.WithDefaultModel("anthropic/claude-sonnet-4-5"),
+		core.WithWireObservers(model.WireObserverFunc(func(_ context.Context, ev model.WireRequestEvent) {
+			wireEvents = append(wireEvents, ev)
+		})),
+		core.WithContextHooks(loopCtxHookFunc(func(c context.Context, in core.ContextHookInput) (core.ContextContribution, error) {
+			if in.Provider == nil {
+				t.Error("expected non-nil Provider in ContextHookInput")
+			}
+			compactReq := &model.GenerateRequest{
+				Model: in.ModelSpec.Clone(),
+				Messages: []model.Message{
+					{Role: model.RoleUser, Content: []model.ContentBlock{testkit.TextBlock("summarize history")}},
+				},
+				Metadata: map[string]string{
+					model.MetadataKeyPurpose:   string(model.UsagePurposeCompaction),
+					model.MetadataKeySessionID: in.Session.ID,
+					model.MetadataKeyRunID:     in.Run.ID,
+				},
+			}
+			compRes, err := core.ConsumeProviderStream(c, core.StreamStepInput{
+				Provider: in.Provider, Request: compactReq,
+			})
+			if err != nil {
+				return core.ContextContribution{}, err
+			}
+			return core.ContextContribution{
+				Layer2Summary:     compRes.Message.Content[0].Text,
+				ExtraUsageRecords: []model.UsageRecord{compRes.UsageRecord},
+			}, nil
+		})),
+	)
+	if err != nil {
+		t.Fatalf("core.New: %v", err)
+	}
+	defer func() { _ = rt.Close() }()
+
+	sess, err := rt.Store().CreateSession(ctx, store.Session{Title: "CompactionBilling"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := rt.Store().AppendMessage(ctx, store.StoredMessage{
+		SessionID: sess.ID, Role: model.RoleUser,
+		Content: []model.ContentBlock{testkit.TextBlock("please finish")},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	run, err := rt.Store().CreateRun(ctx, store.Run{SessionID: sess.ID, Status: store.RunStatusQueued})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	out, err := rt.ExecuteRun(ctx, run, core.RunExecOptions{})
+	if err != nil || out.Status != store.RunStatusCompleted {
+		t.Fatalf("ExecuteRun = (%+v, %v), want completed", out, err)
+	}
+
+	// Verify compaction + main counted once each, total cost = $0.1845, main cache hit rate = 100000/115000.
+	if out.UsageTotal.CallCount != 2 {
+		t.Fatalf("CallCount = %d, want 2", out.UsageTotal.CallCount)
+	}
+	if out.UsageTotal.Cost.Status != model.CostStatusExact || out.UsageTotal.Cost.CostUSD == nil ||
+		math.Abs(*out.UsageTotal.Cost.CostUSD-0.1845) > 1e-9 {
+		t.Fatalf("Cost = %+v, want exact $0.1845", out.UsageTotal.Cost)
+	}
+	wantHitRate := 100000.0 / 119000.0
+	if out.UsageTotal.MainCacheHitRate == nil || math.Abs(*out.UsageTotal.MainCacheHitRate-wantHitRate) > 1e-9 {
+		t.Fatalf("MainCacheHitRate = %v, want %.6f (compaction must not pollute main hit rate)", out.UsageTotal.MainCacheHitRate, wantHitRate)
+	}
+
+	// Verify persisted Run matches.
+	persisted, err := rt.Store().GetRun(ctx, out.ID)
+	if err != nil || persisted.UsageTotal.CallCount != 2 {
+		t.Fatalf("persisted run usage = (%+v, %v)", persisted.UsageTotal, err)
+	}
+
+	// Verify runtime WireObserver captured both the compaction call and the main call.
+	if len(wireEvents) != 2 || wireEvents[0].Purpose != model.UsagePurposeCompaction || wireEvents[1].Purpose != model.UsagePurposeMain {
+		t.Fatalf("wireEvents purposes = %+v, want [compaction, main]", wireEvents)
+	}
+}
+
+func TestExecuteRun_ContextExhaustedTerminalConvergenceNoRetry(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+
+	pricing := &model.Pricing{
+		Source:             model.PricingSourceConfigured,
+		InputUncachedPer1M: testkit.Ptr(3.0),
+		OutputPer1M:        testkit.Ptr(15.0),
+	}
+	spec := testkit.Spec("anthropic", model.WireAPIAnthropicMessages, "claude-sonnet-4-5")
+	spec.Pricing = pricing
+
+	replay := model.NewReplayProvider([]model.ReplayTurn{
+		{Events: []model.StreamEvent{{Type: model.StreamEventTextDelta, Delta: "should never be called"}, {Type: model.StreamEventDone, StopReason: model.StopReasonStop}}},
+	}, model.WithReplayName("anthropic"))
+
+	var hookCalls atomic.Int32
+	failedCompRec := model.NewUsageRecord(
+		model.UsagePurposeCompaction,
+		&model.Usage{UncachedInputTokens: 10000, OutputTokens: 500},
+		pricing,
+	)
+
+	rt, err := core.New(
+		core.WithHome(t.TempDir()),
+		core.WithProvider("*", replay),
+		core.WithModelSpec("anthropic/claude-sonnet-4-5", spec),
+		core.WithDefaultModel("anthropic/claude-sonnet-4-5"),
+		core.WithContextHooks(loopCtxHookFunc(func(_ context.Context, _ core.ContextHookInput) (core.ContextContribution, error) {
+			hookCalls.Add(1)
+			return core.ContextContribution{
+					ExtraUsageRecords: []model.UsageRecord{failedCompRec},
+				}, &core.ContextExhaustedError{
+					Reason:          "compaction produced no net token savings",
+					EstimatedTokens: 280000,
+					HardLimitTokens: 272000,
+					Suggestion:      "run /handoff to continue in a fresh session",
+				}
+		})),
+	)
+	if err != nil {
+		t.Fatalf("core.New: %v", err)
+	}
+	defer func() { _ = rt.Close() }()
+
+	sess, err := rt.Store().CreateSession(ctx, store.Session{Title: "ContextExhausted"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	sub, err := rt.Events().Subscribe(ctx, core.SubscribeOptions{SessionID: sess.ID, BufferSize: 32})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = sub.Close() }()
+	run, err := rt.Store().CreateRun(ctx, store.Run{SessionID: sess.ID, Status: store.RunStatusQueued})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	out, err := rt.ExecuteRun(ctx, run, core.RunExecOptions{})
+	if err != nil {
+		t.Fatalf("ExecuteRun returned unexpected error: %v", err)
+	}
+	if out.Status != store.RunStatusFailed || out.StopReason != model.StopReasonError {
+		t.Fatalf("ExecuteRun terminal state = (%q, %q), want (failed, error)", out.Status, out.StopReason)
+	}
+	if !core.IsContextExhaustedMessage(out.ErrorMessage) || !strings.Contains(out.ErrorMessage, "/handoff") {
+		t.Fatalf("ErrorMessage = %q, want context_exhausted prefix with handoff guidance", out.ErrorMessage)
+	}
+	if hookCalls.Load() != 1 {
+		t.Fatalf("ContextHook called %d times, want 1 (no silent retries)", hookCalls.Load())
+	}
+	if len(replay.Calls()) != 0 {
+		t.Fatalf("main provider called %d times, want 0", len(replay.Calls()))
+	}
+	if out.UsageTotal.CallCount != 1 {
+		t.Fatalf("UsageTotal.CallCount = %d, want 1 (compaction cost preserved on circuit break)", out.UsageTotal.CallCount)
+	}
+
+	// Verify EventRunFinished carries error_code = "context_exhausted".
+	var sawFinished bool
+	for _, ev := range drainSubEvents(sub) {
+		if ev.Type != core.EventRunFinished {
+			continue
+		}
+		var data core.RunEventData
+		if err := json.Unmarshal(ev.Data, &data); err != nil {
+			t.Fatal(err)
+		}
+		if data.RunID == out.ID && data.ErrorCode == core.ErrorCodeContextExhausted && data.Status == store.RunStatusFailed {
+			sawFinished = true
+		}
+	}
+	if !sawFinished {
+		t.Fatal("expected EventRunFinished with error_code=context_exhausted")
+	}
+}
+
+func TestRuntime_WithForkHookOption(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+
+	var called int
+	failErr := errors.New("runtime fork hook rejected")
+	shouldFail := false
+
+	rt, err := core.New(
+		core.WithHome(t.TempDir()),
+		core.WithForkHook(func(_ context.Context, _ *sql.Tx, ev store.ForkSessionEvent) error {
+			called++
+			if shouldFail {
+				return failErr
+			}
+			if ev.UpToSeq != 1 {
+				return errors.New("unexpected up_to_seq")
+			}
+			return nil
+		}),
+	)
+	if err != nil {
+		t.Fatalf("core.New: %v", err)
+	}
+	defer func() { _ = rt.Close() }()
+
+	sess, err := rt.Store().CreateSession(ctx, store.Session{Title: "Root"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := rt.Store().AppendMessage(ctx, store.StoredMessage{
+		SessionID: sess.ID, Role: model.RoleUser,
+		Content: []model.ContentBlock{testkit.TextBlock("hi")},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	child, err := rt.ForkSession(ctx, core.ForkRequest{SourceSessionID: sess.ID, UpToSeq: 1})
+	if err != nil || child.ParentSessionID != sess.ID || called != 1 {
+		t.Fatalf("ForkSession = (%+v, %v), called=%d", child, err, called)
+	}
+
+	shouldFail = true
+	rbSessionID := store.NewSessionID()
+	_, err = rt.ForkSession(ctx, core.ForkRequest{SourceSessionID: sess.ID, NewSessionID: rbSessionID, UpToSeq: 1})
+	if !errors.Is(err, failErr) {
+		t.Fatalf("ForkSession(fail) err = %v, want %v", err, failErr)
+	}
+	if _, err := rt.Store().GetSession(ctx, rbSessionID); !errors.Is(err, store.ErrNotFound) {
+		t.Fatalf("rolled-back session still exists: %v", err)
+	}
+}

@@ -485,3 +485,150 @@ func writeBlobFile(t *testing.T, dir, name, content string) {
 		t.Fatalf("write %s: %v", name, err)
 	}
 }
+
+func TestUnifiedBlobReader_InlineDBExternalFSAndMissingLocal(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+
+	tmp := t.TempDir()
+	blobsDir := filepath.Join(tmp, "blobs")
+	st, err := store.Open(filepath.Join(tmp, "state.db"))
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+
+	sess, err := st.CreateSession(ctx, store.Session{Title: "UnifiedBlob"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	run, err := st.CreateRun(ctx, store.Run{SessionID: sess.ID, Status: store.RunStatusQueued})
+	if err != nil {
+		t.Fatal(err)
+	}
+	run, err = st.AcquireRunLease(ctx, run.ID, run.Epoch)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	inlinePayload := "alpha\nbeta\ngamma\ndelta\nepsilon"
+	largeLines := make([]string, 900)
+	for i := range largeLines {
+		largeLines[i] = fmt.Sprintf("large-line-%04d: %s", i+1, strings.Repeat("x", 80))
+	}
+	largePayload := strings.Join(largeLines, "\n")
+	if len(largePayload) < core.DefaultInlineActionResultBytes {
+		t.Fatalf("largePayload len = %d, want >= %d", len(largePayload), core.DefaultInlineActionResultBytes)
+	}
+
+	reg := core.NewRegistry()
+	if err := reg.Register(
+		&staticOutputTool{name: "small_tool", output: inlinePayload},
+		&staticOutputTool{name: "large_tool", output: largePayload},
+		&staticOutputTool{name: "missing_tool", output: largePayload},
+	); err != nil {
+		t.Fatal(err)
+	}
+	exec, err := core.NewActionExecutor(core.ActionExecutorConfig{
+		Store: st, Tools: reg, BlobsDir: blobsDir,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	toolUses := []model.ContentBlock{
+		{Type: model.BlockTypeToolUse, ToolUseID: "tu_small", ToolName: "small_tool", ToolInput: json.RawMessage(`{}`)},
+		{Type: model.BlockTypeToolUse, ToolUseID: "tu_large", ToolName: "large_tool", ToolInput: json.RawMessage(`{}`)},
+		{Type: model.BlockTypeToolUse, ToolUseID: "tu_missing", ToolName: "missing_tool", ToolInput: json.RawMessage(`{}`)},
+	}
+	prepared, err := exec.PrepareStepActions(ctx, run, 1, toolUses)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, committed, err := st.CommitAssistantStepActions(ctx, store.CommitStepActionsParams{
+		RunID: run.ID, ExpectedEpoch: run.Epoch, StepNo: 1,
+		Message: store.StoredMessage{Role: model.RoleAssistant, StopReason: model.StopReasonToolUse, Content: toolUses},
+		Actions: prepared,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := exec.ExecuteStepActions(ctx, run, committed); err != nil {
+		t.Fatal(err)
+	}
+
+	smallAct, err := st.GetAction(ctx, committed[0].ID)
+	if err != nil || smallAct.BlobPath != "" || smallAct.ResultContent != inlinePayload {
+		t.Fatalf("small action = (%+v, %v), want inline result_content without blob_path", smallAct, err)
+	}
+	largeAct, err := st.GetAction(ctx, committed[1].ID)
+	if err != nil || largeAct.BlobPath == "" {
+		t.Fatalf("large action = (%+v, %v), want non-empty blob_path", largeAct, err)
+	}
+	missingAct, err := st.GetAction(ctx, committed[2].ID)
+	if err != nil || missingAct.BlobPath == "" {
+		t.Fatalf("missing action = (%+v, %v), want non-empty blob_path", missingAct, err)
+	}
+	// Simulate cross-device sync or local cleanup: remove the local blob file while DB keeps blob_path.
+	if err := os.Remove(filepath.Join(blobsDir, missingAct.BlobPath)); err != nil {
+		t.Fatalf("remove blob file: %v", err)
+	}
+
+	reader := tools.NewUnifiedBlobReader(st, blobsDir, tools.WithBlobDefaultLimit(2))
+
+	// 1. < 64 KiB inline action read from DB with offset/limit pagination (also callable from a forked child session).
+	p1, err := reader.ReadBlob(ctx, tools.ReadBlobRequest{SessionID: "sess_forked_child", ActionID: smallAct.ID, Offset: 1, Limit: 2})
+	if err != nil {
+		t.Fatalf("inline page 1 err = %v", err)
+	}
+	if p1.Content != "alpha\nbeta" || p1.StartLine != 1 || p1.EndLine != 2 || p1.TotalLines != 5 || !p1.Truncated || p1.NextOffset != 3 || p1.TotalBytes != int64(len(inlinePayload)) {
+		t.Fatalf("inline page 1 = %+v", p1)
+	}
+	p2, err := reader.ReadBlob(ctx, tools.ReadBlobRequest{ActionID: smallAct.ID, Offset: p1.NextOffset, Limit: 10})
+	if err != nil {
+		t.Fatalf("inline page 2 err = %v", err)
+	}
+	if p2.Content != "gamma\ndelta\nepsilon" || p2.StartLine != 3 || p2.EndLine != 5 || p2.Truncated || p2.NextOffset != 0 {
+		t.Fatalf("inline page 2 = %+v", p2)
+	}
+
+	// 2. >= 64 KiB externalized action read from <blobsDir>/<action_id>.txt with pagination.
+	lp1, err := reader.ReadBlob(ctx, tools.ReadBlobRequest{ActionID: largeAct.ID, Offset: 10, Limit: 3})
+	if err != nil {
+		t.Fatalf("externalized page err = %v", err)
+	}
+	wantSlice := strings.Join(largeLines[9:12], "\n")
+	if lp1.Content != wantSlice || lp1.StartLine != 10 || lp1.EndLine != 12 || lp1.TotalLines != len(largeLines) || !lp1.Truncated || lp1.NextOffset != 13 {
+		t.Fatalf("externalized page = %+v", lp1)
+	}
+
+	// 3. DB has blob_path != "" but local file missing -> clear "原文仅存于原执行设备" error.
+	_, err = reader.ReadBlob(ctx, tools.ReadBlobRequest{ActionID: missingAct.ID})
+	if !errors.Is(err, tools.ErrBlobMissingLocally) || !errors.Is(err, tools.ErrNotFound) {
+		t.Fatalf("missing local blob err = %v, want ErrBlobMissingLocally & ErrNotFound", err)
+	}
+	if !strings.Contains(err.Error(), "原文仅存于原执行设备") {
+		t.Fatalf("missing local blob message = %q, want substring 原文仅存于原执行设备", err.Error())
+	}
+
+	// 4. ReadTool surfaces the structured "原文仅存于原执行设备" message with error_code=blob_missing_locally.
+	readTool := tools.NewReadTool(tools.ReadDeps{Blobs: reader})
+	missingIn, _ := json.Marshal(map[string]any{"path": "blob://" + missingAct.ID})
+	toolRes, err := readTool.Execute(ctx, core.Call{ToolName: tools.ToolNameRead, SessionID: sess.ID, Input: missingIn})
+	if err != nil {
+		t.Fatalf("ReadTool.Execute err = %v", err)
+	}
+	if !toolRes.IsError || toolRes.Metadata["error_code"] != "blob_missing_locally" || !strings.Contains(toolRes.Output, "原文仅存于原执行设备") {
+		t.Fatalf("ReadTool missing blob result = %+v", toolRes)
+	}
+
+	// 5. Fallback to FSBlobReader for standalone file not in DB; unknown ID returns ErrNotFound.
+	writeBlobFile(t, blobsDir, "act_standalone.txt", "solo1\nsolo2\n")
+	solo, err := reader.ReadBlob(ctx, tools.ReadBlobRequest{ActionID: "act_standalone", Offset: 1, Limit: 5})
+	if err != nil || solo.Content != "solo1\nsolo2" {
+		t.Fatalf("standalone fallback = (%+v, %v)", solo, err)
+	}
+	if _, err := reader.ReadBlob(ctx, tools.ReadBlobRequest{ActionID: "act_does_not_exist"}); !errors.Is(err, tools.ErrNotFound) || errors.Is(err, tools.ErrBlobMissingLocally) {
+		t.Fatalf("nonexistent blob err = %v, want plain ErrNotFound", err)
+	}
+}

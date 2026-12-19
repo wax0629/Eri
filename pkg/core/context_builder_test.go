@@ -594,3 +594,128 @@ func TestContextBuilderConcurrentBuildsRace(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+func TestContextBuilder_CompactionHookInputIsolationAndExtraUsage(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+
+	st, sess, run := openCBStore(t)
+	if _, err := st.AppendMessage(ctx, store.StoredMessage{
+		SessionID: sess.ID, Role: model.RoleUser,
+		Content: []model.ContentBlock{testkit.TextBlock("initial request")},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.AppendMessage(ctx, store.StoredMessage{
+		SessionID: sess.ID, Role: model.RoleAssistant,
+		Provider: "anthropic", WireAPI: model.WireAPIAnthropicMessages, Model: "claude-sonnet-4-5",
+		StopReason: model.StopReasonStop,
+		Usage:      &model.Usage{UncachedInputTokens: 1000, CacheReadTokens: 2000, OutputTokens: 150, HasCacheBreakdown: true},
+		Content:    []model.ContentBlock{testkit.TextBlock("reply")},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	reg := newCBToolRegistry(t,
+		cbTool{name: "read", schema: `{"type":"object","properties":{"path":{"type":"string"}}}`, sideEffect: core.SideEffectReadOnly},
+		cbTool{name: "write", schema: `{"type":"object"}`, sideEffect: core.SideEffectMutating},
+	)
+	replayProv := model.NewReplayProvider(nil, model.WithReplayName("compaction-prov"))
+
+	var hook2Input core.ContextHookInput
+	compUsage := model.NewUsageRecord(
+		model.UsagePurposeCompaction,
+		&model.Usage{UncachedInputTokens: 500, OutputTokens: 120},
+		&model.Pricing{Source: model.PricingSourceConfigured, InputUncachedPer1M: testkit.Ptr(3.0), OutputPer1M: testkit.Ptr(15.0)},
+	)
+
+	cb := mustNewContextBuilder(t, core.ContextBuilderConfig{
+		Store: st, Tools: reg, SystemPrompt: "Base L1",
+		Hooks: []core.ContextHook{
+			cbHookFunc(func(_ context.Context, in core.ContextHookInput) (core.ContextContribution, error) {
+				// Mutate every slice received by hook 0 to verify deep-copy isolation (#5 §3.2 #5).
+				if len(in.StoredMessages) > 0 {
+					in.StoredMessages[0].Model = "tampered-model"
+					in.StoredMessages[0].Content[0].Text = "tampered-text"
+				}
+				if len(in.Tools) > 0 {
+					in.Tools[0].Name = "tampered-tool"
+					in.Tools[0].Parameters[0] = 'X'
+				}
+				if len(in.Layer4Prompts) > 0 {
+					in.Layer4Prompts[0] = "tampered-l4"
+				}
+				return core.ContextContribution{
+					Layer1Segments: []string{"Skills L0"},
+					Layer4Entries:  []string{"Env snapshot"},
+				}, nil
+			}),
+			cbHookFunc(func(_ context.Context, in core.ContextHookInput) (core.ContextContribution, error) {
+				hook2Input = in
+				return core.ContextContribution{
+					Layer2Summary:     "Anchored 6-section summary",
+					ExtraUsageRecords: []model.UsageRecord{compUsage},
+				}, nil
+			}),
+		},
+	})
+
+	spec := testkit.Spec("anthropic", model.WireAPIAnthropicMessages, "claude-sonnet-4-5")
+	buildRes, err := cb.BuildWithResult(ctx, core.BuildRequestInput{
+		Session: sess, Run: run, StepNo: 2, ModelSpec: spec, Provider: replayProv,
+		Layer4Prompts: []string{"Watchdog hint"},
+	})
+	if err != nil {
+		t.Fatalf("BuildWithResult err = %v", err)
+	}
+
+	// Hook 1 must see clean, unmutated StoredMessages, accumulated Layer1System, sorted Tools, Layer4Prompts, and Provider.
+	if hook2Input.Provider != replayProv {
+		t.Fatalf("hook2 Provider = %v, want %v", hook2Input.Provider, replayProv)
+	}
+	if hook2Input.Layer1System != "Base L1\n\nSkills L0" {
+		t.Fatalf("hook2 Layer1System = %q, want %q", hook2Input.Layer1System, "Base L1\n\nSkills L0")
+	}
+	if len(hook2Input.StoredMessages) != 2 || hook2Input.StoredMessages[0].Seq != 1 ||
+		hook2Input.StoredMessages[0].Content[0].Text != "initial request" ||
+		hook2Input.StoredMessages[1].Usage == nil || hook2Input.StoredMessages[1].Usage.CacheReadTokens != 2000 ||
+		hook2Input.StoredMessages[1].Model != "claude-sonnet-4-5" {
+		t.Fatalf("hook2 StoredMessages corrupted or incomplete: %+v", hook2Input.StoredMessages)
+	}
+	if len(hook2Input.Tools) != 2 || hook2Input.Tools[0].Name != "read" || hook2Input.Tools[0].Parameters[0] != '{' {
+		t.Fatalf("hook2 Tools corrupted: %+v", hook2Input.Tools)
+	}
+	if !slices.Equal(hook2Input.Layer4Prompts, []string{"Env snapshot", "Watchdog hint"}) {
+		t.Fatalf("hook2 Layer4Prompts = %v, want [Env snapshot, Watchdog hint]", hook2Input.Layer4Prompts)
+	}
+	if len(buildRes.ExtraUsageRecords) != 1 || buildRes.ExtraUsageRecords[0].Purpose != model.UsagePurposeCompaction {
+		t.Fatalf("ExtraUsageRecords = %+v", buildRes.ExtraUsageRecords)
+	}
+	if buildRes.Request.Metadata[model.MetadataKeyPurpose] != string(model.UsagePurposeMain) ||
+		buildRes.Request.Metadata[model.MetadataKeySessionID] != sess.ID ||
+		buildRes.Request.Metadata[model.MetadataKeyRunID] != run.ID ||
+		buildRes.Request.Metadata[model.MetadataKeyStepNo] != "2" {
+		t.Fatalf("unexpected request metadata: %+v", buildRes.Request.Metadata)
+	}
+
+	// Verify ExtraUsageRecords returned alongside ErrContextExhausted are preserved.
+	exhaustedCB := mustNewContextBuilder(t, core.ContextBuilderConfig{
+		Store: st,
+		Hooks: []core.ContextHook{
+			cbHookFunc(func(_ context.Context, _ core.ContextHookInput) (core.ContextContribution, error) {
+				return core.ContextContribution{
+					ExtraUsageRecords: []model.UsageRecord{compUsage},
+				}, &core.ContextExhaustedError{Reason: "no net gain", EstimatedTokens: 280000, HardLimitTokens: 272000}
+			}),
+		},
+	})
+	failRes, err := exhaustedCB.BuildWithResult(ctx, core.BuildRequestInput{
+		Session: sess, Run: run, StepNo: 2, ModelSpec: spec,
+	})
+	if !errors.Is(err, core.ErrContextExhausted) {
+		t.Fatalf("BuildWithResult err = %v, want ErrContextExhausted", err)
+	}
+	if len(failRes.ExtraUsageRecords) != 1 {
+		t.Fatalf("expected ExtraUsageRecords preserved on error, got %d", len(failRes.ExtraUsageRecords))
+	}
+}

@@ -17,7 +17,11 @@ const (
 	// CurrentModelsConfigVersion is the current schema version written to models.json.
 	CurrentModelsConfigVersion = 1
 
-	defaultUnknownContextWindow = 128000
+	// DefaultContextWindow is the default context window assumed for unknown models
+	// that do not have an explicit context_window configured (aligned with Slice 2D 272K baseline).
+	DefaultContextWindow = 272000
+
+	defaultUnknownContextWindow = DefaultContextWindow
 	defaultUnknownMaxOutput     = 8192
 )
 

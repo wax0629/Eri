@@ -13,7 +13,9 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -29,6 +31,10 @@ const (
 	fixedRFC3339NanoUTC = "2006-01-02T15:04:05.000000000Z"
 )
 
+// ForkHook runs inside Store.ForkSession's SQLite write transaction after the child session
+// and messages with seq <= UpToSeq have been inserted. Returning an error rolls back the entire fork.
+type ForkHook func(ctx context.Context, tx *sql.Tx, ev ForkSessionEvent) error
+
 type openOptions struct {
 	busyTimeout  time.Duration
 	maxOpenConns int
@@ -36,6 +42,7 @@ type openOptions struct {
 		namespace string
 		sqls      []string
 	}
+	forkHooks []ForkHook
 }
 
 // Option configures Store behavior during Open.
@@ -75,6 +82,17 @@ func WithMigration(namespace string, sqls []string) Option {
 	}
 }
 
+// WithForkHook registers a ForkHook executed inside Store.ForkSession's SQLite write transaction.
+func WithForkHook(fn ForkHook) Option {
+	return func(o *openOptions) error {
+		if fn == nil {
+			return fmt.Errorf("%w: nil fork hook", ErrInvalidInput)
+		}
+		o.forkHooks = append(o.forkHooks, fn)
+		return nil
+	}
+}
+
 // Store owns the pure-Go SQLite WAL pool, core 6-table schema, transactions, and extension migrations.
 type Store struct {
 	db                            *sql.DB
@@ -82,6 +100,8 @@ type Store struct {
 	readOnly                      bool
 	legacySessionsNoThinkingLevel bool
 	writeSem                      chan struct{}
+	forkHooksMu                   sync.RWMutex
+	forkHooks                     []ForkHook
 	closed                        atomic.Bool
 }
 
@@ -102,6 +122,9 @@ func OpenReadOnly(path string, opts ...Option) (*Store, error) {
 	}
 	if len(cfg.migrations) > 0 {
 		return nil, fmt.Errorf("%w: migrations are not allowed on read-only store", ErrReadOnly)
+	}
+	if len(cfg.forkHooks) > 0 {
+		return nil, fmt.Errorf("%w: fork hooks are not allowed on read-only store", ErrReadOnly)
 	}
 	absPath, err := filepath.Abs(filepath.Clean(trimmed))
 	if err != nil {
@@ -237,7 +260,12 @@ func Open(path string, opts ...Option) (*Store, error) {
 		_ = db.Close()
 		return nil, err
 	}
-	s := &Store{db: db, path: absPath, writeSem: make(chan struct{}, 1)}
+	s := &Store{
+		db:        db,
+		path:      absPath,
+		writeSem:  make(chan struct{}, 1),
+		forkHooks: slices.Clone(cfg.forkHooks),
+	}
 	if err := s.applyMigrations(ctx, coreMigrationNamespace, coreMigrations); err != nil {
 		_ = s.Close()
 		return nil, err
@@ -427,6 +455,38 @@ func (s *Store) WithReadTx(ctx context.Context, fn func(tx *sql.Tx) error) error
 	}
 	defer func() { _ = tx.Rollback() }()
 	return fn(tx)
+}
+
+// RegisterForkHook appends a ForkHook executed inside subsequent Store.ForkSession write transactions.
+func (s *Store) RegisterForkHook(fn ForkHook) error {
+	if s == nil || s.closed.Load() {
+		return ErrClosed
+	}
+	if s.readOnly {
+		return ErrReadOnly
+	}
+	if fn == nil {
+		return fmt.Errorf("%w: nil fork hook", ErrInvalidInput)
+	}
+	s.forkHooksMu.Lock()
+	defer s.forkHooksMu.Unlock()
+	if s.closed.Load() {
+		return ErrClosed
+	}
+	s.forkHooks = append(s.forkHooks, fn)
+	return nil
+}
+
+func (s *Store) snapshotForkHooks() []ForkHook {
+	if s == nil {
+		return nil
+	}
+	s.forkHooksMu.RLock()
+	defer s.forkHooksMu.RUnlock()
+	if len(s.forkHooks) == 0 {
+		return nil
+	}
+	return slices.Clone(s.forkHooks)
 }
 
 // RegisterMigration idempotently applies versioned SQL migrations for an extension namespace.

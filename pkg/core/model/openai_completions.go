@@ -132,6 +132,7 @@ func (p *OpenAICompletionsProvider) Stream(ctx context.Context, req *GenerateReq
 	}
 	stream, err := OpenSSEStream(ctx, p.streamCfg, HTTPStreamRequest{
 		Provider: name, Method: http.MethodPost, URL: endpointURL.String(), WireAPI: WireAPIOpenAICompletions,
+		Model: spec.Model, Purpose: usagePurposeFromMetadata(req.Metadata), Metadata: req.Metadata,
 		Headers: headers, Body: body, Auth: p.auth,
 	})
 	if err != nil {

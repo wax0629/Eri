@@ -135,6 +135,16 @@ type ForkSessionParams struct {
 	ThinkingLevel                        *model.ThinkingLevel
 }
 
+// ForkSessionEvent describes the source session, newly created child session, and
+// inclusive sequence boundary passed to ForkHook callbacks inside ForkSession's write transaction.
+type ForkSessionEvent struct {
+	SourceSessionID string
+	NewSessionID    string
+	UpToSeq         int64
+	SourceSession   Session
+	NewSession      Session
+}
+
 // Run represents a single execution run within a Session under a monotonic lease epoch.
 type Run struct {
 	ID, SessionID, ParentRunID, ToolProfile string

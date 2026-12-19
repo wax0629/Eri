@@ -2,13 +2,73 @@ package core
 
 import (
 	"context"
+	"errors"
+	"fmt"
 	"slices"
+	"strings"
 
 	"github.com/wax0629/eri/pkg/core/model"
 	"github.com/wax0629/eri/pkg/core/store"
 )
 
-const coreCapabilityModule = "core"
+const (
+	coreCapabilityModule = "core"
+
+	// ErrorCodeContextExhausted is the machine-readable error code prefixed onto
+	// Run.ErrorMessage and RunEventData.ErrorCode when context compaction trips the
+	// no-gain or hard-limit circuit breaker.
+	ErrorCodeContextExhausted = "context_exhausted"
+)
+
+// ErrContextExhausted is the structured sentinel error returned by a ContextHook when
+// two-level compaction cannot reclaim enough context budget or the assembled prompt
+// still exceeds the hard model window limit.
+var ErrContextExhausted = errors.New(ErrorCodeContextExhausted)
+
+// ContextExhaustedError carries structured diagnostics when a ContextHook trips the
+// context-exhaustion circuit breaker. It unwraps to ErrContextExhausted.
+type ContextExhaustedError struct {
+	Reason          string `json:"reason,omitempty"`
+	EstimatedTokens int64  `json:"estimated_tokens,omitempty"`
+	HardLimitTokens int64  `json:"hard_limit_tokens,omitempty"`
+	Suggestion      string `json:"suggestion,omitempty"`
+}
+
+// Error formats a clear error message prefixed with ErrorCodeContextExhausted.
+func (e *ContextExhaustedError) Error() string {
+	if e == nil {
+		return ErrorCodeContextExhausted
+	}
+	var parts []string
+	if r := strings.TrimSpace(e.Reason); r != "" {
+		parts = append(parts, r)
+	}
+	switch {
+	case e.EstimatedTokens > 0 && e.HardLimitTokens > 0:
+		parts = append(parts, fmt.Sprintf("estimated=%d tokens > limit=%d tokens", e.EstimatedTokens, e.HardLimitTokens))
+	case e.EstimatedTokens > 0:
+		parts = append(parts, fmt.Sprintf("estimated=%d tokens", e.EstimatedTokens))
+	}
+	if s := strings.TrimSpace(e.Suggestion); s != "" {
+		parts = append(parts, s)
+	}
+	if len(parts) == 0 {
+		return ErrorCodeContextExhausted
+	}
+	return ErrorCodeContextExhausted + ": " + strings.Join(parts, "; ")
+}
+
+// Unwrap allows errors.Is(err, ErrContextExhausted) to match ContextExhaustedError.
+func (e *ContextExhaustedError) Unwrap() error { return ErrContextExhausted }
+
+// IsContextExhaustedMessage reports whether a persisted Run.ErrorMessage represents
+// a context_exhausted terminal circuit break.
+func IsContextExhaustedMessage(errMsg string) bool {
+	trimmed := strings.TrimSpace(errMsg)
+	return trimmed == ErrorCodeContextExhausted ||
+		strings.HasPrefix(trimmed, ErrorCodeContextExhausted+":") ||
+		strings.HasPrefix(trimmed, ErrorCodeContextExhausted+" ")
+}
 
 // LoopDecisionKind classifies how a LoopHook directs the core main loop.
 type LoopDecisionKind string
@@ -73,23 +133,30 @@ type LoopHook interface {
 	BeforeRunEnd(ctx context.Context, info RunEndHookContext) (LoopDecision, error)
 }
 
-// ContextHookInput carries read-only session, run, model, and deep-copied message state
-// presented to ContextHook.BuildContext implementations.
+// ContextHookInput carries read-only session, run, model, provider, static prompt/tool,
+// and deep-copied message state presented to ContextHook.BuildContext implementations.
 type ContextHookInput struct {
-	Session   store.Session
-	Run       store.Run
-	StepNo    int
-	ModelSpec model.ModelSpec
-	Messages  []model.Message
+	Session        store.Session
+	Run            store.Run
+	StepNo         int
+	ModelSpec      model.ModelSpec
+	Provider       model.Provider
+	Messages       []model.Message
+	StoredMessages []store.StoredMessage
+	Layer1System   string
+	Tools          []model.ToolDefinition
+	Layer4Prompts  []string
 }
 
-// ContextContribution holds optional per-layer additions or read-only Layer 3 message views
-// contributed by a ContextHook without mutating persisted database rows.
+// ContextContribution holds optional per-layer additions, read-only Layer 3 message views,
+// and auxiliary usage records (such as purpose="compaction" summary calls) contributed by
+// a ContextHook without mutating persisted database rows.
 type ContextContribution struct {
-	Layer1Segments []string
-	Layer2Summary  string
-	Layer3Messages []model.Message
-	Layer4Entries  []string
+	Layer1Segments    []string
+	Layer2Summary     string
+	Layer3Messages    []model.Message
+	Layer4Entries     []string
+	ExtraUsageRecords []model.UsageRecord
 }
 
 // ContextHook extends the 4-layer prompt context assembled before each model call.
