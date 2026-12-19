@@ -14,6 +14,10 @@ import (
 	"unicode/utf8"
 )
 
+// fakeIPBenchmarkPrefix is RFC 2544 (198.18.0.0/15), also commonly repurposed by local TUN proxies
+// (such as Clash / Mihomo / Surge) in Fake-IP DNS mode.
+var fakeIPBenchmarkPrefix = netip.MustParsePrefix("198.18.0.0/15")
+
 // extraBlockedPrefixes covers special-purpose IP ranges that are not flagged by IsPrivate or
 // !IsGlobalUnicast in all Go versions (e.g., CGNAT, TEST-NET, benchmarking, reserved, NAT64).
 var extraBlockedPrefixes = mustParsePrefixes([]string{
@@ -21,7 +25,7 @@ var extraBlockedPrefixes = mustParsePrefixes([]string{
 	"100.64.0.0/10",   // Shared Address Space / CGNAT (RFC 6598)
 	"192.0.0.0/24",    // IETF Protocol Assignments
 	"192.0.2.0/24",    // TEST-NET-1
-	"198.18.0.0/15",   // Benchmarking (RFC 2544)
+	"198.18.0.0/15",   // Benchmarking (RFC 2544) / common TUN Fake-IP pool
 	"198.51.100.0/24", // TEST-NET-2
 	"203.0.113.0/24",  // TEST-NET-3
 	"240.0.0.0/4",     // Reserved / Class E + limited broadcast
@@ -44,7 +48,43 @@ type trustedOrigin struct {
 }
 
 func normalizeHostname(hostname string) string {
-	return strings.ToLower(strings.TrimSuffix(strings.TrimSpace(hostname), "."))
+	h := strings.ToLower(strings.TrimSuffix(strings.TrimSpace(hostname), "."))
+	if ip, err := netip.ParseAddr(h); err == nil {
+		return ip.Unmap().String()
+	}
+	return h
+}
+
+func isLoopbackHost(hostname string) bool {
+	h := normalizeHostname(hostname)
+	if h == "localhost" || strings.HasSuffix(h, ".localhost") {
+		return true
+	}
+	if ip, err := netip.ParseAddr(h); err == nil {
+		return ip.Unmap().IsLoopback()
+	}
+	return false
+}
+
+func isLocalOrPrivateHost(hostname string) bool {
+	h := normalizeHostname(hostname)
+	if h == "localhost" ||
+		strings.HasSuffix(h, ".localhost") ||
+		strings.HasSuffix(h, ".local") ||
+		strings.HasSuffix(h, ".internal") {
+		return true
+	}
+	if ip, err := netip.ParseAddr(h); err == nil {
+		return isBlockedAddr(ip)
+	}
+	return false
+}
+
+func isFakeIPRange(ip netip.Addr) bool {
+	if !ip.IsValid() {
+		return false
+	}
+	return fakeIPBenchmarkPrefix.Contains(ip.Unmap())
 }
 
 func effectiveURLPort(u *url.URL) string {
@@ -205,7 +245,7 @@ func defaultLookupIP(ctx context.Context, host string) ([]netip.Addr, error) {
 	return net.DefaultResolver.LookupNetIP(ctx, "ip", host)
 }
 
-func newSafeDialContext(allowPrivate bool, trusted *trustedOrigin, dialTimeout time.Duration, lookup lookupIPFunc) func(ctx context.Context, network, addr string) (net.Conn, error) {
+func newSafeDialContext(allowPrivate bool, trusted *trustedOrigin, proxy *resolvedProxy, dialTimeout time.Duration, lookup lookupIPFunc) func(ctx context.Context, network, addr string) (net.Conn, error) {
 	dialer := &net.Dialer{
 		Timeout:   dialTimeout,
 		KeepAlive: 30 * time.Second,
@@ -223,23 +263,21 @@ func newSafeDialContext(allowPrivate bool, trusted *trustedOrigin, dialTimeout t
 			return nil, fmt.Errorf("%w: invalid address %q: %w", ErrInvalidURL, addr, err)
 		}
 
+		// Trusted outbound proxy: when Transport.Proxy routed this request through a configured
+		// proxy server, allow dialing that exact proxy host:port (commonly loopback/LAN) without
+		// relaxing direct dial SSRF checks for bypassed/NO_PROXY targets or cross-origin redirects.
+		if proxy != nil {
+			if state := proxyRouteStateFromContext(ctx); state != nil {
+				if target := state.active.Load(); target != nil && target.matchesHostPort(host, port) {
+					return dialTrustedHostPort(ctx, dialer, customLookup, network, host, port)
+				}
+			}
+		}
+
 		// Operator-configured trusted search origin: allow dialing its exact host:port on private/loopback
 		// networks without relaxing SSRF blocking for any other host/port (including cross-origin redirects).
 		if trusted.matchesHostPort(host, port) {
-			if ip, parseErr := netip.ParseAddr(host); parseErr == nil {
-				return dialer.DialContext(ctx, network, net.JoinHostPort(ip.Unmap().String(), port))
-			}
-			if customLookup == nil {
-				return dialer.DialContext(ctx, network, addr)
-			}
-			addrs, lookupErr := customLookup(ctx, host)
-			if lookupErr != nil {
-				return nil, lookupErr
-			}
-			if len(addrs) == 0 {
-				return nil, fmt.Errorf("%w: host %q resolved to no IP addresses", ErrUnreachable, host)
-			}
-			return dialFirstAddr(ctx, dialer, network, port, addrs)
+			return dialTrustedHostPort(ctx, dialer, customLookup, network, host, port)
 		}
 
 		if err := checkHostAllowed(host, false); err != nil {
@@ -262,12 +300,38 @@ func newSafeDialContext(allowPrivate bool, trusted *trustedOrigin, dialTimeout t
 		validAddrs := make([]netip.Addr, 0, len(addrs))
 		for _, a := range addrs {
 			if isBlockedAddr(a) {
-				return nil, fmt.Errorf("%w: host %q resolved to blocked IP %s", ErrBlockedHost, host, a.Unmap())
+				unmapped := a.Unmap()
+				if isFakeIPRange(unmapped) {
+					return nil, fmt.Errorf(
+						"%w: host %q resolved to reserved/Fake-IP address %s (198.18.0.0/15); "+
+							"if using a local TUN proxy in Fake-IP mode, set %s or HTTPS_PROXY, "+
+							"or add the host to fake-ip-filter / switch DNS mode to redir-host",
+						ErrBlockedHost, host, unmapped, EnvProxy,
+					)
+				}
+				return nil, fmt.Errorf("%w: host %q resolved to blocked IP %s", ErrBlockedHost, host, unmapped)
 			}
 			validAddrs = append(validAddrs, a.Unmap())
 		}
 		return dialFirstAddr(ctx, dialer, network, port, validAddrs)
 	}
+}
+
+func dialTrustedHostPort(ctx context.Context, dialer *net.Dialer, customLookup lookupIPFunc, network, host, port string) (net.Conn, error) {
+	if ip, parseErr := netip.ParseAddr(host); parseErr == nil {
+		return dialer.DialContext(ctx, network, net.JoinHostPort(ip.Unmap().String(), port))
+	}
+	if customLookup == nil {
+		return dialer.DialContext(ctx, network, net.JoinHostPort(host, port))
+	}
+	addrs, lookupErr := customLookup(ctx, host)
+	if lookupErr != nil {
+		return nil, lookupErr
+	}
+	if len(addrs) == 0 {
+		return nil, fmt.Errorf("%w: host %q resolved to no IP addresses", ErrUnreachable, host)
+	}
+	return dialFirstAddr(ctx, dialer, network, port, addrs)
 }
 
 func dialFirstAddr(ctx context.Context, dialer *net.Dialer, network, port string, addrs []netip.Addr) (net.Conn, error) {

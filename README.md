@@ -37,6 +37,22 @@ Eri 采用 **Core（极简底座）/ Module（前后端解耦实现层）/ Pack�
 
 ---
 
+## Web 搜索与本机代理配置
+
+`pkg/modules/web` 为 `search` 与网页 `read(http(s)://...)` 提供无头搜索、正文提取与 SSRF 防护，无需修改宿主配置即可通过环境变量生效：
+
+* **出站代理（兼容本机 Clash / Mihomo / Surge 等代理环境）**：
+  * `ERI_WEB_PROXY`（最高优先级）：指定受信任出站代理（支持 `http://`、`https://`、`socks5://`、`socks5h://`，如 `ERI_WEB_PROXY=http://127.0.0.1:7897`）；设为 `direct`、`none` 或 `off` 可强制直连并忽略系统代理环境变量。
+  * `HTTPS_PROXY` / `HTTP_PROXY` / `ALL_PROXY`（含小写变体）：当未设置 `ERI_WEB_PROXY` 时自动回落读取，开箱支持本机代理环境下的默认搜索与公网网页读取。
+  * `ERI_WEB_NO_PROXY` / `NO_PROXY`（含小写变体）：逗号分隔的域名后缀、IP 或 CIDR 直连白名单；回环地址（`localhost` / `127.0.0.0/8` / `::1`）与自托管私网搜索端点自动绕过外部代理。
+* **TUN + Fake-IP 环境提示**：未配置显式代理且系统 DNS 将公网域名解析至 `198.18.0.0/15`（RFC 2544 / 常见 Fake-IP 网段）时，SSRF 防护会阻断直连并返回可操作提示，建议配置 `ERI_WEB_PROXY` / `HTTPS_PROXY`，或在代理客户端中将目标域名加入 `fake-ip-filter` / 将 DNS 模式切换为 `redir-host`。
+* **代理模式下的安全边界**：
+  * 无代理或命中 `NO_PROXY` 的直连流量完整保留 URL 级与拨号期 DNS 解析 + 全 IP 段 SSRF 拦截（禁止回环、RFC 1918、link-local、CGNAT、`198.18.0.0/15`、DNS rebinding 及跨站重定向至私网）。
+  * 走受信任代理的流量仍强制执行 URL 级与逐跳重定向校验（仅允许 `http`/`https`、禁止 URL 凭据、拒绝 `localhost`/`*.local`/`*.internal` 与全部非公网 IP 字面量、限制重定向次数与环路、跨源剥离敏感请求头、限制响应体大小与二进制内容），且仅对当前请求的受信任代理 `host:port` 放行拨号。因代理模式下公网域名的最终 DNS 解析由代理端完成，请仅配置可信代理并由代理自身控制其出口内网策略。
+* **搜索后端（可选）**：默认免 Key 使用 DuckDuckGo HTML；可通过 `ERI_WEB_SEARCH_PROVIDER`（`tavily` / `brave` / `searxng` / `json` / `duckduckgo` / `disabled`）、`ERI_WEB_SEARCH_ENDPOINT`、`ERI_WEB_SEARCH_API_KEY`、`TAVILY_API_KEY`、`BRAVE_API_KEY`、`SEARXNG_URL` 切换。
+
+---
+
 ## 协作与演进规范
 
 本仓库遵循 **Proposal 文化与异步决策工程规范**（详见仓库内 Skill：[`.agents/skills/proposal-workflow/SKILL.md`](.agents/skills/proposal-workflow/SKILL.md)）：

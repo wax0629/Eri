@@ -89,6 +89,8 @@ type clientConfig struct {
 	now                  func() time.Time
 	searchProvider       SearchProvider
 	searchConfig         *SearchConfig
+	proxyConfig          *ProxyConfig
+	resolvedProxy        *resolvedProxy
 }
 
 // WithRequestTimeout sets the per-request timeout applied to every fetch and search HTTP call.
@@ -176,8 +178,9 @@ func WithUserAgent(ua string) ClientOption {
 // WithHTTPClient injects a custom *http.Client (cloned without mutating the caller's instance).
 // Redirect safety rules are always enforced on the clone. Unless WithAllowPrivateNetworksForTesting
 // is enabled, a nil Transport, http.DefaultTransport, or *http.Transport without a custom Dial/DialContext
-// is cloned and hardened with the SSRF-checking dialer and Proxy: nil; callers supplying custom
-// dialers or non-*http.Transport RoundTripper implementations remain responsible for dial-time SSRF guards.
+// is cloned and hardened with the SSRF-checking dialer and explicit proxy policy (Proxy: nil unless
+// WithProxyConfig or WithProxyURL is also provided); callers supplying custom dialers or
+// non-*http.Transport RoundTripper implementations remain responsible for dial-time SSRF guards.
 func WithHTTPClient(hc *http.Client) ClientOption {
 	return func(cfg *clientConfig) error {
 		if hc == nil {
@@ -240,12 +243,48 @@ func WithSearchConfig(sc SearchConfig) ClientOption {
 	}
 }
 
+// WithProxyConfig configures explicit trusted outbound proxy routing (or forces direct connections via
+// ProxyConfig{Direct: true}), overriding process proxy environment variables (ERI_WEB_PROXY, HTTPS_PROXY,
+// HTTP_PROXY, ALL_PROXY, NO_PROXY).
+func WithProxyConfig(pc ProxyConfig) ClientOption {
+	cp := pc
+	return func(cfg *clientConfig) error {
+		cfg.proxyConfig = &cp
+		return nil
+	}
+}
+
+// WithProxyURL configures a single trusted outbound proxy URL for both http and https requests
+// (e.g. "http://127.0.0.1:7897" or "socks5h://127.0.0.1:1080"), overriding process proxy environment
+// variables. Passing "direct", "none", or "off" forces direct connections without a proxy.
+func WithProxyURL(rawURL string) ClientOption {
+	return func(cfg *clientConfig) error {
+		if hasControlChar(rawURL) {
+			return fmt.Errorf("%w: proxy URL must not contain control characters", ErrInvalidConfig)
+		}
+		trimmed := strings.TrimSpace(rawURL)
+		if trimmed == "" {
+			return fmt.Errorf("%w: proxy URL must not be empty", ErrInvalidConfig)
+		}
+		if isDirectProxySentinel(trimmed) {
+			cfg.proxyConfig = &ProxyConfig{Direct: true}
+			return nil
+		}
+		cfg.proxyConfig = &ProxyConfig{
+			HTTPProxy:  trimmed,
+			HTTPSProxy: trimmed,
+		}
+		return nil
+	}
+}
+
 // Client provides SSRF-hardened webpage reading, pure-stdlib HTML main-content extraction,
 // bounded LRU+TTL paginated caching, and pluggable web search. It is safe for concurrent use.
 type Client struct {
 	httpClient           *http.Client
 	searchHTTPClient     *http.Client
 	searchTrusted        *trustedOrigin
+	hasProxy             bool
 	requestTimeout       time.Duration
 	maxBodyBytes         int64
 	defaultPageLines     int
@@ -257,9 +296,16 @@ type Client struct {
 }
 
 // NewClient constructs a configured web Client. By default it enforces SSRF blocking on private,
-// loopback, and link-local addresses, caps redirects at DefaultMaxRedirects, caps response bodies at
-// DefaultMaxBodyBytes, caches extracted pages in a bounded LRU+TTL cache, and uses the built-in
-// keyless DuckDuckGo HTML search fallback unless another provider or SearchConfig is supplied.
+// loopback, link-local, and reserved addresses, caps redirects at DefaultMaxRedirects, caps response
+// bodies at DefaultMaxBodyBytes, caches extracted pages in a bounded LRU+TTL cache, and uses the
+// built-in keyless DuckDuckGo HTML search fallback unless another provider or SearchConfig is supplied.
+//
+// Outbound proxy routing is resolved from WithProxyConfig / WithProxyURL when supplied, or otherwise
+// from process proxy environment variables (ERI_WEB_PROXY, HTTPS_PROXY, HTTP_PROXY, ALL_PROXY,
+// ERI_WEB_NO_PROXY, NO_PROXY) unless WithAllowPrivateNetworksForTesting, WithHTTPClient, or
+// WithLookupIP is used without an explicit proxy option. Even when routed through a trusted proxy,
+// URL scheme/host/private-IP-literal checks, per-hop redirect validation, redirect limits, cross-origin
+// credential header stripping, and body size/type limits remain strictly enforced.
 func NewClient(opts ...ClientOption) (*Client, error) {
 	cfg := &clientConfig{
 		requestTimeout:      DefaultRequestTimeout,
@@ -283,10 +329,26 @@ func NewClient(opts ...ClientOption) (*Client, error) {
 		}
 	}
 
+	var pc ProxyConfig
+	switch {
+	case cfg.proxyConfig != nil:
+		pc = *cfg.proxyConfig
+	case cfg.allowPrivateNetworks || cfg.httpClient != nil || cfg.lookupIP != nil:
+		pc = ProxyConfig{Direct: true}
+	default:
+		pc = ProxyConfigFromEnv()
+	}
+	rp, err := resolveProxyConfig(pc)
+	if err != nil {
+		return nil, err
+	}
+	cfg.resolvedProxy = rp
+
 	httpClient := buildHTTPClient(cfg, nil)
 	c := &Client{
 		httpClient:           httpClient,
 		searchHTTPClient:     httpClient,
+		hasProxy:             rp != nil,
 		requestTimeout:       cfg.requestTimeout,
 		maxBodyBytes:         cfg.maxBodyBytes,
 		defaultPageLines:     cfg.defaultPageLines,
@@ -332,8 +394,8 @@ func NewClient(opts ...ClientOption) (*Client, error) {
 func newDefaultTransport(cfg *clientConfig, trusted *trustedOrigin) *http.Transport {
 	dialTimeout := min(cfg.requestTimeout, 10*time.Second)
 	return &http.Transport{
-		Proxy:                 nil,
-		DialContext:           newSafeDialContext(cfg.allowPrivateNetworks, trusted, dialTimeout, cfg.lookupIP),
+		Proxy:                 cfg.resolvedProxy.proxyFunc(trusted),
+		DialContext:           newSafeDialContext(cfg.allowPrivateNetworks, trusted, cfg.resolvedProxy, dialTimeout, cfg.lookupIP),
 		ForceAttemptHTTP2:     true,
 		MaxIdleConns:          32,
 		MaxIdleConnsPerHost:   8,
@@ -360,8 +422,8 @@ func buildHTTPClient(cfg *clientConfig, trusted *trustedOrigin) *http.Client {
 				if tr == http.DefaultTransport || (tr.DialContext == nil && tr.Dial == nil) {
 					cloned := tr.Clone()
 					dialTimeout := min(cfg.requestTimeout, 10*time.Second)
-					cloned.DialContext = newSafeDialContext(false, trusted, dialTimeout, cfg.lookupIP)
-					cloned.Proxy = nil
+					cloned.DialContext = newSafeDialContext(false, trusted, cfg.resolvedProxy, dialTimeout, cfg.lookupIP)
+					cloned.Proxy = cfg.resolvedProxy.proxyFunc(trusted)
 					cp.Transport = cloned
 				}
 			}
@@ -549,6 +611,9 @@ func (c *Client) doBoundedRequestWithClient(
 	if c.requestTimeout > 0 {
 		reqCtx, cancel = context.WithTimeout(ctx, c.requestTimeout)
 		defer cancel()
+	}
+	if c.hasProxy {
+		reqCtx = withProxyRouteState(reqCtx)
 	}
 
 	req, err := http.NewRequestWithContext(reqCtx, method, parsedURL.String(), reqBody)
