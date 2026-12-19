@@ -1,13 +1,17 @@
 package web
 
 import (
+	"bufio"
 	"bytes"
 	"cmp"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"io"
 	"mime"
 	"net/http"
+	"strconv"
 	"strings"
 	"time"
 	"unicode"
@@ -20,17 +24,17 @@ const (
 	// DefaultExaAPIEndpoint is the official Exa authenticated Search REST API endpoint.
 	DefaultExaAPIEndpoint = "https://api.exa.ai/search"
 
-	exaMCPToolWebSearch    = "web_search_exa"
-	maxExaMCPObjectiveByte = 2048
-	maxExaSnippetRunes     = 600
-	maxExaErrorTextRunes   = 200
+	exaMCPToolWebSearch  = "web_search_exa"
+	exaMCPRequestID      = 1
+	maxExaSnippetRunes   = 600
+	maxExaErrorTextRunes = 200
 )
 
 type exaSearchProvider struct {
-	client   *Client
-	endpoint string
-	apiKey   string
-	forceMCP bool
+	transport searchTransport
+	endpoint  string
+	apiKey    string
+	forceMCP  bool
 }
 
 func (p *exaSearchProvider) usesAPIKey() bool {
@@ -66,7 +70,7 @@ func (p *exaSearchProvider) searchAPI(ctx context.Context, req SearchRequest) ([
 	if len(req.BlockedDomains) > 0 {
 		payload["excludeDomains"] = req.BlockedDomains
 	}
-	if startDate := recencyToExaStartPublishedDate(req.Recency, p.client.nowTime()); startDate != "" {
+	if startDate := recencyToExaStartPublishedDate(req.Recency, p.transport.client.nowTime()); startDate != "" {
 		payload["startPublishedDate"] = startDate
 	}
 
@@ -74,20 +78,13 @@ func (p *exaSearchProvider) searchAPI(ctx context.Context, req SearchRequest) ([
 	if err != nil {
 		return nil, fmt.Errorf("encode exa search request: %w", err)
 	}
-	resp, err := p.client.doSearchRequest(ctx, http.MethodPost, endpoint, bytes.NewReader(bodyBytes), map[string]string{
+	resp, err := p.transport.doRequest(ctx, http.MethodPost, endpoint, bytes.NewReader(bodyBytes), map[string]string{
 		"Content-Type": "application/json",
 		"Accept":       "application/json",
 		"x-api-key":    p.apiKey,
 	})
 	if err != nil {
 		return nil, err
-	}
-	if resp.StatusCode == http.StatusAccepted {
-		return nil, fmt.Errorf("%w: exa API returned unexpected 202 (%w)", ErrSearchUnavailable, &HTTPStatusError{
-			StatusCode: resp.StatusCode,
-			Status:     resp.Status,
-			URL:        resp.FinalURL,
-		})
 	}
 	return parseExaAPISearchResponse(resp.Body)
 }
@@ -96,14 +93,13 @@ func (p *exaSearchProvider) searchMCP(ctx context.Context, req SearchRequest) ([
 	endpoint := cmp.Or(p.endpoint, DefaultExaMCPEndpoint)
 	payload := map[string]any{
 		"jsonrpc": "2.0",
-		"id":      1,
+		"id":      exaMCPRequestID,
 		"method":  "tools/call",
 		"params": map[string]any{
 			"name": exaMCPToolWebSearch,
 			"arguments": map[string]any{
 				"query":      applySiteOperators(req.Query, req.AllowedDomains),
 				"numResults": req.MaxResults,
-				"objective":  buildExaMCPObjective(req),
 			},
 		},
 	}
@@ -112,41 +108,43 @@ func (p *exaSearchProvider) searchMCP(ctx context.Context, req SearchRequest) ([
 	if err != nil {
 		return nil, fmt.Errorf("encode exa mcp search request: %w", err)
 	}
-	resp, err := p.client.doSearchRequest(ctx, http.MethodPost, endpoint, bytes.NewReader(bodyBytes), map[string]string{
+	opened, err := p.transport.openStream(ctx, http.MethodPost, endpoint, bytes.NewReader(bodyBytes), map[string]string{
 		"Content-Type": "application/json",
 		"Accept":       "application/json, text/event-stream",
 	})
 	if err != nil {
 		return nil, err
 	}
-	if resp.StatusCode == http.StatusAccepted {
-		return nil, fmt.Errorf("%w: exa mcp endpoint returned 202 (%w)", ErrSearchUnavailable, &HTTPStatusError{
-			StatusCode: resp.StatusCode,
-			Status:     resp.Status,
-			URL:        resp.FinalURL,
-		})
-	}
-	return parseExaMCPResponse(resp.ContentType, resp.Body)
-}
+	defer opened.Close()
 
-func buildExaMCPObjective(req SearchRequest) string {
-	var b strings.Builder
-	b.WriteString("Find authoritative web pages for: ")
-	b.WriteString(req.Query)
-	if len(req.AllowedDomains) > 0 {
-		b.WriteString(". Restrict to domains: ")
-		b.WriteString(strings.Join(req.AllowedDomains, ", "))
+	mediaType := ""
+	if opened.ContentType != "" {
+		if mt, _, parseErr := mime.ParseMediaType(opened.ContentType); parseErr == nil {
+			mediaType = strings.ToLower(mt)
+		}
 	}
-	if len(req.BlockedDomains) > 0 {
-		b.WriteString(". Exclude domains: ")
-		b.WriteString(strings.Join(req.BlockedDomains, ", "))
+
+	maxBytes := p.transport.client.maxBodyBytes
+	var rpcResp exaMCPJSONRPCResponse
+	if mediaType == "text/event-stream" {
+		rpcResp, err = readExaMCPSSEStream(ctx, opened.ReqCtx, opened.Resp.Body, maxBytes, exaMCPRequestID)
+		if err != nil {
+			return nil, err
+		}
+	} else {
+		body, readErr := io.ReadAll(io.LimitReader(opened.Resp.Body, maxBytes+1))
+		if readErr != nil {
+			return nil, classifyTransportError(ctx, opened.ReqCtx, readErr)
+		}
+		if int64(len(body)) > maxBytes {
+			return nil, fmt.Errorf("%w: response body exceeds limit %d bytes", ErrBodyTooLarge, maxBytes)
+		}
+		rpcResp, err = parseExaMCPBody(body, exaMCPRequestID)
+		if err != nil {
+			return nil, err
+		}
 	}
-	if req.Recency != "" {
-		b.WriteString(". Prefer results from the past ")
-		b.WriteString(req.Recency)
-	}
-	b.WriteByte('.')
-	return truncateUTF8Bytes(b.String(), maxExaMCPObjectiveByte)
+	return extractExaMCPHits(rpcResp)
 }
 
 func recencyToExaStartPublishedDate(recency string, now time.Time) string {
@@ -182,13 +180,20 @@ type exaAPIHit struct {
 }
 
 type exaAPIEnvelope struct {
-	Results []exaAPIHit `json:"results"`
+	Results []exaAPIHit     `json:"results"`
+	Error   json.RawMessage `json:"error"`
 }
 
 func parseExaAPISearchResponse(body []byte) ([]SearchHit, error) {
 	var env exaAPIEnvelope
 	if err := json.Unmarshal(body, &env); err != nil {
-		return nil, fmt.Errorf("decode exa search JSON response: %w", err)
+		return nil, fmt.Errorf("%w: decode exa search JSON response: %w", errUpstreamDecode, err)
+	}
+	if errVal := bytes.TrimSpace(env.Error); len(errVal) > 0 && !bytes.Equal(errVal, []byte("null")) {
+		return nil, fmt.Errorf("%w: exa API error response: %s", ErrSearchUnavailable, sanitizeShortErrorText(string(errVal)))
+	}
+	if env.Results == nil {
+		return nil, fmt.Errorf("%w: exa search JSON response missing results field", errUpstreamDecode)
 	}
 	return convertExaAPIHits(env.Results), nil
 }
@@ -208,6 +213,9 @@ func parseExaJSONContent(body []byte) ([]SearchHit, error) {
 	var env exaAPIEnvelope
 	if err := json.Unmarshal(trimmed, &env); err != nil {
 		return nil, err
+	}
+	if env.Results == nil {
+		return nil, fmt.Errorf("JSON object missing results field")
 	}
 	return convertExaAPIHits(env.Results), nil
 }
@@ -256,7 +264,7 @@ func convertExaAPIHits(raw []exaAPIHit) []SearchHit {
 
 type exaMCPJSONRPCResponse struct {
 	JSONRPC string            `json:"jsonrpc"`
-	ID      any               `json:"id"`
+	ID      json.RawMessage   `json:"id"`
 	Result  *exaMCPToolResult `json:"result"`
 	Error   *exaMCPRPCError   `json:"error"`
 }
@@ -276,34 +284,128 @@ type exaMCPContentBlock struct {
 	Text string `json:"text"`
 }
 
-func parseExaMCPResponse(contentType string, body []byte) ([]SearchHit, error) {
+func jsonRPCIDEquals(raw json.RawMessage, want int64) bool {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
+		return false
+	}
+	if trimmed[0] == '"' {
+		return false
+	}
+	got, err := strconv.ParseInt(string(trimmed), 10, 64)
+	if err != nil {
+		return false
+	}
+	return got == want
+}
+
+func isMatchingExaMCPResponse(resp exaMCPJSONRPCResponse, expectedID int64) bool {
+	if resp.JSONRPC != "2.0" {
+		return false
+	}
+	if !jsonRPCIDEquals(resp.ID, expectedID) {
+		return false
+	}
+	return resp.Result != nil || resp.Error != nil
+}
+
+func parseExaMCPBody(body []byte, expectedID int64) (exaMCPJSONRPCResponse, error) {
 	trimmed := bytes.TrimSpace(body)
 	if len(trimmed) == 0 {
-		return nil, fmt.Errorf("%w: exa mcp returned empty response", ErrSearchUnavailable)
+		return exaMCPJSONRPCResponse{}, fmt.Errorf("%w: exa mcp returned empty response", ErrSearchUnavailable)
 	}
+	if trimmed[0] != '{' {
+		return readExaMCPSSEStream(context.Background(), context.Background(), bytes.NewReader(trimmed), int64(len(trimmed)), expectedID)
+	}
+	var rpcResp exaMCPJSONRPCResponse
+	if err := json.Unmarshal(trimmed, &rpcResp); err != nil {
+		return exaMCPJSONRPCResponse{}, fmt.Errorf("%w: decode exa mcp JSON response: %w", errUpstreamDecode, err)
+	}
+	if rpcResp.JSONRPC != "2.0" {
+		return exaMCPJSONRPCResponse{}, fmt.Errorf("%w: exa mcp JSON-RPC version %q is not 2.0", errUpstreamDecode, rpcResp.JSONRPC)
+	}
+	if !jsonRPCIDEquals(rpcResp.ID, expectedID) {
+		return exaMCPJSONRPCResponse{}, fmt.Errorf("%w: exa mcp JSON-RPC response id mismatch", errUpstreamDecode)
+	}
+	return rpcResp, nil
+}
 
-	mediaType := ""
-	if contentType != "" {
-		if mt, _, err := mime.ParseMediaType(contentType); err == nil {
-			mediaType = strings.ToLower(mt)
-		}
-	}
+// readExaMCPSSEStream incrementally reads SSE events up to maxBodyBytes and returns as soon as
+// a JSON-RPC 2.0 response matching expectedID arrives, without waiting for EOF on kept-alive streams.
+func readExaMCPSSEStream(callerCtx, reqCtx context.Context, body io.Reader, maxBodyBytes int64, expectedID int64) (exaMCPJSONRPCResponse, error) {
+	limited := io.LimitReader(body, maxBodyBytes+1)
+	br := bufio.NewReader(limited)
 
 	var (
-		rpcResp exaMCPJSONRPCResponse
-		err     error
+		totalBytes    int64
+		dataLines     []string
+		sawAnyPayload bool
+		lastDecodeErr error
 	)
-	if mediaType == "text/event-stream" || trimmed[0] != '{' {
-		rpcResp, err = parseExaMCPSSE(trimmed)
-		if err != nil {
-			return nil, err
+
+	tryDispatch := func() (exaMCPJSONRPCResponse, bool) {
+		if len(dataLines) == 0 {
+			return exaMCPJSONRPCResponse{}, false
 		}
-	} else {
-		if err := json.Unmarshal(trimmed, &rpcResp); err != nil {
-			return nil, fmt.Errorf("decode exa mcp JSON response: %w", err)
+		joined := strings.TrimSpace(strings.Join(dataLines, "\n"))
+		dataLines = dataLines[:0]
+		if joined == "" || joined == "[DONE]" {
+			return exaMCPJSONRPCResponse{}, false
+		}
+		sawAnyPayload = true
+		var resp exaMCPJSONRPCResponse
+		if err := json.Unmarshal([]byte(joined), &resp); err != nil {
+			lastDecodeErr = err
+			return exaMCPJSONRPCResponse{}, false
+		}
+		if isMatchingExaMCPResponse(resp, expectedID) {
+			return resp, true
+		}
+		return exaMCPJSONRPCResponse{}, false
+	}
+
+	for {
+		line, readErr := br.ReadString('\n')
+		totalBytes += int64(len(line))
+		if totalBytes > maxBodyBytes {
+			return exaMCPJSONRPCResponse{}, fmt.Errorf("%w: response body exceeds limit %d bytes", ErrBodyTooLarge, maxBodyBytes)
+		}
+
+		if len(line) > 0 {
+			trimmedLine := strings.TrimRight(line, "\r\n")
+			if trimmedLine == "" {
+				if matched, ok := tryDispatch(); ok {
+					return matched, nil
+				}
+			} else if !strings.HasPrefix(trimmedLine, ":") {
+				if after, ok := strings.CutPrefix(trimmedLine, "data:"); ok {
+					after = strings.TrimPrefix(after, " ")
+					dataLines = append(dataLines, after)
+				}
+			}
+		}
+
+		if readErr != nil {
+			if errors.Is(readErr, io.EOF) {
+				if matched, ok := tryDispatch(); ok {
+					return matched, nil
+				}
+				break
+			}
+			return exaMCPJSONRPCResponse{}, classifyTransportError(callerCtx, reqCtx, readErr)
 		}
 	}
 
+	if !sawAnyPayload {
+		return exaMCPJSONRPCResponse{}, fmt.Errorf("%w: decode exa mcp SSE response: no data events found", errUpstreamDecode)
+	}
+	if lastDecodeErr != nil {
+		return exaMCPJSONRPCResponse{}, fmt.Errorf("%w: decode exa mcp SSE JSON-RPC payload: %w", errUpstreamDecode, lastDecodeErr)
+	}
+	return exaMCPJSONRPCResponse{}, fmt.Errorf("%w: exa mcp SSE stream contained no matching JSON-RPC 2.0 response", errUpstreamDecode)
+}
+
+func extractExaMCPHits(rpcResp exaMCPJSONRPCResponse) ([]SearchHit, error) {
 	if rpcResp.Error != nil {
 		msg := sanitizeShortErrorText(rpcResp.Error.Message)
 		if msg == "" {
@@ -312,7 +414,7 @@ func parseExaMCPResponse(contentType string, body []byte) ([]SearchHit, error) {
 		return nil, fmt.Errorf("%w: exa mcp error (code %d): %s", ErrSearchUnavailable, rpcResp.Error.Code, msg)
 	}
 	if rpcResp.Result == nil {
-		return nil, fmt.Errorf("%w: exa mcp response missing result", ErrSearchUnavailable)
+		return nil, fmt.Errorf("%w: exa mcp response missing result", errUpstreamDecode)
 	}
 	if rpcResp.Result.IsError {
 		var errParts []string
@@ -326,6 +428,9 @@ func parseExaMCPResponse(contentType string, body []byte) ([]SearchHit, error) {
 			msg = "tool call failed"
 		}
 		return nil, fmt.Errorf("%w: exa mcp tool error: %s", ErrSearchUnavailable, msg)
+	}
+	if rpcResp.Result.Content == nil {
+		return nil, fmt.Errorf("%w: exa mcp result missing content field", errUpstreamDecode)
 	}
 
 	var hits []SearchHit
@@ -348,66 +453,6 @@ func parseExaMCPResponse(contentType string, body []byte) ([]SearchHit, error) {
 	return hits, nil
 }
 
-func parseExaMCPSSE(body []byte) (exaMCPJSONRPCResponse, error) {
-	payloads := extractSSEDataPayloads(body)
-	if len(payloads) == 0 {
-		return exaMCPJSONRPCResponse{}, fmt.Errorf("%w: decode exa mcp SSE response: no data events found", ErrSearchUnavailable)
-	}
-
-	var lastDecodeErr error
-	for _, payload := range payloads {
-		var resp exaMCPJSONRPCResponse
-		if err := json.Unmarshal([]byte(payload), &resp); err != nil {
-			lastDecodeErr = err
-			continue
-		}
-		if resp.Error != nil || resp.Result != nil {
-			return resp, nil
-		}
-	}
-	if lastDecodeErr != nil {
-		return exaMCPJSONRPCResponse{}, fmt.Errorf("decode exa mcp SSE JSON-RPC payload: %w", lastDecodeErr)
-	}
-	return exaMCPJSONRPCResponse{}, fmt.Errorf("%w: exa mcp SSE stream contained no JSON-RPC result", ErrSearchUnavailable)
-}
-
-func extractSSEDataPayloads(body []byte) []string {
-	normalized := strings.ReplaceAll(string(body), "\r\n", "\n")
-	normalized = strings.ReplaceAll(normalized, "\r", "\n")
-	lines := strings.Split(normalized, "\n")
-
-	var (
-		payloads []string
-		dataBuf  []string
-	)
-	flush := func() {
-		if len(dataBuf) == 0 {
-			return
-		}
-		joined := strings.TrimSpace(strings.Join(dataBuf, "\n"))
-		dataBuf = dataBuf[:0]
-		if joined != "" && joined != "[DONE]" {
-			payloads = append(payloads, joined)
-		}
-	}
-
-	for _, line := range lines {
-		if line == "" {
-			flush()
-			continue
-		}
-		if strings.HasPrefix(line, ":") {
-			continue
-		}
-		if after, ok := strings.CutPrefix(line, "data:"); ok {
-			after = strings.TrimPrefix(after, " ")
-			dataBuf = append(dataBuf, after)
-		}
-	}
-	flush()
-	return payloads
-}
-
 // parseExaMCPText parses structured Exa MCP text blocks (Title/URL/Published/Author/Highlights/Text).
 func parseExaMCPText(raw string) []SearchHit {
 	normalized := strings.ReplaceAll(raw, "\r\n", "\n")
@@ -425,8 +470,9 @@ func parseExaMCPText(raw string) []SearchHit {
 	}
 
 	var (
-		hits []SearchHit
-		cur  record
+		hits      []SearchHit
+		cur       record
+		prevBlank bool
 	)
 	flush := func() {
 		if !cur.active {
@@ -447,6 +493,10 @@ func parseExaMCPText(raw string) []SearchHit {
 
 	for i, rawLine := range lines {
 		line := strings.TrimSpace(rawLine)
+		if line == "" {
+			prevBlank = true
+			continue
+		}
 
 		// Record separator lines (e.g. "---") flush the current record when followed by
 		// a new record header (Title:/URL:) or EOF, while preserving Markdown horizontal
@@ -454,37 +504,42 @@ func parseExaMCPText(raw string) []SearchHit {
 		if isExaRecordSeparator(line) {
 			if nextStartsExaRecordOrEOF(lines, i+1) {
 				flush()
+				prevBlank = false
 				continue
 			}
 		}
 
 		if cur.inBody {
-			if val, ok := matchExaField(line, "Title"); ok && lookaheadHasExaURL(lines, i+1, 6) {
-				flush()
-				cur.active = true
-				cur.title = val
-				continue
+			// Inside highlight/text body, only split into a new record when preceded by a blank
+			// line and introducing a complete header block (Title: followed closely by URL:, or
+			// URL: immediately followed by Title:). Standalone "URL: ..." lines inside prose
+			// remain part of the current page's snippet so they cannot spoof source attribution.
+			if prevBlank {
+				if val, ok := matchExaField(line, "Title"); ok && lookaheadHasExaURL(lines, i+1, 4) {
+					flush()
+					cur.active = true
+					cur.title = val
+					prevBlank = false
+					continue
+				}
+				if val, ok := matchExaField(line, "URL"); ok && isHTTPPrefix(val) && nextNonEmptyIsExaField(lines, i+1, "Title") {
+					flush()
+					cur.active = true
+					cur.url = val
+					prevBlank = false
+					continue
+				}
 			}
-			if val, ok := matchExaField(line, "URL"); ok && isHTTPPrefix(val) && cur.url != "" {
-				flush()
-				cur.active = true
-				cur.url = val
-				continue
-			}
-			if line != "" {
-				cur.bodyLines = append(cur.bodyLines, line)
-			}
+			cur.bodyLines = append(cur.bodyLines, line)
+			prevBlank = false
 			continue
 		}
 
-		if line == "" {
-			continue
-		}
-
+		prevBlank = false
 		switch {
 		case hasExaField(line, "Title"):
 			val, _ := matchExaField(line, "Title")
-			if cur.active && (cur.title != "" || (cur.url != "" && lookaheadHasExaURL(lines, i+1, 6))) {
+			if cur.active && (cur.title != "" || (cur.url != "" && lookaheadHasExaURL(lines, i+1, 4))) {
 				flush()
 			}
 			cur.active = true
@@ -605,9 +660,26 @@ func nextStartsExaRecordOrEOF(lines []string, start int) bool {
 		if line == "" {
 			continue
 		}
-		return hasExaField(line, "Title") || hasExaField(line, "URL")
+		if hasExaField(line, "Title") {
+			return true
+		}
+		if val, ok := matchExaField(line, "URL"); ok && isHTTPPrefix(val) {
+			return true
+		}
+		return false
 	}
 	return true
+}
+
+func nextNonEmptyIsExaField(lines []string, start int, label string) bool {
+	for i := start; i < len(lines); i++ {
+		line := strings.TrimSpace(lines[i])
+		if line == "" {
+			continue
+		}
+		return hasExaField(line, label)
+	}
+	return false
 }
 
 func lookaheadHasExaURL(lines []string, start, maxNonEmpty int) bool {
@@ -657,17 +729,6 @@ func truncateSnippet(raw string, maxRunes int) string {
 		}
 	}
 	return strings.TrimRightFunc(string(runes[:cut]), unicode.IsSpace) + "..."
-}
-
-func truncateUTF8Bytes(s string, maxBytes int) string {
-	if maxBytes <= 0 || len(s) <= maxBytes {
-		return s
-	}
-	n := maxBytes
-	for n > 0 && !utf8.RuneStart(s[n]) {
-		n--
-	}
-	return s[:n]
 }
 
 func sanitizeShortErrorText(raw string) string {

@@ -365,7 +365,7 @@ func redactProxyRaw(raw string) string {
 	return raw
 }
 
-func (p *resolvedProxy) proxyForRequest(req *http.Request, trusted trustedOriginSet) (*url.URL, *proxyDialTarget) {
+func (p *resolvedProxy) proxyForRequest(req *http.Request, trusted *trustedOrigin) (*url.URL, *proxyDialTarget) {
 	if p == nil || req == nil || req.URL == nil {
 		return nil, nil
 	}
@@ -377,7 +377,7 @@ func (p *resolvedProxy) proxyForRequest(req *http.Request, trusted trustedOrigin
 		return nil, nil
 	}
 	// Self-hosted local/LAN/container/Tailscale trusted search origins bypass external proxies.
-	if len(trusted) > 0 && trusted.matchesURL(req.URL) && isPrivateTrustedSearchHost(host) {
+	if trusted != nil && trusted.matchesURL(req.URL) && isPrivateTrustedSearchHost(host) {
 		return nil, nil
 	}
 	if p.noProxy.matches(host, port) {
@@ -418,7 +418,7 @@ func isPrivateTrustedSearchHost(hostname string) bool {
 		strings.HasSuffix(h, ".ts.net")
 }
 
-func (p *resolvedProxy) proxyFunc(trusted trustedOriginSet) func(*http.Request) (*url.URL, error) {
+func (p *resolvedProxy) proxyFunc(trusted *trustedOrigin) func(*http.Request) (*url.URL, error) {
 	if p == nil {
 		return nil
 	}

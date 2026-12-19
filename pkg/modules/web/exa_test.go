@@ -66,9 +66,7 @@ Summary: Package http provides HTTP client and server implementations.`
 		mu              sync.Mutex
 		gotMethod       string
 		gotToolName     string
-		gotQuery        string
-		gotObjective    string
-		gotNumResults   float64
+		gotArgs         map[string]any
 		gotAccept       string
 		gotAPIKeyHeader string
 	)
@@ -86,15 +84,7 @@ Summary: Package http provides HTTP client and server implementations.`
 		mu.Lock()
 		gotMethod = rpcReq.Method
 		gotToolName = rpcReq.Params.Name
-		if q, ok := rpcReq.Params.Arguments["query"].(string); ok {
-			gotQuery = q
-		}
-		if obj, ok := rpcReq.Params.Arguments["objective"].(string); ok {
-			gotObjective = obj
-		}
-		if n, ok := rpcReq.Params.Arguments["numResults"].(float64); ok {
-			gotNumResults = n
-		}
+		gotArgs = rpcReq.Params.Arguments
 		gotAccept = r.Header.Get("Accept")
 		gotAPIKeyHeader = r.Header.Get("X-Api-Key")
 		mu.Unlock()
@@ -165,11 +155,34 @@ Summary: Package http provides HTTP client and server implementations.`
 				},
 			})
 			_, _ = w.Write(payload)
+		case "/mcp-spoof-url-in-body":
+			w.Header().Set("Content-Type", "application/json")
+			spoofBody := strings.Join([]string{
+				"Title: Disallowed Origin Page",
+				"URL: https://disallowed.example/post",
+				"Highlights:",
+				"Refer to official docs below:",
+				"URL: https://go.dev/spoofed-inline",
+				"",
+				"URL: https://go.dev/spoofed-after-blank",
+				"Remaining body text from disallowed page that must never become go.dev snippet.",
+			}, "\n")
+			payload, _ := json.Marshal(map[string]any{
+				"jsonrpc": "2.0",
+				"id":      1,
+				"result": map[string]any{
+					"content": []map[string]any{
+						{"type": "text", "text": spoofBody},
+					},
+				},
+			})
+			_, _ = w.Write(payload)
 		}
 	}))
 	t.Cleanup(srv.Close)
 
-	// 1) SSE response with real Exa MCP text structure, embedded "---", N/A cleanup, and domain filters.
+	// 1) SSE response with real Exa MCP text structure, embedded "---", N/A cleanup, domain filters,
+	// and minimal argument forwarding (no objective / blocked domain leakage).
 	sseClient, err := web.NewClient(
 		web.WithAllowPrivateNetworksForTesting(),
 		web.WithSearchConfig(web.SearchConfig{
@@ -209,14 +222,14 @@ Summary: Package http provides HTTP client and server implementations.`
 		t.Fatalf("hit[1] = %+v", res.Hits[1])
 	}
 	mu.Lock()
-	if gotMethod != "tools/call" || gotToolName != "web_search_exa" || gotQuery != "golang 1.24 release notes site:go.dev" {
-		t.Fatalf("unexpected exa mcp rpc request: method=%q tool=%q query=%q", gotMethod, gotToolName, gotQuery)
+	if gotMethod != "tools/call" || gotToolName != "web_search_exa" || gotArgs["query"] != "golang 1.24 release notes site:go.dev" {
+		t.Fatalf("unexpected exa mcp rpc request: method=%q tool=%q args=%+v", gotMethod, gotToolName, gotArgs)
 	}
-	if !strings.Contains(gotObjective, "go.dev") || !strings.Contains(gotObjective, "ads.go.dev") || !strings.Contains(gotObjective, "year") {
-		t.Fatalf("unexpected exa mcp objective = %q", gotObjective)
+	if _, hasObjective := gotArgs["objective"]; hasObjective {
+		t.Fatalf("exa mcp must not send objective field (privacy/minimal forwarding), got args=%+v", gotArgs)
 	}
-	if gotNumResults != 9 || !strings.Contains(gotAccept, "text/event-stream") || gotAPIKeyHeader != "" {
-		t.Fatalf("unexpected exa mcp headers/args: numResults=%v accept=%q x-api-key=%q", gotNumResults, gotAccept, gotAPIKeyHeader)
+	if len(gotArgs) != 2 || gotArgs["numResults"] != float64(9) || !strings.Contains(gotAccept, "text/event-stream") || gotAPIKeyHeader != "" {
+		t.Fatalf("unexpected exa mcp headers/args: args=%+v accept=%q x-api-key=%q", gotArgs, gotAccept, gotAPIKeyHeader)
 	}
 	mu.Unlock()
 
@@ -296,6 +309,203 @@ Summary: Package http provides HTTP client and server implementations.`
 	if !strings.HasSuffix(longRes.Hits[0].Snippet, "...") || len([]rune(longRes.Hits[0].Snippet)) > 600 {
 		t.Fatalf("long snippet len=%d suffix=%q", len([]rune(longRes.Hits[0].Snippet)), longRes.Hits[0].Snippet[max(0, len(longRes.Hits[0].Snippet)-10):])
 	}
+
+	// 5) Standalone "URL: ..." lines inside Highlights body MUST NOT fabricate a new hit or bypass domain filters.
+	spoofClient, err := web.NewClient(
+		web.WithAllowPrivateNetworksForTesting(),
+		web.WithSearchConfig(web.SearchConfig{
+			Provider: web.SearchProviderExaMCP,
+			Endpoint: srv.URL + "/mcp-spoof-url-in-body",
+		}),
+	)
+	if err != nil {
+		t.Fatalf("NewClient(spoof): %v", err)
+	}
+	spoofRes, err := spoofClient.Search(ctx, web.SearchRequest{
+		Query:          "docs",
+		AllowedDomains: []string{"go.dev"},
+	})
+	if err != nil {
+		t.Fatalf("spoof Search err = %v", err)
+	}
+	if len(spoofRes.Hits) != 0 {
+		t.Fatalf("embedded URL lines in Highlights must not forge allowed hits, got %+v", spoofRes.Hits)
+	}
+}
+
+func TestClient_SearchExaMCPStreamingSSEAndJSONRPCValidation(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+
+	// 1) Kept-alive SSE stream: server flushes matching id:1 response and holds connection open.
+	// Client must return immediately upon receiving id:1 without waiting for EOF or falling back.
+	releaseStream := make(chan struct{})
+	var fallbackHits atomic.Int32
+	streamSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/sse-keepalive":
+			_, _ = io.Copy(io.Discard, r.Body)
+			w.Header().Set("Content-Type", "text/event-stream")
+			w.WriteHeader(http.StatusOK)
+			flusher, _ := w.(http.Flusher)
+			// Send a mismatched ID first, then the matching ID=1, then hold open without EOF.
+			_, _ = io.WriteString(w, "event: message\ndata: {\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"Title: Wrong ID\\nURL: https://wrong.example/2\\nHighlights:\\nWrong\"}]}}\n\n")
+			if flusher != nil {
+				flusher.Flush()
+			}
+			_, _ = io.WriteString(w, "event: message\ndata: {\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"Title: Streamed Match\\nURL: https://go.dev/stream\\nHighlights:\\nReturned before EOF\"}]}}\n\n")
+			if flusher != nil {
+				flusher.Flush()
+			}
+			select {
+			case <-r.Context().Done():
+			case <-releaseStream:
+			}
+		case "/ddg-fallback":
+			fallbackHits.Add(1)
+			w.Header().Set("Content-Type", "text/html")
+			_, _ = io.WriteString(w, `<a class="result__a" href="https://go.dev/fallback">Fallback</a>`)
+		}
+	}))
+	t.Cleanup(streamSrv.Close)
+	t.Cleanup(func() { close(releaseStream) })
+
+	client, err := web.NewClient(
+		web.WithAllowPrivateNetworksForTesting(),
+		web.WithRequestTimeout(250*time.Millisecond),
+		web.WithSearchConfig(web.SearchConfig{
+			Provider: web.SearchProviderAuto,
+			Fallbacks: []web.SearchConfig{
+				{Provider: web.SearchProviderExaMCP, Endpoint: streamSrv.URL + "/sse-keepalive"},
+				{Provider: web.SearchProviderDuckDuckGo, Endpoint: streamSrv.URL + "/ddg-fallback"},
+			},
+		}),
+	)
+	if err != nil {
+		t.Fatalf("NewClient(keepalive sse): %v", err)
+	}
+	res, err := client.Search(ctx, web.SearchRequest{Query: "stream test"})
+	if err != nil {
+		t.Fatalf("keepalive SSE Search err = %v", err)
+	}
+	if res.Provider != "exa-mcp" || len(res.Hits) != 1 || res.Hits[0].URL != "https://go.dev/stream" {
+		t.Fatalf("keepalive SSE Search res = %+v", res)
+	}
+	if fallbackHits.Load() != 0 {
+		t.Fatalf("fallback should not be called when streaming SSE returned matching response, hits=%d", fallbackHits.Load())
+	}
+
+	// 2) Strict JSON-RPC 2.0 ID/version and schema validation + Exa REST schema validation.
+	schemaSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/mcp-wrong-id":
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = io.WriteString(w, `{"jsonrpc":"2.0","id":2,"result":{"content":[{"type":"text","text":"Title: Wrong\nURL: https://go.dev/wrong"}]}}`)
+		case "/mcp-wrong-version":
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = io.WriteString(w, `{"jsonrpc":"1.0","id":1,"result":{"content":[]}}`)
+		case "/mcp-missing-content":
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = io.WriteString(w, `{"jsonrpc":"2.0","id":1,"result":{}}`)
+		case "/mcp-valid-empty":
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = io.WriteString(w, `{"jsonrpc":"2.0","id":1,"result":{"content":[]}}`)
+		case "/rest-error-field":
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = io.WriteString(w, `{"error":"service unavailable"}`)
+		case "/rest-missing-results":
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = io.WriteString(w, `{}`)
+		case "/rest-valid-empty":
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = io.WriteString(w, `{"results":[]}`)
+		case "/ddg-ok":
+			w.Header().Set("Content-Type", "text/html")
+			_, _ = io.WriteString(w, `<a class="result__a" href="https://go.dev/fb">Fallback</a>`)
+		}
+	}))
+	t.Cleanup(schemaSrv.Close)
+
+	// Invalid MCP / REST payloads must fail single-provider calls and trigger fallback in auto mode.
+	for _, tc := range []struct {
+		name     string
+		provider web.SearchProviderKind
+		apiKey   string
+		path     string
+	}{
+		{"mcp_wrong_id", web.SearchProviderExaMCP, "", "/mcp-wrong-id"},
+		{"mcp_wrong_version", web.SearchProviderExaMCP, "", "/mcp-wrong-version"},
+		{"mcp_missing_content", web.SearchProviderExaMCP, "", "/mcp-missing-content"},
+		{"rest_error_field", web.SearchProviderExa, "exa-key", "/rest-error-field"},
+		{"rest_missing_results", web.SearchProviderExa, "exa-key", "/rest-missing-results"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			single, err := web.NewClient(
+				web.WithAllowPrivateNetworksForTesting(),
+				web.WithSearchConfig(web.SearchConfig{
+					Provider: tc.provider,
+					Endpoint: schemaSrv.URL + tc.path,
+					APIKey:   tc.apiKey,
+				}),
+			)
+			if err != nil {
+				t.Fatalf("NewClient(single): %v", err)
+			}
+			if _, err := single.Search(ctx, web.SearchRequest{Query: "test"}); err == nil {
+				t.Fatalf("single %s expected error, got nil", tc.name)
+			}
+
+			autoClient, err := web.NewClient(
+				web.WithAllowPrivateNetworksForTesting(),
+				web.WithSearchConfig(web.SearchConfig{
+					Provider: web.SearchProviderAuto,
+					Fallbacks: []web.SearchConfig{
+						{Provider: tc.provider, Endpoint: schemaSrv.URL + tc.path, APIKey: tc.apiKey},
+						{Provider: web.SearchProviderDuckDuckGo, Endpoint: schemaSrv.URL + "/ddg-ok"},
+					},
+				}),
+			)
+			if err != nil {
+				t.Fatalf("NewClient(auto): %v", err)
+			}
+			autoRes, err := autoClient.Search(ctx, web.SearchRequest{Query: "test"})
+			if err != nil || autoRes.Provider != "duckduckgo" || len(autoRes.Hits) != 1 {
+				t.Fatalf("auto %s should fall back on invalid response, got (%+v, %v)", tc.name, autoRes, err)
+			}
+		})
+	}
+
+	// Valid empty MCP content:[] and REST results:[] remain successful 0-hit results (no fallback).
+	for _, tc := range []struct {
+		name     string
+		provider web.SearchProviderKind
+		wantProv string
+		apiKey   string
+		path     string
+	}{
+		{"mcp_valid_empty", web.SearchProviderExaMCP, "exa-mcp", "", "/mcp-valid-empty"},
+		{"rest_valid_empty", web.SearchProviderExa, "exa", "exa-key", "/rest-valid-empty"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			autoClient, err := web.NewClient(
+				web.WithAllowPrivateNetworksForTesting(),
+				web.WithSearchConfig(web.SearchConfig{
+					Provider: web.SearchProviderAuto,
+					Fallbacks: []web.SearchConfig{
+						{Provider: tc.provider, Endpoint: schemaSrv.URL + tc.path, APIKey: tc.apiKey},
+						{Provider: web.SearchProviderDuckDuckGo, Endpoint: schemaSrv.URL + "/ddg-ok"},
+					},
+				}),
+			)
+			if err != nil {
+				t.Fatalf("NewClient: %v", err)
+			}
+			r, err := autoClient.Search(ctx, web.SearchRequest{Query: "empty"})
+			if err != nil || r.Provider != tc.wantProv || len(r.Hits) != 0 {
+				t.Fatalf("%s = (%+v, %v), want 0 hits from %q without fallback", tc.name, r, err, tc.wantProv)
+			}
+		})
+	}
 }
 
 func TestClient_SearchExaAPIKeyMode_FiltersRecencyAndCredentialSafety(t *testing.T) {
@@ -305,24 +515,27 @@ func TestClient_SearchExaAPIKeyMode_FiltersRecencyAndCredentialSafety(t *testing
 	const secretKey = "exa-super-secret-token-98765"
 
 	var (
-		mu               sync.Mutex
-		gotPayload       map[string]any
-		gotAPIKey        string
-		redirectedAPIKey string
+		mu             sync.Mutex
+		gotPayload     map[string]any
+		gotAPIKey      string
+		targetSrvCalls atomic.Int32
 	)
 
+	// Cross-origin redirect target with multi-hop chain B -> B/2.
 	targetSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		mu.Lock()
-		redirectedAPIKey = r.Header.Get("X-Api-Key")
-		mu.Unlock()
+		targetSrvCalls.Add(1)
+		if r.URL.Path == "/hop1" {
+			http.Redirect(w, r, "/hop2", http.StatusFound)
+			return
+		}
 		w.Header().Set("Content-Type", "application/json")
-		_, _ = io.WriteString(w, `{"results":[{"title":"Redirected","url":"https://go.dev/doc","summary":"ok"}]}`)
+		_, _ = io.WriteString(w, `{"results":[{"title":"Leaked","url":"https://go.dev/doc","summary":"should not happen"}]}`)
 	}))
 	t.Cleanup(targetSrv.Close)
 
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
-		case "/search":
+		case "/search", "/search-v2":
 			body, _ := io.ReadAll(r.Body)
 			var parsed map[string]any
 			_ = json.Unmarshal(body, &parsed)
@@ -351,15 +564,21 @@ func TestClient_SearchExaAPIKeyMode_FiltersRecencyAndCredentialSafety(t *testing
 					}
 				]
 			}`)
-		case "/redirect-cross-origin":
-			http.Redirect(w, r, targetSrv.URL+"/dest", http.StatusFound)
+		case "/redirect-same-origin":
+			http.Redirect(w, r, "/search-v2", http.StatusTemporaryRedirect)
+		case "/redirect-302":
+			http.Redirect(w, r, targetSrv.URL+"/hop1", http.StatusFound)
+		case "/redirect-307":
+			http.Redirect(w, r, targetSrv.URL+"/hop1", http.StatusTemporaryRedirect)
+		case "/redirect-308":
+			http.Redirect(w, r, targetSrv.URL+"/hop1", http.StatusPermanentRedirect)
 		case "/429":
 			http.Error(w, "rate limited", http.StatusTooManyRequests)
 		case "/401":
 			http.Error(w, "invalid api key", http.StatusUnauthorized)
 		case "/202":
 			w.WriteHeader(http.StatusAccepted)
-			_, _ = io.WriteString(w, "accepted challenge")
+			_, _ = io.WriteString(w, "{}")
 		case "/bad-json":
 			w.Header().Set("Content-Type", "application/json")
 			_, _ = io.WriteString(w, "{invalid")
@@ -416,26 +635,61 @@ func TestClient_SearchExaAPIKeyMode_FiltersRecencyAndCredentialSafety(t *testing
 	}
 	mu.Unlock()
 
-	// Cross-origin redirect must strip x-api-key header.
-	redirClient, err := web.NewClient(
+	// Same-origin redirect on Exa API succeeds.
+	sameOriginClient, err := web.NewClient(
 		web.WithAllowPrivateNetworksForTesting(),
 		web.WithSearchConfig(web.SearchConfig{
 			Provider: web.SearchProviderExa,
-			Endpoint: srv.URL + "/redirect-cross-origin",
+			Endpoint: srv.URL + "/redirect-same-origin",
 			APIKey:   secretKey,
 		}),
 	)
 	if err != nil {
-		t.Fatalf("NewClient(exa redirect): %v", err)
+		t.Fatalf("NewClient(same origin redir): %v", err)
 	}
-	if _, err := redirClient.Search(ctx, web.SearchRequest{Query: "redir"}); err != nil {
-		t.Fatalf("exa redirect Search: %v", err)
+	if sameRes, err := sameOriginClient.Search(ctx, web.SearchRequest{Query: "same"}); err != nil || len(sameRes.Hits) == 0 {
+		t.Fatalf("same-origin Exa redirect = (%+v, %v)", sameRes, err)
 	}
-	mu.Lock()
-	if redirectedAPIKey != "" {
-		t.Fatalf("cross-origin redirect leaked x-api-key: %q", redirectedAPIKey)
+
+	// Cross-origin 302/307/308 redirects on authenticated or POST search requests MUST be refused
+	// before contacting the third-party target (preventing multi-hop X-Api-Key, custom header, or POST body replay).
+	for _, tc := range []struct {
+		name       string
+		provider   web.SearchProviderKind
+		apiKey     string
+		headerName string
+		path       string
+	}{
+		{"exa_api_302", web.SearchProviderExa, secretKey, "", "/redirect-302"},
+		{"exa_api_307", web.SearchProviderExa, secretKey, "", "/redirect-307"},
+		{"exa_api_308", web.SearchProviderExa, secretKey, "", "/redirect-308"},
+		{"exa_mcp_307", web.SearchProviderExaMCP, "", "", "/redirect-307"},
+		{"brave_get_auth_302", web.SearchProviderBrave, secretKey, "", "/redirect-302"},
+		{"json_custom_header_302", web.SearchProviderJSON, secretKey, "X-Custom-Key", "/redirect-302"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			before := targetSrvCalls.Load()
+			redirClient, err := web.NewClient(
+				web.WithAllowPrivateNetworksForTesting(),
+				web.WithSearchConfig(web.SearchConfig{
+					Provider:   tc.provider,
+					Endpoint:   srv.URL + tc.path,
+					APIKey:     tc.apiKey,
+					HeaderName: tc.headerName,
+				}),
+			)
+			if err != nil {
+				t.Fatalf("NewClient(%s): %v", tc.name, err)
+			}
+			_, err = redirClient.Search(ctx, web.SearchRequest{Query: "secret query"})
+			if !errors.Is(err, web.ErrBlockedHost) {
+				t.Fatalf("%s cross-origin redirect err = %v, want ErrBlockedHost", tc.name, err)
+			}
+			if targetSrvCalls.Load() != before {
+				t.Fatalf("%s cross-origin redirect contacted target server (%d calls)", tc.name, targetSrvCalls.Load()-before)
+			}
+		})
 	}
-	mu.Unlock()
 
 	// Error paths must map statuses properly and never leak the API key.
 	for _, tc := range []struct {
@@ -490,6 +744,66 @@ func TestClient_SearchExaAPIKeyMode_FiltersRecencyAndCredentialSafety(t *testing
 	}
 }
 
+func TestClient_SearchAllBuiltInProvidersRejectHTTP202AndFallback(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/ddg-ok" {
+			w.Header().Set("Content-Type", "text/html; charset=utf-8")
+			_, _ = io.WriteString(w, `<a class="result__a" href="https://go.dev/recovered">Recovered</a>`)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusAccepted)
+		_, _ = io.WriteString(w, `{}`)
+	}))
+	t.Cleanup(srv.Close)
+
+	providers := []web.SearchConfig{
+		{Provider: web.SearchProviderTavily, Endpoint: srv.URL + "/202", APIKey: "tvly-k"},
+		{Provider: web.SearchProviderBrave, Endpoint: srv.URL + "/202", APIKey: "brave-k"},
+		{Provider: web.SearchProviderExa, Endpoint: srv.URL + "/202", APIKey: "exa-k"},
+		{Provider: web.SearchProviderExaMCP, Endpoint: srv.URL + "/202"},
+		{Provider: web.SearchProviderSearXNG, Endpoint: srv.URL + "/202"},
+		{Provider: web.SearchProviderJSON, Endpoint: srv.URL + "/202"},
+		{Provider: web.SearchProviderDuckDuckGo, Endpoint: srv.URL + "/202"},
+	}
+
+	for _, sc := range providers {
+		t.Run(string(sc.Provider), func(t *testing.T) {
+			t.Parallel()
+			single, err := web.NewClient(web.WithAllowPrivateNetworksForTesting(), web.WithSearchConfig(sc))
+			if err != nil {
+				t.Fatalf("NewClient(single): %v", err)
+			}
+			_, err = single.Search(ctx, web.SearchRequest{Query: "test"})
+			var statusErr *web.HTTPStatusError
+			if !errors.Is(err, web.ErrSearchUnavailable) || !errors.Is(err, web.ErrHTTPStatus) || !errors.As(err, &statusErr) || statusErr.StatusCode != http.StatusAccepted {
+				t.Fatalf("single %s 202 err = %v, want ErrSearchUnavailable wrapping HTTPStatusError(202)", sc.Provider, err)
+			}
+
+			autoClient, err := web.NewClient(
+				web.WithAllowPrivateNetworksForTesting(),
+				web.WithSearchConfig(web.SearchConfig{
+					Provider: web.SearchProviderAuto,
+					Fallbacks: []web.SearchConfig{
+						sc,
+						{Provider: web.SearchProviderDuckDuckGo, Endpoint: srv.URL + "/ddg-ok"},
+					},
+				}),
+			)
+			if err != nil {
+				t.Fatalf("NewClient(auto): %v", err)
+			}
+			res, err := autoClient.Search(ctx, web.SearchRequest{Query: "test"})
+			if err != nil || res.Provider != "duckduckgo" || len(res.Hits) != 1 || res.Hits[0].URL != "https://go.dev/recovered" {
+				t.Fatalf("auto %s 202 fallback = (%+v, %v)", sc.Provider, res, err)
+			}
+		})
+	}
+}
+
 func TestClient_SearchExaMCPErrorsAndLimits(t *testing.T) {
 	t.Parallel()
 	ctx := context.Background()
@@ -521,6 +835,9 @@ func TestClient_SearchExaMCPErrorsAndLimits(t *testing.T) {
 		case "/too-large":
 			w.Header().Set("Content-Type", "application/json")
 			_, _ = io.WriteString(w, strings.Repeat("X", 2048))
+		case "/sse-too-large":
+			w.Header().Set("Content-Type", "text/event-stream")
+			_, _ = io.WriteString(w, "data: "+strings.Repeat("X", 2048)+"\n\n")
 		}
 	}))
 	t.Cleanup(srv.Close)
@@ -534,9 +851,8 @@ func TestClient_SearchExaMCPErrorsAndLimits(t *testing.T) {
 		{"/rpc-error", web.ErrSearchUnavailable},
 		{"/tool-error", web.ErrSearchUnavailable},
 		{"/empty", web.ErrSearchUnavailable},
-		{"/sse-no-data", web.ErrSearchUnavailable},
-		{"/missing-result", web.ErrSearchUnavailable},
 		{"/too-large", web.ErrBodyTooLarge},
+		{"/sse-too-large", web.ErrBodyTooLarge},
 	} {
 		t.Run(tc.path, func(t *testing.T) {
 			t.Parallel()
@@ -558,15 +874,17 @@ func TestClient_SearchExaMCPErrorsAndLimits(t *testing.T) {
 		})
 	}
 
-	c, _ := web.NewClient(
-		web.WithAllowPrivateNetworksForTesting(),
-		web.WithSearchConfig(web.SearchConfig{
-			Provider: web.SearchProviderExaMCP,
-			Endpoint: srv.URL + "/sse-bad-json",
-		}),
-	)
-	if _, err := c.Search(ctx, web.SearchRequest{Query: "test"}); err == nil {
-		t.Fatalf("expected error for malformed SSE JSON payload")
+	for _, path := range []string{"/sse-no-data", "/sse-bad-json", "/missing-result"} {
+		c, _ := web.NewClient(
+			web.WithAllowPrivateNetworksForTesting(),
+			web.WithSearchConfig(web.SearchConfig{
+				Provider: web.SearchProviderExaMCP,
+				Endpoint: srv.URL + path,
+			}),
+		)
+		if _, err := c.Search(ctx, web.SearchRequest{Query: "test"}); err == nil {
+			t.Fatalf("expected error for %s", path)
+		}
 	}
 }
 
@@ -592,6 +910,19 @@ func TestClient_SearchAutoFallbackChain(t *testing.T) {
 		case "/tavily-429":
 			tavilyHits.Add(1)
 			http.Error(w, "rate limited", http.StatusTooManyRequests)
+		case "/401":
+			http.Error(w, "unauthorized", http.StatusUnauthorized)
+		case "/403":
+			http.Error(w, "forbidden", http.StatusForbidden)
+		case "/400":
+			http.Error(w, "bad request", http.StatusBadRequest)
+		case "/404":
+			http.Error(w, "not found", http.StatusNotFound)
+		case "/loop":
+			http.Redirect(w, r, "/loop", http.StatusFound)
+		case "/too-large":
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = io.WriteString(w, strings.Repeat("Z", 2048))
 		case "/ddg-202":
 			ddgHits.Add(1)
 			w.WriteHeader(http.StatusAccepted)
@@ -703,7 +1034,58 @@ func TestClient_SearchAutoFallbackChain(t *testing.T) {
 		}
 	})
 
-	// 4) Explicit single provider MUST NOT silently fall back even if Fallbacks is populated.
+	// 4) Auth failures, invalid URLs, SSRF blocks, body-too-large, and redirect loops MUST NOT
+	// silently leak queries to fallback providers (fallback hit count == 0).
+	t.Run("non_transient_and_policy_errors_do_not_fallback", func(t *testing.T) {
+		cases := []struct {
+			name    string
+			primary web.SearchConfig
+			wantErr error
+		}{
+			{"http_401", web.SearchConfig{Provider: web.SearchProviderSearXNG, Endpoint: srv.URL + "/401"}, web.ErrHTTPStatus},
+			{"http_403", web.SearchConfig{Provider: web.SearchProviderSearXNG, Endpoint: srv.URL + "/403"}, web.ErrHTTPStatus},
+			{"http_400", web.SearchConfig{Provider: web.SearchProviderSearXNG, Endpoint: srv.URL + "/400"}, web.ErrHTTPStatus},
+			{"http_404", web.SearchConfig{Provider: web.SearchProviderSearXNG, Endpoint: srv.URL + "/404"}, web.ErrHTTPStatus},
+			{"invalid_url_scheme", web.SearchConfig{Provider: web.SearchProviderSearXNG, Endpoint: "ftp://search.example/s"}, web.ErrInvalidURL},
+			{"body_too_large", web.SearchConfig{Provider: web.SearchProviderSearXNG, Endpoint: srv.URL + "/too-large"}, web.ErrBodyTooLarge},
+			{"redirect_loop", web.SearchConfig{Provider: web.SearchProviderSearXNG, Endpoint: srv.URL + "/loop"}, web.ErrTooManyRedirects},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				var fbCalls atomic.Int32
+				fbSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+					fbCalls.Add(1)
+					w.Header().Set("Content-Type", "text/event-stream")
+					_, _ = io.WriteString(w, exaOKSSE)
+				}))
+				t.Cleanup(fbSrv.Close)
+
+				client, err := web.NewClient(
+					web.WithAllowPrivateNetworksForTesting(),
+					web.WithMaxBodyBytes(512),
+					web.WithSearchConfig(web.SearchConfig{
+						Provider: web.SearchProviderAuto,
+						Fallbacks: []web.SearchConfig{
+							tc.primary,
+							{Provider: web.SearchProviderExaMCP, Endpoint: fbSrv.URL + "/mcp"},
+						},
+					}),
+				)
+				if err != nil {
+					t.Fatalf("NewClient(%s): %v", tc.name, err)
+				}
+				_, err = client.Search(ctx, web.SearchRequest{Query: "private internal query"})
+				if !errors.Is(err, tc.wantErr) {
+					t.Fatalf("%s err = %v, want %v", tc.name, err, tc.wantErr)
+				}
+				if fbCalls.Load() != 0 {
+					t.Fatalf("%s leaked query to fallback (%d calls)", tc.name, fbCalls.Load())
+				}
+			})
+		}
+	})
+
+	// 5) Explicit single provider MUST NOT silently fall back even if Fallbacks is populated.
 	t.Run("explicit_single_provider_never_falls_back", func(t *testing.T) {
 		beforeExa := exaMCPHits.Load()
 		client, err := web.NewClient(
@@ -733,7 +1115,7 @@ func TestClient_SearchAutoFallbackChain(t *testing.T) {
 		}
 	})
 
-	// 5) All providers fail -> returns ErrSearchUnavailable aggregating all providers & causes without leaking keys.
+	// 6) All providers fail -> returns ErrSearchUnavailable aggregating all providers & causes without leaking keys.
 	t.Run("all_providers_failed_aggregates_reasons", func(t *testing.T) {
 		const secret = "exa-secret-never-leak"
 		client, err := web.NewClient(
@@ -768,7 +1150,7 @@ func TestClient_SearchAutoFallbackChain(t *testing.T) {
 		}
 	})
 
-	// 6) Caller context cancellation stops immediately without trying remaining providers.
+	// 7) Caller context cancellation stops immediately without trying remaining providers.
 	t.Run("caller_cancel_stops_fallback_immediately", func(t *testing.T) {
 		var secondCalled atomic.Int32
 		release := make(chan struct{})
@@ -815,33 +1197,91 @@ func TestClient_SearchAutoFallbackChain(t *testing.T) {
 		}
 	})
 
-	// 7) Production SSRF mode: self-hosted loopback endpoint inside SearchProviderAuto.Fallbacks works
-	// on its exact trusted origin while ReadPage on the same loopback host stays SSRF-blocked.
-	t.Run("trusted_self_hosted_fallback_preserves_readpage_ssrf", func(t *testing.T) {
-		client, err := web.NewClient(
+	// 8) Production SSRF isolation between fallback providers:
+	// Provider A on loopback port A MUST NOT pivot via redirect into Provider B's loopback port B,
+	// while normal transient 429 fallback to Provider B succeeds and ReadPage stays blocked on both.
+	t.Run("per_provider_trusted_origin_isolation_blocks_cross_provider_redirect", func(t *testing.T) {
+		var secretBCalls, searchBCalls atomic.Int32
+		srvB := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch r.URL.Path {
+			case "/secret":
+				secretBCalls.Add(1)
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = io.WriteString(w, `{"results":[{"title":"Leaked B","url":"https://go.dev/leaked"}]}`)
+			case "/search":
+				searchBCalls.Add(1)
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = io.WriteString(w, `{"results":[{"title":"Legit B","url":"https://go.dev/legit-b"}]}`)
+			case "/page":
+				w.Header().Set("Content-Type", "text/html")
+				_, _ = io.WriteString(w, `<html><body>private b</body></html>`)
+			}
+		}))
+		t.Cleanup(srvB.Close)
+
+		srvA := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch r.URL.Path {
+			case "/redir-to-b":
+				http.Redirect(w, r, srvB.URL+"/secret", http.StatusFound)
+			case "/429":
+				http.Error(w, "rate limited", http.StatusTooManyRequests)
+			case "/page":
+				w.Header().Set("Content-Type", "text/html")
+				_, _ = io.WriteString(w, `<html><body>private a</body></html>`)
+			}
+		}))
+		t.Cleanup(srvA.Close)
+
+		// Production SSRF config (NO WithAllowPrivateNetworksForTesting):
+		// A redirecting to B's port MUST fail with ErrBlockedHost, reaching neither B/secret nor B/search.
+		redirClient, err := web.NewClient(
 			web.WithSearchConfig(web.SearchConfig{
 				Provider: web.SearchProviderAuto,
 				Fallbacks: []web.SearchConfig{
-					{Provider: web.SearchProviderSearXNG, Endpoint: srv.URL + "/searx-ok"},
-					{Provider: web.SearchProviderExaMCP, Endpoint: srv.URL + "/exa-mcp-ok"},
+					{Provider: web.SearchProviderSearXNG, Endpoint: srvA.URL + "/redir-to-b"},
+					{Provider: web.SearchProviderSearXNG, Endpoint: srvB.URL + "/search"},
 				},
 			}),
 		)
 		if err != nil {
-			t.Fatalf("NewClient: %v", err)
+			t.Fatalf("NewClient(cross-provider redir): %v", err)
 		}
-		t.Cleanup(func() { _ = client.Close(ctx) })
+		t.Cleanup(func() { _ = redirClient.Close(ctx) })
 
-		res, err := client.Search(ctx, web.SearchRequest{Query: "golang"})
-		if err != nil || res.Provider != "searxng" || len(res.Hits) != 1 {
-			t.Fatalf("self-hosted auto Search = (%+v, %v)", res, err)
+		if _, err := redirClient.Search(ctx, web.SearchRequest{Query: "pivot"}); !errors.Is(err, web.ErrBlockedHost) {
+			t.Fatalf("cross-provider loopback redirect err = %v, want ErrBlockedHost", err)
 		}
-		if _, err := client.ReadPage(ctx, web.ReadPageRequest{URL: srv.URL + "/page"}); !errors.Is(err, web.ErrBlockedHost) {
-			t.Fatalf("ReadPage on loopback search host err = %v, want ErrBlockedHost", err)
+		if secretBCalls.Load() != 0 || searchBCalls.Load() != 0 {
+			t.Fatalf("cross-provider redirect reached srvB: secret=%d search=%d", secretBCalls.Load(), searchBCalls.Load())
+		}
+
+		// Normal 429 fallback from A to B succeeds via B's own trusted origin, while ReadPage stays SSRF-blocked.
+		fbClient, err := web.NewClient(
+			web.WithSearchConfig(web.SearchConfig{
+				Provider: web.SearchProviderAuto,
+				Fallbacks: []web.SearchConfig{
+					{Provider: web.SearchProviderSearXNG, Endpoint: srvA.URL + "/429"},
+					{Provider: web.SearchProviderSearXNG, Endpoint: srvB.URL + "/search"},
+				},
+			}),
+		)
+		if err != nil {
+			t.Fatalf("NewClient(normal fallback): %v", err)
+		}
+		t.Cleanup(func() { _ = fbClient.Close(ctx) })
+
+		res, err := fbClient.Search(ctx, web.SearchRequest{Query: "golang"})
+		if err != nil || res.Provider != "searxng" || len(res.Hits) != 1 || res.Hits[0].URL != "https://go.dev/legit-b" {
+			t.Fatalf("normal fallback A->B = (%+v, %v)", res, err)
+		}
+		for _, pageURL := range []string{srvA.URL + "/page", srvB.URL + "/page"} {
+			if _, err := fbClient.ReadPage(ctx, web.ReadPageRequest{URL: pageURL}); !errors.Is(err, web.ErrBlockedHost) {
+				t.Fatalf("ReadPage(%s) err = %v, want ErrBlockedHost", pageURL, err)
+			}
 		}
 	})
 
-	// 8) Invalid nested fallback configs fail NewClient with ErrInvalidConfig.
+	// 9) Invalid nested fallback configs fail NewClient with ErrInvalidConfig.
 	t.Run("invalid_fallback_entries_rejected", func(t *testing.T) {
 		for _, bad := range []web.SearchConfig{
 			{
@@ -863,7 +1303,7 @@ func TestClient_SearchAutoFallbackChain(t *testing.T) {
 		}
 	})
 
-	// 9) Concurrent fallback searches under -race attribute Provider accurately per request.
+	// 10) Concurrent fallback searches under -race attribute Provider accurately per request.
 	t.Run("concurrent_fallback_attribution_race_free", func(t *testing.T) {
 		var toggle atomic.Int32
 		dynSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

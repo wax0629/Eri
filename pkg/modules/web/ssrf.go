@@ -111,30 +111,6 @@ func (o *trustedOrigin) matchesHostPort(host, port string) bool {
 	return normalizeHostname(host) == o.host && port == o.port
 }
 
-// trustedOriginSet is an immutable list of operator-configured trusted search origins.
-type trustedOriginSet []*trustedOrigin
-
-func (s trustedOriginSet) matchesURL(u *url.URL) bool {
-	if u == nil {
-		return false
-	}
-	for _, o := range s {
-		if o.matchesURL(u) {
-			return true
-		}
-	}
-	return false
-}
-
-func (s trustedOriginSet) matchesHostPort(host, port string) bool {
-	for _, o := range s {
-		if o.matchesHostPort(host, port) {
-			return true
-		}
-	}
-	return false
-}
-
 func mustParsePrefixes(raw []string) []netip.Prefix {
 	out := make([]netip.Prefix, 0, len(raw))
 	for _, s := range raw {
@@ -147,7 +123,7 @@ func validateHTTPURL(raw string, allowPrivate bool, allowedCIDRs []netip.Prefix)
 	return validateHTTPURLWithTrust(raw, allowPrivate, nil, allowedCIDRs)
 }
 
-func validateHTTPURLWithTrust(raw string, allowPrivate bool, trusted trustedOriginSet, allowedCIDRs []netip.Prefix) (*url.URL, string, error) {
+func validateHTTPURLWithTrust(raw string, allowPrivate bool, trusted *trustedOrigin, allowedCIDRs []netip.Prefix) (*url.URL, string, error) {
 	if !utf8.ValidString(raw) {
 		return nil, "", fmt.Errorf("%w: URL must be valid UTF-8", ErrInvalidURL)
 	}
@@ -175,7 +151,7 @@ func validateHTTPURLWithTrust(raw string, allowPrivate bool, trusted trustedOrig
 	return parsed, cacheKey, nil
 }
 
-func validateParsedHTTPURL(u *url.URL, allowPrivate bool, trusted trustedOriginSet, allowedCIDRs []netip.Prefix) error {
+func validateParsedHTTPURL(u *url.URL, allowPrivate bool, trusted *trustedOrigin, allowedCIDRs []netip.Prefix) error {
 	if u == nil {
 		return fmt.Errorf("%w: URL is nil", ErrInvalidURL)
 	}
@@ -283,7 +259,7 @@ func defaultLookupIP(ctx context.Context, host string) ([]netip.Addr, error) {
 	return net.DefaultResolver.LookupNetIP(ctx, "ip", host)
 }
 
-func newSafeDialContext(allowPrivate bool, trusted trustedOriginSet, proxy *resolvedProxy, allowedCIDRs []netip.Prefix, dialTimeout time.Duration, lookup lookupIPFunc) func(ctx context.Context, network, addr string) (net.Conn, error) {
+func newSafeDialContext(allowPrivate bool, trusted *trustedOrigin, proxy *resolvedProxy, allowedCIDRs []netip.Prefix, dialTimeout time.Duration, lookup lookupIPFunc) func(ctx context.Context, network, addr string) (net.Conn, error) {
 	dialer := &net.Dialer{
 		Timeout:   dialTimeout,
 		KeepAlive: 30 * time.Second,
@@ -387,7 +363,38 @@ func dialFirstAddr(ctx context.Context, dialer *net.Dialer, network, port string
 	return nil, lastErr
 }
 
-func makeCheckRedirect(maxRedirects int, allowPrivate bool, trusted trustedOriginSet, allowedCIDRs []netip.Prefix) func(req *http.Request, via []*http.Request) error {
+func sameURLOrigin(a, b *url.URL) bool {
+	if a == nil || b == nil {
+		return false
+	}
+	return strings.EqualFold(a.Scheme, b.Scheme) &&
+		normalizeHostname(a.Hostname()) == normalizeHostname(b.Hostname()) &&
+		effectiveURLPort(a) == effectiveURLPort(b)
+}
+
+func hasSensitiveAuthHeader(h http.Header) bool {
+	for name, vals := range h {
+		if len(vals) == 0 {
+			continue
+		}
+		switch http.CanonicalHeaderKey(name) {
+		case "User-Agent", "Accept", "Accept-Encoding", "Accept-Language", "Content-Type":
+			continue
+		default:
+			return true
+		}
+	}
+	return false
+}
+
+func stripSensitiveHeaders(h http.Header) {
+	h.Del("Authorization")
+	h.Del("Cookie")
+	h.Del("X-Api-Key")
+	h.Del("X-Subscription-Token")
+}
+
+func makeCheckRedirect(maxRedirects int, allowPrivate bool, trusted *trustedOrigin, allowedCIDRs []netip.Prefix) func(req *http.Request, via []*http.Request) error {
 	return func(req *http.Request, via []*http.Request) error {
 		if err := validateParsedHTTPURL(req.URL, allowPrivate, trusted, allowedCIDRs); err != nil {
 			return err
@@ -401,13 +408,30 @@ func makeCheckRedirect(maxRedirects int, allowPrivate bool, trusted trustedOrigi
 		if len(via) > maxRedirects {
 			return fmt.Errorf("%w: exceeded maximum of %d redirects", ErrTooManyRedirects, maxRedirects)
 		}
-		if len(via) > 0 && via[len(via)-1] != nil && via[len(via)-1].URL != nil {
-			prevURL := via[len(via)-1].URL
-			if !strings.EqualFold(prevURL.Scheme, req.URL.Scheme) || !strings.EqualFold(prevURL.Host, req.URL.Host) {
-				req.Header.Del("Authorization")
-				req.Header.Del("Cookie")
-				req.Header.Del("X-Api-Key")
-				req.Header.Del("X-Subscription-Token")
+		if len(via) > 0 && via[0] != nil && via[0].URL != nil {
+			initialReq := via[0]
+			initialURL := initialReq.URL
+			leftInitialOrigin := !sameURLOrigin(initialURL, req.URL)
+			if !leftInitialOrigin {
+				for _, prev := range via[1:] {
+					if prev != nil && prev.URL != nil && !sameURLOrigin(initialURL, prev.URL) {
+						leftInitialOrigin = true
+						break
+					}
+				}
+			}
+			if leftInitialOrigin {
+				// Always strip credentials once any hop leaves the initial origin so Go's
+				// net/http header copying from via[0] cannot re-attach secrets on multi-hop chains.
+				stripSensitiveHeaders(req.Header)
+				// Refuse cross-origin redirects for authenticated or non-GET/body-bearing requests
+				// (preventing 302/307/308 credential or search payload replay to third-party origins).
+				if hasSensitiveAuthHeader(initialReq.Header) ||
+					req.Body != nil ||
+					req.GetBody != nil ||
+					(initialReq.Method != "" && initialReq.Method != http.MethodGet && initialReq.Method != http.MethodHead) {
+					return fmt.Errorf("%w: cross-origin redirect refused for authenticated or non-GET request to %s", ErrBlockedHost, req.URL.String())
+				}
 			}
 		}
 		return nil

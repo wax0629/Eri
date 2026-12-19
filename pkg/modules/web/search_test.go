@@ -415,6 +415,72 @@ func TestSearchConfigFromEnvWithLookup(t *testing.T) {
 			},
 		},
 		{
+			name: "auto_tavily_gateway_override_preserved",
+			env: map[string]string{
+				web.EnvTavilyAPIKey:   "tvly-1",
+				web.EnvSearchEndpoint: "https://gateway.test/tavily",
+			},
+			wantProvider: web.SearchProviderAuto,
+			wantFallbacks: []web.SearchConfig{
+				{Provider: web.SearchProviderTavily, Endpoint: "https://gateway.test/tavily", APIKey: "tvly-1"},
+				{Provider: web.SearchProviderExaMCP},
+				{Provider: web.SearchProviderDuckDuckGo},
+			},
+		},
+		{
+			name: "auto_brave_gateway_override_preserved",
+			env: map[string]string{
+				web.EnvBraveAPIKey:    "brave-1",
+				web.EnvSearchEndpoint: "https://gateway.test/brave",
+			},
+			wantProvider: web.SearchProviderAuto,
+			wantFallbacks: []web.SearchConfig{
+				{Provider: web.SearchProviderBrave, Endpoint: "https://gateway.test/brave", APIKey: "brave-1"},
+				{Provider: web.SearchProviderExaMCP},
+				{Provider: web.SearchProviderDuckDuckGo},
+			},
+		},
+		{
+			name: "auto_exa_gateway_override_preserved",
+			env: map[string]string{
+				web.EnvExaAPIKey:      "exa-1",
+				web.EnvSearchEndpoint: "https://gateway.test/exa",
+			},
+			wantProvider: web.SearchProviderAuto,
+			wantFallbacks: []web.SearchConfig{
+				{Provider: web.SearchProviderExa, Endpoint: "https://gateway.test/exa", APIKey: "exa-1"},
+				{Provider: web.SearchProviderExaMCP},
+				{Provider: web.SearchProviderDuckDuckGo},
+			},
+		},
+		{
+			name: "auto_generic_endpoint_when_no_keyed_or_searxng",
+			env: map[string]string{
+				web.EnvSearchEndpoint: "https://api.example.org/search",
+				web.EnvSearchAPIKey:   "generic-1",
+			},
+			wantProvider: web.SearchProviderAuto,
+			wantFallbacks: []web.SearchConfig{
+				{Provider: web.SearchProviderJSON, Endpoint: "https://api.example.org/search", APIKey: "generic-1"},
+				{Provider: web.SearchProviderExaMCP},
+				{Provider: web.SearchProviderDuckDuckGo},
+			},
+		},
+		{
+			name: "auto_searxng_and_endpoint_never_reuse_generic_key_across_origins",
+			env: map[string]string{
+				web.EnvSearXNGURL:     "https://searx.example.org/search",
+				web.EnvSearchEndpoint: "https://other.example.org/search",
+				web.EnvSearchAPIKey:   "generic-1",
+			},
+			wantProvider: web.SearchProviderAuto,
+			wantFallbacks: []web.SearchConfig{
+				{Provider: web.SearchProviderSearXNG, Endpoint: "https://searx.example.org/search", APIKey: "generic-1"},
+				{Provider: web.SearchProviderExaMCP},
+				{Provider: web.SearchProviderDuckDuckGo},
+			},
+		},
+		{
 			name: "auto_full_priority_chain",
 			env: map[string]string{
 				web.EnvSearchProvider: "auto",
@@ -422,16 +488,15 @@ func TestSearchConfigFromEnvWithLookup(t *testing.T) {
 				web.EnvBraveAPIKey:    "brave-1",
 				web.EnvExaAPIKey:      "exa-1",
 				web.EnvSearXNGURL:     "https://searx.example.org/search",
-				web.EnvSearchEndpoint: "https://api.example.org/search",
+				web.EnvSearchEndpoint: "https://gateway.example.org/tavily",
 				web.EnvSearchAPIKey:   "generic-1",
 			},
 			wantProvider: web.SearchProviderAuto,
 			wantFallbacks: []web.SearchConfig{
-				{Provider: web.SearchProviderTavily, APIKey: "tvly-1"},
+				{Provider: web.SearchProviderTavily, Endpoint: "https://gateway.example.org/tavily", APIKey: "tvly-1"},
 				{Provider: web.SearchProviderBrave, APIKey: "brave-1"},
 				{Provider: web.SearchProviderExa, APIKey: "exa-1"},
 				{Provider: web.SearchProviderSearXNG, Endpoint: "https://searx.example.org/search", APIKey: "generic-1"},
-				{Provider: web.SearchProviderJSON, Endpoint: "https://api.example.org/search", APIKey: "generic-1"},
 				{Provider: web.SearchProviderExaMCP},
 				{Provider: web.SearchProviderDuckDuckGo},
 			},
