@@ -70,8 +70,8 @@ func runServe(ctx context.Context, args []string, stdout, stderr io.Writer) (cod
 
 	homeFlag := fs.String("home", "", "override runtime home directory (default $ERI_HOME or ~/.eri)")
 	addrFlag := fs.String("addr", defaultListenAddr, "HTTP listen address")
-	maxStepsFlag := fs.Int("max-steps", 0, "optional explicit maximum steps per Run (> 0; default 0 unlimited)")
-	maxBudgetFlag := fs.Float64("max-budget", 0, "optional explicit maximum USD budget per Run (> 0; default 0 unlimited)")
+	maxStepsFlag := fs.Int("max-steps", 0, "optional explicit maximum steps per Run (> 0; omit for unlimited)")
+	maxBudgetFlag := fs.Float64("max-budget", 0, "optional explicit maximum USD budget per Run (> 0; omit for unlimited; halts fail-closed when cost.status=unknown)")
 
 	if err := fs.Parse(args); err != nil {
 		return 2

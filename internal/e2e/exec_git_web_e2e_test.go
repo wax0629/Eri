@@ -1059,7 +1059,7 @@ func TestE2EWebSearchAndReadOfflineResearchLoop(t *testing.T) {
 				{Type: model.StreamEventDone, StopReason: model.StopReasonStop},
 			},
 		},
-		// Step 6: confirm expected external URL errors in response to CompletionChecker follow-up.
+		// Step 6: confirm expected external URL errors in response to CompletionChecker follow-up (converges on unchanged gap).
 		{
 			Events: []model.StreamEvent{
 				{Type: model.StreamEventTextDelta, Delta: "Blocker: /missing (404), /slow (timeout), and /binary.bin (unsupported media) are non-recoverable external errors."},

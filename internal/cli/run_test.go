@@ -1545,7 +1545,7 @@ func TestRunMaxStepsAndMaxBudgetEnforcementAndServerModeGuard(t *testing.T) {
 				n, n,
 			)
 			_, _ = io.WriteString(w, "data: "+chunk+"\n\n")
-			_, _ = io.WriteString(w, "data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"tool_calls\"}]}\n\n")
+			_, _ = io.WriteString(w, `data: {"choices":[{"index":0,"delta":{},"finish_reason":"tool_calls"}]}`+"\n\n")
 			_, _ = io.WriteString(w, "data: [DONE]\n\n")
 		}))
 		defer mockLLM.Close()
@@ -1568,24 +1568,126 @@ func TestRunMaxStepsAndMaxBudgetEnforcementAndServerModeGuard(t *testing.T) {
 		}
 	})
 
+	// 1b. Standalone mode: --max-budget halts before next step once exact configured pricing spend exceeds budget.
+	t.Run("standalone --max-budget halts on exact pricing spend", func(t *testing.T) {
+		t.Parallel()
+		var calls atomic.Int32
+		mockLLM := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			n := calls.Add(1)
+			w.Header().Set("Content-Type", "text/event-stream")
+			chunk := fmt.Sprintf(
+				`{"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"bcall_%d","type":"function","function":{"name":"read","arguments":"{\"path\":\"b_%d.txt\"}"}}]}}]}`,
+				n, n,
+			)
+			_, _ = io.WriteString(w, "data: "+chunk+"\n\n")
+			_, _ = io.WriteString(w, `data: {"choices":[{"index":0,"delta":{},"finish_reason":"tool_calls"}],"usage":{"prompt_tokens":10000,"completion_tokens":10000}}`+"\n\n")
+			_, _ = io.WriteString(w, "data: [DONE]\n\n")
+		}))
+		defer mockLLM.Close()
+
+		home := filepath.Join(t.TempDir(), "run-max-budget-exact-home")
+		reg, err := model.OpenModelRegistry(filepath.Join(home, "models.json"))
+		if err != nil {
+			t.Fatalf("OpenModelRegistry: %v", err)
+		}
+		rate := 100.0
+		pricedModel := testkit.ModelCfg("m1")
+		pricedModel.Pricing = &model.Pricing{
+			Source:             model.PricingSourceConfigured,
+			InputUncachedPer1M: &rate,
+			OutputPer1M:        &rate,
+		}
+		if err := reg.UpsertProvider("mock", testkit.ProviderCfg(
+			"Mock",
+			model.WireAPIOpenAICompletions,
+			mockLLM.URL+"/v1",
+			pricedModel,
+		)); err != nil {
+			t.Fatalf("UpsertProvider: %v", err)
+		}
+		auth, err := model.OpenAuthStore(filepath.Join(home, "auth.json"))
+		if err != nil {
+			t.Fatalf("OpenAuthStore: %v", err)
+		}
+		if err := auth.SetCredential("mock", model.AuthCredential{Type: model.AuthTypeAPIKey, Key: "sk-budget-test"}); err != nil {
+			t.Fatalf("SetCredential: %v", err)
+		}
+
+		var stdout, stderr bytes.Buffer
+		code := cli.Run(context.Background(), []string{
+			"run", "--home", home, "--model", "mock/m1", "--max-budget", "0.50", "spend budget",
+		}, &stdout, &stderr)
+		if code == 0 {
+			t.Fatalf("expected non-zero exit when exceeding --max-budget=0.50, got 0 (stdout=%q stderr=%q)", stdout.String(), stderr.String())
+		}
+		lowerErr := strings.ToLower(stderr.String())
+		if !strings.Contains(lowerErr, "budget") {
+			t.Fatalf("stderr = %q, want budget halt explanation", stderr.String())
+		}
+		if got := calls.Load(); got != 1 {
+			t.Fatalf("LLM calls = %d, want 1 (halted before step 2)", got)
+		}
+	})
+
+	// 1c. Standalone mode: --max-budget halts fail-closed when cost.status is unknown (#5 §3.2 Invariant #6).
+	t.Run("standalone --max-budget halts fail-closed on unknown cost", func(t *testing.T) {
+		t.Parallel()
+		var calls atomic.Int32
+		mockLLM := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			n := calls.Add(1)
+			w.Header().Set("Content-Type", "text/event-stream")
+			chunk := fmt.Sprintf(
+				`{"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"ucall_%d","type":"function","function":{"name":"read","arguments":"{\"path\":\"u_%d.txt\"}"}}]}}]}`,
+				n, n,
+			)
+			_, _ = io.WriteString(w, "data: "+chunk+"\n\n")
+			_, _ = io.WriteString(w, `data: {"choices":[{"index":0,"delta":{},"finish_reason":"tool_calls"}]}`+"\n\n")
+			_, _ = io.WriteString(w, "data: [DONE]\n\n")
+		}))
+		defer mockLLM.Close()
+
+		home := filepath.Join(t.TempDir(), "run-max-budget-unknown-home")
+		seedRunModelsAndAuth(t, home, mockLLM.URL+"/v1")
+
+		var stdout, stderr bytes.Buffer
+		code := cli.Run(context.Background(), []string{
+			"run", "--home", home, "--model", "mock/m1", "--max-budget", "1.00", "unknown cost run",
+		}, &stdout, &stderr)
+		if code == 0 {
+			t.Fatalf("expected non-zero exit on unknown cost with --max-budget=1.00, got 0 (stdout=%q stderr=%q)", stdout.String(), stderr.String())
+		}
+		lowerErr := strings.ToLower(stderr.String())
+		if !strings.Contains(lowerErr, "budget") || !strings.Contains(lowerErr, "unknown") {
+			t.Fatalf("stderr = %q, want unknown cost budget halt explanation", stderr.String())
+		}
+		if got := calls.Load(); got != 1 {
+			t.Fatalf("LLM calls = %d, want 1 (fail-closed halted before step 2)", got)
+		}
+	})
+
 	// 2. Active server mode: --max-steps and --max-budget are rejected clearly without submitting.
 	t.Run("server mode rejects --max-steps and --max-budget", func(t *testing.T) {
 		t.Parallel()
 		home := filepath.Join(t.TempDir(), "run-server-guard-home")
 		serveCtx, cancelServe := context.WithCancel(context.Background())
-		var sOut, sErr bytes.Buffer
+		var sOut, sErr syncBuffer
 		serveDone := make(chan int, 1)
 		go func() {
 			serveDone <- cli.Run(serveCtx, []string{"serve", "--home", home, "--addr", "127.0.0.1:0", "--max-steps", "10", "--max-budget", "1.5"}, &sOut, &sErr)
 		}()
+
+		waitForRunServerEndpoint(t, home, serveDone, &sErr)
 		t.Cleanup(func() {
 			cancelServe()
-			if code := <-serveDone; code != 0 {
-				t.Errorf("serve exit code = %d, want 0 (stderr=%q)", code, sErr.String())
+			select {
+			case code := <-serveDone:
+				if code != 0 {
+					t.Errorf("serve exit code = %d, want 0 (stderr=%q)", code, sErr.String())
+				}
+			case <-time.After(15 * time.Second):
+				t.Errorf("timed out waiting for serve shutdown (stderr=%q)", sErr.String())
 			}
 		})
-
-		waitForServerEndpoint(t, home, serveDone)
 
 		for _, args := range [][]string{
 			{"run", "--home", home, "--max-steps", "3", "hello"},

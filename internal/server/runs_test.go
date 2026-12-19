@@ -1234,3 +1234,198 @@ func TestResolveActionEndpoint(t *testing.T) {
 		t.Fatalf("broadcast states = %+v", seenResolved)
 	}
 }
+
+func TestResolveActionConcurrentAndEdgeCases(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	_, rt, handler := newRunControlTestServer(t, nil)
+
+	sess := mustCreateTestSession(t, rt, store.Session{Title: "unknown-resolve-edges"})
+	run, err := rt.Store().CreateRun(ctx, store.Run{
+		SessionID:   sess.ID,
+		ToolProfile: string(core.ToolProfileFull),
+		Status:      store.RunStatusQueued,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	run, err = rt.Store().AcquireRunLease(ctx, run.ID, run.Epoch)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, acts, err := rt.Store().CommitAssistantStepActions(ctx, store.CommitStepActionsParams{
+		RunID:         run.ID,
+		ExpectedEpoch: run.Epoch,
+		StepNo:        1,
+		Message: store.StoredMessage{
+			Role: model.RoleAssistant,
+			Content: []model.ContentBlock{
+				{Type: model.BlockTypeToolUse, ToolUseID: "edge_1", ToolName: "write"},
+				{Type: model.BlockTypeToolUse, ToolUseID: "edge_2", ToolName: "write"},
+				{Type: model.BlockTypeToolUse, ToolUseID: "edge_3", ToolName: "write"},
+				{Type: model.BlockTypeToolUse, ToolUseID: "edge_4", ToolName: "bash"},
+			},
+		},
+		Actions: []store.Action{
+			{ToolUseID: "edge_1", ToolName: "write", ResolvedTarget: "race.txt", ArgsJSON: json.RawMessage(`{"path":"race.txt"}`), SideEffect: true},
+			{ToolUseID: "edge_2", ToolName: "write", ResolvedTarget: "ws.txt", ArgsJSON: json.RawMessage(`{"path":"ws.txt"}`), SideEffect: true},
+			{ToolUseID: "edge_3", ToolName: "write", ResolvedTarget: "disc.txt", ArgsJSON: json.RawMessage(`{"path":"disc.txt"}`), SideEffect: true},
+			{ToolUseID: "edge_4", ToolName: "bash", ResolvedTarget: "echo blob", ArgsJSON: json.RawMessage(`{"command":"echo blob"}`), SideEffect: true},
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	toUnknown := func(act store.Action, blobPath string) store.Action {
+		t.Helper()
+		cur, err := rt.Store().TransitionActionState(ctx, store.TransitionActionParams{
+			ActionID:      act.ID,
+			ExpectedEpoch: run.Epoch,
+			ToState:       store.ActionStateRunning,
+		})
+		if err != nil {
+			t.Fatalf("TransitionActionState(running): %v", err)
+		}
+		cur, err = rt.Store().TransitionActionState(ctx, store.TransitionActionParams{
+			ActionID:      cur.ID,
+			ExpectedEpoch: run.Epoch,
+			ToState:       store.ActionStateUnknown,
+			BlobPath:      blobPath,
+			ErrorMessage:  "interrupted",
+		})
+		if err != nil {
+			t.Fatalf("TransitionActionState(unknown): %v", err)
+		}
+		return cur
+	}
+
+	actRace := toUnknown(acts[0], "")
+	actWhitespaceNote := toUnknown(acts[1], "")
+	actDiscardDefault := toUnknown(acts[2], "")
+	actWithBlob := toUnknown(acts[3], "blobs/action_edge_4.txt")
+
+	sub, err := rt.Events().Subscribe(ctx, core.SubscribeOptions{SessionID: sess.ID, BufferSize: 64})
+	if err != nil {
+		t.Fatalf("Subscribe: %v", err)
+	}
+	t.Cleanup(func() { _ = sub.Close() })
+
+	// 1. Concurrent resolutions against the same UNKNOWN action: exactly one 200 OK, rest 409 invalid_transition.
+	const workers = 8
+	startCh := make(chan struct{})
+	codes := make(chan int, workers)
+	var wg sync.WaitGroup
+	for i := range workers {
+		wg.Add(1)
+		body := `{"decision":"accepted","note":"winner-accepted"}`
+		if i%2 == 1 {
+			body = `{"decision":"discarded","note":"winner-discarded"}`
+		}
+		go func(payload string) {
+			defer wg.Done()
+			<-startCh
+			rec := doSessionRequest(handler, http.MethodPost, "/api/actions/"+actRace.ID+"/resolve", payload)
+			if rec.Code == http.StatusConflict {
+				assertAPIError(t, rec, http.StatusConflict, ErrCodeInvalidTransition)
+			}
+			codes <- rec.Code
+		}(body)
+	}
+	close(startCh)
+	wg.Wait()
+	close(codes)
+
+	okCount, conflictCount := 0, 0
+	for c := range codes {
+		switch c {
+		case http.StatusOK:
+			okCount++
+		case http.StatusConflict:
+			conflictCount++
+		default:
+			t.Fatalf("unexpected concurrent resolve HTTP status = %d", c)
+		}
+	}
+	if okCount != 1 || conflictCount != workers-1 {
+		t.Fatalf("concurrent resolve outcomes: 200=%d 409=%d, want 1 and %d", okCount, conflictCount, workers-1)
+	}
+
+	// Verify exactly one EventActionUpdated broadcast for actRace with matching session/run/step metadata.
+	var raceEvents []core.Event
+	select {
+	case ev := <-sub.Events():
+		if ev.Type == core.EventActionUpdated {
+			raceEvents = append(raceEvents, ev)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for single EventActionUpdated broadcast on concurrent resolve")
+	}
+	select {
+	case extra := <-sub.Events():
+		t.Fatalf("unexpected duplicate EventActionUpdated broadcast after concurrent resolve: %+v", extra)
+	case <-time.After(50 * time.Millisecond):
+	}
+	if len(raceEvents) != 1 {
+		t.Fatalf("raceEvents count = %d, want 1", len(raceEvents))
+	}
+	if raceEvents[0].SessionID != sess.ID || raceEvents[0].RunID != run.ID || raceEvents[0].StepNo != 1 {
+		t.Fatalf("race event metadata = (session=%s run=%s step=%d), want (%s, %s, 1)",
+			raceEvents[0].SessionID, raceEvents[0].RunID, raceEvents[0].StepNo, sess.ID, run.ID)
+	}
+
+	assertRFC3339UTC := func(t *testing.T, ts string) {
+		t.Helper()
+		if !strings.HasSuffix(ts, "Z") {
+			t.Fatalf("resolved_at = %q, want RFC 3339 UTC suffix 'Z'", ts)
+		}
+		parsed, err := time.Parse(time.RFC3339Nano, ts)
+		if err != nil {
+			t.Fatalf("time.Parse(RFC3339Nano, %q): %v", ts, err)
+		}
+		if _, offset := parsed.Zone(); offset != 0 {
+			t.Fatalf("resolved_at %q offset = %d, want UTC (0)", ts, offset)
+		}
+	}
+
+	// 2. Whitespace-only note falls back to default summary and omits resolution_note.
+	recWS := doSessionRequest(handler, http.MethodPost, "/api/actions/"+actWhitespaceNote.ID+"/resolve", `{"decision":"accepted","note":"   \t\n  "}`)
+	if recWS.Code != http.StatusOK {
+		t.Fatalf("whitespace note status = %d body=%s", recWS.Code, recWS.Body.String())
+	}
+	gotWS := decodeBodyJSON[actionResponse](t, recWS)
+	if gotWS.State != store.ActionStateAccepted || gotWS.ResultSummary != "manually confirmed as accepted" || gotWS.ResultContent != "manually confirmed as accepted" {
+		t.Fatalf("whitespace note DTO = %+v", gotWS)
+	}
+	if _, hasNote := gotWS.ResultMetadata["resolution_note"]; hasNote {
+		t.Fatalf("expected resolution_note omitted for whitespace-only note, got %+v", gotWS.ResultMetadata)
+	}
+	assertRFC3339UTC(t, gotWS.ResultMetadata["resolved_at"])
+
+	// 3. Discarded with omitted note uses default discarded message and omits resolution_note.
+	recDiscDef := doSessionRequest(handler, http.MethodPost, "/api/actions/"+actDiscardDefault.ID+"/resolve", `{"decision":"discarded"}`)
+	if recDiscDef.Code != http.StatusOK {
+		t.Fatalf("discard default note status = %d body=%s", recDiscDef.Code, recDiscDef.Body.String())
+	}
+	gotDiscDef := decodeBodyJSON[actionResponse](t, recDiscDef)
+	if gotDiscDef.State != store.ActionStateBlocked || !gotDiscDef.ResultIsError ||
+		gotDiscDef.ErrorMessage != "manually discarded after crash" || gotDiscDef.ResultContent != "manually discarded after crash" {
+		t.Fatalf("discard default note DTO = %+v", gotDiscDef)
+	}
+	if _, hasNote := gotDiscDef.ResultMetadata["resolution_note"]; hasNote {
+		t.Fatalf("expected resolution_note omitted when omitted, got %+v", gotDiscDef.ResultMetadata)
+	}
+	assertRFC3339UTC(t, gotDiscDef.ResultMetadata["resolved_at"])
+
+	// 4. Action with externalized blob_path preserves blob_path and does not overwrite result_content.
+	recBlob := doSessionRequest(handler, http.MethodPost, "/api/actions/"+actWithBlob.ID+"/resolve", `{"decision":"accepted","note":"checked blob output"}`)
+	if recBlob.Code != http.StatusOK {
+		t.Fatalf("blob resolve status = %d body=%s", recBlob.Code, recBlob.Body.String())
+	}
+	gotBlob := decodeBodyJSON[actionResponse](t, recBlob)
+	if gotBlob.State != store.ActionStateAccepted || gotBlob.BlobPath != "blobs/action_edge_4.txt" ||
+		gotBlob.ResultContent != "" || gotBlob.ResultSummary != "checked blob output" {
+		t.Fatalf("blob resolve DTO = %+v, want preserved blob_path and empty result_content", gotBlob)
+	}
+	assertRFC3339UTC(t, gotBlob.ResultMetadata["resolved_at"])
+}

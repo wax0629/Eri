@@ -3,6 +3,7 @@
 package e2e_test
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -355,6 +356,43 @@ func TestE2EReliabilityWatchdogSoftCorrectionAndHalt(t *testing.T) {
 	}
 	if !reqHasWatchdogCorrection(reqs[3]) {
 		t.Fatalf("step 4 missing Stage 1 Layer 4 Watchdog soft-correction prompt: %+v", reqs[3].Messages)
+	}
+
+	// Verify #5 §3.2 Invariant #5: Layer 1 (System + Tools) remains byte-identical across all 6 steps,
+	// and the Stage 1 soft-correction prompt is injected strictly at Layer 4 (final message of step 4).
+	baseSystem := reqs[0].System
+	baseToolsJSON, err := json.Marshal(reqs[0].Tools)
+	if err != nil {
+		t.Fatalf("Marshal base tools: %v", err)
+	}
+	for i, req := range reqs {
+		if req.System != baseSystem {
+			t.Fatalf("step %d System drifted from Layer 1 baseline", i+1)
+		}
+		gotToolsJSON, err := json.Marshal(req.Tools)
+		if err != nil {
+			t.Fatalf("Marshal step %d tools: %v", i+1, err)
+		}
+		if !bytes.Equal(gotToolsJSON, baseToolsJSON) {
+			t.Fatalf("step %d Tools JSON drifted from Layer 1 baseline", i+1)
+		}
+	}
+	lastMsg := reqs[3].Messages[len(reqs[3].Messages)-1]
+	lastHasWatchdog := false
+	for _, blk := range lastMsg.Content {
+		if blk.Type == model.BlockTypeText && strings.Contains(strings.ToLower(blk.Text), "watchdog") {
+			lastHasWatchdog = true
+		}
+	}
+	if !lastHasWatchdog {
+		t.Fatalf("step 4 soft-correction prompt must appear in the final Layer 4 message, got last=%+v", lastMsg)
+	}
+	for idx, msg := range reqs[3].Messages[:len(reqs[3].Messages)-1] {
+		for _, blk := range msg.Content {
+			if blk.Type == model.BlockTypeText && strings.Contains(strings.ToLower(blk.Text), "watchdog") {
+				t.Fatalf("step 4 message[%d] unexpectedly mutated earlier history with watchdog text: %+v", idx, msg)
+			}
+		}
 	}
 }
 
@@ -760,7 +798,7 @@ func TestE2EReliabilityBackgroundTaskWaitFreesWorkerAndWakesOnce(t *testing.T) {
 	releaseFile := filepath.Join(t.TempDir(), "bg-task-release.flag")
 	waitCmd := fmt.Sprintf("while [ ! -f %q ]; do sleep 0.05; done; echo BG_TASK_DONE", releaseFile)
 	if runtime.GOOS == "windows" {
-		waitCmd = fmt.Sprintf(`cmd /c "for /l %%i in (1,0,2) do @(if exist %q (echo BG_TASK_DONE & exit /b 0) else (ping -n 1 127.0.0.1 >nul))"`, releaseFile)
+		waitCmd = `cmd /c "for /l %i in (1,0,2) do @(if exist "` + releaseFile + `" (echo BG_TASK_DONE & exit /b 0) else (ping -n 1 127.0.0.1 >nul))"`
 	}
 
 	var (

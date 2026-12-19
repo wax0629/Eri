@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
 	"net/http"
 	"path/filepath"
 	"strings"
@@ -21,11 +22,13 @@ import (
 )
 
 const (
-	defaultHostCloseTimeout = 30 * time.Second
-	abortWatcherBufferSize  = 1024
-	runAbortReapTimeout     = 10 * time.Second
-	taskWakeupNotifyTimeout = 10 * time.Second
-	hostTaskKindBash        = "bash"
+	defaultHostCloseTimeout        = 30 * time.Second
+	abortWatcherBufferSize         = 1024
+	runAbortReapTimeout            = 10 * time.Second
+	taskWakeupNotifyTimeout        = 10 * time.Second
+	taskWakeupNotifyMaxAttempts    = 3
+	taskWakeupNotifyInitialBackoff = 50 * time.Millisecond
+	hostTaskKindBash               = "bash"
 
 	// DefaultLayer1SystemPrompt is the byte-stable base Layer 1 system instruction shared by
 	// `eri serve` and `eri run`. It MUST remain a pure compile-time constant containing zero
@@ -51,9 +54,13 @@ type HostOptions struct {
 	// WebClient overrides the default web.Client construction when non-nil (caller owns WebClient
 	// lifecycle only if NewHostRuntimeWithOptions fails before returning; once returned, Runtime.Shutdown
 	// closes it via web.ModuleOption).
-	WebClient        *web.Client
-	WebOptions       []web.ClientOption
-	ProcessOptions   []workspace.ProcessOption
+	WebClient      *web.Client
+	WebOptions     []web.ClientOption
+	ProcessOptions []workspace.ProcessOption
+	// OnTaskChange registers an optional observer invoked on every ProcessManager task snapshot
+	// transition alongside the built-in background task completion wakeup bridge. Do NOT pass
+	// workspace.WithOnTaskChange in ProcessOptions (it is overwritten by the host wakeup bridge);
+	// use this field instead.
 	OnTaskChange     func(workspace.TaskSnapshot)
 	GitOptions       []workspace.GitOption
 	CompletionConfig reliability.CompletionConfig
@@ -1192,9 +1199,13 @@ func (a *processReliabilityAdapter) ListRunningTasks(ctx context.Context, sessio
 // ProcessManager.WithOnTaskChange to core.Runtime.NotifyTaskCompleted for targeted idempotent
 // wakeup of waiting Runs, and drains in-flight notifications cleanly during Runtime.Shutdown.
 type taskCompletionBridge struct {
-	ctx     context.Context
-	cancel  context.CancelFunc
-	onExtra func(workspace.TaskSnapshot)
+	ctx        context.Context
+	cancel     context.CancelFunc
+	onExtra    func(workspace.TaskSnapshot)
+	notifyFn   func(context.Context, *core.Runtime, core.TaskCompletionEvent) error
+	baseDelay  time.Duration
+	maxAttempt int
+	warnFn     func(msg string, args ...any)
 
 	mu      sync.Mutex
 	rt      *core.Runtime
@@ -1208,6 +1219,13 @@ func newTaskCompletionBridge(onExtra func(workspace.TaskSnapshot)) *taskCompleti
 		ctx:     ctx,
 		cancel:  cancel,
 		onExtra: onExtra,
+		notifyFn: func(ctx context.Context, rt *core.Runtime, ev core.TaskCompletionEvent) error {
+			_, err := rt.NotifyTaskCompleted(ctx, ev)
+			return err
+		},
+		baseDelay:  taskWakeupNotifyInitialBackoff,
+		maxAttempt: taskWakeupNotifyMaxAttempts,
+		warnFn:     slog.Warn,
 	}
 }
 
@@ -1246,9 +1264,65 @@ func (b *taskCompletionBridge) OnTaskChange(snap workspace.TaskSnapshot) {
 	b.mu.Unlock()
 	defer b.wg.Done()
 
-	notifyCtx, cancel := context.WithTimeout(b.ctx, taskWakeupNotifyTimeout)
-	defer cancel()
-	_, _ = rt.NotifyTaskCompleted(notifyCtx, toTaskCompletionEvent(snap))
+	b.deliverWithRetry(rt, toTaskCompletionEvent(snap))
+}
+
+func (b *taskCompletionBridge) deliverWithRetry(rt *core.Runtime, ev core.TaskCompletionEvent) {
+	maxAttempts := max(b.maxAttempt, 1)
+	backoff := b.baseDelay
+	var lastErr error
+
+	for attempt := range maxAttempts {
+		if b.ctx.Err() != nil || (rt != nil && rt.IsClosed()) {
+			return
+		}
+		notifyCtx, cancel := context.WithTimeout(b.ctx, taskWakeupNotifyTimeout)
+		err := b.notifyFn(notifyCtx, rt, ev)
+		cancel()
+		if err == nil {
+			return
+		}
+		if isTerminalTaskWakeupErr(b.ctx, err) {
+			return
+		}
+		lastErr = err
+		if attempt+1 >= maxAttempts {
+			break
+		}
+		if backoff > 0 {
+			timer := time.NewTimer(backoff)
+			select {
+			case <-b.ctx.Done():
+				timer.Stop()
+				return
+			case <-timer.C:
+			}
+			backoff *= 2
+		}
+	}
+
+	if lastErr != nil && b.warnFn != nil && b.ctx.Err() == nil && (rt == nil || !rt.IsClosed()) {
+		b.warnFn(
+			"host task wakeup notification failed",
+			"task_id", ev.TaskID,
+			"session_id", ev.SessionID,
+			"run_id", ev.RunID,
+			"status", ev.Status,
+			"attempts", maxAttempts,
+			"error", lastErr,
+		)
+	}
+}
+
+func isTerminalTaskWakeupErr(bridgeCtx context.Context, err error) bool {
+	if errors.Is(err, core.ErrRuntimeClosed) ||
+		errors.Is(err, store.ErrClosed) ||
+		errors.Is(err, store.ErrNotFound) ||
+		errors.Is(err, store.ErrInvalidInput) ||
+		errors.Is(err, store.ErrInvalidTransition) {
+		return true
+	}
+	return errors.Is(err, context.Canceled) && bridgeCtx.Err() != nil
 }
 
 func (b *taskCompletionBridge) Stop(ctx context.Context) error {

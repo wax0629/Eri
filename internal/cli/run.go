@@ -33,8 +33,8 @@ Flags:
   --session <id>      continue an existing session instead of creating a new one
   --project <id>      associate a newly created session with a project ID
   --model <ref>       initial active model for a new session (must match existing session if --session is set)
-  --max-steps <n>     optional explicit maximum steps per Run (> 0; standalone mode only)
-  --max-budget <usd>  optional explicit maximum USD budget per Run (> 0; standalone mode only)
+  --max-steps <n>     optional explicit maximum steps per Run (> 0; omit for unlimited; standalone mode only)
+  --max-budget <usd>  optional explicit maximum USD budget per Run (> 0; omit for unlimited; standalone mode only; halts fail-closed when cost.status=unknown)
   --json              stream core events as NDJSON
 `
 	healthProbeTimeout    = 1 * time.Second

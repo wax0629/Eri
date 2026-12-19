@@ -1902,7 +1902,7 @@ func TestHostRuntimeReliabilityAdaptersConfigAndTaskWakeupBridge(t *testing.T) {
 	releaseFile := filepath.Join(t.TempDir(), "release.flag")
 	waitCmd := fmt.Sprintf("while [ ! -f %q ]; do sleep 0.05; done; echo done", releaseFile)
 	if runtime.GOOS == "windows" {
-		waitCmd = fmt.Sprintf(`cmd /c "for /l %%i in (1,0,2) do @(if exist %q (echo done & exit /b 0) else (ping -n 1 127.0.0.1 >nul))"`, releaseFile)
+		waitCmd = `cmd /c "for /l %i in (1,0,2) do @(if exist "` + releaseFile + `" (echo done & exit /b 0) else (ping -n 1 127.0.0.1 >nul))"`
 	}
 	cmdRes, err := host.Processes.RunCommand(ctx, workspace.CommandRequest{
 		SessionID:         sess.ID,
@@ -1981,4 +1981,127 @@ func TestHostRuntimeReliabilityAdaptersConfigAndTaskWakeupBridge(t *testing.T) {
 	if !slices.Contains(gotStates, workspace.TaskStatusRunning) || !slices.Contains(gotStates, workspace.TaskStatusExited) {
 		t.Fatalf("OnTaskChange observed states = %v, want running and exited", gotStates)
 	}
+}
+
+func TestTaskCompletionBridgeRetryAndDiagnostics(t *testing.T) {
+	t.Parallel()
+
+	snap := workspace.TaskSnapshot{
+		TaskID:    "tsk_retry_1",
+		SessionID: "sess_retry_1",
+		RunID:     "run_retry_1",
+		Status:    workspace.TaskStatusExited,
+	}
+
+	t.Run("retries transient error and succeeds without warning", func(t *testing.T) {
+		t.Parallel()
+		b := newTaskCompletionBridge(nil)
+		defer func() { _ = b.Stop(context.Background()) }()
+		b.baseDelay = time.Millisecond
+		b.maxAttempt = 3
+
+		var attempts int
+		var warnings int
+		b.notifyFn = func(_ context.Context, _ *core.Runtime, _ core.TaskCompletionEvent) error {
+			attempts++
+			if attempts < 3 {
+				return errors.New("sqlite busy transient")
+			}
+			return nil
+		}
+		b.warnFn = func(_ string, _ ...any) { warnings++ }
+
+		b.deliverWithRetry(nil, toTaskCompletionEvent(snap))
+		if attempts != 3 || warnings != 0 {
+			t.Fatalf("attempts=%d warnings=%d, want 3 and 0", attempts, warnings)
+		}
+	})
+
+	t.Run("exhausts transient retries and logs warning", func(t *testing.T) {
+		t.Parallel()
+		b := newTaskCompletionBridge(nil)
+		defer func() { _ = b.Stop(context.Background()) }()
+		b.baseDelay = time.Millisecond
+		b.maxAttempt = 3
+
+		var attempts int
+		var warnMsg string
+		b.notifyFn = func(_ context.Context, _ *core.Runtime, _ core.TaskCompletionEvent) error {
+			attempts++
+			return errors.New("persistent transient failure")
+		}
+		b.warnFn = func(msg string, _ ...any) { warnMsg = msg }
+
+		b.deliverWithRetry(nil, toTaskCompletionEvent(snap))
+		if attempts != 3 || !strings.Contains(warnMsg, "wakeup notification failed") {
+			t.Fatalf("attempts=%d warnMsg=%q, want 3 and warning message", attempts, warnMsg)
+		}
+	})
+
+	t.Run("terminal errors do not retry or warn", func(t *testing.T) {
+		t.Parallel()
+		for _, termErr := range []error{
+			core.ErrRuntimeClosed,
+			store.ErrClosed,
+			store.ErrNotFound,
+			store.ErrInvalidInput,
+			store.ErrInvalidTransition,
+		} {
+			b := newTaskCompletionBridge(nil)
+			b.baseDelay = time.Millisecond
+			b.maxAttempt = 3
+			var attempts, warnings int
+			b.notifyFn = func(_ context.Context, _ *core.Runtime, _ core.TaskCompletionEvent) error {
+				attempts++
+				return termErr
+			}
+			b.warnFn = func(_ string, _ ...any) { warnings++ }
+
+			b.deliverWithRetry(nil, toTaskCompletionEvent(snap))
+			_ = b.Stop(context.Background())
+			if attempts != 1 || warnings != 0 {
+				t.Fatalf("err=%v: attempts=%d warnings=%d, want 1 and 0", termErr, attempts, warnings)
+			}
+		}
+	})
+
+	t.Run("Stop cancels pending retry backoff immediately", func(t *testing.T) {
+		t.Parallel()
+		b := newTaskCompletionBridge(nil)
+		b.baseDelay = 5 * time.Second
+		b.maxAttempt = 3
+
+		firstCalled := make(chan struct{})
+		var warnings int
+		b.notifyFn = func(_ context.Context, _ *core.Runtime, _ core.TaskCompletionEvent) error {
+			select {
+			case <-firstCalled:
+			default:
+				close(firstCalled)
+			}
+			return errors.New("transient before shutdown")
+		}
+		b.warnFn = func(_ string, _ ...any) { warnings++ }
+
+		done := make(chan struct{})
+		go func() {
+			b.deliverWithRetry(nil, toTaskCompletionEvent(snap))
+			close(done)
+		}()
+
+		<-firstCalled
+		stopCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+		if err := b.Stop(stopCtx); err != nil {
+			t.Fatalf("Stop: %v", err)
+		}
+		select {
+		case <-done:
+		case <-time.After(2 * time.Second):
+			t.Fatal("deliverWithRetry did not exit promptly after Stop")
+		}
+		if warnings != 0 {
+			t.Fatalf("warnings after Stop = %d, want 0", warnings)
+		}
+	})
 }
