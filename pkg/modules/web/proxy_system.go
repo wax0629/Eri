@@ -3,13 +3,18 @@ package web
 import (
 	"net"
 	"net/netip"
+	"net/url"
 	"strings"
+	"unicode"
 )
 
-// parseMacOSScutilProxy parses the dictionary output of `/usr/sbin/scutil --proxy` into a ProxyConfig.
+// parseMacOSScutilProxy parses the top-level dictionary output of `/usr/sbin/scutil --proxy` into a ProxyConfig.
+// It tracks brace nesting depth so interface-scoped sub-dictionaries (__SCOPED__, __SUPPLEMENTAL__)
+// cannot overwrite top-level proxy settings or duplicate ExceptionsList entries.
 // It is kept platform-independent so all platforms and CI runners can unit test it offline.
 func parseMacOSScutilProxy(output string) ProxyConfig {
 	var (
+		depth        int
 		inExceptions bool
 		exceptions   []string
 		values       = make(map[string]string)
@@ -17,12 +22,30 @@ func parseMacOSScutilProxy(output string) ProxyConfig {
 
 	for _, rawLine := range strings.Split(output, "\n") {
 		line := strings.TrimSpace(rawLine)
-		if line == "" || line == "<dictionary> {" {
+		if line == "" {
 			continue
 		}
-		if inExceptions {
-			if line == "}" {
+		if line == "}" {
+			if depth > 0 {
+				depth--
+			}
+			if depth < 2 {
 				inExceptions = false
+			}
+			continue
+		}
+
+		opensBlock := strings.HasSuffix(line, "{")
+		if depth == 0 {
+			if opensBlock {
+				depth = 1
+			}
+			continue
+		}
+
+		if inExceptions && depth == 2 {
+			if opensBlock {
+				depth++
 				continue
 			}
 			if _, val, ok := strings.Cut(line, ":"); ok {
@@ -32,20 +55,22 @@ func parseMacOSScutilProxy(output string) ProxyConfig {
 			}
 			continue
 		}
-		if line == "}" {
-			continue
+
+		if depth == 1 {
+			if key, val, ok := strings.Cut(line, ":"); ok {
+				key = strings.TrimSpace(key)
+				val = strings.TrimSpace(val)
+				if key == "ExceptionsList" && strings.Contains(val, "<array>") && opensBlock {
+					inExceptions = true
+				} else if !opensBlock {
+					values[key] = val
+				}
+			}
 		}
-		key, val, ok := strings.Cut(line, ":")
-		if !ok {
-			continue
+
+		if opensBlock {
+			depth++
 		}
-		key = strings.TrimSpace(key)
-		val = strings.TrimSpace(val)
-		if key == "ExceptionsList" && strings.Contains(val, "<array>") {
-			inExceptions = true
-			continue
-		}
-		values[key] = val
 	}
 
 	var httpProxy, httpsProxy, socksProxy string
@@ -91,11 +116,7 @@ func parseWindowsProxySettings(enable uint64, proxyServer, proxyOverride string)
 
 	var httpProxy, httpsProxy, socksProxy string
 	if strings.Contains(server, "=") {
-		for _, part := range strings.Split(server, ";") {
-			part = strings.TrimSpace(part)
-			if part == "" {
-				continue
-			}
+		for _, part := range strings.FieldsFunc(server, isWindowsProxyListSeparator) {
 			proto, addr, ok := strings.Cut(part, "=")
 			if !ok {
 				continue
@@ -130,7 +151,7 @@ func parseWindowsProxySettings(enable uint64, proxyServer, proxyOverride string)
 	}
 
 	var bypass []string
-	for _, entry := range strings.Split(proxyOverride, ";") {
+	for _, entry := range strings.FieldsFunc(proxyOverride, isWindowsProxyListSeparator) {
 		if trimmed := strings.TrimSpace(entry); trimmed != "" {
 			bypass = append(bypass, trimmed)
 		}
@@ -143,6 +164,10 @@ func parseWindowsProxySettings(enable uint64, proxyServer, proxyOverride string)
 	}
 }
 
+func isWindowsProxyListSeparator(r rune) bool {
+	return r == ';' || unicode.IsSpace(r)
+}
+
 func formatSystemProxyURL(defaultScheme, rawHost, rawPort string) string {
 	host := strings.TrimSpace(rawHost)
 	port := strings.TrimSpace(rawPort)
@@ -150,7 +175,26 @@ func formatSystemProxyURL(defaultScheme, rawHost, rawPort string) string {
 		return ""
 	}
 	if strings.Contains(host, "://") {
-		return host
+		parsed, err := url.Parse(host)
+		if err != nil {
+			return host
+		}
+		scheme := strings.ToLower(strings.TrimSpace(parsed.Scheme))
+		if scheme == "socks" {
+			scheme = "socks5h"
+		}
+		parsed.Scheme = scheme
+		if strings.TrimRight(parsed.Path, "/") == "" {
+			parsed.Path = ""
+		}
+		if hostname := parsed.Hostname(); hostname != "" && parsed.Port() == "" && port != "" && port != "0" {
+			parsed.Host = net.JoinHostPort(hostname, port)
+		}
+		return parsed.String()
+	}
+	host = strings.TrimRight(host, "/")
+	if host == "" {
+		return ""
 	}
 	if port != "" && port != "0" {
 		// Avoid double-appending port when rawHost already includes one.

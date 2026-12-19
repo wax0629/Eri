@@ -285,7 +285,9 @@ func WithProxyURL(rawURL string) ClientOption {
 // (for example, "198.18.0.0/15" when using a local TUN proxy in Fake-IP mode without configuring an
 // HTTP/HTTPS proxy), overriding ERI_WEB_ALLOW_CIDRS. Local/internal hostnames (localhost, *.local,
 // *.internal), non-http(s) schemes, and all non-exempt private/loopback/reserved IP ranges remain
-// strictly blocked. Passing no arguments disables CIDR exemptions.
+// strictly blocked. For the RFC 2544 / TUN Fake-IP pool (198.18.0.0/15), exemption applies only to
+// DNS-resolved public hostnames; bare 198.18.x.y IP literals in URLs and redirects remain blocked
+// to protect the host TUN interface. Passing no arguments disables CIDR exemptions.
 func WithAllowedCIDRs(cidrs ...string) ClientOption {
 	copied := append([]string(nil), cidrs...)
 	return func(cfg *clientConfig) error {

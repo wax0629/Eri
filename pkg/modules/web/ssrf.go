@@ -66,20 +66,6 @@ func isLoopbackHost(hostname string) bool {
 	return false
 }
 
-func isLocalOrPrivateHost(hostname string) bool {
-	h := normalizeHostname(hostname)
-	if h == "localhost" ||
-		strings.HasSuffix(h, ".localhost") ||
-		strings.HasSuffix(h, ".local") ||
-		strings.HasSuffix(h, ".internal") {
-		return true
-	}
-	if ip, err := netip.ParseAddr(h); err == nil {
-		return isBlockedAddr(ip)
-	}
-	return false
-}
-
 func isFakeIPRange(ip netip.Addr) bool {
 	if !ip.IsValid() {
 		return false
@@ -215,11 +201,26 @@ func checkHostAllowed(hostname string, allowPrivate bool, allowedCIDRs []netip.P
 		return fmt.Errorf("%w: host %q is local/internal", ErrBlockedHost, hostname)
 	}
 	if ip, err := netip.ParseAddr(h); err == nil {
-		if isBlockedAddrWithAllow(ip, allowedCIDRs) {
+		if isBlockedLiteralAddr(ip, allowedCIDRs) {
 			return fmt.Errorf("%w: IP address %s is not publicly routable", ErrBlockedHost, ip.Unmap())
 		}
 	}
 	return nil
+}
+
+// isBlockedLiteralAddr validates bare IP literals in URLs, redirect Location headers, and direct
+// IP dials. RFC 2544 / TUN Fake-IP addresses (198.18.0.0/15) are never exempted as bare IP literals
+// even when allowedCIDRs contains 198.18.0.0/15, preventing untrusted URLs or 302 redirects from
+// targeting the host TUN interface (e.g. 198.18.0.1:<port>) or cached Fake-IP slots.
+func isBlockedLiteralAddr(ip netip.Addr, allowedCIDRs []netip.Prefix) bool {
+	if !ip.IsValid() {
+		return true
+	}
+	unmapped := ip.Unmap()
+	if isFakeIPRange(unmapped) {
+		return true
+	}
+	return isBlockedAddrWithAllow(unmapped, allowedCIDRs)
 }
 
 func isBlockedAddrWithAllow(ip netip.Addr, allowedCIDRs []netip.Prefix) bool {
@@ -297,7 +298,7 @@ func newSafeDialContext(allowPrivate bool, trusted *trustedOrigin, proxy *resolv
 			return nil, err
 		}
 
-		// IP literal: checkHostAllowed already validated isBlockedAddrWithAllow(ip); dial directly.
+		// IP literal: checkHostAllowed already validated isBlockedLiteralAddr(ip, allowedCIDRs); dial directly.
 		if ip, parseErr := netip.ParseAddr(host); parseErr == nil {
 			return dialer.DialContext(ctx, network, net.JoinHostPort(ip.Unmap().String(), port))
 		}

@@ -25,7 +25,9 @@ const (
 	EnvNoProxy = "ERI_WEB_NO_PROXY"
 	// EnvAllowCIDRs configures an optional comma-separated list of IP addresses or CIDR ranges
 	// explicitly exempted from SSRF IP blocking (e.g. "198.18.0.0/15" when using a local TUN proxy
-	// in Fake-IP mode without configuring an HTTP/HTTPS proxy).
+	// in Fake-IP mode without configuring an HTTP/HTTPS proxy). For 198.18.0.0/15 (Fake-IP pool),
+	// exemption applies only to DNS-resolved public hostnames; bare 198.18.x.y IP literals in URLs
+	// and redirect Location headers remain strictly blocked.
 	EnvAllowCIDRs = "ERI_WEB_ALLOW_CIDRS"
 )
 
@@ -73,12 +75,36 @@ func proxyConfigFromEnvOrSystemWith(lookup func(string) string, systemFn func() 
 	if systemFn == nil {
 		return ProxyConfig{Direct: true}
 	}
-	sys := systemFn()
-	if sys.Direct || (strings.TrimSpace(sys.HTTPProxy) == "" && strings.TrimSpace(sys.HTTPSProxy) == "") {
+	sys := sanitizeImplicitSystemProxy(systemFn())
+	if sys.Direct || (sys.HTTPProxy == "" && sys.HTTPSProxy == "") {
 		return ProxyConfig{Direct: true}
 	}
 	sys.NoProxy = mergeNoProxyLists(sys.NoProxy, envNoProxy)
 	return sys
+}
+
+// sanitizeImplicitSystemProxy isolates NewClient construction from invalid or unsupported OS-level
+// system proxy entries (e.g. legacy socks4:// or stale enterprise settings) by discarding invalid
+// implicit entries and falling back to Direct when none remain valid. Explicit WithProxy* options
+// and proxy environment variables still fail fast with ErrInvalidConfig.
+func sanitizeImplicitSystemProxy(pc ProxyConfig) ProxyConfig {
+	if pc.Direct {
+		return ProxyConfig{Direct: true}
+	}
+	if strings.TrimSpace(pc.HTTPProxy) == "" || isDirectProxySentinel(pc.HTTPProxy) {
+		pc.HTTPProxy = ""
+	} else if _, _, err := parseProxyURL(pc.HTTPProxy); err != nil {
+		pc.HTTPProxy = ""
+	}
+	if strings.TrimSpace(pc.HTTPSProxy) == "" || isDirectProxySentinel(pc.HTTPSProxy) {
+		pc.HTTPSProxy = ""
+	} else if _, _, err := parseProxyURL(pc.HTTPSProxy); err != nil {
+		pc.HTTPSProxy = ""
+	}
+	if pc.HTTPProxy == "" && pc.HTTPSProxy == "" {
+		return ProxyConfig{Direct: true}
+	}
+	return pc
 }
 
 func proxyConfigFromEnvWithLookup(lookup func(string) string) (pc ProxyConfig, explicit bool, envNoProxy string) {
@@ -350,8 +376,8 @@ func (p *resolvedProxy) proxyForRequest(req *http.Request, trusted *trustedOrigi
 	if isLoopbackHost(host) {
 		return nil, nil
 	}
-	// Self-hosted local/private trusted search origins (e.g. LAN/Tailscale SearXNG) bypass external proxies.
-	if trusted != nil && trusted.matchesURL(req.URL) && isLocalOrPrivateHost(host) {
+	// Self-hosted local/LAN/container/Tailscale trusted search origins bypass external proxies.
+	if trusted != nil && trusted.matchesURL(req.URL) && isPrivateTrustedSearchHost(host) {
 		return nil, nil
 	}
 	if p.noProxy.matches(host, port) {
@@ -366,6 +392,30 @@ func (p *resolvedProxy) proxyForRequest(req *http.Request, trusted *trustedOrigi
 	default:
 		return nil, nil
 	}
+}
+
+// isPrivateTrustedSearchHost reports whether an operator-configured trusted search endpoint host
+// targets a local, LAN, container, or Tailscale tailnet host that should bypass external outbound
+// proxies. It is scoped strictly to trusted search origins and is never used for URL SSRF blocking.
+func isPrivateTrustedSearchHost(hostname string) bool {
+	h := normalizeHostname(hostname)
+	if h == "" {
+		return false
+	}
+	if ip, err := netip.ParseAddr(h); err == nil {
+		return isBlockedAddr(ip)
+	}
+	// Single-label container/intranet hostnames (e.g. "searxng") have no dot or IPv6 colon.
+	if !strings.Contains(h, ".") && !strings.Contains(h, ":") {
+		return true
+	}
+	return h == "localhost" ||
+		strings.HasSuffix(h, ".localhost") ||
+		strings.HasSuffix(h, ".local") ||
+		strings.HasSuffix(h, ".internal") ||
+		strings.HasSuffix(h, ".home.arpa") ||
+		strings.HasSuffix(h, ".lan") ||
+		strings.HasSuffix(h, ".ts.net")
 }
 
 func (p *resolvedProxy) proxyFunc(trusted *trustedOrigin) func(*http.Request) (*url.URL, error) {

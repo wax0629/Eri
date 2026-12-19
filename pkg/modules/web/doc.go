@@ -19,11 +19,14 @@
 //   - ERI_WEB_PROXY=<url>: use this trusted proxy for both http and https requests.
 //   - HTTP_PROXY / http_proxy, HTTPS_PROXY / https_proxy, ALL_PROXY / all_proxy: standard fallback.
 //   - OS system proxy (automatic zero-CGO fallback when no proxy env vars are set):
-//     macOS `/usr/sbin/scutil --proxy` and Windows HKCU Internet Settings (`ProxyEnable`/`ProxyServer`/`ProxyOverride`).
+//     macOS `/usr/sbin/scutil --proxy` (top-level dictionary only) and Windows HKCU Internet
+//     Settings (`ProxyEnable`/`ProxyServer`/`ProxyOverride`). Invalid or unsupported implicit
+//     OS proxy entries safely degrade to direct connections rather than failing Client startup.
 //   - ERI_WEB_NO_PROXY (falling back to NO_PROXY / no_proxy, merged with OS bypass lists): comma-separated bypass list.
 //   - ERI_WEB_ALLOW_CIDRS / WithAllowedCIDRs: optional explicit IP/CIDR exemption list (e.g. "198.18.0.0/15"
 //     for pure TUN Fake-IP setups without an HTTP/HTTPS proxy). Never exempts localhost/*.local/*.internal
-//     hostnames or non-listed private/loopback/link-local addresses.
+//     hostnames or non-listed private/loopback/link-local addresses; for 198.18.0.0/15, exemption applies
+//     strictly to DNS-resolved public hostnames while bare 198.18.x.y IP literals and redirects stay blocked.
 //
 // Even when routing through a trusted proxy, Client enforces URL-level checks on the initial
 // URL and every redirect hop (http/https only, no userinfo, reject localhost/*.local/*.internal

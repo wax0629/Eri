@@ -508,6 +508,43 @@ func TestClient_ProxyNoProxyBypassAndSelfHostedSearchPreserveDialSSRF(t *testing
 		t.Fatalf("loopback SearXNG should not traverse proxy, got connects=%v http=%v", connects, https)
 	}
 
+	// 1b) Self-hosted Tailscale MagicDNS (*.ts.net) and single-label container trusted search origins
+	// also bypass external outbound proxies without leaking search queries or API keys.
+	_, searxPort, _ := net.SplitHostPort(strings.TrimPrefix(searxSrv.URL, "http://"))
+	for _, ep := range []string{
+		"http://searxng.tail1234.ts.net:" + searxPort + "/search",
+		"http://searxng:" + searxPort + "/search",
+		"http://searxng.home.arpa:" + searxPort + "/search",
+	} {
+		fx.resetCounts()
+		beforeHits := searxHits.Load()
+		privateSearchClient, err := web.NewClient(
+			web.WithProxyConfig(web.ProxyConfig{
+				HTTPProxy:  fx.proxySrv.URL,
+				HTTPSProxy: fx.proxySrv.URL,
+			}),
+			web.WithLookupIP(func(_ context.Context, _ string) ([]netip.Addr, error) {
+				return []netip.Addr{netip.MustParseAddr("127.0.0.1")}, nil
+			}),
+			web.WithSearchConfig(web.SearchConfig{
+				Provider: web.SearchProviderSearXNG,
+				Endpoint: ep,
+			}),
+		)
+		if err != nil {
+			t.Fatalf("NewClient(private trusted search %s): %v", ep, err)
+		}
+		res, err := privateSearchClient.Search(ctx, web.SearchRequest{Query: "tailscale"})
+		_ = privateSearchClient.Close(ctx)
+		if err != nil || len(res.Hits) != 1 || searxHits.Load() != beforeHits+1 {
+			t.Fatalf("trusted private search %s = (%+v, %v), hits=%d", ep, res, err, searxHits.Load())
+		}
+		if connects, https := fx.counts(); len(connects) != 0 || len(https) != 0 {
+			t.Fatalf("trusted private search %s must bypass proxy, got connects=%v http=%v", ep, connects, https)
+		}
+	}
+	fx.resetCounts()
+
 	// 2) Requests matching NO_PROXY go direct and enforce full dial-time DNS rebinding protection.
 	for _, u := range []string{"http://direct.example/a", "http://sub.bypass.example/b"} {
 		if _, err := client.ReadPage(ctx, web.ReadPageRequest{URL: u}); !errors.Is(err, web.ErrBlockedHost) {
@@ -632,7 +669,7 @@ func TestClient_ProcessEnvProxyPrecedenceAndDirectOverride(t *testing.T) {
 	clearProxyEnv := func(t *testing.T) {
 		t.Helper()
 		for _, k := range []string{
-			web.EnvProxy, web.EnvNoProxy,
+			web.EnvProxy, web.EnvNoProxy, web.EnvAllowCIDRs,
 			"HTTP_PROXY", "http_proxy",
 			"HTTPS_PROXY", "https_proxy",
 			"ALL_PROXY", "all_proxy",
@@ -744,6 +781,8 @@ func TestClient_AllowedCIDRsSupportsFakeIPAndPreservesOtherSSRFGuards(t *testing
 			_, _ = io.WriteString(w, `<html><head><title>CIDR Allowed</title></head><body><p>Reached via allowed CIDR.</p></body></html>`)
 		case "/redir-metadata":
 			http.Redirect(w, r, "http://169.254.169.254/latest/meta-data/", http.StatusFound)
+		case "/redir-fakeip":
+			http.Redirect(w, r, "http://198.18.0.1:9090/configs", http.StatusFound)
 		default:
 			w.WriteHeader(http.StatusNotFound)
 		}
@@ -791,27 +830,51 @@ func TestClient_AllowedCIDRsSupportsFakeIPAndPreservesOtherSSRFGuards(t *testing
 		"http://169.254.169.254/latest/meta-data/",
 		"http://metadata-rebind.example/test",
 		srv.URL + "/redir-metadata",
+		srv.URL + "/redir-fakeip",
+		"http://198.18.0.1:9090/configs",
+		"http://[::ffff:198.18.0.1]:9090/configs",
 	} {
 		if _, err := cidrClient.ReadPage(ctx, web.ReadPageRequest{URL: blocked}); !errors.Is(err, web.ErrBlockedHost) {
 			t.Fatalf("ReadPage(%q) with limited CIDR allowlist err = %v, want ErrBlockedHost", blocked, err)
 		}
 	}
 
-	// Verify 198.18.0.0/15 exemption specifically unblocks 198.18.0.128 from ErrBlockedHost
-	// (connection fails with timeout/unreachable instead of SSRF block).
+	// Verify 198.18.0.0/15 exemption unblocks DNS-resolved public hostnames (Fake-IP pool)
+	// while still blocking bare 198.18.x.y IP literals and 302 redirects to bare Fake-IPs
+	// before any DNS lookup or dial attempt occurs.
+	var fakeIPLookupCalls atomic.Int32
 	fakeIPOnlyClient, err := web.NewClient(
 		web.WithProxyConfig(web.ProxyConfig{Direct: true}),
 		web.WithAllowedCIDRs("198.18.0.0/15"),
 		web.WithRequestTimeout(150*time.Millisecond),
 		web.WithLookupIP(func(_ context.Context, _ string) ([]netip.Addr, error) {
+			fakeIPLookupCalls.Add(1)
 			return []netip.Addr{netip.MustParseAddr("198.18.0.128")}, nil
 		}),
 	)
 	if err != nil {
 		t.Fatalf("NewClient(198.18.0.0/15): %v", err)
 	}
+	t.Cleanup(func() { _ = fakeIPOnlyClient.Close(ctx) })
+
+	for _, bareFakeIP := range []string{
+		"http://198.18.0.1:9090/configs",
+		"http://198.18.0.128/",
+		"http://[::ffff:198.18.0.1]:9090/configs",
+	} {
+		if _, err := fakeIPOnlyClient.ReadPage(ctx, web.ReadPageRequest{URL: bareFakeIP}); !errors.Is(err, web.ErrBlockedHost) {
+			t.Fatalf("bare Fake-IP literal %q with 198.18.0.0/15 allowlist err = %v, want ErrBlockedHost", bareFakeIP, err)
+		}
+	}
+	if fakeIPLookupCalls.Load() != 0 {
+		t.Fatalf("bare Fake-IP literals should be rejected before lookup/dial, got %d lookup calls", fakeIPLookupCalls.Load())
+	}
+
 	if _, err := fakeIPOnlyClient.ReadPage(ctx, web.ReadPageRequest{URL: "http://fakeip-exempt.example/"}); errors.Is(err, web.ErrBlockedHost) {
-		t.Fatalf("198.18.0.128 should be exempt from ErrBlockedHost when 198.18.0.0/15 is allowed, got %v", err)
+		t.Fatalf("198.18.0.128 via hostname DNS should be exempt from ErrBlockedHost when 198.18.0.0/15 is allowed, got %v", err)
+	}
+	if fakeIPLookupCalls.Load() == 0 {
+		t.Fatalf("expected DNS lookup to run for public hostname fakeip-exempt.example")
 	}
 }
 
