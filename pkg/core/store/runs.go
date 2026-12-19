@@ -840,6 +840,12 @@ func orderedMessagesBySeq(msgs []StoredMessage) []StoredMessage {
 }
 
 func applyMessageToolPairs(unmatched map[safeToolUseKey]int, m StoredMessage) {
+	// Align with model.TransformMessages: aborted or errored assistant messages from an
+	// interrupted stream never produce paired actions or tool_result rows, so any partial
+	// tool_use blocks they contain must not block subsequent safe boundaries or forks.
+	if m.Role == model.RoleAssistant && (m.StopReason == model.StopReasonAborted || m.StopReason == model.StopReasonError) {
+		return
+	}
 	for _, blk := range m.Content {
 		switch blk.Type {
 		case model.BlockTypeToolUse:

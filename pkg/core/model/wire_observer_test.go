@@ -680,3 +680,134 @@ func TestWireObserver_TransportBoundaryObservesRedirectsAndAuthMutatedBody(t *te
 		assertNoSecretLeak(t, events[0], "sk-signed-secret")
 	})
 }
+
+func TestWireObserver_ReplayProviderMatchesFourWireProtocolsAndLayerMap(t *testing.T) {
+	t.Parallel()
+
+	layerMapJSON := `[{"index":0,"layer":2,"role":"user","blocks":1},{"index":1,"layer":3,"role":"user","blocks":1}]`
+
+	t.Run("anthropic_messages_merges_adjacent_users_matching_layer_map", func(t *testing.T) {
+		t.Parallel()
+		replay := model.NewReplayProvider([]model.ReplayTurn{{
+			Events: []model.StreamEvent{
+				{Type: model.StreamEventTextDelta, Delta: "ok"},
+				{Type: model.StreamEventDone, StopReason: model.StopReasonStop},
+			},
+		}}, model.WithReplayName("anthropic"))
+
+		var events []model.WireRequestEvent
+		ctx := model.WithWireObserver(context.Background(), model.WireObserverFunc(func(_ context.Context, ev model.WireRequestEvent) {
+			events = append(events, ev)
+		}))
+
+		ch, err := replay.Stream(ctx, &model.GenerateRequest{
+			Model: model.ModelSpec{
+				Provider: "anthropic",
+				Model:    "claude-sonnet-4-5",
+				WireAPI:  model.WireAPIAnthropicMessages,
+				BaseURL:  "https://api.anthropic.com?api_key=sk-ant-replay-secret",
+			},
+			System: "Static L1",
+			Messages: []model.Message{
+				{Role: model.RoleUser, Content: []model.ContentBlock{{Type: model.BlockTypeText, Text: "Layer 2 summary"}}},
+				{Role: model.RoleUser, Content: []model.ContentBlock{{Type: model.BlockTypeText, Text: "Layer 3 first turn"}}},
+			},
+			Metadata: map[string]string{
+				model.MetadataKeyPurpose:  string(model.UsagePurposeMain),
+				model.MetadataKeyLayerMap: layerMapJSON,
+			},
+		})
+		if err != nil {
+			t.Fatalf("Stream err = %v", err)
+		}
+		_ = drainStreamEvents(t, ch)
+
+		if len(events) != 1 {
+			t.Fatalf("events = %d, want 1", len(events))
+		}
+		ev := events[0]
+		if ev.Metadata[model.MetadataKeyTransport] != "replay" {
+			t.Fatalf("transport metadata = %q, want replay", ev.Metadata[model.MetadataKeyTransport])
+		}
+		assertNoSecretLeak(t, ev, "sk-ant-replay-secret")
+
+		var body struct {
+			Messages []struct {
+				Role    string            `json:"role"`
+				Content []json.RawMessage `json:"content"`
+			} `json:"messages"`
+		}
+		if err := json.Unmarshal(ev.Body, &body); err != nil {
+			t.Fatalf("unmarshal anthropic body: %v (raw=%s)", err, string(ev.Body))
+		}
+		if len(body.Messages) != 1 || body.Messages[0].Role != "user" || len(body.Messages[0].Content) != 2 {
+			t.Fatalf("anthropic replay body messages = %+v, want 1 merged user message with 2 content blocks", body.Messages)
+		}
+	})
+
+	t.Run("openai_responses_google_gemini_openai_completions_and_empty_fallback", func(t *testing.T) {
+		t.Parallel()
+
+		cases := []struct {
+			name     string
+			wireAPI  model.WireAPI
+			wantKeys []string
+		}{
+			{name: "openai_responses", wireAPI: model.WireAPIOpenAIResponses, wantKeys: []string{"instructions", "input"}},
+			{name: "google_gemini", wireAPI: model.WireAPIGoogleGemini, wantKeys: []string{"systemInstruction", "contents"}},
+			{name: "openai_completions", wireAPI: model.WireAPIOpenAICompletions, wantKeys: []string{"messages", "stream"}},
+			{name: "empty_wire_api_fallback", wireAPI: "", wantKeys: []string{"system", "messages"}},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				t.Parallel()
+				replay := model.NewReplayProvider([]model.ReplayTurn{{
+					Events: []model.StreamEvent{
+						{Type: model.StreamEventTextDelta, Delta: "ok"},
+						{Type: model.StreamEventDone, StopReason: model.StopReasonStop},
+					},
+				}}, model.WithReplayName(tc.name))
+
+				var events []model.WireRequestEvent
+				ctx := model.WithWireObserver(context.Background(), model.WireObserverFunc(func(_ context.Context, ev model.WireRequestEvent) {
+					events = append(events, ev)
+				}))
+
+				ch, err := replay.Stream(ctx, &model.GenerateRequest{
+					Model: model.ModelSpec{
+						Provider: tc.name,
+						Model:    "demo-model",
+						WireAPI:  tc.wireAPI,
+						BaseURL:  "https://relay.example.com/v1?key=secret-replay-key",
+					},
+					System: "Static L1",
+					Messages: []model.Message{
+						{Role: model.RoleUser, Content: []model.ContentBlock{{Type: model.BlockTypeText, Text: "hello"}}},
+					},
+				})
+				if err != nil {
+					t.Fatalf("Stream err = %v", err)
+				}
+				_ = drainStreamEvents(t, ch)
+
+				if len(events) != 1 {
+					t.Fatalf("events = %d, want 1", len(events))
+				}
+				if events[0].Metadata[model.MetadataKeyTransport] != "replay" {
+					t.Fatalf("transport metadata = %q, want replay", events[0].Metadata[model.MetadataKeyTransport])
+				}
+				assertNoSecretLeak(t, events[0], "secret-replay-key")
+
+				var obj map[string]json.RawMessage
+				if err := json.Unmarshal(events[0].Body, &obj); err != nil {
+					t.Fatalf("unmarshal body: %v", err)
+				}
+				for _, k := range tc.wantKeys {
+					if _, ok := obj[k]; !ok {
+						t.Fatalf("%s body missing expected key %q; body=%s", tc.name, k, string(events[0].Body))
+					}
+				}
+			})
+		}
+	})
+}

@@ -1704,8 +1704,10 @@ func TestWatchdog_PostContextCompactionBudgetGuardrails(t *testing.T) {
 		if len(replay.Calls()) != 0 {
 			t.Fatalf("main provider called %d times, want 0 after compaction exhausted budget", len(replay.Calls()))
 		}
-		if out.UsageTotal.CallCount != 1 || out.UsageTotal.Cost.CostUSD == nil || math.Abs(*out.UsageTotal.Cost.CostUSD-0.02) > 1e-9 {
-			t.Fatalf("UsageTotal = %+v, want CallCount=1 CostUSD=0.02", out.UsageTotal)
+		if out.UsageTotal.CallCount != 1 || out.UsageTotal.Cost.CostUSD == nil ||
+			math.IsNaN(*out.UsageTotal.Cost.CostUSD) || math.IsInf(*out.UsageTotal.Cost.CostUSD, 0) ||
+			math.Abs(*out.UsageTotal.Cost.CostUSD-0.02) > 1e-9 {
+			t.Fatalf("UsageTotal = %+v, want CallCount=1 finite CostUSD=0.02", out.UsageTotal)
 		}
 		_ = sess
 	})
@@ -1812,6 +1814,94 @@ func TestWatchdog_PostContextCompactionBudgetGuardrails(t *testing.T) {
 		lastMsg := reqMsgs[len(reqMsgs)-1]
 		if lastMsg.Role != model.RoleUser || len(lastMsg.Content) == 0 || !strings.Contains(lastMsg.Content[0].Text, "unknown") {
 			t.Fatalf("expected Layer 4 unknown-cost warning injected into main request, got %+v", lastMsg)
+		}
+	})
+
+	t.Run("deduplicates_and_merges_layer4_unknown_cost_warn_across_before_step_and_after_context", func(t *testing.T) {
+		t.Parallel()
+
+		homeDir := t.TempDir()
+		st, err := store.Open(filepath.Join(homeDir, "state.db"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = st.Close() })
+		wd, err := reliability.NewWatchdog(reliability.WatchdogConfig{
+			Store:             st,
+			MaxBudgetUSD:      1.00,
+			UnknownCostPolicy: reliability.WatchdogUnknownCostWarn,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		unknownCompRec := model.NewUsageRecord(
+			model.UsagePurposeCompaction,
+			&model.Usage{UncachedInputTokens: 5000, OutputTokens: 100},
+			nil,
+		)
+		replay := model.NewReplayProvider([]model.ReplayTurn{{
+			Events: []model.StreamEvent{
+				{Type: model.StreamEventTextDelta, Delta: "ok"},
+				{Type: model.StreamEventDone, StopReason: model.StopReasonStop},
+			},
+		}}, model.WithReplayName("wd-replay"))
+		rt, err := core.New(
+			core.WithHome(homeDir),
+			core.WithStore(st),
+			core.WithLoopHooks(wd),
+			core.WithContextHooks(wdContextHookFunc(func(_ context.Context, _ core.ContextHookInput) (core.ContextContribution, error) {
+				return core.ContextContribution{
+					Layer4Entries:     []string{"env snapshot"},
+					ExtraUsageRecords: []model.UsageRecord{unknownCompRec},
+				}, nil
+			})),
+			core.WithProvider("*", replay),
+			core.WithModelSpec("wd-replay/test-model", spec),
+			core.WithDefaultModel("wd-replay/test-model"),
+		)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = rt.Close() }()
+
+		sess, run := wdCreateSessionAndRun(t, st, "dedup warn")
+		if _, err := st.AppendMessage(ctx, store.StoredMessage{
+			SessionID: sess.ID, Role: model.RoleUser,
+			Content: []model.ContentBlock{testkit.TextBlock("hello")},
+		}); err != nil {
+			t.Fatal(err)
+		}
+		// Seed Run.UsageTotal with prior unknown cost so BOTH BeforeStep and AfterContextBuild
+		// emit the WatchdogUnknownCostWarn notice on step 1.
+		run.UsageTotal.Add(unknownCompRec)
+		run, err = st.AcquireRunLease(ctx, run.ID, run.Epoch)
+		if err != nil {
+			t.Fatal(err)
+		}
+		run, err = st.UpdateRunProgress(ctx, run.ID, run.Epoch, 0, run.UsageTotal)
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		out, err := rt.ExecuteRun(ctx, run, core.RunExecOptions{})
+		if err != nil || out.Status != store.RunStatusCompleted {
+			t.Fatalf("ExecuteRun = (%+v, %v), want completed", out, err)
+		}
+		if len(replay.Calls()) != 1 {
+			t.Fatalf("calls = %d, want 1", len(replay.Calls()))
+		}
+		req := replay.Calls()[0].Request
+		// Expect exactly 2 messages: [Layer 3 "hello", single merged Layer 4 user message].
+		if len(req.Messages) != 2 {
+			t.Fatalf("messages count = %d, want 2 (no split second Layer 4 message): %+v", len(req.Messages), req.Messages)
+		}
+		layer4Text := req.Messages[1].Content[0].Text
+		if !strings.Contains(layer4Text, "env snapshot") {
+			t.Fatalf("Layer 4 missing env snapshot: %q", layer4Text)
+		}
+		if got := strings.Count(layer4Text, "[Watchdog Budget Notice]"); got != 1 {
+			t.Fatalf("Watchdog Budget Notice count = %d, want 1 (deduplicated); text=%q", got, layer4Text)
 		}
 	})
 }

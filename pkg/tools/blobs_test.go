@@ -745,7 +745,7 @@ func TestUnifiedBlobReader_SessionIsolationForkAndHandoffBoundaries(t *testing.T
 		Title:           "HandoffAllowed",
 		ParentSessionID: parent.ID,
 		ForkedUpToSeq:   0,
-		Metadata:        json.RawMessage(`{"handoff_up_to_seq":3}`),
+		Metadata:        json.RawMessage(fmt.Sprintf(`{"handoff_parent_session_id":%q,"handoff_up_to_seq":3}`, parent.ID)),
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -754,7 +754,7 @@ func TestUnifiedBlobReader_SessionIsolationForkAndHandoffBoundaries(t *testing.T
 		Title:           "HandoffBefore",
 		ParentSessionID: parent.ID,
 		ForkedUpToSeq:   0,
-		Metadata:        json.RawMessage(`{"handoff_up_to_seq":1}`),
+		Metadata:        json.RawMessage(fmt.Sprintf(`{"handoff_parent_session_id":%q,"handoff_up_to_seq":1}`, parent.ID)),
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -839,6 +839,8 @@ func TestUnifiedBlobReader_RejectsNonTerminalUnknownResolvedAndBlockedActions(t 
 		{Type: model.BlockTypeToolUse, ToolUseID: "tu_unk", ToolName: "bash", ToolInput: json.RawMessage(`{"command":"deploy"}`)},
 		{Type: model.BlockTypeToolUse, ToolUseID: "tu_blk", ToolName: "bash", ToolInput: json.RawMessage(`{"command":"rm -rf"}`)},
 		{Type: model.BlockTypeToolUse, ToolUseID: "tu_pnd", ToolName: "read", ToolInput: json.RawMessage(`{"path":"a.txt"}`)},
+		{Type: model.BlockTypeToolUse, ToolUseID: "tu_blk_ext", ToolName: "bash", ToolInput: json.RawMessage(`{"command":"huge-deny"}`)},
+		{Type: model.BlockTypeToolUse, ToolUseID: "tu_unk_ext", ToolName: "bash", ToolInput: json.RawMessage(`{"command":"huge-unk"}`)},
 	}
 	_, committed, err := st.CommitAssistantStepActions(ctx, store.CommitStepActionsParams{
 		RunID: run.ID, ExpectedEpoch: run.Epoch, StepNo: 1,
@@ -847,6 +849,8 @@ func TestUnifiedBlobReader_RejectsNonTerminalUnknownResolvedAndBlockedActions(t 
 			{ToolUseID: "tu_unk", ToolName: "bash", SideEffect: true, ArgsJSON: json.RawMessage(`{"command":"deploy"}`)},
 			{ToolUseID: "tu_blk", ToolName: "bash", SideEffect: true, ArgsJSON: json.RawMessage(`{"command":"rm -rf"}`)},
 			{ToolUseID: "tu_pnd", ToolName: "read", SideEffect: false, ArgsJSON: json.RawMessage(`{"path":"a.txt"}`)},
+			{ToolUseID: "tu_blk_ext", ToolName: "bash", SideEffect: true, ArgsJSON: json.RawMessage(`{"command":"huge-deny"}`)},
+			{ToolUseID: "tu_unk_ext", ToolName: "bash", SideEffect: true, ArgsJSON: json.RawMessage(`{"command":"huge-unk"}`)},
 		},
 	})
 	if err != nil {
@@ -865,10 +869,36 @@ func TestUnifiedBlobReader_RejectsNonTerminalUnknownResolvedAndBlockedActions(t 
 	}); err != nil {
 		t.Fatal(err)
 	}
-	// Transition action 1: pending -> BLOCKED (policy denied).
+	// Transition action 1: pending -> BLOCKED (inline policy denied).
 	if _, err := st.TransitionActionState(ctx, store.TransitionActionParams{
 		ActionID: committed[1].ID, ExpectedEpoch: run.Epoch, ToState: store.ActionStateBlocked,
 		ErrorMessage: "blocked by policy", ResultIsError: true,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	// Transition action 3: pending -> BLOCKED with externalized >64 KiB BlobPath (must still be rejected).
+	writeBlobFile(t, blobsDir, committed[3].ID+".txt", strings.Repeat("d", core.DefaultInlineActionResultBytes+128))
+	if _, err := st.TransitionActionState(ctx, store.TransitionActionParams{
+		ActionID: committed[3].ID, ExpectedEpoch: run.Epoch, ToState: store.ActionStateBlocked,
+		ErrorMessage: "huge policy deny", BlobPath: committed[3].ID + ".txt", ResultIsError: true,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	// Transition action 4: UNKNOWN with BlobPath -> manually resolved ACCEPTED (must still be rejected).
+	writeBlobFile(t, blobsDir, committed[4].ID+".txt", strings.Repeat("u", core.DefaultInlineActionResultBytes+128))
+	if _, err := st.TransitionActionState(ctx, store.TransitionActionParams{
+		ActionID: committed[4].ID, ExpectedEpoch: run.Epoch, ToState: store.ActionStateRunning,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.TransitionActionState(ctx, store.TransitionActionParams{
+		ActionID: committed[4].ID, ExpectedEpoch: run.Epoch, ToState: store.ActionStateUnknown,
+		ErrorMessage: "interrupted with partial blob", BlobPath: committed[4].ID + ".txt", ResultIsError: true,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.ResolveUnknownAction(ctx, store.ResolveUnknownActionParams{
+		ActionID: committed[4].ID, Decision: store.UnknownActionDecisionAccepted, Note: "manual ok",
 	}); err != nil {
 		t.Fatal(err)
 	}
@@ -893,12 +923,19 @@ func TestUnifiedBlobReader_RejectsNonTerminalUnknownResolvedAndBlockedActions(t 
 		t.Fatalf("manually resolved UNKNOWN action ReadBlob err = %v, want ErrBlobUnavailable", err)
 	}
 
-	// 3. BLOCKED and pending actions must also be rejected with ErrBlobUnavailable.
-	if _, err := reader.ReadBlob(ctx, tools.ReadBlobRequest{SessionID: sess.ID, ActionID: committed[1].ID}); !errors.Is(err, tools.ErrBlobUnavailable) {
-		t.Fatalf("BLOCKED action ReadBlob err = %v, want ErrBlobUnavailable", err)
-	}
-	if _, err := reader.ReadBlob(ctx, tools.ReadBlobRequest{SessionID: sess.ID, ActionID: committed[2].ID}); !errors.Is(err, tools.ErrBlobUnavailable) {
-		t.Fatalf("pending action ReadBlob err = %v, want ErrBlobUnavailable", err)
+	// 3. BLOCKED (both inline and externalized), pending, and externalized manually-resolved UNKNOWN must all be rejected.
+	for _, tc := range []struct {
+		name string
+		id   string
+	}{
+		{"inline_blocked", committed[1].ID},
+		{"pending", committed[2].ID},
+		{"externalized_blocked", committed[3].ID},
+		{"externalized_resolved_unknown", committed[4].ID},
+	} {
+		if _, err := reader.ReadBlob(ctx, tools.ReadBlobRequest{SessionID: sess.ID, ActionID: tc.id}); !errors.Is(err, tools.ErrBlobUnavailable) {
+			t.Fatalf("%s ReadBlob err = %v, want ErrBlobUnavailable", tc.name, err)
+		}
 	}
 
 	// 4. ReadTool surfaces error_code=blob_unavailable.
@@ -996,5 +1033,159 @@ func TestUnifiedBlobReader_Exact64KiBThresholdBoundary(t *testing.T) {
 	resOver, err := reader.ReadBlob(ctx, tools.ReadBlobRequest{SessionID: sess.ID, ActionID: actOver.ID, Offset: 1, Limit: 5})
 	if err != nil || resOver.TotalBytes != 65537 {
 		t.Fatalf("ReadBlob(65537B) = (%+v, %v), want TotalBytes=65537", resOver, err)
+	}
+}
+
+func TestUnifiedBlobReader_HandoffMultiHopAndEmptyForkIsolation(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+
+	tmp := t.TempDir()
+	blobsDir := filepath.Join(tmp, "blobs")
+	st, err := store.Open(filepath.Join(tmp, "state.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+
+	reg := core.NewRegistry()
+	if err := reg.Register(
+		&staticOutputTool{name: "early_t", output: "early-s1-evidence"},
+		&staticOutputTool{name: "late_t", output: "late-s1-secret"},
+		&staticOutputTool{name: "s2_t", output: "s2-evidence"},
+	); err != nil {
+		t.Fatal(err)
+	}
+	exec, err := core.NewActionExecutor(core.ActionExecutorConfig{
+		Store: st, Tools: reg, BlobsDir: blobsDir,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Helper to run one tool step inside a session and commit its paired tool_result.
+	runOneToolStep := func(sessID, toolName, toolUseID string) string {
+		t.Helper()
+		run, err := st.CreateRun(ctx, store.Run{SessionID: sessID, Status: store.RunStatusQueued})
+		if err != nil {
+			t.Fatal(err)
+		}
+		run, err = st.AcquireRunLease(ctx, run.ID, run.Epoch)
+		if err != nil {
+			t.Fatal(err)
+		}
+		tu := []model.ContentBlock{{Type: model.BlockTypeToolUse, ToolUseID: toolUseID, ToolName: toolName, ToolInput: json.RawMessage(`{}`)}}
+		prep, err := exec.PrepareStepActions(ctx, run, 1, tu)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, comm, err := st.CommitAssistantStepActions(ctx, store.CommitStepActionsParams{
+			RunID: run.ID, ExpectedEpoch: run.Epoch, StepNo: 1,
+			Message: store.StoredMessage{Role: model.RoleAssistant, StopReason: model.StopReasonToolUse, Content: tu},
+			Actions: prep,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		blks, err := exec.ExecuteStepActions(ctx, run, comm)
+		if err != nil {
+			t.Fatal(err)
+		}
+		step1 := 1
+		if _, err := st.CommitRunStep(ctx, store.CommitRunStepParams{
+			RunID: run.ID, ExpectedEpoch: run.Epoch, StepNo: &step1,
+			Messages: []store.StoredMessage{{
+				SessionID: sessID, RunID: run.ID, StepNo: 1,
+				Role: model.RoleToolResult, Content: blks,
+			}},
+			ToStatus:   store.RunStatusCompleted,
+			StopReason: model.StopReasonStop,
+		}); err != nil {
+			t.Fatal(err)
+		}
+		return comm[0].ID
+	}
+
+	// S1: pad seq=1..4, produce act_early at seq=5 (tool_result seq=6), pad seq=7, produce act_late at seq=8 (tool_result seq=9).
+	s1, err := st.CreateSession(ctx, store.Session{Title: "S1"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i := 1; i <= 4; i++ {
+		if _, err := st.AppendMessage(ctx, store.StoredMessage{
+			SessionID: s1.ID, Role: model.RoleUser,
+			Content: []model.ContentBlock{{Type: model.BlockTypeText, Text: fmt.Sprintf("pad-%d", i)}},
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	actEarly := runOneToolStep(s1.ID, "early_t", "tu_early") // seq=5..6
+	if _, err := st.AppendMessage(ctx, store.StoredMessage{
+		SessionID: s1.ID, Role: model.RoleUser,
+		Content: []model.ContentBlock{{Type: model.BlockTypeText, Text: "pad-7"}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	actLate := runOneToolStep(s1.ID, "late_t", "tu_late") // seq=8..9
+
+	// S2: /handoff from S1 at seq=6 (coordinate space resets: S2 seq=1 is handoff summary, seq=2..3 is act_s2).
+	s2, err := st.CreateSession(ctx, store.Session{
+		Title:           "S2-Handoff",
+		ParentSessionID: s1.ID,
+		ForkedUpToSeq:   0,
+		Metadata:        json.RawMessage(fmt.Sprintf(`{"handoff_parent_session_id":%q,"handoff_up_to_seq":6}`, s1.ID)),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.AppendMessage(ctx, store.StoredMessage{
+		SessionID: s2.ID, Role: model.RoleUser,
+		Content: []model.ContentBlock{{Type: model.BlockTypeText, Text: "handoff summary referencing blob://" + actEarly}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	actS2 := runOneToolStep(s2.ID, "s2_t", "tu_s2") // S2 seq=2..3
+
+	// Fork S3_keep (UpToSeq: 3) and S3_empty (UpToSeq: 0, which copies S2.Metadata verbatim).
+	s3Keep, err := st.ForkSession(ctx, store.ForkSessionParams{SourceSessionID: s2.ID, UpToSeq: 3})
+	if err != nil {
+		t.Fatalf("ForkSession(S2, 3): %v", err)
+	}
+	s3Empty, err := st.ForkSession(ctx, store.ForkSessionParams{SourceSessionID: s2.ID, UpToSeq: 0})
+	if err != nil {
+		t.Fatalf("ForkSession(S2, 0): %v", err)
+	}
+
+	reader := tools.NewUnifiedBlobReader(st, blobsDir)
+
+	// S3_keep (fork seq=3 in S2 -> handoff seq=6 in S1):
+	// - act_early (S1 seq=5 <= 6) MUST succeed despite S3's ForkedUpToSeq=3 < 5.
+	resEarly, err := reader.ReadBlob(ctx, tools.ReadBlobRequest{SessionID: s3Keep.ID, ActionID: actEarly})
+	if err != nil || resEarly.Content != "early-s1-evidence" {
+		t.Fatalf("S3_keep ReadBlob(act_early) = (%+v, %v), want early-s1-evidence", resEarly, err)
+	}
+	// - act_s2 (S2 seq=2 <= 3) MUST succeed.
+	resS2, err := reader.ReadBlob(ctx, tools.ReadBlobRequest{SessionID: s3Keep.ID, ActionID: actS2})
+	if err != nil || resS2.Content != "s2-evidence" {
+		t.Fatalf("S3_keep ReadBlob(act_s2) = (%+v, %v), want s2-evidence", resS2, err)
+	}
+	// - act_late (S1 seq=8 > 6) MUST be denied.
+	if _, err := reader.ReadBlob(ctx, tools.ReadBlobRequest{SessionID: s3Keep.ID, ActionID: actLate}); !errors.Is(err, tools.ErrNotFound) {
+		t.Fatalf("S3_keep ReadBlob(act_late) err = %v, want ErrNotFound", err)
+	}
+
+	// S3_empty (UpToSeq: 0): even though ForkSession copied S2's handoff metadata, handoff_parent_session_id (S1) != S3_empty.ParentSessionID (S2).
+	// Both act_early and act_s2 MUST be denied (fail-closed).
+	for _, tc := range []struct {
+		name string
+		id   string
+	}{
+		{"act_early", actEarly},
+		{"act_late", actLate},
+		{"act_s2", actS2},
+	} {
+		if _, err := reader.ReadBlob(ctx, tools.ReadBlobRequest{SessionID: s3Empty.ID, ActionID: tc.id}); !errors.Is(err, tools.ErrNotFound) {
+			t.Fatalf("S3_empty ReadBlob(%s) err = %v, want ErrNotFound", tc.name, err)
+		}
 	}
 }

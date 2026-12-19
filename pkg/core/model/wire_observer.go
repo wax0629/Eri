@@ -318,19 +318,7 @@ func emitReplayWireRequest(ctx context.Context, providerName string, req *Genera
 			redactions = append(redactions, metaRed...)
 		}
 
-		payload := replayWireBody{
-			Model:         req.Model.Model,
-			System:        req.System,
-			Messages:      TransformMessages(req.Messages, req.Model),
-			Tools:         req.Tools,
-			ThinkingLevel: req.ThinkingLevel,
-			MaxTokens:     req.MaxTokens,
-			Temperature:   clonePtr(req.Temperature),
-			StopSequences: cloneSlice(req.StopSequences),
-		}
-		if raw, err := json.Marshal(payload); err == nil {
-			ev.Body = raw
-		}
+		ev.Body = encodeReplayWireBody(ev.Provider, req)
 
 		if len(redactions) > 0 {
 			slices.Sort(redactions)
@@ -338,7 +326,53 @@ func emitReplayWireRequest(ctx context.Context, providerName string, req *Genera
 		}
 	}
 
+	if ev.Metadata == nil {
+		ev.Metadata = make(map[string]string, 1)
+	}
+	ev.Metadata[MetadataKeyTransport] = "replay"
+
 	obs.ObserveWireRequest(ctx, ev)
+}
+
+func encodeReplayWireBody(providerName string, req *GenerateRequest) []byte {
+	if req == nil {
+		return []byte("{}")
+	}
+	if req.Model.WireAPI.IsValid() && strings.TrimSpace(req.Model.Model) != "" {
+		target := req.Model.Clone()
+		var (
+			raw []byte
+			err error
+		)
+		switch target.WireAPI {
+		case WireAPIAnthropicMessages:
+			raw, err = buildAnthropicRequestBody(req)
+		case WireAPIOpenAICompletions:
+			raw, err = buildOpenAICompletionsBody(providerName, req, target, TransformMessages(req.Messages, target), target.Compat)
+		case WireAPIOpenAIResponses:
+			raw, err = buildOpenAIResponsesBody(providerName, req, target)
+		case WireAPIGoogleGemini:
+			raw, err = buildGeminiRequestBody(providerName, req, target)
+		}
+		if err == nil && len(raw) > 0 {
+			return raw
+		}
+	}
+
+	payload := replayWireBody{
+		Model:         req.Model.Model,
+		System:        req.System,
+		Messages:      TransformMessages(req.Messages, req.Model),
+		Tools:         req.Tools,
+		ThinkingLevel: req.ThinkingLevel,
+		MaxTokens:     req.MaxTokens,
+		Temperature:   clonePtr(req.Temperature),
+		StopSequences: cloneSlice(req.StopSequences),
+	}
+	if raw, err := json.Marshal(payload); err == nil {
+		return raw
+	}
+	return []byte("{}")
 }
 
 func sanitizeWireURL(raw string, authQueryKeys map[string]struct{}) (string, []string) {

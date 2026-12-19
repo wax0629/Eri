@@ -158,6 +158,9 @@ const (
 	// MessageLayerSpan entries describing the 4-layer attribution (Layer 2 / 3 / 4) and content-block
 	// counts of GenerateRequest.Messages for wire observers (never transmitted to LLM endpoints).
 	MetadataKeyLayerMap = "layer_map"
+	// MetadataKeyTransport is the conventional WireRequestEvent.Metadata key identifying
+	// non-HTTP synthetic transports (such as "replay" for ReplayProvider).
+	MetadataKeyTransport = "transport"
 
 	// UsagePurposeMain marks primary agent-loop inference calls included in main cache hit rate.
 	UsagePurposeMain UsagePurpose = "main"

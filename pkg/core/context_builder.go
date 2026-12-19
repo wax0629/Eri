@@ -254,7 +254,47 @@ func appendLayer4PromptsToRequest(req *model.GenerateRequest, spans []model.Mess
 	if req == nil || len(cleaned) == 0 {
 		return
 	}
-	msg := textUserMessage(strings.Join(cleaned, contextSectionSeparator))
+
+	// Preserve the single trailing Layer 4 user message invariant and deduplicate repeated
+	// notices (such as WatchdogUnknownCostWarn emitted in both BeforeStep and AfterContextBuild).
+	if len(spans) > 0 && spans[len(spans)-1].Layer == 4 && len(req.Messages) == len(spans) {
+		lastIdx := len(req.Messages) - 1
+		if req.Messages[lastIdx].Role == model.RoleUser &&
+			len(req.Messages[lastIdx].Content) > 0 &&
+			req.Messages[lastIdx].Content[0].Type == model.BlockTypeText {
+			existingText := req.Messages[lastIdx].Content[0].Text
+			seen := make(map[string]struct{})
+			for _, part := range strings.Split(existingText, contextSectionSeparator) {
+				if trimmed := strings.TrimSpace(part); trimmed != "" {
+					seen[trimmed] = struct{}{}
+				}
+			}
+			var additions []string
+			for _, p := range cleaned {
+				if _, dup := seen[p]; dup {
+					continue
+				}
+				seen[p] = struct{}{}
+				additions = append(additions, p)
+			}
+			if len(additions) == 0 {
+				return
+			}
+			req.Messages[lastIdx].Content[0].Text = existingText + contextSectionSeparator + strings.Join(additions, contextSectionSeparator)
+			return
+		}
+	}
+
+	seen := make(map[string]struct{}, len(cleaned))
+	unique := make([]string, 0, len(cleaned))
+	for _, p := range cleaned {
+		if _, dup := seen[p]; dup {
+			continue
+		}
+		seen[p] = struct{}{}
+		unique = append(unique, p)
+	}
+	msg := textUserMessage(strings.Join(unique, contextSectionSeparator))
 	updatedSpans := slices.Clone(spans)
 	updatedSpans = append(updatedSpans, model.MessageLayerSpan{
 		Index: len(req.Messages), Layer: 4, Role: msg.Role, BlockCount: len(msg.Content),

@@ -21,6 +21,10 @@ const (
 	// recording the inclusive parent-session message sequence boundary authorized for blob://
 	// readback by a /handoff child session when sessions.forked_up_to_seq is 0.
 	SessionMetadataKeyHandoffUpToSeq = "handoff_up_to_seq"
+	// SessionMetadataKeyHandoffParentSessionID binds handoff_up_to_seq strictly to the session's
+	// immediate parent_session_id so ForkSession(UpToSeq: 0) metadata copies cannot inherit
+	// Handoff readback authority into an empty child fork.
+	SessionMetadataKeyHandoffParentSessionID = "handoff_parent_session_id"
 
 	maxBlobLineageDepth = 64
 )
@@ -321,13 +325,25 @@ func (r *UnifiedBlobReader) authorizeActionAccess(ctx context.Context, requester
 			return fmt.Errorf("%w: blob %q not found", ErrNotFound, act.ID)
 		}
 
-		hopBound, ok := sessionParentAccessBound(sess)
-		if !ok {
-			return fmt.Errorf("%w: blob %q not found", ErrNotFound, act.ID)
-		}
-		if !hasBound || hopBound < effectiveBound {
+		hopKind, hopBound := sessionParentAccessHop(sess)
+		switch hopKind {
+		case lineageHopFork:
+			if !hasBound || hopBound < effectiveBound {
+				effectiveBound = hopBound
+				hasBound = true
+			}
+		case lineageHopHandoff:
+			// Handoff resets child sequence numbering starting at seq=1 (the handoff summary
+			// carrying ancestor blob:// pointers). Crossing a handoff hop requires descendant
+			// forks to retain at least seq=1, and switches the coordinate space to the parent's
+			// handoff_up_to_seq boundary.
+			if hasBound && effectiveBound < 1 {
+				return fmt.Errorf("%w: blob %q not found", ErrNotFound, act.ID)
+			}
 			effectiveBound = hopBound
 			hasBound = true
+		default:
+			return fmt.Errorf("%w: blob %q not found", ErrNotFound, act.ID)
 		}
 
 		parentID := sess.ParentSessionID
@@ -355,27 +371,43 @@ func (r *UnifiedBlobReader) authorizeActionAccess(ctx context.Context, requester
 	return fmt.Errorf("%w: blob %q not found", ErrNotFound, act.ID)
 }
 
-func sessionParentAccessBound(sess store.Session) (int64, bool) {
+type lineageHopKind uint8
+
+const (
+	lineageHopNone lineageHopKind = iota
+	lineageHopFork
+	lineageHopHandoff
+)
+
+func sessionParentAccessHop(sess store.Session) (lineageHopKind, int64) {
 	if sess.ForkedUpToSeq > 0 {
-		return sess.ForkedUpToSeq, true
+		return lineageHopFork, sess.ForkedUpToSeq
 	}
 	trimmed := bytes.TrimSpace(sess.Metadata)
 	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("{}")) || bytes.Equal(trimmed, []byte("null")) {
-		return 0, false
+		return lineageHopNone, 0
 	}
 	var meta map[string]json.RawMessage
 	if err := json.Unmarshal(trimmed, &meta); err != nil {
-		return 0, false
+		return lineageHopNone, 0
 	}
-	raw, ok := meta[SessionMetadataKeyHandoffUpToSeq]
+	rawParent, ok := meta[SessionMetadataKeyHandoffParentSessionID]
 	if !ok {
-		return 0, false
+		return lineageHopNone, 0
+	}
+	var boundParent string
+	if err := json.Unmarshal(rawParent, &boundParent); err != nil || strings.TrimSpace(boundParent) != sess.ParentSessionID {
+		return lineageHopNone, 0
+	}
+	rawSeq, ok := meta[SessionMetadataKeyHandoffUpToSeq]
+	if !ok {
+		return lineageHopNone, 0
 	}
 	var seq int64
-	if err := json.Unmarshal(raw, &seq); err != nil || seq <= 0 {
-		return 0, false
+	if err := json.Unmarshal(rawSeq, &seq); err != nil || seq <= 0 {
+		return lineageHopNone, 0
 	}
-	return seq, true
+	return lineageHopHandoff, seq
 }
 
 func (r *UnifiedBlobReader) readFromActionRecord(ctx context.Context, act store.Action, offset, limit int) (ReadBlobResult, error) {
@@ -384,6 +416,20 @@ func (r *UnifiedBlobReader) readFromActionRecord(ctx context.Context, act store.
 			ActionID: act.ID,
 			State:    act.State,
 			Reason:   "action has not reached a completed terminal state",
+		}
+	}
+	if act.State == store.ActionStateBlocked {
+		return ReadBlobResult{}, &BlobUnavailableError{
+			ActionID: act.ID,
+			State:    act.State,
+			Reason:   "blocked action has no original tool execution output",
+		}
+	}
+	if strings.TrimSpace(act.ResultMetadata["resolution_decision"]) != "" {
+		return ReadBlobResult{}, &BlobUnavailableError{
+			ActionID: act.ID,
+			State:    act.State,
+			Reason:   "manually resolved UNKNOWN action has no immutable original tool output",
 		}
 	}
 
@@ -402,21 +448,6 @@ func (r *UnifiedBlobReader) readFromActionRecord(ctx context.Context, act store.
 			return ReadBlobResult{}, err
 		}
 		return res, nil
-	}
-
-	if act.State == store.ActionStateBlocked {
-		return ReadBlobResult{}, &BlobUnavailableError{
-			ActionID: act.ID,
-			State:    act.State,
-			Reason:   "blocked action has no original tool execution output",
-		}
-	}
-	if strings.TrimSpace(act.ResultMetadata["resolution_decision"]) != "" {
-		return ReadBlobResult{}, &BlobUnavailableError{
-			ActionID: act.ID,
-			State:    act.State,
-			Reason:   "manually resolved UNKNOWN action has no immutable original tool output",
-		}
 	}
 
 	content := act.ResultContent

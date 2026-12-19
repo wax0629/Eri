@@ -1032,3 +1032,79 @@ func TestSafeMessageBoundaryPrimitives(t *testing.T) {
 	assertErrIs(t, st.ValidateForkBoundary(ctx, sess.ID, aMsg.Seq), store.ErrIncompleteStep)
 	assertErrIs(t, st.ValidateForkBoundary(ctx, "", 1), store.ErrInvalidInput)
 }
+
+func TestSafeMessageBoundaryAndFork_SkipsAbortedAndErroredPartialToolUse(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+
+	st := openTestStore(t)
+	sess, err := st.CreateSession(ctx, store.Session{Title: "AbortedStreamCutPoint"})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// seq=1: user prompt
+	if _, err := st.AppendMessage(ctx, store.StoredMessage{
+		SessionID: sess.ID, Role: model.RoleUser,
+		Content: []model.ContentBlock{{Type: model.BlockTypeText, Text: "turn 1"}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	// seq=2: aborted mid-stream assistant message carrying an incomplete tool_use (no actions, no tool_result).
+	if _, err := st.AppendMessage(ctx, store.StoredMessage{
+		SessionID: sess.ID, Role: model.RoleAssistant, StopReason: model.StopReasonAborted,
+		Content: []model.ContentBlock{{Type: model.BlockTypeToolUse, ToolUseID: "call_aborted", ToolName: "bash"}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	// seq=3: stream-errored assistant message carrying an incomplete tool_use (no actions, no tool_result).
+	if _, err := st.AppendMessage(ctx, store.StoredMessage{
+		SessionID: sess.ID, Role: model.RoleAssistant, StopReason: model.StopReasonError,
+		Content: []model.ContentBlock{{Type: model.BlockTypeToolUse, ToolUseID: "call_errored", ToolName: "read"}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	// seq=4: next turn user prompt
+	if _, err := st.AppendMessage(ctx, store.StoredMessage{
+		SessionID: sess.ID, Role: model.RoleUser,
+		Content: []model.ContentBlock{{Type: model.BlockTypeText, Text: "turn 2"}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	// seq=5..6: real tool_use + paired tool_result
+	if _, err := st.AppendMessage(ctx, store.StoredMessage{
+		SessionID: sess.ID, Role: model.RoleAssistant, StopReason: model.StopReasonToolUse, StepNo: 2,
+		Content: []model.ContentBlock{{Type: model.BlockTypeToolUse, ToolUseID: "call_ok", ToolName: "read"}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.AppendMessage(ctx, store.StoredMessage{
+		SessionID: sess.ID, Role: model.RoleToolResult, StepNo: 2,
+		Content: []model.ContentBlock{{Type: model.BlockTypeToolResult, ToolUseID: "call_ok", ToolName: "read", ToolOutput: "ok"}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	msgs, err := st.ListMessages(ctx, sess.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Slicing at seq=5 splits a real tool_use/tool_result pair -> MUST still fail.
+	assertErrIs(t, store.ValidateSafeMessageBoundary(msgs, 5), store.ErrIncompleteStep)
+	// Slicing at seq=6 includes the complete turn after aborted/errored turns -> MUST succeed.
+	if err := store.ValidateSafeMessageBoundary(msgs, 6); err != nil {
+		t.Fatalf("ValidateSafeMessageBoundary(6) err = %v, want nil", err)
+	}
+	gotSeq, ok := store.FindSafeBoundarySeq(msgs, 6)
+	if !ok || gotSeq != 6 {
+		t.Fatalf("FindSafeBoundarySeq(6) = (%d, %v), want (6, true)", gotSeq, ok)
+	}
+	// ForkSession at seq=6 must succeed rather than being permanently stuck at seq=1.
+	child, err := st.ForkSession(ctx, store.ForkSessionParams{SourceSessionID: sess.ID, UpToSeq: 6})
+	if err != nil {
+		t.Fatalf("ForkSession(UpToSeq: 6) err = %v, want nil", err)
+	}
+	if child.ForkedUpToSeq != 6 {
+		t.Fatalf("child.ForkedUpToSeq = %d, want 6", child.ForkedUpToSeq)
+	}
+}

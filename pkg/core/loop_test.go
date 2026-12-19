@@ -1453,18 +1453,19 @@ func TestExecuteRun_CompactionExtraUsageAccountingAndWireObserver(t *testing.T) 
 		t.Fatalf("ExecuteRun = (%+v, %v), want completed", out, err)
 	}
 
-	// Verify compaction + main counted once each, total cost = $0.1845, main cache hit rate = 100000/115000.
+	// Verify compaction + main counted once each, total cost = $0.1845, main cache hit rate = 100000/119000.
 	if out.UsageTotal.CallCount != 2 {
 		t.Fatalf("CallCount = %d, want 2", out.UsageTotal.CallCount)
 	}
-	if out.UsageTotal.Cost.Status != model.CostStatusExact || out.UsageTotal.Cost.CostUSD == nil ||
-		math.Abs(*out.UsageTotal.Cost.CostUSD-0.1845) > 1e-9 {
+	if out.UsageTotal.Cost.Status != model.CostStatusExact || out.UsageTotal.Cost.CostUSD == nil {
 		t.Fatalf("Cost = %+v, want exact $0.1845", out.UsageTotal.Cost)
 	}
+	assertFiniteNear(t, *out.UsageTotal.Cost.CostUSD, 0.1845, 1e-9)
 	wantHitRate := 100000.0 / 119000.0
-	if out.UsageTotal.MainCacheHitRate == nil || math.Abs(*out.UsageTotal.MainCacheHitRate-wantHitRate) > 1e-9 {
-		t.Fatalf("MainCacheHitRate = %v, want %.6f (compaction must not pollute main hit rate)", out.UsageTotal.MainCacheHitRate, wantHitRate)
+	if out.UsageTotal.MainCacheHitRate == nil {
+		t.Fatalf("MainCacheHitRate = nil, want %.6f", wantHitRate)
 	}
+	assertFiniteNear(t, *out.UsageTotal.MainCacheHitRate, wantHitRate, 1e-9)
 
 	// Verify persisted Run matches.
 	persisted, err := rt.Store().GetRun(ctx, out.ID)
@@ -1831,17 +1832,17 @@ func TestExecuteRun_CompactionUsagePersistedBeforeMainDispatchAndCrashRecovery(t
 	// 1. Verify pre-dispatch durable persistence (step not advanced, compaction $0.02 saved).
 	if inFlightRun.CurrentStep != 0 || inFlightRun.UsageTotal.CallCount != 1 ||
 		inFlightRun.UsageTotal.Cost.Status != model.CostStatusExact ||
-		inFlightRun.UsageTotal.Cost.CostUSD == nil ||
-		math.Abs(*inFlightRun.UsageTotal.Cost.CostUSD-0.02) > 1e-9 {
+		inFlightRun.UsageTotal.Cost.CostUSD == nil {
 		t.Fatalf("in-flight persisted run = %+v, want step=0 call_count=1 exact $0.02", inFlightRun)
 	}
+	assertFiniteNear(t, *inFlightRun.UsageTotal.Cost.CostUSD, 0.02, 1e-9)
 
 	// 2. Verify normal completion did NOT double-count compaction usage ($0.02 + $0.01 = $0.03, CallCount=2).
 	if completed.Status != store.RunStatusCompleted || completed.UsageTotal.CallCount != 2 ||
-		completed.UsageTotal.Cost.CostUSD == nil ||
-		math.Abs(*completed.UsageTotal.Cost.CostUSD-0.03) > 1e-9 {
+		completed.UsageTotal.Cost.CostUSD == nil {
 		t.Fatalf("completed run usage = %+v, want CallCount=2 CostUSD=0.03", completed.UsageTotal)
 	}
+	assertFiniteNear(t, *completed.UsageTotal.Cost.CostUSD, 0.03, 1e-9)
 
 	// 3. Reopen crash snapshot with a new Runtime and trigger orphan recovery:
 	// recovered failed Run must retain CallCount=1 and exact $0.02 compaction spend.
@@ -1862,8 +1863,8 @@ func TestExecuteRun_CompactionUsagePersistedBeforeMainDispatchAndCrashRecovery(t
 	}
 	if recoveredRun.UsageTotal.CallCount != 1 ||
 		recoveredRun.UsageTotal.Cost.Status != model.CostStatusExact ||
-		recoveredRun.UsageTotal.Cost.CostUSD == nil ||
-		math.Abs(*recoveredRun.UsageTotal.Cost.CostUSD-0.02) > 1e-9 {
+		recoveredRun.UsageTotal.Cost.CostUSD == nil {
 		t.Fatalf("recovered usage = %+v, want CallCount=1 CostStatus=exact CostUSD=0.02", recoveredRun.UsageTotal)
 	}
+	assertFiniteNear(t, *recoveredRun.UsageTotal.Cost.CostUSD, 0.02, 1e-9)
 }
