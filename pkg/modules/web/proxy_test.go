@@ -278,12 +278,19 @@ func TestClient_TrustedProxySupportsDefaultSearchAndPublicReadWhileEnforcingSSRF
 </body>
 </html>`
 
+	const exaMCPSSE = "event: message\n" +
+		`data: {"jsonrpc":"2.0","id":1,"result":{"content":[{"type":"text","text":"Title: Example Go Agent Guide\nURL: https://docs.example.com/guide\nPublished: 2026-01-01\nHighlights:\nProxied Exa MCP search works cleanly."}]}}` + "\n\n"
+
 	tlsOriginHandler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Content-Type", "text/html; charset=utf-8")
 		switch {
+		case r.URL.Path == "/mcp":
+			w.Header().Set("Content-Type", "text/event-stream")
+			_, _ = io.WriteString(w, exaMCPSSE)
 		case strings.HasPrefix(r.URL.Path, "/html"):
+			w.Header().Set("Content-Type", "text/html; charset=utf-8")
 			_, _ = io.WriteString(w, ddgHTML)
 		case r.URL.Path == "/guide":
+			w.Header().Set("Content-Type", "text/html; charset=utf-8")
 			_, _ = io.WriteString(w, `<html><head><title>Proxied HTTPS Guide</title></head><body><main><p>Fetched via trusted CONNECT proxy.</p></main></body></html>`)
 		case r.URL.Path == "/redir-public":
 			http.Redirect(w, r, "https://docs.example.com/guide", http.StatusFound)
@@ -346,12 +353,12 @@ func TestClient_TrustedProxySupportsDefaultSearchAndPublicReadWhileEnforcingSSRF
 	}
 	t.Cleanup(func() { _ = client.Close(ctx) })
 
-	// 1) Default keyless DuckDuckGo search (https://html.duckduckgo.com/html/) succeeds through proxy.
+	// 1) Default keyless search (Exa MCP -> DuckDuckGo fallback) succeeds via Exa MCP through proxy.
 	searchRes, err := client.Search(ctx, web.SearchRequest{Query: "eri go agent"})
 	if err != nil {
 		t.Fatalf("proxied default Search err = %v", err)
 	}
-	if searchRes.Provider != "duckduckgo" || len(searchRes.Hits) != 1 || searchRes.Hits[0].URL != "https://docs.example.com/guide" {
+	if searchRes.Provider != "exa-mcp" || len(searchRes.Hits) != 1 || searchRes.Hits[0].URL != "https://docs.example.com/guide" {
 		t.Fatalf("proxied Search res = %+v", searchRes)
 	}
 
@@ -699,10 +706,10 @@ func TestClient_ProcessEnvProxyPrecedenceAndDirectOverride(t *testing.T) {
 			t.Fatalf("ReadPage via HTTP_PROXY res = %+v", res)
 		}
 
-		// Default HTTPS search must attempt CONNECT html.duckduckgo.com:443 through HTTPS_PROXY.
+		// Default HTTPS auto search must attempt CONNECT mcp.exa.ai:443 first, then fall back to html.duckduckgo.com:443 through HTTPS_PROXY.
 		_, _ = client.Search(ctx, web.SearchRequest{Query: "eri"})
 		connects, https := fx.counts()
-		if len(https) != 1 || len(connects) != 1 || connects[0] != "html.duckduckgo.com:443" {
+		if len(https) != 1 || len(connects) != 2 || connects[0] != "mcp.exa.ai:443" || connects[1] != "html.duckduckgo.com:443" {
 			t.Fatalf("unexpected proxy traffic: connects=%v http=%v", connects, https)
 		}
 	})

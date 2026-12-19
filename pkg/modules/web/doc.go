@@ -1,6 +1,39 @@
 // Package web provides headless internet search, SSRF-hardened webpage fetching,
 // pure-stdlib HTML main-content extraction, and bounded LRU+TTL paginated page caching.
 //
+// # Built-in Search Providers & Auto Fallback Chain
+//
+// Client supports pluggable SearchProvider implementations as well as built-in HTTP search
+// providers configured via WithSearchConfig or SearchConfigFromEnv:
+//
+//   - SearchProviderAuto (default, or ERI_WEB_SEARCH_PROVIDER="" / "auto"): builds an ordered
+//     fallback chain from configured credentials/endpoints in priority order:
+//     Tavily (TAVILY_API_KEY) -> Brave (BRAVE_API_KEY) -> Exa REST API (EXA_API_KEY) ->
+//     SearXNG (SEARXNG_URL) -> generic JSON (ERI_WEB_SEARCH_ENDPOINT when SEARXNG_URL is unset),
+//     followed by the keyless fallback tail: Exa hosted MCP (https://mcp.exa.ai/mcp) -> DuckDuckGo HTML
+//     (https://html.duckduckgo.com/html/). ERI_WEB_SEARCH_ENDPOINT and ERI_WEB_SEARCH_API_KEY each
+//     bind to at most one provider so custom gateway overrides stay compatible and generic credentials
+//     are never sent to multiple origins.
+//   - On transient upstream failures only — HTTP 408/429/5xx, HTTP 202 anti-bot responses,
+//     ErrSearchUnavailable, per-request ErrTimeout (when caller context is still active),
+//     ErrUnreachable, or malformed upstream payloads — SearchProviderAuto automatically falls back
+//     to the next provider in the chain. Client/auth/policy errors (HTTP 400/401/403/404,
+//     ErrInvalidConfig, ErrInvalidURL, ErrBlockedHost, ErrTooManyRedirects, ErrBodyTooLarge, and
+//     caller context cancellation) fail fast without sending the query to fallback providers.
+//     SearchResult.Provider records the exact provider that served the hits (e.g. "tavily", "brave",
+//     "exa", "exa-mcp", "searxng", "json", "duckduckgo"). If every provider fails, Search returns
+//     an ErrSearchUnavailable error aggregating each provider's cause.
+//   - Explicit single providers (ERI_WEB_SEARCH_PROVIDER=tavily|brave|exa|exa-mcp|searxng|json|duckduckgo|disabled):
+//     execute strictly against the selected provider (or disabled) without silent fallback.
+//     When ERI_WEB_SEARCH_PROVIDER=exa is selected, Exa uses the official REST API
+//     (https://api.exa.ai/search with x-api-key) if EXA_API_KEY / ERI_WEB_SEARCH_API_KEY is set,
+//     and otherwise uses the keyless hosted MCP endpoint (https://mcp.exa.ai/mcp, JSON-RPC 2.0 over
+//     HTTP/streaming SSE). ERI_WEB_SEARCH_PROVIDER=exa-mcp explicitly pins keyless Exa MCP.
+//   - All search providers reuse Client's outbound proxy routing, per-provider isolated SSRF trust
+//     origins, per-request timeout, multi-hop cross-origin credential stripping (with cross-origin
+//     redirects refused for authenticated or non-GET requests), and response body byte caps. API keys
+//     are never written into error messages or logs, and no CAPTCHA bypass logic is used.
+//
 // # Outbound Proxy, System Proxy & SSRF Security Boundary
 //
 // By default (when no proxy is configured or active in the OS), Client connects directly

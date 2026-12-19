@@ -236,10 +236,13 @@ func WithSearchProvider(p SearchProvider) ClientOption {
 	}
 }
 
-// WithSearchConfig configures the built-in HTTP search provider (Tavily, Brave, SearXNG, generic JSON,
-// keyless DuckDuckGo HTML fallback, or disabled).
+// WithSearchConfig configures the built-in HTTP search provider (auto fallback chain, Tavily,
+// Brave, Exa API/MCP, SearXNG, generic JSON, keyless DuckDuckGo HTML, or disabled).
 func WithSearchConfig(sc SearchConfig) ClientOption {
 	cp := sc
+	if len(sc.Fallbacks) > 0 {
+		cp.Fallbacks = append([]SearchConfig(nil), sc.Fallbacks...)
+	}
 	return func(cfg *clientConfig) error {
 		cfg.searchConfig = &cp
 		return nil
@@ -301,8 +304,7 @@ func WithAllowedCIDRs(cidrs ...string) ClientOption {
 // bounded LRU+TTL paginated caching, and pluggable web search. It is safe for concurrent use.
 type Client struct {
 	httpClient           *http.Client
-	searchHTTPClient     *http.Client
-	searchTrusted        *trustedOrigin
+	extraHTTPClients     []*http.Client
 	hasProxy             bool
 	allowedCIDRs         []netip.Prefix
 	requestTimeout       time.Duration
@@ -311,6 +313,7 @@ type Client struct {
 	defaultPageMaxBytes  int
 	userAgent            string
 	allowPrivateNetworks bool
+	now                  func() time.Time
 	cache                *pageCache
 	searchProvider       SearchProvider
 }
@@ -318,7 +321,8 @@ type Client struct {
 // NewClient constructs a configured web Client. By default it enforces SSRF blocking on private,
 // loopback, link-local, and reserved addresses, caps redirects at DefaultMaxRedirects, caps response
 // bodies at DefaultMaxBodyBytes, caches extracted pages in a bounded LRU+TTL cache, and uses the
-// built-in keyless DuckDuckGo HTML search fallback unless another provider or SearchConfig is supplied.
+// built-in SearchProviderAuto fallback chain (keyless Exa MCP -> keyless DuckDuckGo HTML) unless
+// another provider or SearchConfig is supplied.
 //
 // Outbound proxy routing is resolved from WithProxyConfig / WithProxyURL when supplied, or otherwise
 // from process proxy environment variables (ERI_WEB_PROXY, HTTPS_PROXY, HTTP_PROXY, ALL_PROXY,
@@ -385,7 +389,6 @@ func NewClient(opts ...ClientOption) (*Client, error) {
 	httpClient := buildHTTPClient(cfg, nil)
 	c := &Client{
 		httpClient:           httpClient,
-		searchHTTPClient:     httpClient,
 		hasProxy:             rp != nil,
 		allowedCIDRs:         allowedCIDRs,
 		requestTimeout:       cfg.requestTimeout,
@@ -394,6 +397,7 @@ func NewClient(opts ...ClientOption) (*Client, error) {
 		defaultPageMaxBytes:  cfg.defaultPageMaxBytes,
 		userAgent:            cfg.userAgent,
 		allowPrivateNetworks: cfg.allowPrivateNetworks,
+		now:                  cfg.now,
 		cache: newPageCache(
 			cfg.cacheMaxEntries,
 			cfg.cacheMaxEntryBytes,
@@ -406,28 +410,45 @@ func NewClient(opts ...ClientOption) (*Client, error) {
 	if cfg.searchProvider != nil {
 		c.searchProvider = cfg.searchProvider
 	} else {
-		sc := SearchConfig{Provider: SearchProviderDuckDuckGo}
+		sc := SearchConfig{Provider: SearchProviderAuto}
 		if cfg.searchConfig != nil {
 			sc = *cfg.searchConfig
 		}
-		provider, err := buildSearchProvider(c, sc)
+		provider, err := buildSearchProvider(c, cfg, sc)
 		if err != nil {
 			return nil, err
 		}
 		c.searchProvider = provider
-		// Allow operator-configured explicit search endpoints (e.g. local/LAN/Tailscale SearXNG)
-		// on their exact origin while keeping ReadPage and cross-origin redirects strictly guarded.
-		if !cfg.allowPrivateNetworks && provider != nil {
-			if ep := strings.TrimSpace(sc.Endpoint); ep != "" {
-				if origin, originErr := parseTrustedOrigin(ep); originErr == nil {
-					c.searchTrusted = origin
-					c.searchHTTPClient = buildHTTPClient(cfg, origin)
-				}
-			}
-		}
 	}
 
 	return c, nil
+}
+
+func (c *Client) newSearchTransport(cfg *clientConfig, explicitEndpoint string) searchTransport {
+	st := searchTransport{client: c}
+	if cfg == nil || cfg.allowPrivateNetworks {
+		return st
+	}
+	ep := strings.TrimSpace(explicitEndpoint)
+	if ep == "" {
+		return st
+	}
+	origin, err := parseTrustedOrigin(ep)
+	if err != nil {
+		return st
+	}
+	hc := buildHTTPClient(cfg, origin)
+	c.extraHTTPClients = append(c.extraHTTPClients, hc)
+	st.httpClient = hc
+	st.trusted = origin
+	return st
+}
+
+func (c *Client) nowTime() time.Time {
+	if c != nil && c.now != nil {
+		return c.now()
+	}
+	return time.Now()
 }
 
 func newDefaultTransport(cfg *clientConfig, trusted *trustedOrigin) *http.Transport {
@@ -485,8 +506,10 @@ func (c *Client) Close(_ context.Context) error {
 	if c.httpClient != nil {
 		c.httpClient.CloseIdleConnections()
 	}
-	if c.searchHTTPClient != nil && c.searchHTTPClient != c.httpClient {
-		c.searchHTTPClient.CloseIdleConnections()
+	for _, hc := range c.extraHTTPClients {
+		if hc != nil && hc != c.httpClient {
+			hc.CloseIdleConnections()
+		}
 	}
 	if c.cache != nil {
 		c.cache.Clear()
@@ -605,6 +628,59 @@ type fetchedHTTPResponse struct {
 	Body        []byte
 }
 
+type searchTransport struct {
+	client     *Client
+	httpClient *http.Client
+	trusted    *trustedOrigin
+}
+
+func (t searchTransport) effectiveHTTPClient() *http.Client {
+	if t.httpClient != nil {
+		return t.httpClient
+	}
+	return t.client.httpClient
+}
+
+func (t searchTransport) doRequest(
+	ctx context.Context,
+	method string,
+	rawURL string,
+	reqBody io.Reader,
+	headers map[string]string,
+) (*fetchedHTTPResponse, error) {
+	return t.client.doBoundedRequestWithClient(ctx, t.effectiveHTTPClient(), t.trusted, method, rawURL, reqBody, headers, false, true)
+}
+
+func (t searchTransport) openStream(
+	ctx context.Context,
+	method string,
+	rawURL string,
+	reqBody io.Reader,
+	headers map[string]string,
+) (*openedHTTPResponse, error) {
+	return t.client.openBoundedRequest(ctx, t.effectiveHTTPClient(), t.trusted, method, rawURL, reqBody, headers, false, true)
+}
+
+type openedHTTPResponse struct {
+	Resp        *http.Response
+	FinalURL    string
+	ContentType string
+	ReqCtx      context.Context
+	Cancel      context.CancelFunc
+}
+
+func (o *openedHTTPResponse) Close() {
+	if o == nil {
+		return
+	}
+	if o.Resp != nil && o.Resp.Body != nil {
+		_ = o.Resp.Body.Close()
+	}
+	if o.Cancel != nil {
+		o.Cancel()
+	}
+}
+
 func (c *Client) doBoundedRequest(
 	ctx context.Context,
 	method string,
@@ -613,24 +689,10 @@ func (c *Client) doBoundedRequest(
 	headers map[string]string,
 	earlyContentCheck bool,
 ) (*fetchedHTTPResponse, error) {
-	return c.doBoundedRequestWithClient(ctx, c.httpClient, nil, method, rawURL, reqBody, headers, earlyContentCheck)
+	return c.doBoundedRequestWithClient(ctx, c.httpClient, nil, method, rawURL, reqBody, headers, earlyContentCheck, false)
 }
 
-func (c *Client) doSearchRequest(
-	ctx context.Context,
-	method string,
-	rawURL string,
-	reqBody io.Reader,
-	headers map[string]string,
-) (*fetchedHTTPResponse, error) {
-	hc := c.searchHTTPClient
-	if hc == nil {
-		hc = c.httpClient
-	}
-	return c.doBoundedRequestWithClient(ctx, hc, c.searchTrusted, method, rawURL, reqBody, headers, false)
-}
-
-func (c *Client) doBoundedRequestWithClient(
+func (c *Client) openBoundedRequest(
 	ctx context.Context,
 	hc *http.Client,
 	trusted *trustedOrigin,
@@ -639,7 +701,8 @@ func (c *Client) doBoundedRequestWithClient(
 	reqBody io.Reader,
 	headers map[string]string,
 	earlyContentCheck bool,
-) (*fetchedHTTPResponse, error) {
+	rejectAccepted202 bool,
+) (*openedHTTPResponse, error) {
 	parsedURL, _, err := validateHTTPURLWithTrust(rawURL, c.allowPrivateNetworks, trusted, c.allowedCIDRs)
 	if err != nil {
 		return nil, err
@@ -649,14 +712,19 @@ func (c *Client) doBoundedRequestWithClient(
 	var cancel context.CancelFunc
 	if c.requestTimeout > 0 {
 		reqCtx, cancel = context.WithTimeout(ctx, c.requestTimeout)
-		defer cancel()
 	}
 	if c.hasProxy {
 		reqCtx = withProxyRouteState(reqCtx)
 	}
+	if rejectAccepted202 && hasCustomSearchAuthHeader(headers) {
+		reqCtx = withBlockCrossOriginRedirect(reqCtx)
+	}
 
 	req, err := http.NewRequestWithContext(reqCtx, method, parsedURL.String(), reqBody)
 	if err != nil {
+		if cancel != nil {
+			cancel()
+		}
 		return nil, fmt.Errorf("%w: %w", ErrInvalidURL, err)
 	}
 	req.Header.Set("User-Agent", c.userAgent)
@@ -668,9 +736,11 @@ func (c *Client) doBoundedRequestWithClient(
 
 	resp, err := hc.Do(req)
 	if err != nil {
+		if cancel != nil {
+			cancel()
+		}
 		return nil, classifyTransportError(ctx, reqCtx, err)
 	}
-	defer func() { _ = resp.Body.Close() }()
 
 	finalURL := parsedURL.String()
 	if resp.Request != nil && resp.Request.URL != nil {
@@ -678,38 +748,87 @@ func (c *Client) doBoundedRequestWithClient(
 	}
 
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		_ = resp.Body.Close()
+		if cancel != nil {
+			cancel()
+		}
 		return nil, &HTTPStatusError{
 			StatusCode: resp.StatusCode,
 			Status:     resp.Status,
 			URL:        finalURL,
 		}
 	}
+	if rejectAccepted202 && resp.StatusCode == http.StatusAccepted {
+		_ = resp.Body.Close()
+		if cancel != nil {
+			cancel()
+		}
+		return nil, fmt.Errorf("%w: search endpoint returned HTTP 202 (%w)", ErrSearchUnavailable, &HTTPStatusError{
+			StatusCode: resp.StatusCode,
+			Status:     resp.Status,
+			URL:        finalURL,
+		})
+	}
 
 	ctHeader := resp.Header.Get("Content-Type")
 	if earlyContentCheck && ctHeader != "" {
 		mt, _, kind, hasHeader := classifyMediaType(ctHeader)
 		if hasHeader && kind == contentKindUnsupported {
+			_ = resp.Body.Close()
+			if cancel != nil {
+				cancel()
+			}
 			return nil, fmt.Errorf("%w: %q", ErrUnsupportedContentType, mt)
 		}
 	}
 
 	if resp.ContentLength > c.maxBodyBytes {
+		_ = resp.Body.Close()
+		if cancel != nil {
+			cancel()
+		}
 		return nil, fmt.Errorf("%w: content length %d exceeds limit %d bytes", ErrBodyTooLarge, resp.ContentLength, c.maxBodyBytes)
 	}
 
-	body, err := io.ReadAll(io.LimitReader(resp.Body, c.maxBodyBytes+1))
+	return &openedHTTPResponse{
+		Resp:        resp,
+		FinalURL:    finalURL,
+		ContentType: ctHeader,
+		ReqCtx:      reqCtx,
+		Cancel:      cancel,
+	}, nil
+}
+
+func (c *Client) doBoundedRequestWithClient(
+	ctx context.Context,
+	hc *http.Client,
+	trusted *trustedOrigin,
+	method string,
+	rawURL string,
+	reqBody io.Reader,
+	headers map[string]string,
+	earlyContentCheck bool,
+	rejectAccepted202 bool,
+) (*fetchedHTTPResponse, error) {
+	opened, err := c.openBoundedRequest(ctx, hc, trusted, method, rawURL, reqBody, headers, earlyContentCheck, rejectAccepted202)
 	if err != nil {
-		return nil, classifyTransportError(ctx, reqCtx, err)
+		return nil, err
+	}
+	defer opened.Close()
+
+	body, err := io.ReadAll(io.LimitReader(opened.Resp.Body, c.maxBodyBytes+1))
+	if err != nil {
+		return nil, classifyTransportError(ctx, opened.ReqCtx, err)
 	}
 	if int64(len(body)) > c.maxBodyBytes {
 		return nil, fmt.Errorf("%w: response body exceeds limit %d bytes", ErrBodyTooLarge, c.maxBodyBytes)
 	}
 
 	return &fetchedHTTPResponse{
-		StatusCode:  resp.StatusCode,
-		Status:      resp.Status,
-		FinalURL:    finalURL,
-		ContentType: ctHeader,
+		StatusCode:  opened.Resp.StatusCode,
+		Status:      opened.Resp.Status,
+		FinalURL:    opened.FinalURL,
+		ContentType: opened.ContentType,
 		Body:        body,
 	}, nil
 }

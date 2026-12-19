@@ -5,6 +5,7 @@ import (
 	"cmp"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/url"
@@ -28,7 +29,7 @@ const (
 	// DefaultDuckDuckGoBaseURL is the default keyless DuckDuckGo HTML search endpoint.
 	DefaultDuckDuckGoBaseURL = "https://html.duckduckgo.com/html/"
 
-	// EnvSearchProvider overrides the built-in web search provider name (tavily, brave, searxng, json, duckduckgo, disabled).
+	// EnvSearchProvider overrides the built-in web search provider name (auto, tavily, brave, exa, exa-mcp, searxng, json, duckduckgo, disabled).
 	EnvSearchProvider = "ERI_WEB_SEARCH_PROVIDER"
 	// EnvSearchEndpoint overrides the HTTP endpoint/base URL of the selected search provider.
 	EnvSearchEndpoint = "ERI_WEB_SEARCH_ENDPOINT"
@@ -41,6 +42,9 @@ const (
 	// EnvBraveAPIKey supplies the Brave Web Search subscription key read from the environment.
 	//nolint:gosec // Environment variable name constant, not a hardcoded credential.
 	EnvBraveAPIKey = "BRAVE_API_KEY"
+	// EnvExaAPIKey supplies the Exa Search API key read from the environment.
+	//nolint:gosec // Environment variable name constant, not a hardcoded credential.
+	EnvExaAPIKey = "EXA_API_KEY"
 	// EnvSearXNGURL supplies a self-hosted SearXNG base URL read from the environment.
 	EnvSearXNGURL = "SEARXNG_URL"
 )
@@ -49,12 +53,17 @@ const (
 type SearchProviderKind string
 
 const (
-	// SearchProviderAuto resolves the provider from SearchConfig credentials/endpoint, falling back to DuckDuckGo HTML.
+	// SearchProviderAuto constructs an ordered fallback chain from configured credentials/endpoints,
+	// followed by keyless Exa MCP and keyless DuckDuckGo HTML.
 	SearchProviderAuto SearchProviderKind = ""
 	// SearchProviderTavily uses the Tavily JSON POST search API.
 	SearchProviderTavily SearchProviderKind = "tavily"
 	// SearchProviderBrave uses the Brave Web Search JSON GET API.
 	SearchProviderBrave SearchProviderKind = "brave"
+	// SearchProviderExa uses the Exa official REST API when APIKey is configured, or keyless Exa MCP otherwise.
+	SearchProviderExa SearchProviderKind = "exa"
+	// SearchProviderExaMCP explicitly uses the keyless Exa hosted MCP endpoint (JSON-RPC over HTTP/SSE).
+	SearchProviderExaMCP SearchProviderKind = "exa-mcp"
 	// SearchProviderSearXNG uses a SearXNG JSON GET endpoint (?q=...&format=json).
 	SearchProviderSearXNG SearchProviderKind = "searxng"
 	// SearchProviderJSON uses a generic JSON GET search endpoint (?q=...&count=...).
@@ -68,10 +77,22 @@ const (
 // SearchConfig configures the built-in HTTP search backend selected by WithSearchConfig.
 type SearchConfig struct {
 	Provider     SearchProviderKind
-	Endpoint     string // Base URL override (e.g. local httptest.Server URL or self-hosted SearXNG).
-	APIKey       string // Optional API key for Tavily, Brave, or authenticated JSON endpoints.
-	HeaderName   string // Optional custom authentication header for SearchProviderJSON (default: Authorization).
-	HeaderPrefix string // Optional prefix prepended to APIKey in HeaderName (default: "Bearer " when HeaderName is empty).
+	Endpoint     string         // Base URL override (e.g. local httptest.Server URL or self-hosted SearXNG).
+	APIKey       string         // Optional API key for Tavily, Brave, Exa, or authenticated JSON endpoints.
+	HeaderName   string         // Optional custom authentication header for SearchProviderJSON (default: Authorization).
+	HeaderPrefix string         // Optional prefix prepended to APIKey in HeaderName (default: "Bearer " when HeaderName is empty).
+	Fallbacks    []SearchConfig // Optional ordered provider chain used only when Provider is SearchProviderAuto.
+}
+
+func defaultAutoFallbacks() []SearchConfig {
+	return []SearchConfig{
+		{Provider: SearchProviderExaMCP},
+		{Provider: SearchProviderDuckDuckGo},
+	}
+}
+
+func isAutoSearchProvider(kind SearchProviderKind) bool {
+	return kind == SearchProviderAuto || kind == "auto"
 }
 
 // SearchConfigFromEnv builds a SearchConfig from standard process environment variables.
@@ -82,7 +103,10 @@ func SearchConfigFromEnv() SearchConfig {
 // SearchConfigFromEnvWithLookup builds a SearchConfig using a custom environment lookup function.
 func SearchConfigFromEnvWithLookup(lookup func(string) string) SearchConfig {
 	if lookup == nil {
-		return SearchConfig{Provider: SearchProviderDuckDuckGo}
+		return SearchConfig{
+			Provider:  SearchProviderAuto,
+			Fallbacks: defaultAutoFallbacks(),
+		}
 	}
 	get := func(k string) string { return strings.TrimSpace(lookup(k)) }
 
@@ -91,6 +115,7 @@ func SearchConfigFromEnvWithLookup(lookup func(string) string) SearchConfig {
 	genericKey := get(EnvSearchAPIKey)
 	tavilyKey := get(EnvTavilyAPIKey)
 	braveKey := get(EnvBraveAPIKey)
+	exaKey := get(EnvExaAPIKey)
 	searxURL := get(EnvSearXNGURL)
 
 	switch rawProvider {
@@ -107,6 +132,17 @@ func SearchConfigFromEnvWithLookup(lookup func(string) string) SearchConfig {
 			Provider: SearchProviderBrave,
 			Endpoint: endpoint,
 			APIKey:   cmp.Or(genericKey, braveKey),
+		}
+	case SearchProviderExa:
+		return SearchConfig{
+			Provider: SearchProviderExa,
+			Endpoint: endpoint,
+			APIKey:   cmp.Or(genericKey, exaKey),
+		}
+	case SearchProviderExaMCP:
+		return SearchConfig{
+			Provider: SearchProviderExaMCP,
+			Endpoint: endpoint,
 		}
 	case SearchProviderSearXNG:
 		return SearchConfig{
@@ -125,18 +161,66 @@ func SearchConfigFromEnvWithLookup(lookup func(string) string) SearchConfig {
 			Provider: SearchProviderDuckDuckGo,
 			Endpoint: endpoint,
 		}
-	case SearchProviderAuto:
-		switch {
-		case tavilyKey != "":
-			return SearchConfig{Provider: SearchProviderTavily, Endpoint: endpoint, APIKey: tavilyKey}
-		case braveKey != "":
-			return SearchConfig{Provider: SearchProviderBrave, Endpoint: endpoint, APIKey: braveKey}
-		case searxURL != "":
-			return SearchConfig{Provider: SearchProviderSearXNG, Endpoint: searxURL, APIKey: genericKey}
-		case endpoint != "":
-			return SearchConfig{Provider: SearchProviderJSON, Endpoint: endpoint, APIKey: genericKey}
-		default:
-			return SearchConfig{Provider: SearchProviderDuckDuckGo}
+	case SearchProviderAuto, "auto":
+		chain := make([]SearchConfig, 0, 6)
+		// Bind ERI_WEB_SEARCH_ENDPOINT and ERI_WEB_SEARCH_API_KEY to at most one provider:
+		// preserve main's custom gateway override for the highest-priority keyed provider
+		// (Tavily -> Brave -> Exa), and never reuse a single generic API key across distinct origins.
+		endpointUsed := false
+		genericKeyUsed := false
+		consumeEndpoint := func() string {
+			if endpointUsed || endpoint == "" {
+				return ""
+			}
+			endpointUsed = true
+			return endpoint
+		}
+		consumeGenericKey := func() string {
+			if genericKeyUsed || genericKey == "" {
+				return ""
+			}
+			genericKeyUsed = true
+			return genericKey
+		}
+
+		if tavilyKey != "" {
+			chain = append(chain, SearchConfig{
+				Provider: SearchProviderTavily,
+				Endpoint: consumeEndpoint(),
+				APIKey:   tavilyKey,
+			})
+		}
+		if braveKey != "" {
+			chain = append(chain, SearchConfig{
+				Provider: SearchProviderBrave,
+				Endpoint: consumeEndpoint(),
+				APIKey:   braveKey,
+			})
+		}
+		if exaKey != "" {
+			chain = append(chain, SearchConfig{
+				Provider: SearchProviderExa,
+				Endpoint: consumeEndpoint(),
+				APIKey:   exaKey,
+			})
+		}
+		if searxURL != "" {
+			chain = append(chain, SearchConfig{
+				Provider: SearchProviderSearXNG,
+				Endpoint: searxURL,
+				APIKey:   consumeGenericKey(),
+			})
+		} else if ep := consumeEndpoint(); ep != "" {
+			chain = append(chain, SearchConfig{
+				Provider: SearchProviderJSON,
+				Endpoint: ep,
+				APIKey:   consumeGenericKey(),
+			})
+		}
+		chain = append(chain, defaultAutoFallbacks()...)
+		return SearchConfig{
+			Provider:  SearchProviderAuto,
+			Fallbacks: chain,
 		}
 	default:
 		// Preserve unrecognized provider names so NewClient reports ErrInvalidConfig explicitly.
@@ -183,6 +267,11 @@ type SearchProvider interface {
 	Search(ctx context.Context, req SearchRequest) ([]SearchHit, error)
 }
 
+type attributedSearchProvider interface {
+	SearchProvider
+	searchWithAttribution(ctx context.Context, req SearchRequest) (provider string, hits []SearchHit, err error)
+}
+
 // Search executes req through the configured SearchProvider, applies AllowedDomains / BlockedDomains
 // filtering and deduplication, clamps the result count, and returns traceable untrusted web results.
 func (c *Client) Search(ctx context.Context, req SearchRequest) (SearchResult, error) {
@@ -220,14 +309,25 @@ func (c *Client) Search(ctx context.Context, req SearchRequest) (SearchResult, e
 		fetchCount = min(maxResults*3, MaxSearchResults)
 	}
 
-	rawHits, err := c.searchProvider.Search(ctx, SearchRequest{
+	searchReq := SearchRequest{
 		SessionID:      req.SessionID,
 		Query:          query,
 		MaxResults:     fetchCount,
 		AllowedDomains: allowed,
 		BlockedDomains: blocked,
 		Recency:        recency,
-	})
+	}
+
+	var (
+		providerName string
+		rawHits      []SearchHit
+	)
+	if ap, ok := c.searchProvider.(attributedSearchProvider); ok {
+		providerName, rawHits, err = ap.searchWithAttribution(ctx, searchReq)
+	} else {
+		providerName = c.searchProvider.Name()
+		rawHits, err = c.searchProvider.Search(ctx, searchReq)
+	}
 	if err != nil {
 		return SearchResult{}, err
 	}
@@ -235,7 +335,7 @@ func (c *Client) Search(ctx context.Context, req SearchRequest) (SearchResult, e
 	filtered := filterAndTrimHits(rawHits, allowed, blocked, maxResults)
 	return SearchResult{
 		Query:       query,
-		Provider:    c.searchProvider.Name(),
+		Provider:    providerName,
 		Hits:        filtered,
 		SourceTrust: SourceTrustUntrustedExternalWeb,
 	}, nil
@@ -388,39 +488,98 @@ func containsSiteOperator(query string) bool {
 	}
 }
 
-func buildSearchProvider(c *Client, sc SearchConfig) (SearchProvider, error) {
+func buildSearchProvider(c *Client, cfg *clientConfig, sc SearchConfig) (SearchProvider, error) {
 	kind := SearchProviderKind(strings.ToLower(strings.TrimSpace(string(sc.Provider))))
-	if kind == SearchProviderAuto {
-		switch {
-		case sc.Endpoint != "" && sc.APIKey != "":
-			kind = SearchProviderJSON
-		case sc.Endpoint != "":
-			kind = SearchProviderSearXNG
-		default:
-			kind = SearchProviderDuckDuckGo
+	if isAutoSearchProvider(kind) {
+		var chainConfigs []SearchConfig
+		if len(sc.Fallbacks) > 0 {
+			chainConfigs = sc.Fallbacks
+		} else {
+			endpoint := strings.TrimSpace(sc.Endpoint)
+			apiKey := strings.TrimSpace(sc.APIKey)
+			switch {
+			case endpoint != "" && apiKey != "":
+				chainConfigs = append(chainConfigs, SearchConfig{
+					Provider:     SearchProviderJSON,
+					Endpoint:     endpoint,
+					APIKey:       apiKey,
+					HeaderName:   sc.HeaderName,
+					HeaderPrefix: sc.HeaderPrefix,
+				})
+			case endpoint != "":
+				chainConfigs = append(chainConfigs, SearchConfig{
+					Provider:     SearchProviderSearXNG,
+					Endpoint:     endpoint,
+					HeaderName:   sc.HeaderName,
+					HeaderPrefix: sc.HeaderPrefix,
+				})
+			}
+			chainConfigs = append(chainConfigs, defaultAutoFallbacks()...)
 		}
+
+		providers := make([]SearchProvider, 0, len(chainConfigs))
+		for _, entry := range chainConfigs {
+			entryKind := SearchProviderKind(strings.ToLower(strings.TrimSpace(string(entry.Provider))))
+			if isAutoSearchProvider(entryKind) || entryKind == SearchProviderDisabled {
+				return nil, fmt.Errorf("%w: fallback search entry must specify a concrete provider, got %q", ErrInvalidConfig, entry.Provider)
+			}
+			prov, err := buildSingleSearchProvider(c, cfg, entryKind, entry)
+			if err != nil {
+				return nil, err
+			}
+			providers = append(providers, prov)
+		}
+		if len(providers) == 1 {
+			return providers[0], nil
+		}
+		return &fallbackSearchProvider{providers: providers}, nil
 	}
+
+	return buildSingleSearchProvider(c, cfg, kind, sc)
+}
+
+func buildSingleSearchProvider(c *Client, cfg *clientConfig, kind SearchProviderKind, sc SearchConfig) (SearchProvider, error) {
+	if hasControlChar(sc.APIKey) {
+		return nil, fmt.Errorf("%w: search API key must not contain control characters", ErrInvalidConfig)
+	}
+	if hasControlChar(sc.HeaderName) || hasControlChar(sc.HeaderPrefix) {
+		return nil, fmt.Errorf("%w: search auth header configuration must not contain control characters", ErrInvalidConfig)
+	}
+
+	explicitEndpoint := strings.TrimSpace(sc.Endpoint)
 
 	switch kind {
 	case SearchProviderDisabled:
 		return nil, nil
 	case SearchProviderTavily:
 		return &tavilySearchProvider{
-			client:   c,
-			endpoint: cmp.Or(strings.TrimSpace(sc.Endpoint), DefaultTavilyEndpoint),
-			apiKey:   strings.TrimSpace(sc.APIKey),
+			transport: c.newSearchTransport(cfg, explicitEndpoint),
+			endpoint:  cmp.Or(explicitEndpoint, DefaultTavilyEndpoint),
+			apiKey:    strings.TrimSpace(sc.APIKey),
 		}, nil
 	case SearchProviderBrave:
 		return &braveSearchProvider{
-			client:   c,
-			endpoint: cmp.Or(strings.TrimSpace(sc.Endpoint), DefaultBraveEndpoint),
-			apiKey:   strings.TrimSpace(sc.APIKey),
+			transport: c.newSearchTransport(cfg, explicitEndpoint),
+			endpoint:  cmp.Or(explicitEndpoint, DefaultBraveEndpoint),
+			apiKey:    strings.TrimSpace(sc.APIKey),
+		}, nil
+	case SearchProviderExa:
+		return &exaSearchProvider{
+			transport: c.newSearchTransport(cfg, explicitEndpoint),
+			endpoint:  explicitEndpoint,
+			apiKey:    strings.TrimSpace(sc.APIKey),
+		}, nil
+	case SearchProviderExaMCP:
+		return &exaSearchProvider{
+			transport: c.newSearchTransport(cfg, explicitEndpoint),
+			endpoint:  explicitEndpoint,
+			forceMCP:  true,
 		}, nil
 	case SearchProviderSearXNG:
 		return &genericJSONSearchProvider{
 			name:         string(SearchProviderSearXNG),
-			client:       c,
-			endpoint:     strings.TrimSpace(sc.Endpoint),
+			transport:    c.newSearchTransport(cfg, explicitEndpoint),
+			endpoint:     explicitEndpoint,
 			apiKey:       strings.TrimSpace(sc.APIKey),
 			headerName:   strings.TrimSpace(sc.HeaderName),
 			headerPrefix: sc.HeaderPrefix,
@@ -429,28 +588,125 @@ func buildSearchProvider(c *Client, sc SearchConfig) (SearchProvider, error) {
 	case SearchProviderJSON:
 		return &genericJSONSearchProvider{
 			name:         string(SearchProviderJSON),
-			client:       c,
-			endpoint:     strings.TrimSpace(sc.Endpoint),
+			transport:    c.newSearchTransport(cfg, explicitEndpoint),
+			endpoint:     explicitEndpoint,
 			apiKey:       strings.TrimSpace(sc.APIKey),
 			headerName:   strings.TrimSpace(sc.HeaderName),
 			headerPrefix: sc.HeaderPrefix,
 		}, nil
 	case SearchProviderDuckDuckGo:
 		return &duckDuckGoHTMLProvider{
-			client:  c,
-			baseURL: cmp.Or(strings.TrimSpace(sc.Endpoint), DefaultDuckDuckGoBaseURL),
+			transport: c.newSearchTransport(cfg, explicitEndpoint),
+			baseURL:   cmp.Or(explicitEndpoint, DefaultDuckDuckGoBaseURL),
 		}, nil
 	default:
 		return nil, fmt.Errorf("%w: unsupported search provider %q", ErrInvalidConfig, sc.Provider)
 	}
 }
 
+// errUpstreamDecode marks malformed or schema-invalid responses returned by an upstream search provider.
+var errUpstreamDecode = errors.New("invalid upstream search response")
+
+type providerFailure struct {
+	provider string
+	err      error
+}
+
+type fallbackSearchError struct {
+	failures []providerFailure
+}
+
+func (e *fallbackSearchError) Error() string {
+	parts := make([]string, len(e.failures))
+	for i, f := range e.failures {
+		parts[i] = fmt.Sprintf("%s: %v", f.provider, f.err)
+	}
+	return fmt.Sprintf("%s: all %d search providers failed (%s)", ErrSearchUnavailable, len(e.failures), strings.Join(parts, "; "))
+}
+
+func (e *fallbackSearchError) Unwrap() []error {
+	errs := make([]error, 0, len(e.failures)+1)
+	errs = append(errs, ErrSearchUnavailable)
+	for _, f := range e.failures {
+		if f.err != nil {
+			errs = append(errs, f.err)
+		}
+	}
+	return errs
+}
+
+type fallbackSearchProvider struct {
+	providers []SearchProvider
+}
+
+func (p *fallbackSearchProvider) Name() string { return "auto" }
+
+func (p *fallbackSearchProvider) Search(ctx context.Context, req SearchRequest) ([]SearchHit, error) {
+	_, hits, err := p.searchWithAttribution(ctx, req)
+	return hits, err
+}
+
+func (p *fallbackSearchProvider) searchWithAttribution(ctx context.Context, req SearchRequest) (string, []SearchHit, error) {
+	failures := make([]providerFailure, 0, len(p.providers))
+	for _, prov := range p.providers {
+		if err := ctx.Err(); err != nil {
+			return "", nil, err
+		}
+		hits, err := prov.Search(ctx, req)
+		if err == nil {
+			return prov.Name(), hits, nil
+		}
+		if ctx.Err() != nil {
+			return "", nil, err
+		}
+		if !shouldFallbackSearchError(err) {
+			return "", nil, err
+		}
+		failures = append(failures, providerFailure{
+			provider: prov.Name(),
+			err:      err,
+		})
+	}
+	return "", nil, &fallbackSearchError{failures: failures}
+}
+
+func shouldFallbackSearchError(err error) bool {
+	if err == nil {
+		return false
+	}
+	// Never silently forward queries to fallback providers on configuration, URL, SSRF,
+	// redirect-policy, or body-size-limit errors.
+	if errors.Is(err, ErrInvalidConfig) ||
+		errors.Is(err, ErrInvalidURL) ||
+		errors.Is(err, ErrBlockedHost) ||
+		errors.Is(err, ErrTooManyRedirects) ||
+		errors.Is(err, ErrBodyTooLarge) {
+		return false
+	}
+	// Allowlist transient availability, anti-bot, transport, per-request timeout, and
+	// upstream malformed-payload failures.
+	if errors.Is(err, ErrSearchUnavailable) ||
+		errors.Is(err, ErrUnreachable) ||
+		errors.Is(err, ErrTimeout) ||
+		errors.Is(err, errUpstreamDecode) {
+		return true
+	}
+	var statusErr *HTTPStatusError
+	if errors.As(err, &statusErr) {
+		return statusErr.StatusCode == http.StatusTooManyRequests ||
+			statusErr.StatusCode == http.StatusRequestTimeout ||
+			statusErr.StatusCode == http.StatusAccepted ||
+			statusErr.StatusCode >= http.StatusInternalServerError
+	}
+	return false
+}
+
 // --- Built-in Tavily JSON provider ---
 
 type tavilySearchProvider struct {
-	client   *Client
-	endpoint string
-	apiKey   string
+	transport searchTransport
+	endpoint  string
+	apiKey    string
 }
 
 func (p *tavilySearchProvider) Name() string { return string(SearchProviderTavily) }
@@ -478,7 +734,7 @@ func (p *tavilySearchProvider) Search(ctx context.Context, req SearchRequest) ([
 	if err != nil {
 		return nil, fmt.Errorf("encode tavily search request: %w", err)
 	}
-	resp, err := p.client.doSearchRequest(ctx, http.MethodPost, p.endpoint, bytes.NewReader(bodyBytes), map[string]string{
+	resp, err := p.transport.doRequest(ctx, http.MethodPost, p.endpoint, bytes.NewReader(bodyBytes), map[string]string{
 		"Content-Type":  "application/json",
 		"Accept":        "application/json",
 		"Authorization": "Bearer " + p.apiKey,
@@ -507,9 +763,9 @@ func recencyToDays(recency string) int {
 // --- Built-in Brave JSON provider ---
 
 type braveSearchProvider struct {
-	client   *Client
-	endpoint string
-	apiKey   string
+	transport searchTransport
+	endpoint  string
+	apiKey    string
 }
 
 func (p *braveSearchProvider) Name() string { return string(SearchProviderBrave) }
@@ -530,7 +786,7 @@ func (p *braveSearchProvider) Search(ctx context.Context, req SearchRequest) ([]
 	}
 	u.RawQuery = q.Encode()
 
-	resp, err := p.client.doSearchRequest(ctx, http.MethodGet, u.String(), nil, map[string]string{
+	resp, err := p.transport.doRequest(ctx, http.MethodGet, u.String(), nil, map[string]string{
 		"Accept":               "application/json",
 		"X-Subscription-Token": p.apiKey,
 	})
@@ -559,7 +815,7 @@ func recencyToBraveFreshness(recency string) string {
 
 type genericJSONSearchProvider struct {
 	name         string
-	client       *Client
+	transport    searchTransport
 	endpoint     string
 	apiKey       string
 	headerName   string
@@ -608,7 +864,7 @@ func (p *genericJSONSearchProvider) Search(ctx context.Context, req SearchReques
 		headers[headerName] = prefix + p.apiKey
 	}
 
-	resp, err := p.client.doSearchRequest(ctx, http.MethodGet, u.String(), nil, headers)
+	resp, err := p.transport.doRequest(ctx, http.MethodGet, u.String(), nil, headers)
 	if err != nil {
 		return nil, err
 	}
@@ -645,7 +901,7 @@ type genericJSONEnvelope struct {
 func parseGenericJSONSearchResponse(body []byte) ([]SearchHit, error) {
 	var env genericJSONEnvelope
 	if err := json.Unmarshal(body, &env); err != nil {
-		return nil, fmt.Errorf("decode search JSON response: %w", err)
+		return nil, fmt.Errorf("%w: decode search JSON response: %w", errUpstreamDecode, err)
 	}
 	var raw []genericJSONHit
 	switch {
@@ -696,8 +952,8 @@ func parseGenericJSONSearchResponse(body []byte) ([]SearchHit, error) {
 // --- Built-in Keyless DuckDuckGo HTML/Lite fallback provider ---
 
 type duckDuckGoHTMLProvider struct {
-	client  *Client
-	baseURL string
+	transport searchTransport
+	baseURL   string
 }
 
 func (p *duckDuckGoHTMLProvider) Name() string { return string(SearchProviderDuckDuckGo) }
@@ -714,18 +970,11 @@ func (p *duckDuckGoHTMLProvider) Search(ctx context.Context, req SearchRequest) 
 	}
 	u.RawQuery = q.Encode()
 
-	resp, err := p.client.doSearchRequest(ctx, http.MethodGet, u.String(), nil, map[string]string{
+	resp, err := p.transport.doRequest(ctx, http.MethodGet, u.String(), nil, map[string]string{
 		"Accept": "text/html,application/xhtml+xml;q=0.9,*/*;q=0.1",
 	})
 	if err != nil {
 		return nil, err
-	}
-	if resp.StatusCode == http.StatusAccepted {
-		return nil, fmt.Errorf("%w: duckduckgo anti-bot challenge (%w)", ErrSearchUnavailable, &HTTPStatusError{
-			StatusCode: resp.StatusCode,
-			Status:     resp.Status,
-			URL:        resp.FinalURL,
-		})
 	}
 	htmlText := decodeTextBytes(resp.Body, "")
 	hits := parseDuckDuckGoHTML(htmlText)
