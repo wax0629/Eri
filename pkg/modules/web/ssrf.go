@@ -14,6 +14,10 @@ import (
 	"unicode/utf8"
 )
 
+// fakeIPBenchmarkPrefix is RFC 2544 (198.18.0.0/15), also commonly repurposed by local TUN proxies
+// (such as Clash / Mihomo / Surge) in Fake-IP DNS mode.
+var fakeIPBenchmarkPrefix = netip.MustParsePrefix("198.18.0.0/15")
+
 // extraBlockedPrefixes covers special-purpose IP ranges that are not flagged by IsPrivate or
 // !IsGlobalUnicast in all Go versions (e.g., CGNAT, TEST-NET, benchmarking, reserved, NAT64).
 var extraBlockedPrefixes = mustParsePrefixes([]string{
@@ -21,7 +25,7 @@ var extraBlockedPrefixes = mustParsePrefixes([]string{
 	"100.64.0.0/10",   // Shared Address Space / CGNAT (RFC 6598)
 	"192.0.0.0/24",    // IETF Protocol Assignments
 	"192.0.2.0/24",    // TEST-NET-1
-	"198.18.0.0/15",   // Benchmarking (RFC 2544)
+	"198.18.0.0/15",   // Benchmarking (RFC 2544) / common TUN Fake-IP pool
 	"198.51.100.0/24", // TEST-NET-2
 	"203.0.113.0/24",  // TEST-NET-3
 	"240.0.0.0/4",     // Reserved / Class E + limited broadcast
@@ -44,7 +48,29 @@ type trustedOrigin struct {
 }
 
 func normalizeHostname(hostname string) string {
-	return strings.ToLower(strings.TrimSuffix(strings.TrimSpace(hostname), "."))
+	h := strings.ToLower(strings.TrimSuffix(strings.TrimSpace(hostname), "."))
+	if ip, err := netip.ParseAddr(h); err == nil {
+		return ip.Unmap().String()
+	}
+	return h
+}
+
+func isLoopbackHost(hostname string) bool {
+	h := normalizeHostname(hostname)
+	if h == "localhost" || strings.HasSuffix(h, ".localhost") {
+		return true
+	}
+	if ip, err := netip.ParseAddr(h); err == nil {
+		return ip.Unmap().IsLoopback()
+	}
+	return false
+}
+
+func isFakeIPRange(ip netip.Addr) bool {
+	if !ip.IsValid() {
+		return false
+	}
+	return fakeIPBenchmarkPrefix.Contains(ip.Unmap())
 }
 
 func effectiveURLPort(u *url.URL) string {
@@ -58,7 +84,7 @@ func effectiveURLPort(u *url.URL) string {
 }
 
 func parseTrustedOrigin(rawURL string) (*trustedOrigin, error) {
-	parsed, _, err := validateHTTPURLWithTrust(rawURL, true, nil)
+	parsed, _, err := validateHTTPURLWithTrust(rawURL, true, nil, nil)
 	if err != nil {
 		return nil, err
 	}
@@ -93,11 +119,11 @@ func mustParsePrefixes(raw []string) []netip.Prefix {
 	return out
 }
 
-func validateHTTPURL(raw string, allowPrivate bool) (*url.URL, string, error) {
-	return validateHTTPURLWithTrust(raw, allowPrivate, nil)
+func validateHTTPURL(raw string, allowPrivate bool, allowedCIDRs []netip.Prefix) (*url.URL, string, error) {
+	return validateHTTPURLWithTrust(raw, allowPrivate, nil, allowedCIDRs)
 }
 
-func validateHTTPURLWithTrust(raw string, allowPrivate bool, trusted *trustedOrigin) (*url.URL, string, error) {
+func validateHTTPURLWithTrust(raw string, allowPrivate bool, trusted *trustedOrigin, allowedCIDRs []netip.Prefix) (*url.URL, string, error) {
 	if !utf8.ValidString(raw) {
 		return nil, "", fmt.Errorf("%w: URL must be valid UTF-8", ErrInvalidURL)
 	}
@@ -118,14 +144,14 @@ func validateHTTPURLWithTrust(raw string, allowPrivate bool, trusted *trustedOri
 	if err != nil {
 		return nil, "", fmt.Errorf("%w: %w", ErrInvalidURL, err)
 	}
-	if err := validateParsedHTTPURL(parsed, allowPrivate, trusted); err != nil {
+	if err := validateParsedHTTPURL(parsed, allowPrivate, trusted, allowedCIDRs); err != nil {
 		return nil, "", err
 	}
 	cacheKey := canonicalCacheURL(parsed)
 	return parsed, cacheKey, nil
 }
 
-func validateParsedHTTPURL(u *url.URL, allowPrivate bool, trusted *trustedOrigin) error {
+func validateParsedHTTPURL(u *url.URL, allowPrivate bool, trusted *trustedOrigin, allowedCIDRs []netip.Prefix) error {
 	if u == nil {
 		return fmt.Errorf("%w: URL is nil", ErrInvalidURL)
 	}
@@ -148,7 +174,7 @@ func validateParsedHTTPURL(u *url.URL, allowPrivate bool, trusted *trustedOrigin
 		}
 	}
 	u.Host = strings.ToLower(u.Host)
-	return checkHostAllowed(host, allowPrivate || trusted.matchesURL(u))
+	return checkHostAllowed(host, allowPrivate || trusted.matchesURL(u), allowedCIDRs)
 }
 
 func canonicalCacheURL(u *url.URL) string {
@@ -160,7 +186,7 @@ func canonicalCacheURL(u *url.URL) string {
 	return cp.String()
 }
 
-func checkHostAllowed(hostname string, allowPrivate bool) error {
+func checkHostAllowed(hostname string, allowPrivate bool, allowedCIDRs []netip.Prefix) error {
 	if allowPrivate {
 		return nil
 	}
@@ -175,11 +201,39 @@ func checkHostAllowed(hostname string, allowPrivate bool) error {
 		return fmt.Errorf("%w: host %q is local/internal", ErrBlockedHost, hostname)
 	}
 	if ip, err := netip.ParseAddr(h); err == nil {
-		if isBlockedAddr(ip) {
+		if isBlockedLiteralAddr(ip, allowedCIDRs) {
 			return fmt.Errorf("%w: IP address %s is not publicly routable", ErrBlockedHost, ip.Unmap())
 		}
 	}
 	return nil
+}
+
+// isBlockedLiteralAddr validates bare IP literals in URLs, redirect Location headers, and direct
+// IP dials. RFC 2544 / TUN Fake-IP addresses (198.18.0.0/15) are never exempted as bare IP literals
+// even when allowedCIDRs contains 198.18.0.0/15, preventing untrusted URLs or 302 redirects from
+// targeting the host TUN interface (e.g. 198.18.0.1:<port>) or cached Fake-IP slots.
+func isBlockedLiteralAddr(ip netip.Addr, allowedCIDRs []netip.Prefix) bool {
+	if !ip.IsValid() {
+		return true
+	}
+	unmapped := ip.Unmap()
+	if isFakeIPRange(unmapped) {
+		return true
+	}
+	return isBlockedAddrWithAllow(unmapped, allowedCIDRs)
+}
+
+func isBlockedAddrWithAllow(ip netip.Addr, allowedCIDRs []netip.Prefix) bool {
+	if !ip.IsValid() {
+		return true
+	}
+	unmapped := ip.Unmap()
+	for _, prefix := range allowedCIDRs {
+		if prefix.Contains(unmapped) {
+			return false
+		}
+	}
+	return isBlockedAddr(unmapped)
 }
 
 func isBlockedAddr(ip netip.Addr) bool {
@@ -205,7 +259,7 @@ func defaultLookupIP(ctx context.Context, host string) ([]netip.Addr, error) {
 	return net.DefaultResolver.LookupNetIP(ctx, "ip", host)
 }
 
-func newSafeDialContext(allowPrivate bool, trusted *trustedOrigin, dialTimeout time.Duration, lookup lookupIPFunc) func(ctx context.Context, network, addr string) (net.Conn, error) {
+func newSafeDialContext(allowPrivate bool, trusted *trustedOrigin, proxy *resolvedProxy, allowedCIDRs []netip.Prefix, dialTimeout time.Duration, lookup lookupIPFunc) func(ctx context.Context, network, addr string) (net.Conn, error) {
 	dialer := &net.Dialer{
 		Timeout:   dialTimeout,
 		KeepAlive: 30 * time.Second,
@@ -223,30 +277,28 @@ func newSafeDialContext(allowPrivate bool, trusted *trustedOrigin, dialTimeout t
 			return nil, fmt.Errorf("%w: invalid address %q: %w", ErrInvalidURL, addr, err)
 		}
 
+		// Trusted outbound proxy: when Transport.Proxy routed this request through a configured
+		// proxy server, allow dialing that exact proxy host:port (commonly loopback/LAN) without
+		// relaxing direct dial SSRF checks for bypassed/NO_PROXY targets or cross-origin redirects.
+		if proxy != nil {
+			if state := proxyRouteStateFromContext(ctx); state != nil {
+				if target := state.active.Load(); target != nil && target.matchesHostPort(host, port) {
+					return dialTrustedHostPort(ctx, dialer, customLookup, network, host, port)
+				}
+			}
+		}
+
 		// Operator-configured trusted search origin: allow dialing its exact host:port on private/loopback
 		// networks without relaxing SSRF blocking for any other host/port (including cross-origin redirects).
 		if trusted.matchesHostPort(host, port) {
-			if ip, parseErr := netip.ParseAddr(host); parseErr == nil {
-				return dialer.DialContext(ctx, network, net.JoinHostPort(ip.Unmap().String(), port))
-			}
-			if customLookup == nil {
-				return dialer.DialContext(ctx, network, addr)
-			}
-			addrs, lookupErr := customLookup(ctx, host)
-			if lookupErr != nil {
-				return nil, lookupErr
-			}
-			if len(addrs) == 0 {
-				return nil, fmt.Errorf("%w: host %q resolved to no IP addresses", ErrUnreachable, host)
-			}
-			return dialFirstAddr(ctx, dialer, network, port, addrs)
+			return dialTrustedHostPort(ctx, dialer, customLookup, network, host, port)
 		}
 
-		if err := checkHostAllowed(host, false); err != nil {
+		if err := checkHostAllowed(host, false, allowedCIDRs); err != nil {
 			return nil, err
 		}
 
-		// IP literal: checkHostAllowed already validated isBlockedAddr(ip); dial directly.
+		// IP literal: checkHostAllowed already validated isBlockedLiteralAddr(ip, allowedCIDRs); dial directly.
 		if ip, parseErr := netip.ParseAddr(host); parseErr == nil {
 			return dialer.DialContext(ctx, network, net.JoinHostPort(ip.Unmap().String(), port))
 		}
@@ -261,13 +313,39 @@ func newSafeDialContext(allowPrivate bool, trusted *trustedOrigin, dialTimeout t
 		}
 		validAddrs := make([]netip.Addr, 0, len(addrs))
 		for _, a := range addrs {
-			if isBlockedAddr(a) {
-				return nil, fmt.Errorf("%w: host %q resolved to blocked IP %s", ErrBlockedHost, host, a.Unmap())
+			if isBlockedAddrWithAllow(a, allowedCIDRs) {
+				unmapped := a.Unmap()
+				if isFakeIPRange(unmapped) {
+					return nil, fmt.Errorf(
+						"%w: host %q resolved to reserved/Fake-IP address %s (198.18.0.0/15); "+
+							"if using a local TUN proxy in Fake-IP mode, set %s / HTTPS_PROXY, "+
+							"set %s=198.18.0.0/15, or add the host to fake-ip-filter / switch DNS mode to redir-host",
+						ErrBlockedHost, host, unmapped, EnvProxy, EnvAllowCIDRs,
+					)
+				}
+				return nil, fmt.Errorf("%w: host %q resolved to blocked IP %s", ErrBlockedHost, host, unmapped)
 			}
 			validAddrs = append(validAddrs, a.Unmap())
 		}
 		return dialFirstAddr(ctx, dialer, network, port, validAddrs)
 	}
+}
+
+func dialTrustedHostPort(ctx context.Context, dialer *net.Dialer, customLookup lookupIPFunc, network, host, port string) (net.Conn, error) {
+	if ip, parseErr := netip.ParseAddr(host); parseErr == nil {
+		return dialer.DialContext(ctx, network, net.JoinHostPort(ip.Unmap().String(), port))
+	}
+	if customLookup == nil {
+		return dialer.DialContext(ctx, network, net.JoinHostPort(host, port))
+	}
+	addrs, lookupErr := customLookup(ctx, host)
+	if lookupErr != nil {
+		return nil, lookupErr
+	}
+	if len(addrs) == 0 {
+		return nil, fmt.Errorf("%w: host %q resolved to no IP addresses", ErrUnreachable, host)
+	}
+	return dialFirstAddr(ctx, dialer, network, port, addrs)
 }
 
 func dialFirstAddr(ctx context.Context, dialer *net.Dialer, network, port string, addrs []netip.Addr) (net.Conn, error) {
@@ -285,9 +363,9 @@ func dialFirstAddr(ctx context.Context, dialer *net.Dialer, network, port string
 	return nil, lastErr
 }
 
-func makeCheckRedirect(maxRedirects int, allowPrivate bool, trusted *trustedOrigin) func(req *http.Request, via []*http.Request) error {
+func makeCheckRedirect(maxRedirects int, allowPrivate bool, trusted *trustedOrigin, allowedCIDRs []netip.Prefix) func(req *http.Request, via []*http.Request) error {
 	return func(req *http.Request, via []*http.Request) error {
-		if err := validateParsedHTTPURL(req.URL, allowPrivate, trusted); err != nil {
+		if err := validateParsedHTTPURL(req.URL, allowPrivate, trusted, allowedCIDRs); err != nil {
 			return err
 		}
 		target := canonicalCacheURL(req.URL)
