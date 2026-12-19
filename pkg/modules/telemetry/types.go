@@ -339,8 +339,14 @@ type ListWireCallsFilter struct {
 	Purpose   string
 	Provider  string
 	Model     string
-	Limit     int
-	OrderDesc bool
+	// AfterCaptureSeq, when > 0, restricts results to capture_seq > AfterCaptureSeq
+	// (forward cursor pagination with OrderDesc=false). Negative values return ErrInvalidInput.
+	AfterCaptureSeq int64
+	// BeforeCaptureSeq, when > 0, restricts results to capture_seq < BeforeCaptureSeq
+	// (reverse cursor pagination with OrderDesc=true). Negative values return ErrInvalidInput.
+	BeforeCaptureSeq int64
+	Limit            int
+	OrderDesc        bool
 }
 
 // StorageStats summarizes persisted telemetry volume, deduplication hit metrics, and toggle state.

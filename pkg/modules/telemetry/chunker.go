@@ -252,19 +252,19 @@ func tryChunkJSONObject(body []byte, bodyHash string, wireAPI model.WireAPI, hin
 				if ok && len(elems) > 0 {
 					for i, elem := range elems {
 						role, elemType := extractMessageMeta(body[elem.start:elem.end])
-						if subField, subElems, matched := scanMessageSubBlocks(body, elem.start, elem.end); matched {
-							for j, sub := range subElems {
-								kind, layer, label, explicit := classifyMessagePart(wireAPI, i, j, role, elemType, body[sub.start:sub.end], hints)
+						if subSpans, matched := scanMessageSubBlocks(body, m.key, i, elem.start, elem.end); matched {
+							for _, sub := range subSpans {
+								kind, layer, label, explicit := classifyMessagePart(wireAPI, i, sub.partIndex, role, elemType, body[sub.start:sub.end], hints)
 								blocks = append(blocks, scannedBlock{
 									Layer:         layer,
 									Kind:          kind,
-									FieldPath:     fmt.Sprintf("%s[%d].%s[%d]", m.key, i, subField, j),
+									FieldPath:     sub.fieldPath,
 									Label:         label,
 									ContentType:   "application/json",
 									spanStart:     sub.start,
 									spanEnd:       sub.end,
 									msgIndex:      i,
-									partIndex:     j,
+									partIndex:     sub.partIndex,
 									msgRole:       role,
 									explicitLayer: explicit,
 								})
@@ -367,28 +367,109 @@ func extractMessageMeta(raw []byte) (string, string) {
 	return strings.TrimSpace(meta.Role), strings.TrimSpace(meta.Type)
 }
 
-func scanMessageSubBlocks(body []byte, objStart, objEnd int) (string, []jsonSpan, bool) {
+type messageSubBlockSpan struct {
+	fieldPath string
+	start     int
+	end       int
+	partIndex int
+}
+
+func isMessageEnvelopeField(key string, val []byte) bool {
+	switch key {
+	case "role", "type", "id", "status", "phase", "name", "tool_call_id", "call_id", "cache_control":
+		return true
+	}
+	trimmed := bytes.TrimSpace(val)
+	return len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) || bytes.Equal(trimmed, []byte(`""`)) || bytes.Equal(trimmed, []byte("[]"))
+}
+
+func scanMessageSubBlocks(body []byte, arrayKey string, msgIdx, objStart, objEnd int) ([]messageSubBlockSpan, bool) {
 	if objStart >= objEnd || body[objStart] != '{' {
-		return "", nil, false
+		return nil, false
 	}
 	members, ok := scanJSONObjectMembers(body, objStart, objEnd)
-	if !ok {
-		return "", nil, false
+	if !ok || len(members) == 0 {
+		return nil, false
 	}
+
+	hasArrayContent := false
+	payloadMembers := 0
 	for _, m := range members {
-		if m.key != "content" && m.key != "parts" {
+		val := body[m.valStart:m.valEnd]
+		if isMessageEnvelopeField(m.key, val) {
 			continue
 		}
-		if m.valStart >= m.valEnd || body[m.valStart] != '[' {
-			continue
+		payloadMembers++
+		if (m.key == "content" || m.key == "parts") && len(val) > 0 && val[0] == '[' {
+			if elems, ok := scanJSONArrayElements(body, m.valStart, m.valEnd); ok && len(elems) > 0 {
+				hasArrayContent = true
+			}
 		}
-		elems, ok := scanJSONArrayElements(body, m.valStart, m.valEnd)
-		if !ok || len(elems) == 0 {
-			continue
-		}
-		return m.key, elems, true
 	}
-	return "", nil, false
+	if !hasArrayContent && payloadMembers < 2 {
+		return nil, false
+	}
+
+	spans := make([]messageSubBlockSpan, 0, len(members))
+	for _, m := range members {
+		val := body[m.valStart:m.valEnd]
+		if isMessageEnvelopeField(m.key, val) {
+			continue
+		}
+		switch m.key {
+		case "content", "parts":
+			if len(val) > 0 && val[0] == '[' {
+				if elems, ok := scanJSONArrayElements(body, m.valStart, m.valEnd); ok && len(elems) > 0 {
+					for j, sub := range elems {
+						spans = append(spans, messageSubBlockSpan{
+							fieldPath: fmt.Sprintf("%s[%d].%s[%d]", arrayKey, msgIdx, m.key, j),
+							start:     sub.start,
+							end:       sub.end,
+							partIndex: j,
+						})
+					}
+					continue
+				}
+			}
+			spans = append(spans, messageSubBlockSpan{
+				fieldPath: fmt.Sprintf("%s[%d].%s", arrayKey, msgIdx, m.key),
+				start:     m.valStart,
+				end:       m.valEnd,
+				partIndex: -1,
+			})
+		case "tool_calls":
+			if len(val) > 0 && val[0] == '[' {
+				if elems, ok := scanJSONArrayElements(body, m.valStart, m.valEnd); ok && len(elems) > 0 {
+					for k, sub := range elems {
+						spans = append(spans, messageSubBlockSpan{
+							fieldPath: fmt.Sprintf("%s[%d].tool_calls[%d]", arrayKey, msgIdx, k),
+							start:     sub.start,
+							end:       sub.end,
+							partIndex: -1,
+						})
+					}
+					continue
+				}
+			}
+			spans = append(spans, messageSubBlockSpan{
+				fieldPath: fmt.Sprintf("%s[%d].tool_calls", arrayKey, msgIdx),
+				start:     m.valStart,
+				end:       m.valEnd,
+				partIndex: -1,
+			})
+		default:
+			spans = append(spans, messageSubBlockSpan{
+				fieldPath: fmt.Sprintf("%s[%d].%s", arrayKey, msgIdx, m.key),
+				start:     m.valStart,
+				end:       m.valEnd,
+				partIndex: -1,
+			})
+		}
+	}
+	if len(spans) == 0 {
+		return nil, false
+	}
+	return spans, true
 }
 
 func classifyMessagePart(wireAPI model.WireAPI, msgIdx, partIdx int, msgRole, msgType string, raw []byte, hints *LayerHints) (BlockKind, ContextLayer, string, bool) {

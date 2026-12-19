@@ -245,7 +245,7 @@ func (r *Recorder) SetDetailCaptureEnabled(ctx context.Context, enabled bool) er
 	if err := c.Err(); err != nil {
 		return err
 	}
-	if r.unmigratedReadOnly {
+	if r.store.ReadOnly() {
 		return store.ErrReadOnly
 	}
 
@@ -288,7 +288,7 @@ func (r *Recorder) RecordWireCall(ctx context.Context, in WireCallInput) (Record
 	if err := r.acquireOp(); err != nil {
 		return RecordResult{}, err
 	}
-	if r.unmigratedReadOnly {
+	if r.store.ReadOnly() {
 		r.releaseOp()
 		return RecordResult{}, store.ErrReadOnly
 	}
@@ -322,7 +322,7 @@ func (r *Recorder) RecordWireCall(ctx context.Context, in WireCallInput) (Record
 	cleanProvider, providerNotes := sanitizeTextField("provider", normalized.Provider, secrets)
 	cleanModel, modelNotes := sanitizeTextField("model", normalized.Model, secrets)
 	cleanPurpose, purposeNotes := sanitizeTextField("purpose", normalized.Purpose, secrets)
-	cleanMethod, methodNotes := sanitizeTextField("method", normalized.Method, secrets)
+	cleanMethod, methodNotes := sanitizeMethod(normalized.Method, secrets)
 	cleanWireAPI, wireAPINotes := sanitizeTextField("wire_api", string(normalized.WireAPI), secrets)
 	normalized.Provider = cleanProvider
 	normalized.Model = cleanModel
@@ -334,6 +334,7 @@ func (r *Recorder) RecordWireCall(ctx context.Context, in WireCallInput) (Record
 	cleanURL, urlNotes := sanitizeURL(normalized.URL, secrets)
 	cleanMeta, metaNotes := sanitizeMetadata(normalized.Metadata, secrets)
 	cleanBody, bodyNotes := sanitizeBody(normalized.Body, secrets)
+	cleanHints := sanitizeLayerHints(normalized.LayerHints, secrets)
 
 	fieldNotes := slices.Concat(providerNotes, modelNotes, purposeNotes, methodNotes, wireAPINotes)
 	notes := collectRedactionNotes(
@@ -346,7 +347,7 @@ func (r *Recorder) RecordWireCall(ctx context.Context, in WireCallInput) (Record
 		normalized.MissingFields,
 		normalized.RedactedFields,
 	)
-	chunked := chunkWireBody(cleanBody, normalized.WireAPI, normalized.LayerHints, r.tokenEstimator)
+	chunked := chunkWireBody(cleanBody, normalized.WireAPI, cleanHints, r.tokenEstimator)
 
 	headersJSON, err := marshalJSONNoEscape(cleanHeaders)
 	if err != nil {
@@ -391,7 +392,7 @@ func (r *Recorder) RecordWireCall(ctx context.Context, in WireCallInput) (Record
 			return err
 		}
 
-		blockVersions, diff := computeVersionsAndDiff(normalized, chunked, prev)
+		blockVersions, diff := computeVersionsAndDiff(normalized, chunked, prev, secrets)
 		diffJSON, err := marshalJSONNoEscape(diff)
 		if err != nil {
 			return fmt.Errorf("marshal request diff: %w", err)
@@ -551,6 +552,12 @@ func (r *Recorder) ListWireCalls(ctx context.Context, filter ListWireCallsFilter
 	if filter.StepNo != nil && *filter.StepNo < 0 {
 		return nil, fmt.Errorf("%w: step_no must be >= 0, got %d", ErrInvalidInput, *filter.StepNo)
 	}
+	if filter.AfterCaptureSeq < 0 {
+		return nil, fmt.Errorf("%w: after_capture_seq must be >= 0, got %d", ErrInvalidInput, filter.AfterCaptureSeq)
+	}
+	if filter.BeforeCaptureSeq < 0 {
+		return nil, fmt.Errorf("%w: before_capture_seq must be >= 0, got %d", ErrInvalidInput, filter.BeforeCaptureSeq)
+	}
 	c := ctxOrBG(ctx)
 	if err := c.Err(); err != nil {
 		return nil, err
@@ -586,6 +593,14 @@ func (r *Recorder) ListWireCalls(ctx context.Context, filter ListWireCallsFilter
 	if s := strings.TrimSpace(filter.Model); s != "" {
 		conds = append(conds, `model = ?`)
 		args = append(args, s)
+	}
+	if filter.AfterCaptureSeq > 0 {
+		conds = append(conds, `capture_seq > ?`)
+		args = append(args, filter.AfterCaptureSeq)
+	}
+	if filter.BeforeCaptureSeq > 0 {
+		conds = append(conds, `capture_seq < ?`)
+		args = append(args, filter.BeforeCaptureSeq)
 	}
 	if len(conds) > 0 {
 		qb.WriteString(` WHERE `)
@@ -870,7 +885,7 @@ func (r *Recorder) DeleteSessionCalls(ctx context.Context, sessionID string) (De
 	if err := c.Err(); err != nil {
 		return DeleteSessionResult{}, err
 	}
-	if r.unmigratedReadOnly {
+	if r.store.ReadOnly() {
 		return DeleteSessionResult{}, store.ErrReadOnly
 	}
 
@@ -909,7 +924,7 @@ func (r *Recorder) PruneOrphanChunks(ctx context.Context) (int64, error) {
 	if err := c.Err(); err != nil {
 		return 0, err
 	}
-	if r.unmigratedReadOnly {
+	if r.store.ReadOnly() {
 		return 0, store.ErrReadOnly
 	}
 
@@ -1211,7 +1226,7 @@ func loadPreviousSessionCallTx(ctx context.Context, tx *sql.Tx, sessionID string
 	return snap, nil
 }
 
-func computeVersionsAndDiff(in WireCallInput, chunked chunkedBody, prev *previousCallSnapshot) ([]int, RequestDiff) {
+func computeVersionsAndDiff(in WireCallInput, chunked chunkedBody, prev *previousCallSnapshot, secrets []string) ([]int, RequestDiff) {
 	versions := make([]int, len(chunked.Blocks))
 	diff := RequestDiff{
 		IsRetry: in.Attempt > 1,
@@ -1257,6 +1272,15 @@ func computeVersionsAndDiff(in WireCallInput, chunked chunkedBody, prev *previou
 
 	// Compare wire parameters by full content SHA-256 hash so changes beyond the 256-byte
 	// preview are never missed and identical multi-byte UTF-8 previews never false-positive.
+	// Re-sanitize historical prev.Params previews with current active secrets so rotated/newly
+	// registered secrets never leak back into new request_diff_json records.
+	scrubFrom := func(s string) string {
+		if s == "" || len(secrets) == 0 {
+			return s
+		}
+		clean, _ := scrubBodyText(s, secrets)
+		return clean
+	}
 	paramChanges := make(map[string]ParamChange)
 	for k, toPreview := range chunked.Params {
 		fromPreview, existed := prev.Params[k]
@@ -1268,17 +1292,17 @@ func computeVersionsAndDiff(in WireCallInput, chunked chunkedBody, prev *previou
 		}
 		if hasPrevHash && hasCurrHash {
 			if prevSlot.Hash != currHash {
-				paramChanges[k] = ParamChange{From: fromPreview, To: toPreview}
+				paramChanges[k] = ParamChange{From: scrubFrom(fromPreview), To: toPreview}
 			}
 			continue
 		}
 		if fromPreview != toPreview {
-			paramChanges[k] = ParamChange{From: fromPreview, To: toPreview}
+			paramChanges[k] = ParamChange{From: scrubFrom(fromPreview), To: toPreview}
 		}
 	}
 	for k, fromPreview := range prev.Params {
 		if _, stillPresent := chunked.Params[k]; !stillPresent {
-			paramChanges[k] = ParamChange{From: fromPreview, To: ""}
+			paramChanges[k] = ParamChange{From: scrubFrom(fromPreview), To: ""}
 		}
 	}
 	if len(paramChanges) > 0 {
@@ -1315,7 +1339,8 @@ func assertNoExplicitSecretsBeforeWrite(
 		{"request_diff_json", diffJSON},
 		{"metadata_json", metaJSON},
 	} {
-		if containsExplicitSecret(pair.val, secrets) {
+		if containsExplicitSecret(pair.val, secrets) ||
+			((pair.name == "headers_json" || pair.name == "method") && containsExplicitSecretFold(pair.val, secrets)) {
 			return fmt.Errorf("%w: residual explicit secret detected in %s", ErrInvalidInput, pair.name)
 		}
 	}
@@ -1404,7 +1429,7 @@ func normalizeWireCallInput(in WireCallInput, now func() time.Time) (WireCallInp
 	out.Provider = strings.TrimSpace(in.Provider)
 	out.WireAPI = model.WireAPI(strings.TrimSpace(string(in.WireAPI)))
 	out.Model = strings.TrimSpace(in.Model)
-	out.Method = strings.ToUpper(strings.TrimSpace(in.Method))
+	out.Method = strings.TrimSpace(in.Method)
 	if out.Method == "" {
 		out.Method = http.MethodPost
 	}
@@ -1451,6 +1476,7 @@ func collectRedactionNotes(
 	out := make([]RedactionNote, 0, total)
 	seen := make(map[RedactionNote]struct{}, total)
 	redactedLocations := make(map[string]struct{}, total)
+	missingLocations := make(map[string]struct{}, total)
 
 	appendClean := func(n RedactionNote) {
 		n.Location, _ = scrubIdentifierText(n.Location, secrets)
@@ -1460,8 +1486,11 @@ func collectRedactionNotes(
 		}
 		seen[n] = struct{}{}
 		out = append(out, n)
-		if n.Status == RedactionStatusRedacted {
+		switch n.Status {
+		case RedactionStatusRedacted:
 			redactedLocations[strings.ToLower(n.Location)] = struct{}{}
+		case RedactionStatusMissing:
+			missingLocations[strings.ToLower(n.Location)] = struct{}{}
 		}
 	}
 	for _, list := range [][]RedactionNote{headerNotes, urlNotes, metaNotes, fieldNotes, bodyNotes} {
@@ -1489,7 +1518,10 @@ func collectRedactionNotes(
 		if trimmed == "" {
 			continue
 		}
-		cleanLoc, _ := scrubIdentifierText(trimmed, secrets)
+		cleanLoc, _ := scrubIdentifierText(normalizeUpstreamRedactionLocation(trimmed), secrets)
+		if _, already := missingLocations[strings.ToLower(cleanLoc)]; already {
+			continue
+		}
 		appendClean(RedactionNote{
 			Location: cleanLoc,
 			Status:   RedactionStatusMissing,

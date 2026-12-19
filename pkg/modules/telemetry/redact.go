@@ -15,18 +15,25 @@ import (
 
 const maxNestedJSONDepth = 8
 
+const (
+	kvPrefixPat = `(?:[A-Za-z0-9]+[_-])*`
+	kvStrictPat = `(?:authorization|proxy-authorization|` + kvPrefixPat + `(?:api[-_]?key|apikey|access[-_]?key|secret[-_]?key|private[-_]?key|signing[-_]?key|encryption[-_]?key|auth[-_]?token|access[-_]?token|refresh[-_]?token|id[-_]?token|session[-_]?token|bearer[-_]?token|csrf[-_]?token|xsrf[-_]?token|oauth[-_]?token|bot[-_]?token|jwt[-_]?token|client[-_]?secret|api[-_]?secret|webhook[-_]?secret|password|passwd))`
+	kvEqPat     = `(?:` + kvPrefixPat + `(?:secret|token|sid|sessionid|jsessionid|phpsessid))`
+)
+
 var (
-	urlUserInfoRegex = regexp.MustCompile(`(?i)(https?://)([^/@\s]+)@`)
-	querySecretRegex = regexp.MustCompile(`(?i)([?&](?:key|api[-_]?key|apikey|token|access[-_]?token|refresh[-_]?token|id[-_]?token|secret|auth|sig|signature|password|passwd)=)([^&\s#"'<>]+)`)
-	cookieHeaderRe   = regexp.MustCompile(`(?i)\b(cookie|set-cookie)\s*([:=])\s*([^\r\n]+)`)
-	kvDoubleQuoteRe  = regexp.MustCompile(`(?i)\b(authorization|proxy-authorization|x-api-key|x-goog-api-key|api[-_]?key|apikey|x-auth-token|x-access-token|x-secret-key|x-session-token|access[-_]?token|refresh[-_]?token|auth[-_]?token|id[-_]?token|session[-_]?token|client[-_]?secret|api[-_]?secret|secret[-_]?key|private[-_]?key|password|passwd)\s*([:=])\s*"([^"\r\n]+)"|\b(secret|token|sid|sessionid|jsessionid|phpsessid)\s*=\s*"([^"\r\n]+)"`)
-	kvSingleQuoteRe  = regexp.MustCompile(`(?i)\b(authorization|proxy-authorization|x-api-key|x-goog-api-key|api[-_]?key|apikey|x-auth-token|x-access-token|x-secret-key|x-session-token|access[-_]?token|refresh[-_]?token|auth[-_]?token|id[-_]?token|session[-_]?token|client[-_]?secret|api[-_]?secret|secret[-_]?key|private[-_]?key|password|passwd)\s*([:=])\s*'([^'\r\n]+)'|\b(secret|token|sid|sessionid|jsessionid|phpsessid)\s*=\s*'([^'\r\n]+)'`)
-	kvSecretRegex    = regexp.MustCompile(`(?i)\b(authorization|proxy-authorization|x-api-key|x-goog-api-key|api[-_]?key|apikey|x-auth-token|x-access-token|x-secret-key|x-session-token|access[-_]?token|refresh[-_]?token|auth[-_]?token|id[-_]?token|session[-_]?token|client[-_]?secret|api[-_]?secret|secret[-_]?key|private[-_]?key|password|passwd)\s*([:=])\s*(?:(?:bearer|basic|token)\s+)?([^\s,;"'&<>]+)|\b(secret|token|sid|sessionid|jsessionid|phpsessid)\s*=\s*([^\s,;"'&<>]+)`)
-	bearerRegex      = regexp.MustCompile(`(?i)\bBearer\s+([A-Za-z0-9._~+/=-]{6,})`)
-	basicCredRegex   = regexp.MustCompile(`(?i)\bBasic\s+([A-Za-z0-9+/=_-]{8,})`)
-	headerSchemeRe   = regexp.MustCompile(`(?i)^\s*(bearer|basic)\s+([^\s,;"'<>]+)`)
-	tokenPrefixRegex = regexp.MustCompile(`\b(?:sk-[A-Za-z0-9_-]{8,}|AIza[0-9A-Za-z_-]{16,}|gh[pousr]_[A-Za-z0-9]{16,}|github_pat_[A-Za-z0-9_]{16,}|xox[baprs]-[A-Za-z0-9-]{10,}|AKIA[0-9A-Z]{16})`)
-	pemKeyRegex      = regexp.MustCompile(`-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----`)
+	urlUserInfoRegex     = regexp.MustCompile(`(?i)(https?://)([^/@\s]+)@`)
+	querySecretRegex     = regexp.MustCompile(`(?i)([?&](?:key|api[-_]?key|apikey|token|access[-_]?token|refresh[-_]?token|id[-_]?token|secret|auth|sig|signature|password|passwd)=)([^&\s#"'<>]+)`)
+	cookieHeaderRe       = regexp.MustCompile(`(?i)\b(cookie|set-cookie)\s*([:=])\s*([^\r\n]+)`)
+	kvDoubleQuoteRe      = regexp.MustCompile(`(?i)\b(` + kvStrictPat + `)\s*([:=])\s*"([^"\r\n]+)"|\b(` + kvEqPat + `)\s*=\s*"([^"\r\n]+)"`)
+	kvSingleQuoteRe      = regexp.MustCompile(`(?i)\b(` + kvStrictPat + `)\s*([:=])\s*'([^'\r\n]+)'|\b(` + kvEqPat + `)\s*=\s*'([^'\r\n]+)'`)
+	kvSecretRegex        = regexp.MustCompile(`(?i)\b(` + kvStrictPat + `)\s*([:=])\s*(?:(?:bearer|basic|token)\s+)?([^\s,;"'&<>]+)|\b(` + kvEqPat + `)\s*=\s*([^\s,;"'&<>]+)`)
+	bearerRegex          = regexp.MustCompile(`(?i)\bBearer\s+([A-Za-z0-9._~+/=-]{6,})`)
+	basicCredRegex       = regexp.MustCompile(`(?i)\bBasic\s+([A-Za-z0-9+/=_-]{8,})`)
+	headerSchemeRe       = regexp.MustCompile(`(?i)^\s*(bearer|basic)\s+([^\s,;"'<>]+)`)
+	tokenPrefixRegex     = regexp.MustCompile(`\b(?:sk-[A-Za-z0-9_-]{8,}|AIza[0-9A-Za-z_-]{16,}|gh[pousr]_[A-Za-z0-9]{16,}|github_pat_[A-Za-z0-9_]{16,}|xox[baprs]-[A-Za-z0-9-]{10,}|AKIA[0-9A-Z]{16})`)
+	tokenPrefixFoldRegex = regexp.MustCompile(`(?i)\b(?:sk-[A-Za-z0-9_-]{8,}|AIza[0-9A-Za-z_-]{16,}|gh[pousr]_[A-Za-z0-9]{16,}|github_pat_[A-Za-z0-9_]{16,}|xox[baprs]-[A-Za-z0-9-]{10,}|AKIA[0-9A-Z]{16})`)
+	pemKeyRegex          = regexp.MustCompile(`-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----`)
 )
 
 func prepareSecrets(base, extra []string) []string {
@@ -91,6 +98,63 @@ func sanitizeTextField(fieldName, val string, secrets []string) (string, []Redac
 	}}
 }
 
+func sanitizeMethod(raw string, secrets []string) (string, []RedactionNote) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return http.MethodPost, nil
+	}
+	clean, changed := scrubBodyText(trimmed, secrets)
+	folded := scrubExplicitSecretsFold(clean, secrets)
+	if folded != clean {
+		clean = folded
+		changed = true
+	}
+	upper := uppercasePreservingRedacted(clean)
+	if !changed {
+		return upper, nil
+	}
+	return upper, []RedactionNote{{
+		Location: "field:method",
+		Status:   RedactionStatusRedacted,
+		Reason:   "secret_value",
+	}}
+}
+
+func uppercasePreservingRedacted(s string) string {
+	if !strings.Contains(s, RedactedValue) {
+		return strings.ToUpper(s)
+	}
+	parts := strings.Split(s, RedactedValue)
+	for i := range parts {
+		parts[i] = strings.ToUpper(parts[i])
+	}
+	return strings.Join(parts, RedactedValue)
+}
+
+func canonicalizeHeaderPreservingRedacted(s string) string {
+	if !strings.Contains(s, RedactedValue) {
+		return http.CanonicalHeaderKey(s)
+	}
+	parts := strings.Split(s, RedactedValue)
+	for i, p := range parts {
+		if p != "" {
+			parts[i] = http.CanonicalHeaderKey(p)
+		}
+	}
+	return strings.Join(parts, RedactedValue)
+}
+
+func scrubHeaderKey(rawKey string, secrets []string) (string, bool) {
+	out := scrubExplicitSecrets(rawKey, secrets)
+	out = scrubExplicitSecretsFold(out, secrets)
+	out = pemKeyRegex.ReplaceAllString(out, RedactedValue)
+	out = tokenPrefixFoldRegex.ReplaceAllString(out, RedactedValue)
+	if out == rawKey {
+		return http.CanonicalHeaderKey(rawKey), false
+	}
+	return canonicalizeHeaderPreservingRedacted(out), true
+}
+
 func sanitizeHeaders(src http.Header, secrets []string) (http.Header, []RedactionNote) {
 	if len(src) == 0 {
 		return http.Header{}, nil
@@ -111,8 +175,7 @@ func sanitizeHeaders(src http.Header, secrets []string) (http.Header, []Redactio
 		if trimmedKey == "" {
 			continue
 		}
-		origCanon := http.CanonicalHeaderKey(trimmedKey)
-		cleanKey, keyChanged := scrubIdentifierText(origCanon, secrets)
+		cleanKey, keyChanged := scrubHeaderKey(trimmedKey, secrets)
 		if keyChanged {
 			notes = append(notes, RedactionNote{
 				Location: "header.key:" + cleanKey,
@@ -124,7 +187,7 @@ func sanitizeHeaders(src http.Header, secrets []string) (http.Header, []Redactio
 			canonKeys = append(canonKeys, cleanKey)
 		}
 		grouped[cleanKey] = append(grouped[cleanKey], src[rawKey]...)
-		if isSensitiveHeaderKey(origCanon) || isSensitiveHeaderKey(cleanKey) {
+		if isSensitiveHeaderKey(trimmedKey) || isSensitiveHeaderKey(cleanKey) {
 			keySensitive[cleanKey] = true
 		}
 	}
@@ -349,7 +412,7 @@ func sanitizeURL(raw string, secrets []string) (string, []RedactionNote) {
 	}
 
 	if u.Fragment != "" {
-		if _, changed := scrubHeaderValue(u.Fragment, secrets); changed || containsSensitiveToken(strings.ToLower(u.Fragment)) {
+		if _, changed := scrubHeaderValue(u.Fragment, secrets); changed || containsSensitiveToken(u.Fragment) {
 			u.Fragment = RedactedValue
 			notes = append(notes, RedactionNote{
 				Location: "url.fragment",
@@ -449,6 +512,24 @@ func sanitizeMetadata(src map[string]string, secrets []string) (map[string]strin
 	return dst, notes
 }
 
+func sanitizeLayerHints(hints *LayerHints, secrets []string) *LayerHints {
+	if hints == nil {
+		return nil
+	}
+	cp := hints.Clone()
+	for i, txt := range cp.SummaryTexts {
+		if cleaned, changed := scrubBodyText(txt, secrets); changed {
+			cp.SummaryTexts[i] = cleaned
+		}
+	}
+	for i, txt := range cp.DynamicTailTexts {
+		if cleaned, changed := scrubBodyText(txt, secrets); changed {
+			cp.DynamicTailTexts[i] = cleaned
+		}
+	}
+	return cp
+}
+
 func sanitizeBody(body []byte, secrets []string) ([]byte, []RedactionNote) {
 	if len(body) == 0 {
 		return nil, nil
@@ -480,6 +561,10 @@ const (
 	jsonCtxNormal jsonSanitizeContext = iota
 	jsonCtxHeaders
 	jsonCtxQuery
+	jsonCtxToolsRoot
+	jsonCtxToolSchema
+	jsonCtxSchemaProperties
+	jsonCtxSchemaPropDef
 )
 
 type byteEdit struct {
@@ -506,8 +591,7 @@ func sanitizeJSONBytes(body []byte, secrets []string, nestedDepth int, rootPath 
 		secrets:     secrets,
 		nestedDepth: nestedDepth,
 	}
-	if _, ok := s.scanValue(start, 0, jsonCtxNormal, rootPath, false); !ok {
-		// Defensive fallback if depth exceeded or malformed despite json.Valid.
+	if _, ok := s.scanValue(start, 0, jsonCtxNormal, rootPath, false, false); !ok {
 		cleaned, changed := scrubBodyText(string(body), secrets)
 		if !changed {
 			return bytes.Clone(body), nil, false
@@ -553,15 +637,15 @@ func (s *jsonSanitizer) addNote(loc string, status RedactionStatus, reason strin
 	})
 }
 
-func (s *jsonSanitizer) scanValue(start, depth int, ctxKind jsonSanitizeContext, path string, forceRedact bool) (int, bool) {
+func (s *jsonSanitizer) scanValue(start, depth int, ctxKind jsonSanitizeContext, path string, forceRedact, schemaPropSensitive bool) (int, bool) {
 	if depth > maxJSONScanDepth || start >= len(s.data) {
 		return -1, false
 	}
 	switch s.data[start] {
 	case '{':
-		return s.scanObject(start, depth, ctxKind, path, forceRedact)
+		return s.scanObject(start, depth, ctxKind, path, forceRedact, schemaPropSensitive)
 	case '[':
-		return s.scanArray(start, depth, ctxKind, path, forceRedact)
+		return s.scanArray(start, depth, ctxKind, path, forceRedact, schemaPropSensitive)
 	case '"':
 		return s.scanString(start, path, forceRedact)
 	default:
@@ -586,7 +670,7 @@ func (s *jsonSanitizer) scanValue(start, depth int, ctxKind jsonSanitizeContext,
 	}
 }
 
-func (s *jsonSanitizer) scanObject(start, depth int, ctxKind jsonSanitizeContext, path string, forceRedact bool) (int, bool) {
+func (s *jsonSanitizer) scanObject(start, depth int, ctxKind jsonSanitizeContext, path string, forceRedact, schemaPropSensitive bool) (int, bool) {
 	pos := skipJSONWhitespace(s.data, start+1)
 	if pos < len(s.data) && s.data[pos] == '}' {
 		return pos + 1, true
@@ -617,10 +701,11 @@ func (s *jsonSanitizer) scanObject(start, depth int, ctxKind jsonSanitizeContext
 		valStart := skipJSONWhitespace(s.data, pos+1)
 		childPath := joinJSONPath(path, cleanKey)
 
-		childForce := forceRedact || isSensitiveJSONKeyForContext(key, ctxKind) || isSensitiveJSONKeyForContext(cleanKey, ctxKind)
-		childCtx := childJSONContext(key, ctxKind)
+		childCtx, childForce, childSchemaPropSensitive := transitionJSONMemberContext(
+			ctxKind, key, cleanKey, forceRedact, schemaPropSensitive,
+		)
 
-		valEnd, ok := s.scanValue(valStart, depth+1, childCtx, childPath, childForce)
+		valEnd, ok := s.scanValue(valStart, depth+1, childCtx, childPath, childForce, childSchemaPropSensitive)
 		if !ok {
 			return -1, false
 		}
@@ -640,7 +725,53 @@ func (s *jsonSanitizer) scanObject(start, depth int, ctxKind jsonSanitizeContext
 	return -1, false
 }
 
-func (s *jsonSanitizer) scanArray(start, depth int, ctxKind jsonSanitizeContext, path string, forceRedact bool) (int, bool) {
+func transitionJSONMemberContext(
+	ctxKind jsonSanitizeContext,
+	rawKey, cleanKey string,
+	forceRedact, schemaPropSensitive bool,
+) (jsonSanitizeContext, bool, bool) {
+	lower := strings.ToLower(strings.TrimSpace(rawKey))
+
+	switch ctxKind {
+	case jsonCtxToolsRoot:
+		switch lower {
+		case "input_schema", "parameters", "parametersjsonschema", "parameters_json_schema", "schema":
+			return jsonCtxToolSchema, forceRedact, false
+		default:
+			return jsonCtxToolsRoot, forceRedact, false
+		}
+
+	case jsonCtxSchemaProperties:
+		// Property names inside a tool JSON Schema are parameter declarations, not credential payloads.
+		// Preserve schema metadata ("type", "description", etc.) while flagging sensitive property names
+		// so literal "default" / "const" / "example" values inside them are still redacted.
+		propSensitive := isSensitiveJSONKey(rawKey) || isSensitiveJSONKey(cleanKey)
+		return jsonCtxSchemaPropDef, forceRedact, propSensitive
+
+	case jsonCtxToolSchema, jsonCtxSchemaPropDef:
+		switch lower {
+		case "properties", "patternproperties", "$defs", "definitions":
+			return jsonCtxSchemaProperties, forceRedact, false
+		case "items", "additionalproperties", "anyof", "oneof", "allof", "not":
+			return jsonCtxToolSchema, forceRedact, false
+		case "default", "const", "example", "examples":
+			return jsonCtxNormal, forceRedact || schemaPropSensitive, false
+		default:
+			return ctxKind, forceRedact, schemaPropSensitive
+		}
+
+	default:
+		if ctxKind == jsonCtxNormal && lower == "tools" {
+			return jsonCtxToolsRoot, forceRedact, false
+		}
+		childForce := forceRedact ||
+			isSensitiveJSONKeyForContext(rawKey, ctxKind) ||
+			isSensitiveJSONKeyForContext(cleanKey, ctxKind)
+		return childJSONContext(rawKey, ctxKind), childForce, false
+	}
+}
+
+func (s *jsonSanitizer) scanArray(start, depth int, ctxKind jsonSanitizeContext, path string, forceRedact, schemaPropSensitive bool) (int, bool) {
 	pos := skipJSONWhitespace(s.data, start+1)
 	if pos < len(s.data) && s.data[pos] == ']' {
 		return pos + 1, true
@@ -648,7 +779,7 @@ func (s *jsonSanitizer) scanArray(start, depth int, ctxKind jsonSanitizeContext,
 	idx := 0
 	for pos < len(s.data) {
 		elemPath := fmt.Sprintf("%s[%d]", path, idx)
-		elemEnd, ok := s.scanValue(pos, depth+1, ctxKind, elemPath, forceRedact)
+		elemEnd, ok := s.scanValue(pos, depth+1, ctxKind, elemPath, forceRedact, schemaPropSensitive)
 		if !ok {
 			return -1, false
 		}
@@ -874,6 +1005,10 @@ func scrubBodyText(msg string, secrets []string) (string, bool) {
 		if sepIdx < 0 {
 			return RedactedValue
 		}
+		keyName := strings.TrimSpace(match[:sepIdx])
+		if isBenignKVKey(keyName) {
+			return match
+		}
 		rest := strings.TrimSpace(match[sepIdx+1:])
 		if rest == RedactedValue || rest == MissingAnnotation {
 			return match
@@ -912,6 +1047,14 @@ func scrubBodyText(msg string, secrets []string) (string, bool) {
 	return out, out != msg
 }
 
+func isBenignKVKey(keyName string) bool {
+	lower := strings.ToLower(strings.TrimSpace(keyName))
+	if lower == "sid" || lower == "sessionid" || lower == "jsessionid" || lower == "phpsessid" {
+		return false
+	}
+	return !isSensitiveJSONKey(keyName)
+}
+
 func splitTrailingSentencePunct(s string) (string, string) {
 	end := len(s)
 	for end > 0 {
@@ -929,6 +1072,10 @@ func replaceQuotedKVMatch(match string, quote byte) string {
 	sepIdx := strings.IndexAny(match, ":=")
 	if sepIdx < 0 {
 		return RedactedValue
+	}
+	keyName := strings.TrimSpace(match[:sepIdx])
+	if isBenignKVKey(keyName) {
+		return match
 	}
 	qStart := strings.IndexByte(match[sepIdx+1:], quote)
 	if qStart < 0 {
@@ -1028,6 +1175,19 @@ func containsExplicitSecret(s string, secrets []string) bool {
 	return false
 }
 
+func containsExplicitSecretFold(s string, secrets []string) bool {
+	if s == "" || len(secrets) == 0 {
+		return false
+	}
+	lowerS := strings.ToLower(s)
+	for _, sec := range secrets {
+		if sec != "" && strings.Contains(lowerS, strings.ToLower(sec)) {
+			return true
+		}
+	}
+	return false
+}
+
 func containsExplicitSecretBytes(data []byte, secrets []string) bool {
 	if len(data) == 0 || len(secrets) == 0 {
 		return false
@@ -1050,6 +1210,54 @@ func scrubExplicitSecrets(s string, secrets []string) string {
 	return out
 }
 
+func scrubExplicitSecretsFold(s string, secrets []string) string {
+	out := s
+	for _, sec := range secrets {
+		if sec == "" {
+			continue
+		}
+		out = replaceAllFold(out, sec, RedactedValue)
+	}
+	return out
+}
+
+func replaceAllFold(s, old, repl string) string {
+	if old == "" || s == "" {
+		return s
+	}
+	sRunes := []rune(s)
+	oRunes := []rune(strings.ToLower(old))
+	if len(oRunes) == 0 || len(oRunes) > len(sRunes) {
+		return s
+	}
+	lRunes := make([]rune, len(sRunes))
+	for i, r := range sRunes {
+		lRunes[i] = unicode.ToLower(r)
+	}
+	var out strings.Builder
+	matched := false
+	for i := 0; i < len(sRunes); {
+		if i+len(oRunes) <= len(sRunes) && slices.Equal(lRunes[i:i+len(oRunes)], oRunes) {
+			if !matched {
+				out.Grow(len(s))
+				out.WriteString(string(sRunes[:i]))
+				matched = true
+			}
+			out.WriteString(repl)
+			i += len(oRunes)
+			continue
+		}
+		if matched {
+			out.WriteRune(sRunes[i])
+		}
+		i++
+	}
+	if !matched {
+		return s
+	}
+	return out.String()
+}
+
 func isSensitiveHeaderKey(key string) bool {
 	lower := strings.ToLower(strings.TrimSpace(key))
 	switch lower {
@@ -1063,7 +1271,7 @@ func isSensitiveHeaderKey(key string) bool {
 			return true
 		}
 	}
-	return containsSensitiveToken(lower)
+	return containsSensitiveToken(key)
 }
 
 func isSensitiveMetadataKey(key string) bool {
@@ -1071,7 +1279,7 @@ func isSensitiveMetadataKey(key string) bool {
 	if lower == "key" {
 		return true
 	}
-	return containsSensitiveToken(lower)
+	return containsSensitiveToken(key)
 }
 
 func isSensitiveQueryKey(key string) bool {
@@ -1080,7 +1288,7 @@ func isSensitiveQueryKey(key string) bool {
 	case "key", "sig", "signature":
 		return true
 	}
-	return isSensitiveMetadataKey(lower)
+	return isSensitiveMetadataKey(key)
 }
 
 func isSensitiveJSONKeyForContext(key string, ctxKind jsonSanitizeContext) bool {
@@ -1095,7 +1303,8 @@ func isSensitiveJSONKeyForContext(key string, ctxKind jsonSanitizeContext) bool 
 }
 
 func isSensitiveJSONKey(key string) bool {
-	lower := strings.ToLower(strings.TrimSpace(key))
+	trimmed := strings.TrimSpace(key)
+	lower := strings.ToLower(trimmed)
 	if lower == "" {
 		return false
 	}
@@ -1134,7 +1343,7 @@ func isSensitiveJSONKey(key string) bool {
 		}
 	}
 
-	segments := splitKeySegments(lower)
+	segments := splitKeySegments(trimmed)
 	if len(segments) == 0 {
 		return false
 	}
@@ -1156,6 +1365,14 @@ func isSensitiveJSONKey(key string) bool {
 		}
 	}
 	if last == "token" && len(segments) >= 2 {
+		// Explicit credential modifiers take precedence over benign prefixes (e.g. cached_auth_token).
+		for _, prev := range segments[:len(segments)-1] {
+			switch prev {
+			case "auth", "access", "refresh", "id", "session", "bearer", "oauth",
+				"csrf", "xsrf", "bot", "jwt", "api", "client", "secret", "github", "gitlab", "slack", "webhook":
+				return true
+			}
+		}
 		for _, prev := range segments[:len(segments)-1] {
 			switch prev {
 			case "max", "min", "budget", "input", "output", "total", "prompt", "completion",
@@ -1168,7 +1385,9 @@ func isSensitiveJSONKey(key string) bool {
 	return false
 }
 
-func containsSensitiveToken(lower string) bool {
+func containsSensitiveToken(raw string) bool {
+	trimmed := strings.TrimSpace(raw)
+	lower := strings.ToLower(trimmed)
 	for _, substr := range []string{
 		"apikey", "api_key", "api-key",
 		"accesstoken", "authtoken", "refreshtoken", "idtoken", "sessiontoken",
@@ -1179,7 +1398,7 @@ func containsSensitiveToken(lower string) bool {
 			return true
 		}
 	}
-	for _, seg := range splitKeySegments(lower) {
+	for _, seg := range splitKeySegments(trimmed) {
 		switch seg {
 		case "auth", "authorization", "secret", "token", "password", "passwd", "credential", "credentials", "cookie":
 			return true
@@ -1188,8 +1407,34 @@ func containsSensitiveToken(lower string) bool {
 	return false
 }
 
-func splitKeySegments(lower string) []string {
-	return strings.FieldsFunc(lower, func(r rune) bool {
-		return r == '-' || r == '_' || r == '.' || r == '/' || r == ' '
-	})
+// splitKeySegments splits a key on punctuation separators and camelCase boundaries before lowercasing.
+func splitKeySegments(raw string) []string {
+	runes := []rune(strings.TrimSpace(raw))
+	if len(runes) == 0 {
+		return nil
+	}
+	var out []string
+	var cur []rune
+	flush := func() {
+		if len(cur) > 0 {
+			out = append(out, strings.ToLower(string(cur)))
+			cur = cur[:0]
+		}
+	}
+	for i, r := range runes {
+		if r == '-' || r == '_' || r == '.' || r == '/' || r == ' ' {
+			flush()
+			continue
+		}
+		if i > 0 && len(cur) > 0 && unicode.IsUpper(r) {
+			prev := runes[i-1]
+			nextIsLower := i+1 < len(runes) && unicode.IsLower(runes[i+1])
+			if unicode.IsLower(prev) || unicode.IsDigit(prev) || (unicode.IsUpper(prev) && nextIsLower) {
+				flush()
+			}
+		}
+		cur = append(cur, r)
+	}
+	flush()
+	return out
 }

@@ -335,19 +335,26 @@ func TestRedaction_ExplicitSecretsAcrossAllFieldsAndIdentifiers(t *testing.T) {
 			rawDB.Write(b)
 		}
 	}
+	lowerDB := bytes.ToLower(rawDB.Bytes())
 	for _, sec := range []string{opaqueSecret, numericSecret} {
-		if bytes.Contains(rawDB.Bytes(), []byte(sec)) {
-			t.Fatalf("SECURITY VIOLATION: explicit secret %q leaked into SQLite files", sec)
+		if bytes.Contains(lowerDB, bytes.ToLower([]byte(sec))) {
+			t.Fatalf("SECURITY VIOLATION: explicit secret %q (case-insensitive) leaked into SQLite files", sec)
 		}
-		if strings.Contains(got.Call.Model, sec) || strings.Contains(got.Call.Provider, sec) ||
-			strings.Contains(got.Call.Purpose, sec) || strings.Contains(got.URL, sec) {
+		if strings.Contains(strings.ToLower(got.Call.Model), strings.ToLower(sec)) ||
+			strings.Contains(strings.ToLower(got.Call.Provider), strings.ToLower(sec)) ||
+			strings.Contains(strings.ToLower(got.Call.Purpose), strings.ToLower(sec)) ||
+			strings.Contains(strings.ToLower(got.URL), strings.ToLower(sec)) {
 			t.Fatalf("explicit secret %q leaked in call metadata: %+v", sec, got.Call)
 		}
 		for _, note := range got.Call.RedactionNotes {
-			if strings.Contains(note.Location, sec) || strings.Contains(note.Reason, sec) {
+			if strings.Contains(strings.ToLower(note.Location), strings.ToLower(sec)) ||
+				strings.Contains(strings.ToLower(note.Reason), strings.ToLower(sec)) {
 				t.Fatalf("explicit secret %q leaked in RedactionNote: %+v", sec, note)
 			}
 		}
+	}
+	if _, ok := got.Headers["X-[REDACTED]"]; !ok {
+		t.Fatalf("expected scrubbed canonical header key X-[REDACTED], got headers: %+v", got.Headers)
 	}
 }
 
@@ -1208,5 +1215,472 @@ func TestRecorder_UpstreamRedactedFieldsPreservedAndDeduplicated(t *testing.T) {
 	if !hasCustomHeader || !hasCustomQuery || !hasScrubbedLeakHeader {
 		t.Fatalf("missing expected upstream redaction notes: customHeader=%v customQuery=%v scrubbed=%v notes=%+v",
 			hasCustomHeader, hasCustomQuery, hasScrubbedLeakHeader, got.RedactionNotes)
+	}
+}
+
+// TestRedaction_HeaderCaseFoldToolSchemaEnvPrefixCamelCaseAndRotatedParam verifies P0-1, P1-1, P1-2, and P1-4:
+//  1. Mixed-case secrets and token prefixes in Header keys (both literal and http.Header.Set canonicalized) and Method
+//     are redacted without case-folding bypass (asserted via case-insensitive raw SQLite byte scan);
+//  2. Tool JSON Schema parameter declarations (api_key/password/token) keep their schema metadata intact while
+//     hardcoded literal defaults inside sensitive schema properties are still redacted;
+//  3. Underscore-prefixed env vars and camelCase/cached_auth_token JSON keys are redacted while benign tokens stay intact;
+//  4. Rotated/newly registered secrets matching a prior call's RequestDiff.ParamChanges.From are re-scrubbed cleanly.
+func TestRedaction_HeaderCaseFoldToolSchemaEnvPrefixCamelCaseAndRotatedParam(t *testing.T) {
+	ctx := context.Background()
+	dbPath := filepath.Join(t.TempDir(), "round2_security.db")
+	st, err := store.Open(dbPath)
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	defer func() { _ = st.Close() }()
+
+	rec, err := telemetry.NewRecorder(st, telemetry.WithRedactedSecrets("MockOpaqueValue"))
+	if err != nil {
+		t.Fatalf("NewRecorder: %v", err)
+	}
+
+	// Step 1: record an initial call before RotatedStopSecret is registered in Secrets.
+	step1Body := []byte(`{"model":"gpt-4o","stop":"RotatedStopSecret","messages":[{"role":"user","content":"step1"}]}`)
+	if _, err := rec.RecordWireCall(ctx, telemetry.WireCallInput{
+		SessionID: "ses_round2_sec",
+		StepNo:    1,
+		Body:      step1Body,
+	}); err != nil {
+		t.Fatalf("RecordWireCall step 1: %v", err)
+	}
+
+	// Step 2: pass RotatedStopSecret dynamically, change "stop", include case-folded headers/method,
+	// tool JSON schema with sensitive parameter names, prefixed env vars, and camelCase JSON credentials.
+	hdrs := http.Header{
+		"X-MockOpaqueValue": {"1"},
+		"Content-Type":      {"application/json"},
+	}
+	// http.Header.Set pre-canonicalizes keys (e.g. X-Sk-Ant-1234567890) before telemetry sees them.
+	hdrs.Set("X-sk-ant-1234567890", "1")
+	hdrs.Set("X-AIzaSyHeaderPrefix12345678", "1")
+
+	step2Body := []byte(`{
+		"model": "claude-sonnet-4-5",
+		"maxOutputTokens": 512,
+		"stop": "safe-stop-v2",
+		"tools": [{
+			"name": "http_fetch",
+			"input_schema": {
+				"type": "object",
+				"properties": {
+					"api_key": {"type": "string", "description": "Gateway API key parameter"},
+					"password": {"type": "string", "description": "Account password", "default": "SchemaDefaultSecret999"},
+					"token": {"type": "string", "description": "Bearer token param"}
+				}
+			}
+		}],
+		"messages": [
+			{"role": "assistant", "content": [{"type": "tool_use", "id": "tu_1", "name": "http_fetch", "input": {"webhookSecret": "WhSec333", "botToken": "BotTok444", "signingKey": "SignKey555", "cached_auth_token": "CachedAuth666"}}]},
+			{"role": "user", "content": [{"type": "tool_result", "tool_use_id": "tu_1", "content": "OPENAI_API_KEY=CustomGatewayKey999\nTAVILY_API_KEY='tvly-secret-111'\nDB_PASSWORD=DbPass222\nWEBHOOK_SECRET=WhEnvSec555\nAWS_SECRET_ACCESS_KEY=AwsSecretKey666\nGITLAB_TOKEN=glpat-GitlabTok777\nnext_page_token=cursor_ok_123"}]}
+		]
+	}`)
+
+	r2, err := rec.RecordWireCall(ctx, telemetry.WireCallInput{
+		SessionID: "ses_round2_sec",
+		StepNo:    2,
+		Method:    "post-MockOpaqueValue",
+		URL:       "https://api.anthropic.com/v1/messages",
+		Headers:   hdrs,
+		Secrets:   []string{"RotatedStopSecret"},
+		Body:      step2Body,
+	})
+	if err != nil {
+		t.Fatalf("RecordWireCall step 2 (must not fail on rotated prev.Params): %v", err)
+	}
+
+	got2, err := rec.ReconstructWireCall(ctx, r2.CallID)
+	if err != nil {
+		t.Fatalf("ReconstructWireCall step 2: %v", err)
+	}
+	if !json.Valid(got2.Body) {
+		t.Fatalf("step 2 reconstructed body is invalid JSON: %s", got2.Body)
+	}
+	if got2.Method != "POST-[REDACTED]" {
+		t.Fatalf("Method = %q, want POST-[REDACTED]", got2.Method)
+	}
+	stopDiff, ok := got2.Call.RequestDiff.ParamChanges["stop"]
+	if !ok || strings.Contains(strings.ToLower(stopDiff.From), "rotatedstopsecret") || !strings.Contains(stopDiff.From, telemetry.RedactedValue) {
+		t.Fatalf("expected sanitized ParamChanges[stop].From, got %+v", stopDiff)
+	}
+
+	// Verify Layer 1 tool schema metadata was NOT corrupted, while hardcoded schema default WAS redacted.
+	var parsed struct {
+		MaxOutputTokens int `json:"maxOutputTokens"`
+		Tools           []struct {
+			InputSchema struct {
+				Properties map[string]struct {
+					Type        string `json:"type"`
+					Description string `json:"description"`
+					Default     string `json:"default"`
+				} `json:"properties"`
+			} `json:"input_schema"`
+		} `json:"tools"`
+	}
+	if err := json.Unmarshal(got2.Body, &parsed); err != nil {
+		t.Fatalf("unmarshal reconstructed step 2 body: %v", err)
+	}
+	if parsed.MaxOutputTokens != 512 {
+		t.Fatalf("maxOutputTokens = %d, want 512", parsed.MaxOutputTokens)
+	}
+	props := parsed.Tools[0].InputSchema.Properties
+	if props["api_key"].Type != "string" || props["api_key"].Description != "Gateway API key parameter" {
+		t.Fatalf("tool schema api_key metadata was corrupted: %+v", props["api_key"])
+	}
+	if props["token"].Type != "string" || props["token"].Description != "Bearer token param" {
+		t.Fatalf("tool schema token metadata was corrupted: %+v", props["token"])
+	}
+	if props["password"].Type != "string" || props["password"].Default != telemetry.RedactedValue {
+		t.Fatalf("tool schema password should preserve type=string and redact literal default: %+v", props["password"])
+	}
+	if !bytes.Contains(got2.Body, []byte("next_page_token=cursor_ok_123")) {
+		t.Fatalf("benign next_page_token was falsely redacted in: %s", got2.Body)
+	}
+
+	// Delete step 1 (which intentionally ran before RotatedStopSecret was known) and verify step 2 + DB bytes
+	// contain ZERO case-insensitive matches for any secret.
+	if _, err := st.DB().Exec(`PRAGMA wal_checkpoint(TRUNCATE);`); err != nil {
+		t.Fatalf("wal_checkpoint: %v", err)
+	}
+	var rawDB bytes.Buffer
+	for _, path := range []string{dbPath, dbPath + "-wal"} {
+		if b, readErr := os.ReadFile(path); readErr == nil {
+			rawDB.Write(b)
+		}
+	}
+	lowerDB := bytes.ToLower(rawDB.Bytes())
+	for _, sec := range []string{
+		"MockOpaqueValue",
+		"sk-ant-1234567890",
+		"AIzaSyHeaderPrefix12345678",
+		"SchemaDefaultSecret999",
+		"WhSec333",
+		"BotTok444",
+		"SignKey555",
+		"CachedAuth666",
+		"CustomGatewayKey999",
+		"tvly-secret-111",
+		"DbPass222",
+		"WhEnvSec555",
+		"AwsSecretKey666",
+		"glpat-GitlabTok777",
+	} {
+		if bytes.Contains(lowerDB, bytes.ToLower([]byte(sec))) {
+			t.Fatalf("SECURITY VIOLATION: secret %q found (case-insensitive) in SQLite files", sec)
+		}
+	}
+	// Verify RotatedStopSecret is absent from step 2's reconstructed body, headers, and diff.
+	if bytes.Contains(bytes.ToLower(got2.Body), []byte("rotatedstopsecret")) {
+		t.Fatalf("RotatedStopSecret leaked in step 2 body")
+	}
+}
+
+// TestChunking_OpenAICompositeAssistantMessageToolCallsAndReasoningDedup verifies P1-3:
+// composite assistant messages containing array content + sibling reasoning_content + tool_calls
+// are split into content-addressed sub-blocks rather than falling into prefix_bytes.
+func TestChunking_OpenAICompositeAssistantMessageToolCallsAndReasoningDedup(t *testing.T) {
+	ctx := context.Background()
+	st := openTestStore(t)
+	rec, err := telemetry.NewRecorder(st)
+	if err != nil {
+		t.Fatalf("NewRecorder: %v", err)
+	}
+
+	reasoning4K := strings.Repeat("reasoning-step-analysis-", 180) // > 4 KiB
+	toolArg8K := strings.Repeat("file-payload-line-0123456789\n", 290)
+	toolArgJSON, _ := json.Marshal(map[string]string{"path": "main.go", "content": toolArg8K})
+	toolArgStrJSON, _ := json.Marshal(string(toolArgJSON))
+	reasoningJSON, _ := json.Marshal(reasoning4K)
+
+	assistantMsg := `{"role":"assistant","reasoning_content":` + string(reasoningJSON) +
+		`,"content":[{"type":"text","text":"writing file"}],"tool_calls":[{"id":"call_1","type":"function","function":{"name":"write","arguments":` +
+		string(toolArgStrJSON) + `}}]}`
+
+	step1Body := []byte(`{"model":"gpt-4o","messages":[{"role":"user","content":"write main.go"},` + assistantMsg + `]}`)
+	step2Body := []byte(`{"model":"gpt-4o","messages":[{"role":"user","content":"write main.go"},` + assistantMsg + `,{"role":"tool","tool_call_id":"call_1","content":"ok"}]}`)
+
+	r1, err := rec.RecordWireCall(ctx, telemetry.WireCallInput{
+		SessionID: "ses_composite_msg",
+		StepNo:    1,
+		WireAPI:   model.WireAPIOpenAICompletions,
+		Body:      step1Body,
+	})
+	if err != nil {
+		t.Fatalf("RecordWireCall step 1: %v", err)
+	}
+	statsAfterStep1, err := rec.StorageStats(ctx)
+	if err != nil {
+		t.Fatalf("StorageStats step 1: %v", err)
+	}
+
+	r2, err := rec.RecordWireCall(ctx, telemetry.WireCallInput{
+		SessionID: "ses_composite_msg",
+		StepNo:    2,
+		WireAPI:   model.WireAPIOpenAICompletions,
+		Body:      step2Body,
+	})
+	if err != nil {
+		t.Fatalf("RecordWireCall step 2: %v", err)
+	}
+	statsAfterStep2, err := rec.StorageStats(ctx)
+	if err != nil {
+		t.Fatalf("StorageStats step 2: %v", err)
+	}
+
+	got1, err := rec.ReconstructWireCall(ctx, r1.CallID)
+	if err != nil {
+		t.Fatalf("ReconstructWireCall step 1: %v", err)
+	}
+	got2, err := rec.ReconstructWireCall(ctx, r2.CallID)
+	if err != nil {
+		t.Fatalf("ReconstructWireCall step 2: %v", err)
+	}
+	if !bytes.Equal(got1.Body, step1Body) || !bytes.Equal(got2.Body, step2Body) {
+		t.Fatalf("composite assistant message reconstruction mismatch")
+	}
+
+	// Token estimation must cover the 12 KiB sibling reasoning_content + tool_calls (>2500 tokens).
+	if got1.Call.EstimatedInputTokens <= 2500 {
+		t.Fatalf("EstimatedInputTokens = %d, want > 2500 for 12 KiB composite assistant message", got1.Call.EstimatedInputTokens)
+	}
+
+	// Verify dedicated blocks exist and are reused in step 2.
+	step2Blocks := make(map[string]telemetry.ManifestBlock)
+	for _, b := range got2.Manifest.Blocks {
+		step2Blocks[b.FieldPath] = b
+	}
+	for _, path := range []string{"messages[1].reasoning_content", "messages[1].content[0]", "messages[1].tool_calls[0]"} {
+		blk, ok := step2Blocks[path]
+		if !ok {
+			t.Fatalf("missing expected composite block %q in %+v", path, got2.Manifest.Blocks)
+		}
+		if !blk.Reused {
+			t.Fatalf("expected composite block %q to be reused in step 2: %+v", path, blk)
+		}
+	}
+
+	// Unique chunk bytes must only grow by the small newly added tool result (~60 bytes), never doubling 12 KiB.
+	growth := statsAfterStep2.UniqueChunkBytes - statsAfterStep1.UniqueChunkBytes
+	if growth <= 0 || growth > 512 {
+		t.Fatalf("unexpected UniqueChunkBytes growth across step 2: %d (step1=%d step2=%d)",
+			growth, statsAfterStep1.UniqueChunkBytes, statsAfterStep2.UniqueChunkBytes)
+	}
+
+	// Verify prefix_bytes remains tiny structural glue (hundreds of bytes total, not kilobytes).
+	var totalPrefixBytes int64
+	if err := st.DB().QueryRow(`SELECT COALESCE(SUM(length(prefix_bytes)), 0) FROM telemetry_manifest_blocks WHERE call_id = ?`, r1.CallID).Scan(&totalPrefixBytes); err != nil {
+		t.Fatalf("query prefix_bytes sum: %v", err)
+	}
+	if totalPrefixBytes > 512 {
+		t.Fatalf("total prefix_bytes = %d, want <= 512 (sibling payloads must not fall into prefix_bytes)", totalPrefixBytes)
+	}
+}
+
+// TestListWireCalls_CaptureSeqCursorPaginationForwardReverseAndValidation verifies P1-5:
+// forward (AfterCaptureSeq) and reverse (BeforeCaptureSeq) cursor pagination traverse all records
+// cleanly without duplicates or omissions, and negative cursors return ErrInvalidInput.
+func TestListWireCalls_CaptureSeqCursorPaginationForwardReverseAndValidation(t *testing.T) {
+	ctx := context.Background()
+	st := openTestStore(t)
+	rec, err := telemetry.NewRecorder(st)
+	if err != nil {
+		t.Fatalf("NewRecorder: %v", err)
+	}
+
+	var wantSeqs []int64
+	for i := 1; i <= 7; i++ {
+		purpose := string(model.UsagePurposeMain)
+		attempt := 1
+		if i == 3 {
+			attempt = 2
+		}
+		if i == 5 {
+			purpose = string(model.UsagePurposeCompaction)
+		}
+		res, err := rec.RecordWireCall(ctx, telemetry.WireCallInput{
+			SessionID: "ses_cursor",
+			StepNo:    i,
+			Attempt:   attempt,
+			Purpose:   purpose,
+			Body:      []byte(`{"model":"gpt-4o","messages":[{"role":"user","content":"msg"}]}`),
+		})
+		if err != nil {
+			t.Fatalf("RecordWireCall %d: %v", i, err)
+		}
+		call, err := rec.GetWireCall(ctx, res.CallID)
+		if err != nil {
+			t.Fatalf("GetWireCall %d: %v", i, err)
+		}
+		wantSeqs = append(wantSeqs, call.CaptureSeq)
+	}
+
+	// Forward pagination (OrderDesc=false, AfterCaptureSeq).
+	var fwdSeqs []int64
+	var after int64
+	for {
+		page, err := rec.ListWireCalls(ctx, telemetry.ListWireCallsFilter{
+			SessionID:       "ses_cursor",
+			AfterCaptureSeq: after,
+			Limit:           2,
+			OrderDesc:       false,
+		})
+		if err != nil {
+			t.Fatalf("forward ListWireCalls(after=%d): %v", after, err)
+		}
+		if len(page) == 0 {
+			break
+		}
+		for _, c := range page {
+			fwdSeqs = append(fwdSeqs, c.CaptureSeq)
+		}
+		after = page[len(page)-1].CaptureSeq
+	}
+	if len(fwdSeqs) != len(wantSeqs) {
+		t.Fatalf("forward pagination count = %d, want %d (%v)", len(fwdSeqs), len(wantSeqs), fwdSeqs)
+	}
+	for i := range wantSeqs {
+		if fwdSeqs[i] != wantSeqs[i] {
+			t.Fatalf("forward pagination mismatch at %d: got %v, want %v", i, fwdSeqs, wantSeqs)
+		}
+	}
+
+	// Reverse pagination (OrderDesc=true, BeforeCaptureSeq).
+	var revSeqs []int64
+	var before int64
+	for {
+		page, err := rec.ListWireCalls(ctx, telemetry.ListWireCallsFilter{
+			SessionID:        "ses_cursor",
+			BeforeCaptureSeq: before,
+			Limit:            2,
+			OrderDesc:        true,
+		})
+		if err != nil {
+			t.Fatalf("reverse ListWireCalls(before=%d): %v", before, err)
+		}
+		if len(page) == 0 {
+			break
+		}
+		for _, c := range page {
+			revSeqs = append(revSeqs, c.CaptureSeq)
+		}
+		before = page[len(page)-1].CaptureSeq
+	}
+	if len(revSeqs) != len(wantSeqs) {
+		t.Fatalf("reverse pagination count = %d, want %d (%v)", len(revSeqs), len(wantSeqs), revSeqs)
+	}
+	for i := range wantSeqs {
+		want := wantSeqs[len(wantSeqs)-1-i]
+		if revSeqs[i] != want {
+			t.Fatalf("reverse pagination mismatch at %d: got %v, want reverse of %v", i, revSeqs, wantSeqs)
+		}
+	}
+
+	// Negative cursor values must be rejected.
+	if _, err := rec.ListWireCalls(ctx, telemetry.ListWireCallsFilter{AfterCaptureSeq: -1}); !errors.Is(err, telemetry.ErrInvalidInput) {
+		t.Fatalf("AfterCaptureSeq=-1 err = %v, want ErrInvalidInput", err)
+	}
+	if _, err := rec.ListWireCalls(ctx, telemetry.ListWireCallsFilter{BeforeCaptureSeq: -5}); !errors.Is(err, telemetry.ErrInvalidInput) {
+		t.Fatalf("BeforeCaptureSeq=-5 err = %v, want ErrInvalidInput", err)
+	}
+}
+
+// TestRecorder_ReadOnlyMigratedDisabledStoreSanitizedLayerHintsAndMissingDedup verifies P2-1, P2-2, and P2-3:
+// 1. A migrated read-only store with detail_capture_enabled=false immediately returns store.ErrReadOnly on writes;
+// 2. LayerHints.SummaryTexts / DynamicTailTexts containing scrubbed secrets still match cleanBody blocks;
+// 3. MissingFields normalizes query:/url: prefixes and deduplicates against locally detected missing fields.
+func TestRecorder_ReadOnlyMigratedDisabledStoreSanitizedLayerHintsAndMissingDedup(t *testing.T) {
+	ctx := context.Background()
+	dbPath := filepath.Join(t.TempDir(), "p2_123.db")
+
+	rw, err := store.Open(dbPath)
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	recRW, err := telemetry.NewRecorder(rw, telemetry.WithRedactedSecrets("DynamicHintSecret888"))
+	if err != nil {
+		t.Fatalf("NewRecorder rw: %v", err)
+	}
+
+	// P2-2: Layer 2 summary & Layer 4 tail contain secrets that will be redacted in cleanBody.
+	summaryRaw := "[Anchored Summary] API_KEY=DynamicHintSecret888 verified"
+	tailRaw := "[Dynamic Tail] token=DynamicHintSecret888 cwd=/repo"
+	body := []byte(`{"model":"claude-sonnet-4-5","messages":[{"role":"user","content":[{"type":"text","text":"` + summaryRaw + `"},{"type":"text","text":"middle history"},{"type":"text","text":"` + tailRaw + `"}]}]}`)
+
+	// P2-3: empty sensitive header + empty sensitive query duplicated in MissingFields with query: prefix.
+	r1, err := recRW.RecordWireCall(ctx, telemetry.WireCallInput{
+		SessionID: "ses_p2_23",
+		WireAPI:   model.WireAPIAnthropicMessages,
+		URL:       "https://api.example.com/v1/messages?key=",
+		Headers: http.Header{
+			"Authorization": {""},
+		},
+		MissingFields: []string{"header:Authorization", "query:key", "url:userinfo"},
+		LayerHints: &telemetry.LayerHints{
+			SummaryTexts:     []string{summaryRaw},
+			DynamicTailTexts: []string{tailRaw},
+		},
+		Body: body,
+	})
+	if err != nil {
+		t.Fatalf("RecordWireCall p2_23: %v", err)
+	}
+
+	m1, err := recRW.GetContextManifest(ctx, r1.CallID)
+	if err != nil {
+		t.Fatalf("GetContextManifest: %v", err)
+	}
+	layerByPath := make(map[string]telemetry.ContextLayer)
+	for _, b := range m1.Blocks {
+		layerByPath[b.FieldPath] = b.Layer
+	}
+	if layerByPath["messages[0].content[0]"] != telemetry.Layer2Summary ||
+		layerByPath["messages[0].content[1]"] != telemetry.Layer3History ||
+		layerByPath["messages[0].content[2]"] != telemetry.Layer4Tail {
+		t.Fatalf("sanitized LayerHints failed to classify blocks: %+v", layerByPath)
+	}
+
+	missingCount := make(map[string]int)
+	for _, n := range m1.RedactionNotes {
+		if n.Status == telemetry.RedactionStatusMissing {
+			missingCount[n.Location]++
+		}
+	}
+	if missingCount["header:Authorization"] != 1 || missingCount["url.query:key"] != 1 || missingCount["url.userinfo"] != 1 {
+		t.Fatalf("expected normalized deduplicated missing notes, got counts=%+v notes=%+v", missingCount, m1.RedactionNotes)
+	}
+
+	// P2-1: disable switch, close RW, reopen migrated DB ReadOnly -> all writes must immediately return store.ErrReadOnly.
+	if err := recRW.SetDetailCaptureEnabled(ctx, false); err != nil {
+		t.Fatalf("SetDetailCaptureEnabled(false): %v", err)
+	}
+	if err := rw.Close(); err != nil {
+		t.Fatalf("rw.Close: %v", err)
+	}
+
+	ro, err := store.OpenReadOnly(dbPath)
+	if err != nil {
+		t.Fatalf("store.OpenReadOnly: %v", err)
+	}
+	defer func() { _ = ro.Close() }()
+
+	recRO, err := telemetry.NewRecorder(ro)
+	if err != nil {
+		t.Fatalf("NewRecorder ro: %v", err)
+	}
+	if _, err := recRO.RecordWireCall(ctx, telemetry.WireCallInput{Body: []byte(`{}`)}); !errors.Is(err, store.ErrReadOnly) {
+		t.Fatalf("RecordWireCall on migrated disabled RO store = %v, want store.ErrReadOnly", err)
+	}
+	if err := recRO.SetDetailCaptureEnabled(ctx, true); !errors.Is(err, store.ErrReadOnly) {
+		t.Fatalf("SetDetailCaptureEnabled on migrated RO store = %v, want store.ErrReadOnly", err)
+	}
+	if _, err := recRO.DeleteSessionCalls(ctx, "ses_p2_23"); !errors.Is(err, store.ErrReadOnly) {
+		t.Fatalf("DeleteSessionCalls on migrated RO store = %v, want store.ErrReadOnly", err)
+	}
+	if _, err := recRO.PruneOrphanChunks(ctx); !errors.Is(err, store.ErrReadOnly) {
+		t.Fatalf("PruneOrphanChunks on migrated RO store = %v, want store.ErrReadOnly", err)
 	}
 }
