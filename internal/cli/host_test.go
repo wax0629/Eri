@@ -23,6 +23,7 @@ import (
 	"github.com/wax0629/eri/pkg/core"
 	"github.com/wax0629/eri/pkg/core/model"
 	"github.com/wax0629/eri/pkg/core/store"
+	"github.com/wax0629/eri/pkg/modules/reliability"
 	"github.com/wax0629/eri/pkg/modules/web"
 	"github.com/wax0629/eri/pkg/modules/workspace"
 	"github.com/wax0629/eri/pkg/tools"
@@ -47,13 +48,19 @@ func TestNewHostRuntimeWiringAndInvariant5Layer1Stability(t *testing.T) {
 	if host.Store == nil || host.Runtime.Store() != host.Store {
 		t.Fatalf("host.Runtime.Store() must be the exact same *store.Store instance as host.Store")
 	}
-	if host.Workspace == nil || host.Processes == nil || host.Git == nil || host.Web == nil {
-		t.Fatalf("host modules must all be non-nil: ws=%v proc=%v git=%v web=%v", host.Workspace != nil, host.Processes != nil, host.Git != nil, host.Web != nil)
+	if host.Workspace == nil || host.Processes == nil || host.Git == nil || host.Web == nil || host.Completion == nil || host.Watchdog == nil {
+		t.Fatalf("host modules must all be non-nil: ws=%v proc=%v git=%v web=%v comp=%v wd=%v",
+			host.Workspace != nil, host.Processes != nil, host.Git != nil, host.Web != nil, host.Completion != nil, host.Watchdog != nil)
 	}
 
-	// Capabilities must include core, pkg/modules/web, and pkg/modules/workspace.
+	// HostRuntime removes the transitional 32-step cap via core.WithUnlimitedSteps().
+	if got := host.Runtime.MaxSteps(); got != 0 {
+		t.Fatalf("host.Runtime.MaxSteps() = %d, want 0 (unlimited)", got)
+	}
+
+	// Capabilities must include core, pkg/modules/reliability, pkg/modules/web, and pkg/modules/workspace.
 	caps := host.Runtime.Capabilities()
-	wantMods := []string{"core", web.CapabilityModule, workspace.CapabilityModule}
+	wantMods := []string{"core", reliability.CapabilityModule, web.CapabilityModule, workspace.CapabilityModule}
 	if !slices.Equal(caps.Modules, wantMods) {
 		t.Fatalf("Runtime.Capabilities().Modules = %v, want %v", caps.Modules, wantMods)
 	}
@@ -1817,4 +1824,284 @@ func TestHostRuntimeSlowConsumerResyncReconcilesAbortedAndArchivedTasks(t *testi
 	if err != nil || dSnap.Status != workspace.TaskStatusRunning {
 		t.Fatalf("active session daemon after resync = (%+v, %v), want running", dSnap, err)
 	}
+}
+
+func TestHostRuntimeReliabilityAdaptersConfigAndTaskWakeupBridge(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+
+	// Invalid CompletionConfig / WatchdogConfig fail cleanly during host construction.
+	if _, err := NewHostRuntimeWithOptions(filepath.Join(t.TempDir(), "bad-comp"), HostOptions{
+		CompletionConfig: reliability.CompletionConfig{MaxChecks: -1},
+	}); err == nil {
+		t.Fatal("NewHostRuntimeWithOptions(invalid CompletionConfig) expected error")
+	}
+	if _, err := NewHostRuntimeWithOptions(filepath.Join(t.TempDir(), "bad-wd"), HostOptions{
+		WatchdogConfig: reliability.WatchdogConfig{StallThreshold: 1},
+	}); err == nil {
+		t.Fatal("NewHostRuntimeWithOptions(invalid WatchdogConfig) expected error")
+	}
+
+	// Explicit core.WithMaxSteps overrides host WithUnlimitedSteps().
+	cappedHost, err := NewHostRuntime(filepath.Join(t.TempDir(), "capped-host"), core.WithMaxSteps(7))
+	if err != nil {
+		t.Fatalf("NewHostRuntime(WithMaxSteps(7)): %v", err)
+	}
+	if got := cappedHost.Runtime.MaxSteps(); got != 7 {
+		_ = cappedHost.Close()
+		t.Fatalf("cappedHost.Runtime.MaxSteps() = %d, want 7", got)
+	}
+	if err := cappedHost.Close(); err != nil {
+		t.Fatalf("cappedHost.Close: %v", err)
+	}
+
+	// Verify processReliabilityAdapter and taskCompletionBridge end-to-end on one HostRuntime.
+	var (
+		changeMu       sync.Mutex
+		observedStates []workspace.TaskStatus
+	)
+	home := filepath.Join(t.TempDir(), "rel-bridge-home")
+	host, err := NewHostRuntimeWithOptions(home, HostOptions{
+		ProcessOptions: []workspace.ProcessOption{
+			workspace.WithDefaultForegroundTimeout(50 * time.Millisecond),
+			workspace.WithGracefulStopTimeout(250 * time.Millisecond),
+		},
+		OnTaskChange: func(snap workspace.TaskSnapshot) {
+			changeMu.Lock()
+			observedStates = append(observedStates, snap.Status)
+			changeMu.Unlock()
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewHostRuntimeWithOptions: %v", err)
+	}
+	t.Cleanup(func() {
+		if err := host.Close(); err != nil {
+			t.Errorf("host.Close: %v", err)
+		}
+	})
+
+	sess, err := host.Store.CreateSession(ctx, store.Session{Title: "bridge-sess", ActiveModel: "mock/m1"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	run, err := host.Store.CreateRun(ctx, store.Run{
+		SessionID:   sess.ID,
+		ToolProfile: string(core.ToolProfileFull),
+		Status:      store.RunStatusQueued,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	run, err = host.Store.AcquireRunLease(ctx, run.ID, run.Epoch)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Start a short background task owned by (sess.ID, run.ID).
+	releaseFile := filepath.Join(t.TempDir(), "release.flag")
+	waitCmd := fmt.Sprintf("while [ ! -f %q ]; do sleep 0.05; done; echo done", releaseFile)
+	if runtime.GOOS == "windows" {
+		waitCmd = `cmd /c "for /l %i in (1,0,2) do @(if exist "` + releaseFile + `" (echo done & exit /b 0) else (ping -n 1 127.0.0.1 >nul))"`
+	}
+	cmdRes, err := host.Processes.RunCommand(ctx, workspace.CommandRequest{
+		SessionID:         sess.ID,
+		RunID:             run.ID,
+		Command:           waitCmd,
+		ForegroundTimeout: 50 * time.Millisecond,
+	})
+	if err != nil {
+		t.Fatalf("RunCommand: %v", err)
+	}
+	if !cmdRes.Backgrounded || cmdRes.TaskID == "" {
+		t.Fatalf("expected backgrounded task, got %+v", cmdRes)
+	}
+
+	// processReliabilityAdapter must report the running task for (sess.ID, run.ID) and honor canceled ctx.
+	adapter := newProcessReliabilityAdapter(host.Processes)
+	running, err := adapter.ListRunningTasks(ctx, sess.ID, run.ID)
+	if err != nil {
+		t.Fatalf("ListRunningTasks: %v", err)
+	}
+	if len(running) != 1 || running[0].TaskID != cmdRes.TaskID || running[0].Daemon {
+		t.Fatalf("ListRunningTasks = %+v, want single non-daemon %s", running, cmdRes.TaskID)
+	}
+	if other, err := adapter.ListRunningTasks(ctx, sess.ID, "run_other"); err != nil || len(other) != 0 {
+		t.Fatalf("ListRunningTasks(other run) = (%+v, %v), want empty", other, err)
+	}
+	canceledCtx, cancel := context.WithCancel(ctx)
+	cancel()
+	if _, err := adapter.ListRunningTasks(canceledCtx, sess.ID, run.ID); !errors.Is(err, context.Canceled) {
+		t.Fatalf("ListRunningTasks(canceled) err = %v, want context.Canceled", err)
+	}
+	if empty, err := (*processReliabilityAdapter)(nil).ListRunningTasks(ctx, sess.ID, run.ID); err != nil || len(empty) != 0 {
+		t.Fatalf("nil adapter ListRunningTasks = (%+v, %v)", empty, err)
+	}
+
+	// Release the background task and verify taskCompletionBridge automatically persists
+	// the targeted idempotent task_completed event in event_inbox.
+	if err := os.WriteFile(releaseFile, []byte("go"), 0o600); err != nil {
+		t.Fatalf("WriteFile releaseFile: %v", err)
+	}
+
+	idemKey := core.TaskCompletedIdempotencyKey(cmdRes.TaskID, run.ID)
+	var persistedEv store.InboxEvent
+	found := false
+	for deadline := time.Now().Add(5 * time.Second); time.Now().Before(deadline); {
+		ev, err := host.Store.GetEvent(ctx, idemKey)
+		if err == nil {
+			persistedEv = ev
+			found = true
+			break
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	if !found {
+		t.Fatalf("taskCompletionBridge did not persist task_completed event %q", idemKey)
+	}
+	if persistedEv.Type != core.InboxEventTypeTaskCompleted || persistedEv.SessionID != sess.ID || persistedEv.RunID != run.ID {
+		t.Fatalf("persisted task_completed event = %+v", persistedEv)
+	}
+
+	// Duplicate direct notification for the same (task_id, run_id) must deduplicate cleanly.
+	dupRes, err := host.Runtime.NotifyTaskCompleted(ctx, core.TaskCompletionEvent{
+		TaskID:    cmdRes.TaskID,
+		SessionID: sess.ID,
+		RunID:     run.ID,
+		Status:    string(workspace.TaskStatusExited),
+	})
+	if err != nil || !dupRes.Duplicate || dupRes.Woken {
+		t.Fatalf("duplicate NotifyTaskCompleted = (%+v, %v), want Duplicate=true Woken=false", dupRes, err)
+	}
+
+	// Extra OnTaskChange callback must have observed both running and exited transitions.
+	changeMu.Lock()
+	gotStates := slices.Clone(observedStates)
+	changeMu.Unlock()
+	if !slices.Contains(gotStates, workspace.TaskStatusRunning) || !slices.Contains(gotStates, workspace.TaskStatusExited) {
+		t.Fatalf("OnTaskChange observed states = %v, want running and exited", gotStates)
+	}
+}
+
+func TestTaskCompletionBridgeRetryAndDiagnostics(t *testing.T) {
+	t.Parallel()
+
+	snap := workspace.TaskSnapshot{
+		TaskID:    "tsk_retry_1",
+		SessionID: "sess_retry_1",
+		RunID:     "run_retry_1",
+		Status:    workspace.TaskStatusExited,
+	}
+
+	t.Run("retries transient error and succeeds without warning", func(t *testing.T) {
+		t.Parallel()
+		b := newTaskCompletionBridge(nil)
+		defer func() { _ = b.Stop(context.Background()) }()
+		b.baseDelay = time.Millisecond
+		b.maxAttempt = 3
+
+		var attempts int
+		var warnings int
+		b.notifyFn = func(_ context.Context, _ *core.Runtime, _ core.TaskCompletionEvent) error {
+			attempts++
+			if attempts < 3 {
+				return errors.New("sqlite busy transient")
+			}
+			return nil
+		}
+		b.warnFn = func(_ string, _ ...any) { warnings++ }
+
+		b.deliverWithRetry(nil, toTaskCompletionEvent(snap))
+		if attempts != 3 || warnings != 0 {
+			t.Fatalf("attempts=%d warnings=%d, want 3 and 0", attempts, warnings)
+		}
+	})
+
+	t.Run("exhausts transient retries and logs warning", func(t *testing.T) {
+		t.Parallel()
+		b := newTaskCompletionBridge(nil)
+		defer func() { _ = b.Stop(context.Background()) }()
+		b.baseDelay = time.Millisecond
+		b.maxAttempt = 3
+
+		var attempts int
+		var warnMsg string
+		b.notifyFn = func(_ context.Context, _ *core.Runtime, _ core.TaskCompletionEvent) error {
+			attempts++
+			return errors.New("persistent transient failure")
+		}
+		b.warnFn = func(msg string, _ ...any) { warnMsg = msg }
+
+		b.deliverWithRetry(nil, toTaskCompletionEvent(snap))
+		if attempts != 3 || !strings.Contains(warnMsg, "wakeup notification failed") {
+			t.Fatalf("attempts=%d warnMsg=%q, want 3 and warning message", attempts, warnMsg)
+		}
+	})
+
+	t.Run("terminal errors do not retry or warn", func(t *testing.T) {
+		t.Parallel()
+		for _, termErr := range []error{
+			core.ErrRuntimeClosed,
+			store.ErrClosed,
+			store.ErrNotFound,
+			store.ErrInvalidInput,
+			store.ErrInvalidTransition,
+		} {
+			b := newTaskCompletionBridge(nil)
+			b.baseDelay = time.Millisecond
+			b.maxAttempt = 3
+			var attempts, warnings int
+			b.notifyFn = func(_ context.Context, _ *core.Runtime, _ core.TaskCompletionEvent) error {
+				attempts++
+				return termErr
+			}
+			b.warnFn = func(_ string, _ ...any) { warnings++ }
+
+			b.deliverWithRetry(nil, toTaskCompletionEvent(snap))
+			_ = b.Stop(context.Background())
+			if attempts != 1 || warnings != 0 {
+				t.Fatalf("err=%v: attempts=%d warnings=%d, want 1 and 0", termErr, attempts, warnings)
+			}
+		}
+	})
+
+	t.Run("Stop cancels pending retry backoff immediately", func(t *testing.T) {
+		t.Parallel()
+		b := newTaskCompletionBridge(nil)
+		b.baseDelay = 5 * time.Second
+		b.maxAttempt = 3
+
+		firstCalled := make(chan struct{})
+		var warnings int
+		b.notifyFn = func(_ context.Context, _ *core.Runtime, _ core.TaskCompletionEvent) error {
+			select {
+			case <-firstCalled:
+			default:
+				close(firstCalled)
+			}
+			return errors.New("transient before shutdown")
+		}
+		b.warnFn = func(_ string, _ ...any) { warnings++ }
+
+		done := make(chan struct{})
+		go func() {
+			b.deliverWithRetry(nil, toTaskCompletionEvent(snap))
+			close(done)
+		}()
+
+		<-firstCalled
+		stopCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+		if err := b.Stop(stopCtx); err != nil {
+			t.Fatalf("Stop: %v", err)
+		}
+		select {
+		case <-done:
+		case <-time.After(2 * time.Second):
+			t.Fatal("deliverWithRetry did not exit promptly after Stop")
+		}
+		if warnings != 0 {
+			t.Fatalf("warnings after Stop = %d, want 0", warnings)
+		}
+	})
 }

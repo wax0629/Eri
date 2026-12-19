@@ -1,6 +1,6 @@
 # Eri 运行控制、Inbox 事件与 Runs / Actions 查询 API 契约
 
-本文定义运行控制面写入口（提交用户消息、队列暂停/恢复、终结边界插话 `Steer`、会话/Run 精确中止 `Abort`）、`event_inbox` 事件撤回、立即切入与归属反查，以及 `Run` / `Action` 历史查询接口。所有端点均挂载在 `/api/*` 下，严格遵循 [Eri HTTP / SSE API 通用契约](./README.md) 中的跨站写防护（`403 forbidden`）、`Content-Type: application/json` 校验（`415 unsupported_media_type`）、`1 MiB` 请求体上限（`413 request_too_large`）、严格 JSON 对象解码（拒绝顶层 `null`、未知字段与尾随 token）、统一错误信封、游标分页与前置 `X-Eri-Event-Instance` / `X-Eri-Snapshot-Seq` 水位线头规范（架构基线见 Issue `#5 §2.2 / §2.3 M2 & M5 / §3.2 #7`）。
+本文定义运行控制面写入口（提交用户消息、队列暂停/恢复、终结边界插话 `Steer`、会话/Run 精确中止 `Abort`）、`event_inbox` 事件撤回、立即切入与归属反查、`UNKNOWN` 崩溃中断动作人工核对，以及 `Run` / `Action` 历史查询接口。所有端点均挂载在 `/api/*` 下，严格遵循 [Eri HTTP / SSE API 通用契约](./README.md) 中的跨站写防护（`403 forbidden`）、`Content-Type: application/json` 校验（`415 unsupported_media_type`）、`1 MiB` 请求体上限（`413 request_too_large`）、严格 JSON 对象解码（拒绝顶层 `null`、未知字段与尾随 token）、统一错误信封、游标分页与前置 `X-Eri-Event-Instance` / `X-Eri-Snapshot-Seq` 水位线头规范（架构基线见 Issue `#5 §2.2 / §2.3 M2 & M5 / §3.2 #2 & #7`）。
 
 ---
 
@@ -20,6 +20,7 @@
 | `GET /api/sessions/{session_id}/runs` | 按 `created_at DESC, id DESC` SQL 游标分页列出 Runs | `200 OK` | — |
 | `GET /api/runs/{run_id}` | 查询单个 Run 详情与用量摘要 | `200 OK` | — |
 | `GET /api/runs/{run_id}/actions` | 查询 Run 下按 `(step_no, action_index)` 排序的 Actions | `200 OK` | — |
+| `POST /api/actions/{action_id}/resolve` | 人工核对崩溃中断遗留的 `UNKNOWN` 动作（确认接受或丢弃拦截） | `200 OK` | `action.updated` |
 
 ---
 
@@ -204,7 +205,7 @@
 | `blob_path` / `edit_diff_ref` | `string` | 大输出外部化文件路径与编辑 Diff 归档引用。 |
 | `started_at` / `finished_at` / `created_at` / `updated_at` | `string \| null` | 时间戳（RFC 3339 UTC；`started_at` / `finished_at` 未发生时为 `null`）。 |
 
-> **`UNKNOWN` 只读展示语义（Issue `#5 §3.2 #2`）**：当进程在 `side_effect = true` 的 Action 处于 `running` 期间发生强杀或崩溃，重启恢复**严禁自动重跑**，而是将该 Action 标为 `UNKNOWN` 并将所属 Run 置为 `failed`。`GET /api/runs/{run_id}/actions` 对 `UNKNOWN` 状态提供只读展示（保留完整不可变参数快照、目标与中断原因），提示用户在工作台核对实际副作用结果，不在只读查询阶段修改任何状态。
+> **`UNKNOWN` 只读展示与显式人工核对语义（Issue `#5 §3.2 #2`）**：当进程在 `side_effect = true` 的 Action 处于 `running` 期间发生强杀或崩溃，重启恢复**严禁自动重跑**，而是将该 Action 标为 `UNKNOWN` 并将所属 Run 置为 `failed`。`GET /api/runs/{run_id}/actions` 对 `UNKNOWN` 状态提供只读展示（保留完整不可变参数快照、目标与中断原因），绝不在查询阶段修改任何状态；人工在工作台核对磁盘/外部副作用实际结果后，再通过 [`POST /api/actions/{action_id}/resolve`](#39-post-apiactionsaction_idresolve--unknown-动作人工核对) 显式落库为 `ACCEPTED` 或 `BLOCKED`。
 
 ---
 
@@ -433,7 +434,81 @@ Content-Type: application/json; charset=utf-8
     "actions": []
   }
   ```
-  `actions` 数组永不为 `null`（空结果时为 `[]`）。当某条记录的 `state` 为 `"UNKNOWN"` 时，表示崩溃前执行中的副作用调用状态未决且未自动重跑，供只读核对。
+  `actions` 数组永不为 `null`（空结果时为 `[]`）。当某条记录的 `state` 为 `"UNKNOWN"` 时，表示崩溃前执行中的副作用调用状态未决且未自动重跑，供只读核对并通过 `POST /api/actions/{action_id}/resolve` 显式确认。
+
+---
+
+### 3.9 `POST /api/actions/{action_id}/resolve` — `UNKNOWN` 动作人工核对
+
+调用 `Runtime.ResolveUnknownAction` 对崩溃恢复遗留的 `state = "UNKNOWN"` 副作用动作进行原子人工核对（Issue `#5 §3.2 #2`），绝不自动重跑原工具，落库后同步通过 `EventBus` 广播 `action.updated` 事件。
+
+#### 路径参数
+* `action_id`（必填 `string`）：目标 Action 主键（非空且不含空白或控制字符；非法返回 `400 invalid_input`）。
+
+#### 请求体（JSON Object）
+
+| 字段 | 必填 | 类型 | 校验规则 |
+| :--- | :---: | :--- | :--- |
+| `decision` | 是 | `string` | 仅接受严格枚举值 `"accepted"` 或 `"discarded"`；缺失、`null`、空白或任何其他值一律返回 `400 invalid_input`（`details.field = "decision"`）。 |
+| `note` | 否 | `string` | 可选人工核对备注（忽略首尾空白；传 `null` 或含 NUL `\u0000` 字节返回 `400 invalid_input`，`details.field = "note"`）。 |
+
+> 严格拒绝空请求体、顶层 `null`、未声明的未知字段以及尾随 token（统一返回 `400 invalid_input`）。
+
+#### 状态转移与落库语义
+* **`decision = "accepted"`**（`UNKNOWN → ACCEPTED`）：确认中断前的副作用已生效或可接受。`result_is_error = false`，`result_summary` 写入去空白后的 `note`（未传或纯空白时使用默认 `"manually confirmed as accepted"`），`error_message = ""`；若 `blob_path == ""`，同步更新 `result_content`。
+* **`decision = "discarded"`**（`UNKNOWN → BLOCKED`）：拒绝/跳过该未决副作用动作。`result_is_error = true`，`error_message` 写入去空白后的 `note`（未传或纯空白时使用默认 `"manually discarded after crash"`），`result_summary = ""`；若 `blob_path == ""`，同步更新 `result_content`。
+* **核对元数据（`result_metadata`）**：原子写入 `"resolution_decision"`（`"accepted"` / `"discarded"`）、`"resolved_at"`（RFC 3339 UTC），以及非空备注时的 `"resolution_note"`；同步刷新 `finished_at` 与 `updated_at`。
+* **非 `UNKNOWN` 保护**：若目标 Action 当前处于 `pending`、`running`、`ACCEPTED` 或 `BLOCKED`（含重复核对同一条已完成核对的记录），原子拒绝并返回 **`409 invalid_transition`**；`action_id` 不存在返回 **`404 not_found`**。
+
+#### 示例
+
+```http
+POST /api/actions/act_019b1234567890abcdef1234/resolve HTTP/1.1
+Content-Type: application/json
+
+{
+  "decision": "accepted",
+  "note": "verified generated file on disk"
+}
+```
+
+```http
+HTTP/1.1 200 OK
+Content-Type: application/json; charset=utf-8
+X-Eri-Event-Instance: eb_9f3a1c2d4e5f6a7b
+X-Eri-Snapshot-Seq: 24
+
+{
+  "id": "act_019b1234567890abcdef1234",
+  "run_id": "run_019b1234567890abcdef1234",
+  "session_id": "ses_019b1234567890abcdef1234",
+  "message_id": "msg_019b1234567890abcdef1234",
+  "step_no": 1,
+  "action_index": 0,
+  "tool_use_id": "call_1",
+  "tool_name": "write",
+  "resolved_target": "output.txt",
+  "args_json": {"path": "output.txt", "content": "ok"},
+  "side_effect": true,
+  "state": "ACCEPTED",
+  "result_summary": "verified generated file on disk",
+  "error_message": "",
+  "result_content": "verified generated file on disk",
+  "result_is_error": false,
+  "result_media": null,
+  "result_metadata": {
+    "resolution_decision": "accepted",
+    "resolution_note": "verified generated file on disk",
+    "resolved_at": "2026-12-19T12:00:00.000000000Z"
+  },
+  "blob_path": "",
+  "edit_diff_ref": "",
+  "started_at": "2026-12-19T11:59:01.000000000Z",
+  "finished_at": "2026-12-19T12:00:00.000000000Z",
+  "created_at": "2026-12-19T11:59:00.900000000Z",
+  "updated_at": "2026-12-19T12:00:00.000000000Z"
+}
+```
 
 ---
 
@@ -441,12 +516,12 @@ Content-Type: application/json; charset=utf-8
 
 | HTTP 状态 | `error.code` | 典型触发原因 |
 | :---: | :--- | :--- |
-| `400` | `invalid_input` | 畸形 JSON、未知字段、尾随 token、空体/顶层 `null`、`text` 与 `blocks` 同传或均空、`blocks` 含非 `text`/`media` 块或夹带伪造内部字段、非法 `thinking_level`、非法路径参数、非法 `limit` 或无效/跨会话 `marker` |
+| `400` | `invalid_input` | 畸形 JSON、未知字段、尾随 token、空体/顶层 `null`、`text` 与 `blocks` 同传或均空、`blocks` 含非 `text`/`media` 块或夹带伪造内部字段、非法 `thinking_level`、非法 `decision`/`note`、非法路径参数、非法 `limit` 或无效/跨会话 `marker` |
 | `403` | `forbidden` | 非安全写入请求未通过跨站来源校验 |
-| `404` | `not_found` | `session_id`、`event_id` 或 `run_id` 不存在（含 `POST /api/runs/{run_id}/abort` 与 `GET /api/runs/{run_id}/actions`） |
+| `404` | `not_found` | `session_id`、`event_id`、`run_id` 或 `action_id` 不存在（含 `POST /api/runs/{run_id}/abort`、`GET /api/runs/{run_id}/actions` 与 `POST /api/actions/{action_id}/resolve`） |
 | `405` | `method_not_allowed` | 路径存在但 HTTP Method 不受支持（附带 `Allow` 响应头） |
 | `409` | `conflict` | 幂等键跨会话或跨类型冲突，`pause`/`resume` 并发乐观锁冲突，队列暂停时请求 `expedite` 或对已归档会话的待处理事件请求 `expedite` |
-| `409` | `invalid_transition` | `cancel` 的目标已认领，或 `expedite` 的目标已废弃或仍绑定在中止、失败清理中的 Run 上且尚未认领 |
+| `409` | `invalid_transition` | `cancel` 的目标已认领、`expedite` 的目标已废弃或仍绑定在中止/失败清理中的 Run 上且尚未认领，或 `POST /api/actions/{action_id}/resolve` 的目标不是 `UNKNOWN` 状态（含重复核对） |
 | `413` | `request_too_large` | 请求体超过 `1 MiB` |
 | `415` | `unsupported_media_type` | 非安全写入请求携带非 `application/json` 的 `Content-Type` |
 | `503` | `runtime_closed` | Runtime 或 SQLite Store 已关闭 |

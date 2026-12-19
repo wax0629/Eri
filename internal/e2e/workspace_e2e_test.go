@@ -241,6 +241,13 @@ func TestE2EWorkspaceLifecycleToolsAndConflict(t *testing.T) {
 					{Type: model.StreamEventDone, StopReason: model.StopReasonStop},
 				},
 			},
+			// Run 3 Step 3: confirm blocker in response to CompletionChecker follow-up (converges on unchanged gap).
+			{
+				Events: []model.StreamEvent{
+					{Type: model.StreamEventTextDelta, Delta: "Blocker: app.go changed externally (version_conflict); preserving disk version."},
+					{Type: model.StreamEventDone, StopReason: model.StopReasonStop},
+				},
+			},
 		}),
 	}
 
@@ -474,8 +481,8 @@ func TestE2EWorkspaceLifecycleToolsAndConflict(t *testing.T) {
 
 	// --- Phase 5: Assert Layer 1 prefix byte-stability across EVERY single LLM call (#5 §3.2 #5) ---
 	reqs := replay.Requests()
-	if len(reqs) != 7 {
-		t.Fatalf("observed %d LLM requests, want 7", len(reqs))
+	if len(reqs) != 8 {
+		t.Fatalf("observed %d LLM requests, want 8", len(reqs))
 	}
 	var baselineToolsJSON []byte
 	for i, req := range reqs {

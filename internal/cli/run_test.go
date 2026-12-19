@@ -183,6 +183,12 @@ func TestRunCLIArgsStdinAndHelp(t *testing.T) {
 		{name: "empty model flag", args: []string{"run", "--model", " ", "hi"}, wantCode: 2, wantErr: "non-empty model reference"},
 		{name: "malformed model slash", args: []string{"run", "--model", "mock/", "hi"}, wantCode: 2, wantErr: "<provider>/<model>"},
 		{name: "model with whitespace", args: []string{"run", "--model", "mock m1", "hi"}, wantCode: 2, wantErr: "whitespace"},
+		{name: "zero max-steps", args: []string{"run", "--max-steps", "0", "hi"}, wantCode: 2, wantErr: "positive integer"},
+		{name: "negative max-steps", args: []string{"run", "--max-steps=-3", "hi"}, wantCode: 2, wantErr: "positive integer"},
+		{name: "zero max-budget", args: []string{"run", "--max-budget", "0", "hi"}, wantCode: 2, wantErr: "positive finite USD"},
+		{name: "negative max-budget", args: []string{"run", "--max-budget=-0.5", "hi"}, wantCode: 2, wantErr: "positive finite USD"},
+		{name: "nan max-budget", args: []string{"run", "--max-budget", "NaN", "hi"}, wantCode: 2, wantErr: "positive finite USD"},
+		{name: "inf max-budget", args: []string{"run", "--max-budget", "Inf", "hi"}, wantCode: 2, wantErr: "positive finite USD"},
 	}
 
 	for _, tc := range tests {
@@ -1522,4 +1528,179 @@ func TestRunModeAQueuedSessionNoInboxPollStorm(t *testing.T) {
 	if lookups := inboxLookups.Load(); lookups > 5 {
 		t.Fatalf("GET /api/inbox/{event_id} called %d times during 100-token prior run, want <= 5", lookups)
 	}
+}
+
+func TestRunMaxStepsAndMaxBudgetEnforcementAndServerModeGuard(t *testing.T) {
+	t.Parallel()
+
+	// 1. Standalone mode: --max-steps=2 stops a multi-step tool loop cleanly with non-zero exit code.
+	t.Run("standalone --max-steps enforces explicit cap", func(t *testing.T) {
+		t.Parallel()
+		var calls atomic.Int32
+		mockLLM := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			n := calls.Add(1)
+			w.Header().Set("Content-Type", "text/event-stream")
+			chunk := fmt.Sprintf(
+				`{"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"call_%d","type":"function","function":{"name":"read","arguments":"{\"path\":\"step_%d.txt\"}"}}]}}]}`,
+				n, n,
+			)
+			_, _ = io.WriteString(w, "data: "+chunk+"\n\n")
+			_, _ = io.WriteString(w, `data: {"choices":[{"index":0,"delta":{},"finish_reason":"tool_calls"}]}`+"\n\n")
+			_, _ = io.WriteString(w, "data: [DONE]\n\n")
+		}))
+		defer mockLLM.Close()
+
+		home := filepath.Join(t.TempDir(), "run-max-steps-home")
+		seedRunModelsAndAuth(t, home, mockLLM.URL+"/v1")
+
+		var stdout, stderr bytes.Buffer
+		code := cli.Run(context.Background(), []string{
+			"run", "--home", home, "--model", "mock/m1", "--max-steps", "2", "loop forever",
+		}, &stdout, &stderr)
+		if code == 0 {
+			t.Fatalf("expected non-zero exit when exceeding --max-steps=2, got 0 (stdout=%q stderr=%q)", stdout.String(), stderr.String())
+		}
+		if !strings.Contains(stderr.String(), "max steps exceeded (2)") {
+			t.Fatalf("stderr = %q, want 'max steps exceeded (2)'", stderr.String())
+		}
+		if got := calls.Load(); got != 2 {
+			t.Fatalf("LLM calls = %d, want 2", got)
+		}
+	})
+
+	// 1b. Standalone mode: --max-budget halts before next step once exact configured pricing spend exceeds budget.
+	t.Run("standalone --max-budget halts on exact pricing spend", func(t *testing.T) {
+		t.Parallel()
+		var calls atomic.Int32
+		mockLLM := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			n := calls.Add(1)
+			w.Header().Set("Content-Type", "text/event-stream")
+			chunk := fmt.Sprintf(
+				`{"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"bcall_%d","type":"function","function":{"name":"read","arguments":"{\"path\":\"b_%d.txt\"}"}}]}}]}`,
+				n, n,
+			)
+			_, _ = io.WriteString(w, "data: "+chunk+"\n\n")
+			_, _ = io.WriteString(w, `data: {"choices":[{"index":0,"delta":{},"finish_reason":"tool_calls"}],"usage":{"prompt_tokens":10000,"completion_tokens":10000}}`+"\n\n")
+			_, _ = io.WriteString(w, "data: [DONE]\n\n")
+		}))
+		defer mockLLM.Close()
+
+		home := filepath.Join(t.TempDir(), "run-max-budget-exact-home")
+		reg, err := model.OpenModelRegistry(filepath.Join(home, "models.json"))
+		if err != nil {
+			t.Fatalf("OpenModelRegistry: %v", err)
+		}
+		rate := 100.0
+		pricedModel := testkit.ModelCfg("m1")
+		pricedModel.Pricing = &model.Pricing{
+			Source:             model.PricingSourceConfigured,
+			InputUncachedPer1M: &rate,
+			OutputPer1M:        &rate,
+		}
+		if err := reg.UpsertProvider("mock", testkit.ProviderCfg(
+			"Mock",
+			model.WireAPIOpenAICompletions,
+			mockLLM.URL+"/v1",
+			pricedModel,
+		)); err != nil {
+			t.Fatalf("UpsertProvider: %v", err)
+		}
+		auth, err := model.OpenAuthStore(filepath.Join(home, "auth.json"))
+		if err != nil {
+			t.Fatalf("OpenAuthStore: %v", err)
+		}
+		if err := auth.SetCredential("mock", model.AuthCredential{Type: model.AuthTypeAPIKey, Key: "sk-budget-test"}); err != nil {
+			t.Fatalf("SetCredential: %v", err)
+		}
+
+		var stdout, stderr bytes.Buffer
+		code := cli.Run(context.Background(), []string{
+			"run", "--home", home, "--model", "mock/m1", "--max-budget", "0.50", "spend budget",
+		}, &stdout, &stderr)
+		if code == 0 {
+			t.Fatalf("expected non-zero exit when exceeding --max-budget=0.50, got 0 (stdout=%q stderr=%q)", stdout.String(), stderr.String())
+		}
+		lowerErr := strings.ToLower(stderr.String())
+		if !strings.Contains(lowerErr, "budget") {
+			t.Fatalf("stderr = %q, want budget halt explanation", stderr.String())
+		}
+		if got := calls.Load(); got != 1 {
+			t.Fatalf("LLM calls = %d, want 1 (halted before step 2)", got)
+		}
+	})
+
+	// 1c. Standalone mode: --max-budget halts fail-closed when cost.status is unknown (#5 §3.2 Invariant #6).
+	t.Run("standalone --max-budget halts fail-closed on unknown cost", func(t *testing.T) {
+		t.Parallel()
+		var calls atomic.Int32
+		mockLLM := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			n := calls.Add(1)
+			w.Header().Set("Content-Type", "text/event-stream")
+			chunk := fmt.Sprintf(
+				`{"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"ucall_%d","type":"function","function":{"name":"read","arguments":"{\"path\":\"u_%d.txt\"}"}}]}}]}`,
+				n, n,
+			)
+			_, _ = io.WriteString(w, "data: "+chunk+"\n\n")
+			_, _ = io.WriteString(w, `data: {"choices":[{"index":0,"delta":{},"finish_reason":"tool_calls"}]}`+"\n\n")
+			_, _ = io.WriteString(w, "data: [DONE]\n\n")
+		}))
+		defer mockLLM.Close()
+
+		home := filepath.Join(t.TempDir(), "run-max-budget-unknown-home")
+		seedRunModelsAndAuth(t, home, mockLLM.URL+"/v1")
+
+		var stdout, stderr bytes.Buffer
+		code := cli.Run(context.Background(), []string{
+			"run", "--home", home, "--model", "mock/m1", "--max-budget", "1.00", "unknown cost run",
+		}, &stdout, &stderr)
+		if code == 0 {
+			t.Fatalf("expected non-zero exit on unknown cost with --max-budget=1.00, got 0 (stdout=%q stderr=%q)", stdout.String(), stderr.String())
+		}
+		lowerErr := strings.ToLower(stderr.String())
+		if !strings.Contains(lowerErr, "budget") || !strings.Contains(lowerErr, "unknown") {
+			t.Fatalf("stderr = %q, want unknown cost budget halt explanation", stderr.String())
+		}
+		if got := calls.Load(); got != 1 {
+			t.Fatalf("LLM calls = %d, want 1 (fail-closed halted before step 2)", got)
+		}
+	})
+
+	// 2. Active server mode: --max-steps and --max-budget are rejected clearly without submitting.
+	t.Run("server mode rejects --max-steps and --max-budget", func(t *testing.T) {
+		t.Parallel()
+		home := filepath.Join(t.TempDir(), "run-server-guard-home")
+		serveCtx, cancelServe := context.WithCancel(context.Background())
+		var sOut, sErr syncBuffer
+		serveDone := make(chan int, 1)
+		go func() {
+			serveDone <- cli.Run(serveCtx, []string{"serve", "--home", home, "--addr", "127.0.0.1:0", "--max-steps", "10", "--max-budget", "1.5"}, &sOut, &sErr)
+		}()
+
+		waitForRunServerEndpoint(t, home, serveDone, &sErr)
+		t.Cleanup(func() {
+			cancelServe()
+			select {
+			case code := <-serveDone:
+				if code != 0 {
+					t.Errorf("serve exit code = %d, want 0 (stderr=%q)", code, sErr.String())
+				}
+			case <-time.After(15 * time.Second):
+				t.Errorf("timed out waiting for serve shutdown (stderr=%q)", sErr.String())
+			}
+		})
+
+		for _, args := range [][]string{
+			{"run", "--home", home, "--max-steps", "3", "hello"},
+			{"run", "--home", home, "--max-budget", "0.5", "hello"},
+		} {
+			var out, errBuf bytes.Buffer
+			code := cli.Run(context.Background(), args, &out, &errBuf)
+			if code != 1 {
+				t.Fatalf("run %v against active server code = %d, want 1 (stderr=%q)", args, code, errBuf.String())
+			}
+			if !strings.Contains(errBuf.String(), "standalone mode") {
+				t.Fatalf("run %v stderr = %q, want standalone mode hint", args, errBuf.String())
+			}
+		}
+	})
 }

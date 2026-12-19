@@ -186,11 +186,11 @@ Web 工作台每个页面仅维护 **1 条**全局 SSE 长连接（端点细节�
   {
     "version": "0.0.0-dev",
     "webui_embedded": false,
-    "modules": ["core", "pkg/modules/web", "pkg/modules/workspace"],
+    "modules": ["core", "pkg/modules/reliability", "pkg/modules/web", "pkg/modules/workspace"],
     "packs": []
   }
   ```
   * `version` (`string`)：运行时版本号。
   * `webui_embedded` (`boolean`)：是否以 `-tags embedweb` 打包内置 Web 工作台。
-  * `modules` (`string[]`)：当前已装配的后端模块名列表（按字典序排列，至少包含 `"core"`；标准 `eri serve` 默认包含 `"core"`、`"pkg/modules/web"` 与 `"pkg/modules/workspace"`）。
+  * `modules` (`string[]`)：当前已装配的后端模块名列表（按字典序排列，至少包含 `"core"`；标准 `eri serve` 默认包含 `"core"`、`"pkg/modules/reliability"`、`"pkg/modules/web"` 与 `"pkg/modules/workspace"`）。
   * `packs` (`string[]`)：当前已装配的扩展 Pack 列表（无扩展时为 `[]`，永不为 `null`）。
