@@ -1,6 +1,9 @@
 package main
 
 import (
+	"bytes"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 )
@@ -43,6 +46,13 @@ func TestValidatePackagesAllowedEdges(t *testing.T) {
 			},
 		},
 		{ImportPath: modulePath + "/cmd/eri", Imports: []string{modulePath + "/internal/cli"}},
+		{ImportPath: modulePath + "/evals/harness", Imports: []string{"context", "database/sql", "modernc.org/sqlite"}},
+		{
+			ImportPath:   modulePath + "/evals/acceptance",
+			TestImports:  []string{"testing", modulePath + "/evals/harness"},
+			XTestImports: []string{"testing", modulePath + "/evals/harness"},
+		},
+		{ImportPath: modulePath + "/evals/agent", Imports: []string{"context", modulePath + "/evals/harness"}},
 	}
 
 	if got := validatePackages(modulePath, pkgs); len(got) != 0 {
@@ -239,6 +249,86 @@ func TestValidatePackagesRejectsViolations(t *testing.T) {
 			},
 			wantSub: "cmd/eri -> internal/server",
 		},
+		{
+			name: "evals harness imports pkg/core/store",
+			pkg: goListPkg{
+				ImportPath: modulePath + "/evals/harness",
+				Imports:    []string{modulePath + "/pkg/core/store"},
+			},
+			wantSub: "evals/harness -> pkg/core/store (import)",
+		},
+		{
+			name: "evals acceptance test imports pkg/core",
+			pkg: goListPkg{
+				ImportPath:  modulePath + "/evals/acceptance",
+				TestImports: []string{modulePath + "/pkg/core"},
+			},
+			wantSub: "evals/acceptance -> pkg/core (test import)",
+		},
+		{
+			name: "evals acceptance test imports internal/testkit",
+			pkg: goListPkg{
+				ImportPath:  modulePath + "/evals/acceptance",
+				TestImports: []string{modulePath + "/internal/testkit"},
+			},
+			wantSub: "evals/acceptance -> internal/testkit (test import)",
+		},
+		{
+			name: "evals acceptance xtest imports internal/testkit",
+			pkg: goListPkg{
+				ImportPath:   modulePath + "/evals/acceptance",
+				XTestImports: []string{modulePath + "/internal/testkit"},
+			},
+			wantSub: "evals/acceptance -> internal/testkit (test import)",
+		},
+		{
+			name: "evals agent imports internal/server",
+			pkg: goListPkg{
+				ImportPath: modulePath + "/evals/agent",
+				Imports:    []string{modulePath + "/internal/server"},
+			},
+			wantSub: "evals/agent -> internal/server (import)",
+		},
+		{
+			name: "evals harness imports cmd/eri",
+			pkg: goListPkg{
+				ImportPath: modulePath + "/evals/harness",
+				Imports:    []string{modulePath + "/cmd/eri"},
+			},
+			wantSub: "evals/harness -> cmd/eri (import)",
+		},
+		{
+			name: "evals harness imports scripts/checkdeps",
+			pkg: goListPkg{
+				ImportPath: modulePath + "/evals/harness",
+				Imports:    []string{modulePath + "/scripts/checkdeps"},
+			},
+			wantSub: "evals/harness -> scripts/checkdeps (import)",
+		},
+		{
+			name: "evals harness imports forbidden CGO pseudo-package",
+			pkg: goListPkg{
+				ImportPath: modulePath + "/evals/harness",
+				Imports:    []string{"C"},
+			},
+			wantSub: "zero-CGO invariant",
+		},
+		{
+			name: "evals harness imports forbidden mattn sqlite3",
+			pkg: goListPkg{
+				ImportPath: modulePath + "/evals/harness",
+				Imports:    []string{"github.com/mattn/go-sqlite3"},
+			},
+			wantSub: "modernc.org/sqlite",
+		},
+		{
+			name: "server imports evals harness",
+			pkg: goListPkg{
+				ImportPath: modulePath + "/internal/server",
+				Imports:    []string{modulePath + "/evals/harness"},
+			},
+			wantSub: "internal/server -> evals/harness",
+		},
 	}
 
 	for _, tc := range tests {
@@ -265,4 +355,70 @@ func TestIsAllowedEdgeRejectsBareModulesRoot(t *testing.T) {
 	if isAllowedEdge("internal/server", "pkg/modules") {
 		t.Fatal("isAllowedEdge(internal/server -> pkg/modules) = true, want false")
 	}
+}
+
+func TestRunInDirEnforcesBuildTaggedEvals(t *testing.T) {
+	t.Parallel()
+
+	writeFiles := func(t *testing.T, root string, files map[string]string) {
+		t.Helper()
+		for rel, content := range files {
+			full := filepath.Join(root, filepath.FromSlash(rel))
+			if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
+				t.Fatalf("mkdir %s: %v", full, err)
+			}
+			if err := os.WriteFile(full, []byte(content), 0o600); err != nil {
+				t.Fatalf("write %s: %v", full, err)
+			}
+		}
+	}
+
+	baseFiles := map[string]string{
+		"go.mod":                      "module " + modulePath + "\n\ngo 1.24.0\n",
+		"pkg/core/core.go":            "package core\n\nconst Marker = 1\n",
+		"internal/testkit/testkit.go": "package testkit\n\nconst Marker = 1\n",
+		"evals/harness/harness.go":    "package harness\n\nconst Marker = 1\n",
+	}
+
+	t.Run("accepts clean eval and eval_agent build-tagged packages", func(t *testing.T) {
+		t.Parallel()
+		dir := t.TempDir()
+		writeFiles(t, dir, baseFiles)
+		writeFiles(t, dir, map[string]string{
+			"evals/acceptance/a1_test.go": "//go:build eval\n\npackage acceptance_test\n\nimport (\n\t\"testing\"\n\t_ \"" + modulePath + "/evals/harness\"\n)\n\nfunc TestA1(t *testing.T) {}\n",
+			"evals/agent/main.go":         "//go:build eval_agent\n\npackage main\n\nimport _ \"" + modulePath + "/evals/harness\"\n\nfunc main() {}\n",
+		})
+
+		var out bytes.Buffer
+		if err := runInDir(dir, modulePath, &out); err != nil {
+			t.Fatalf("runInDir() error = %v, want nil", err)
+		}
+		if !strings.Contains(out.String(), "checkdeps: OK") {
+			t.Fatalf("output = %q, want checkdeps: OK", out.String())
+		}
+	})
+
+	t.Run("rejects violations hidden behind eval and eval_agent build tags", func(t *testing.T) {
+		t.Parallel()
+		dir := t.TempDir()
+		writeFiles(t, dir, baseFiles)
+		writeFiles(t, dir, map[string]string{
+			"evals/acceptance/a1_test.go": "//go:build eval\n\npackage acceptance_test\n\nimport (\n\t\"testing\"\n\t_ \"" + modulePath + "/pkg/core\"\n)\n\nfunc TestA1(t *testing.T) {}\n",
+			"evals/agent/g1_test.go":      "//go:build eval_agent\n\npackage agent_test\n\nimport (\n\t\"testing\"\n\t_ \"" + modulePath + "/internal/testkit\"\n)\n\nfunc TestG1(t *testing.T) {}\n",
+		})
+
+		var out bytes.Buffer
+		err := runInDir(dir, modulePath, &out)
+		if err == nil {
+			t.Fatal("runInDir() error = nil, want violations for eval and eval_agent tags")
+		}
+		for _, want := range []string{
+			"evals/acceptance -> pkg/core (test import)",
+			"evals/agent -> internal/testkit (test import)",
+		} {
+			if !strings.Contains(err.Error(), want) {
+				t.Fatalf("error = %q, want substring %q", err.Error(), want)
+			}
+		}
+	})
 }

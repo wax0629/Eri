@@ -21,7 +21,9 @@ jobs:
           go-version-file: go.mod
       - name: Check gofmt
         run: |
-          UNFORMATTED=$(gofmt -l cmd pkg internal scripts)
+          DIRS="cmd pkg internal scripts"
+          [ -d evals ] && DIRS="$DIRS evals"
+          UNFORMATTED=$(gofmt -l $DIRS)
           if [ -n "$UNFORMATTED" ]; then
             echo "Unformatted files:"
             echo "$UNFORMATTED"
@@ -102,3 +104,93 @@ jobs:
           go-version-file: go.mod
       - name: Run offline e2e suite
         run: CGO_ENABLED=1 go test -race -tags e2e ./...
+
+  eval:
+    name: Eval Guard & Black-Box Acceptance
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - name: Enforce Eval write-protection (Hard Lock 2)
+        id: guard
+        if: github.event_name == 'pull_request'
+        shell: bash
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          set -euo pipefail
+          git cat-file -e "${BASE_SHA}^{commit}" 2>/dev/null || git fetch --no-tags origin "${BASE_SHA}"
+          git cat-file -e "${HEAD_SHA}^{commit}" 2>/dev/null || git fetch --no-tags origin "${HEAD_SHA}"
+
+          CHANGED=$(git -c core.quotepath=false diff --no-renames --name-only "${BASE_SHA}...${HEAD_SHA}")
+          TOUCHED_EVALS=0
+          TOUCHED_BIZ=0
+          while IFS= read -r path; do
+            case "$path" in
+              evals/*) TOUCHED_EVALS=1 ;;
+              pkg/*|internal/*|cmd/*|web/*) TOUCHED_BIZ=1 ;;
+            esac
+          done <<< "$CHANGED"
+
+          if [ "$TOUCHED_EVALS" -eq 1 ] && [ "$TOUCHED_BIZ" -eq 1 ]; then
+            echo "::error::Hard Lock 2 violated: PR must not modify evals/** and business code (pkg/, internal/, cmd/, web/) together. Split into separate PRs."
+            exit 1
+          fi
+
+          if [ "$TOUCHED_EVALS" -eq 1 ]; then
+            echo "mode=pr_evals_against_base_bin" >> "$GITHUB_OUTPUT"
+            echo "Eval Guard: pure evals/ PR detected (verifying PR evals/acceptance against base eri binary)."
+          else
+            echo "mode=base_evals_against_pr_bin" >> "$GITHUB_OUTPUT"
+            echo "Eval Guard: non-evals PR detected (Hard Lock 1: verifying PR eri binary against sealed base evals/acceptance)."
+          fi
+      - name: Run black-box acceptance (Hard Lock 1)
+        shell: bash
+        env:
+          EVAL_MODE: ${{ steps.guard.outputs.mode || 'main_self' }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        run: |
+          set -euo pipefail
+          EVAL_BIN="${RUNNER_TEMP:-/tmp}/eri-eval"
+
+          case "$EVAL_MODE" in
+            base_evals_against_pr_bin)
+              rm -rf evals
+              if git cat-file -e "${BASE_SHA}:evals" 2>/dev/null; then
+                git checkout "${BASE_SHA}" -- evals
+              fi
+              if [ ! -d evals/acceptance ] || [ -z "$(find evals/acceptance -name '*.go' -print -quit)" ]; then
+                echo "No Go acceptance tests found in base (${BASE_SHA}) evals/acceptance; skipping."
+                exit 0
+              fi
+              CGO_ENABLED=0 go build -o "$EVAL_BIN" ./cmd/eri
+              ;;
+            pr_evals_against_base_bin)
+              if [ ! -d evals/acceptance ] || [ -z "$(find evals/acceptance -name '*.go' -print -quit)" ]; then
+                echo "No Go acceptance tests found in PR evals/acceptance; skipping."
+                exit 0
+              fi
+              BASE_WT="$(mktemp -d "${RUNNER_TEMP:-/tmp}/eri-base.XXXXXX")"
+              trap 'git worktree remove --force "$BASE_WT" 2>/dev/null || rm -rf "$BASE_WT"' EXIT
+              git worktree add --detach "$BASE_WT" "${BASE_SHA}"
+              (cd "$BASE_WT" && CGO_ENABLED=0 go build -o "$EVAL_BIN" ./cmd/eri)
+              ;;
+            main_self)
+              if [ ! -d evals/acceptance ] || [ -z "$(find evals/acceptance -name '*.go' -print -quit)" ]; then
+                echo "No Go acceptance tests found in evals/acceptance; skipping."
+                exit 0
+              fi
+              CGO_ENABLED=0 go build -o "$EVAL_BIN" ./cmd/eri
+              ;;
+            *)
+              echo "::error::Unknown EVAL_MODE: ${EVAL_MODE}"
+              exit 1
+              ;;
+          esac
+
+          ERI_EVAL_BIN="$EVAL_BIN" ERI_EVAL_TARGET="" go test -tags eval -count=1 -v ./evals/acceptance/...

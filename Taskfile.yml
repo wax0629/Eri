@@ -61,7 +61,10 @@ tasks:
   fmt:
     desc: 自动格式化全部 Go 源码（gofmt -w）
     cmds:
-      - gofmt -w cmd pkg internal scripts
+      - |
+        DIRS="cmd pkg internal scripts"
+        [ -d evals ] && DIRS="$DIRS evals"
+        gofmt -w $DIRS
       - printf '✓ [fmt] Go 代码格式化完成\n'
 
   lint:go:
@@ -69,7 +72,9 @@ tasks:
     cmds:
       - |
         printf '==> [lint:go] 1/4 检查 gofmt 格式...\n'
-        UNFORMATTED=$(gofmt -l cmd pkg internal scripts)
+        DIRS="cmd pkg internal scripts"
+        [ -d evals ] && DIRS="$DIRS evals"
+        UNFORMATTED=$(gofmt -l $DIRS)
         if [ -n "$UNFORMATTED" ]; then
           printf '\n✖ [lint:go] 以下 Go 文件未格式化：\n' >&2
           printf '%s\n' "$UNFORMATTED" | while IFS= read -r file; do
@@ -150,6 +155,56 @@ tasks:
         printf '==> [test:e2e] 运行离线 E2E 测试 (-race -tags e2e)...\n'
         if ! CGO_ENABLED=1 go test -race -tags e2e ./...; then
           printf '\n✖ [test:e2e] 离线 E2E 测试失败（详见上方输出）\n\n' >&2
+          exit 1
+        fi
+
+  eval:acceptance:
+    desc: 运行离线 $0 黑盒验收题（-tags eval，支持 TARGET=2d 加跑目标切片题）
+    vars:
+      TARGET: '{{.TARGET | default ""}}'
+    cmds:
+      - |
+        has_go=0
+        for f in evals/acceptance/*.go evals/acceptance/*/*.go; do
+          if [ -f "$f" ]; then
+            has_go=1
+            break
+          fi
+        done
+        if [ "$has_go" -eq 0 ]; then
+          printf '==> [eval:acceptance] 尚未发现 evals/acceptance 考题，跳过执行（待纯 evals/ 考卷 PR 落地）\n'
+          exit 0
+        fi
+        if [ -n '{{.TARGET}}' ]; then
+          printf '==> [eval:acceptance] 运行 required + target:%s 离线黑盒验收 (-tags eval)...\n' '{{.TARGET}}'
+        else
+          printf '==> [eval:acceptance] 运行 required 离线黑盒验收 (-tags eval)...\n'
+        fi
+        if ! ERI_EVAL_TARGET='{{.TARGET}}' go test -tags eval -count=1 -v ./evals/acceptance/...; then
+          printf '\n✖ [eval:acceptance] 离线黑盒验收未通过（详见上方 FAIL 用例）\n' >&2
+          printf '  HINT: 单跑失败用例：ERI_EVAL_TARGET=%s go test -tags eval -count=1 -v -run <TestName> ./evals/acceptance/...\n\n' '{{.TARGET}}' >&2
+          exit 1
+        fi
+
+  eval:agent:
+    desc: 按需运行真模型 Agent Eval（-tags eval_agent，支持 -- --model/--k/--case/--budget）
+    cmds:
+      - |
+        has_go=0
+        for f in evals/agent/*.go evals/agent/*/*.go; do
+          if [ -f "$f" ]; then
+            has_go=1
+            break
+          fi
+        done
+        if [ "$has_go" -eq 0 ]; then
+          printf '==> [eval:agent] 尚未发现 evals/agent 真模型 Eval Runner，跳过执行（待纯 evals/ PR 落地）\n'
+          exit 0
+        fi
+        printf '==> [eval:agent] 运行真模型 Agent Eval (-tags eval_agent)...\n'
+        if ! go run -tags eval_agent ./evals/agent {{.CLI_ARGS}}; then
+          printf '\n✖ [eval:agent] 真模型 Agent Eval 未通过或异常退出（详见上方报告）\n' >&2
+          printf '  HINT: 示例：task eval:agent -- --case G1 --k 1 --budget 0.50\n\n' >&2
           exit 1
         fi
 
