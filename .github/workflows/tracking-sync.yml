@@ -4,7 +4,7 @@ on:
   issues:
     types: [opened, closed, reopened]
   pull_request:
-    types: [closed]
+    types: [opened, reopened, ready_for_review, closed]
   workflow_dispatch:
 
 permissions:
@@ -17,11 +17,11 @@ concurrency:
 
 jobs:
   sync:
-    name: Sync Parent Issue Progress & Acceptance Alerts
-    if: github.event_name != 'pull_request' || github.event.pull_request.merged == true
+    name: Sync Parent Issue Progress, Alerts & Project Status
     runs-on: ubuntu-latest
     steps:
       - name: Sync auto-progress blocks and ready-for-acceptance alerts
+        if: github.event_name != 'pull_request' || github.event.action != 'closed' || github.event.pull_request.merged == true
         uses: actions/github-script@v7
         with:
           script: |
@@ -191,3 +191,186 @@ jobs:
             }
 
             core.info(`Tracking sync finished: updated ${updatedCount} issue(s).`);
+
+      - name: Sync GitHub Projects v2 Status (Todo -> In Progress / Done)
+        uses: actions/github-script@v7
+        env:
+          HAS_PROJECT_PAT: ${{ secrets.PROJECT_SYNC_PAT != '' }}
+        with:
+          github-token: ${{ secrets.PROJECT_SYNC_PAT || github.token }}
+          script: |
+            if (process.env.HAS_PROJECT_PAT !== 'true') {
+              core.info('PROJECT_SYNC_PAT is not configured (or fork PR); skipping Projects v2 Status sync.');
+              return;
+            }
+
+            const { owner, repo } = context.repo;
+            const repoFullName = `${owner}/${repo}`.toLowerCase();
+
+            try {
+              // 1. Discover open linked Projects v2 and currently open PR -> closing issues map.
+              const discoveryQuery = `
+                query($owner: String!, $repo: String!) {
+                  repository(owner: $owner, name: $repo) {
+                    projectsV2(first: 10) {
+                      nodes {
+                        id
+                        number
+                        title
+                        closed
+                        field(name: "Status") {
+                          ... on ProjectV2SingleSelectField {
+                            id
+                            options { id name }
+                          }
+                        }
+                      }
+                    }
+                    pullRequests(states: OPEN, first: 100) {
+                      nodes {
+                        number
+                        body
+                        closingIssuesReferences(first: 20) {
+                          nodes { number }
+                        }
+                      }
+                    }
+                  }
+                }
+              `;
+
+              const disc = await github.graphql(discoveryQuery, { owner, repo });
+              const openPRIssues = new Set();
+              for (const pr of disc.repository.pullRequests.nodes || []) {
+                for (const ref of (pr.closingIssuesReferences && pr.closingIssuesReferences.nodes) || []) {
+                  openPRIssues.add(ref.number);
+                }
+                const body = pr.body || '';
+                const regex = /(?:closes|fixes|resolves)\s+#(\d+)\b/gi;
+                let m;
+                while ((m = regex.exec(body)) !== null) {
+                  openPRIssues.add(Number(m[1]));
+                }
+              }
+
+              const projects = (disc.repository.projectsV2.nodes || []).filter((p) => !p.closed && p.field && p.field.id);
+              if (projects.length === 0) {
+                core.info('No open linked Projects v2 with a Status field found.');
+                return;
+              }
+
+              const itemsQuery = `
+                query($projectId: ID!, $cursor: String) {
+                  node(id: $projectId) {
+                    ... on ProjectV2 {
+                      items(first: 100, after: $cursor) {
+                        pageInfo { hasNextPage endCursor }
+                        nodes {
+                          id
+                          fieldValueByName(name: "Status") {
+                            ... on ProjectV2ItemFieldSingleSelectValue { name }
+                          }
+                          content {
+                            __typename
+                            ... on Issue {
+                              number
+                              state
+                              repository { nameWithOwner }
+                              labels(first: 20) { nodes { name } }
+                              subIssuesSummary { total completed }
+                            }
+                            ... on PullRequest {
+                              number
+                              state
+                              merged
+                              repository { nameWithOwner }
+                            }
+                          }
+                        }
+                      }
+                    }
+                  }
+                }
+              `;
+
+              const updateMutation = `
+                mutation($projectId: ID!, $itemId: ID!, $fieldId: ID!, $optionId: String!) {
+                  updateProjectV2ItemFieldValue(input: {
+                    projectId: $projectId,
+                    itemId: $itemId,
+                    fieldId: $fieldId,
+                    value: { singleSelectOptionId: $optionId }
+                  }) {
+                    projectV2Item { id }
+                  }
+                }
+              `;
+
+              let totalUpdates = 0;
+
+              for (const project of projects) {
+                const optionByName = new Map((project.field.options || []).map((o) => [o.name, o.id]));
+                const inProgressId = optionByName.get('In Progress');
+                const doneId = optionByName.get('Done');
+                if (!inProgressId || !doneId) {
+                  core.info(`Project #${project.number} (${project.title}) missing "In Progress" or "Done" option; skipping.`);
+                  continue;
+                }
+
+                let cursor = null;
+                while (true) {
+                  const page = await github.graphql(itemsQuery, { projectId: project.id, cursor });
+                  const conn = page.node && page.node.items;
+                  if (!conn) break;
+
+                  for (const item of conn.nodes || []) {
+                    const c = item.content;
+                    if (!c || !c.repository || c.repository.nameWithOwner.toLowerCase() !== repoFullName) {
+                      continue;
+                    }
+                    const currentStatus = (item.fieldValueByName && item.fieldValueByName.name) || '';
+                    let targetStatus = null;
+
+                    if (c.__typename === 'Issue') {
+                      const labels = (c.labels && c.labels.nodes || []).map((l) => l.name);
+                      if (labels.includes('Resolution')) continue;
+
+                      if (c.state === 'CLOSED') {
+                        if (currentStatus !== 'Done') targetStatus = 'Done';
+                      } else if (c.state === 'OPEN') {
+                        const hasSubIssues = c.subIssuesSummary && c.subIssuesSummary.total > 0;
+                        const hasOpenPR = openPRIssues.has(c.number);
+                        if ((hasSubIssues || hasOpenPR) && (currentStatus === '' || currentStatus === 'Todo')) {
+                          targetStatus = 'In Progress';
+                        }
+                      }
+                    } else if (c.__typename === 'PullRequest') {
+                      if (c.state === 'MERGED' || c.merged === true) {
+                        if (currentStatus !== 'Done') targetStatus = 'Done';
+                      } else if (c.state === 'OPEN' && (currentStatus === '' || currentStatus === 'Todo')) {
+                        targetStatus = 'In Progress';
+                      }
+                    }
+
+                    if (targetStatus) {
+                      const optionId = targetStatus === 'Done' ? doneId : inProgressId;
+                      await github.graphql(updateMutation, {
+                        projectId: project.id,
+                        itemId: item.id,
+                        fieldId: project.field.id,
+                        optionId,
+                      });
+                      totalUpdates++;
+                      core.info(`Project #${project.number}: ${c.__typename} #${c.number} Status "${currentStatus || '(empty)'}" -> "${targetStatus}"`);
+                    }
+                  }
+
+                  if (!conn.pageInfo || !conn.pageInfo.hasNextPage) break;
+                  cursor = conn.pageInfo.endCursor;
+                }
+              }
+
+              core.info(`Projects v2 status sync finished: updated ${totalUpdates} item(s).`);
+            } catch (err) {
+              core.warning(`Projects v2 status sync failed (check PROJECT_SYNC_PAT scopes/expiry): ${err.message}`);
+            }
