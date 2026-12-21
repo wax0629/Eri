@@ -15,8 +15,8 @@ import (
 
 var _ core.ContextHook = (*Engine)(nil)
 
-// Engine manages persistent context compaction state, three-line budget thresholds,
-// anchored input token estimation, and Tier 1 zero-model hysteretic observation masking.
+// Engine manages persistent context compaction state, physical budget thresholds,
+// anchored input token estimation, and Tier 1 zero-model full-clear observation masking.
 type Engine struct {
 	store              *store.Store
 	cfg                Config
@@ -47,7 +47,7 @@ func NewEngine(cfg Config) (*Engine, error) {
 	return &Engine{store: cfg.Store, cfg: cfg.normalized(), unmigratedReadOnly: unmigratedRO}, nil
 }
 
-// Thresholds computes the three-line min thresholds for spec using the engine's configuration.
+// Thresholds computes the physical budget and protected-tail thresholds for spec using the engine's configuration.
 func (e *Engine) Thresholds(spec model.ModelSpec) Thresholds {
 	if e == nil {
 		return ComputeThresholds(spec, Config{})
@@ -268,7 +268,7 @@ func (e *Engine) applyTier1(
 		return nil
 	}
 
-	if maskState.MaskedUpToSeq > 0 && hasMaskableBlockInRange(activeStored, activeMsgs, 0, maskState.MaskedUpToSeq, e.cfg.MaskMinBytes) {
+	if maskState.MaskedUpToSeq > 0 && hasLargeToolResultInRange(activeStored, activeMsgs, 0, maskState.MaskedUpToSeq, e.cfg.MaskMinBytes) {
 		if err := ensureLookup(); err != nil {
 			return nil, false, fmt.Errorf("load action references for existing mask watermark: %w", err)
 		}
@@ -281,29 +281,35 @@ func (e *Engine) applyTier1(
 		StoredMessages: activeStored, Messages: projected, Layer4Prompts: in.Layer4Prompts,
 		CompactedUpTo: compactedUpTo, CompactedAt: compactedAt, MaskedUpTo: maskState.MaskedUpToSeq, MaskedAt: maskState.UpdatedAt,
 	})
-	if est.Tokens < thresholds.T1Mask || len(activeStored) <= e.cfg.ProtectedTailMessages {
+	if est.Tokens < thresholds.T1Mask {
 		return projected, modified, nil
 	}
 
-	maxSafeSeq, ok := store.FindSafeBoundarySeq(in.StoredMessages, activeStored[len(activeStored)-e.cfg.ProtectedTailMessages-1].Seq)
-	if !ok || maxSafeSeq <= maskState.MaskedUpToSeq || !hasMaskableBlockInRange(activeStored, activeMsgs, maskState.MaskedUpToSeq, maxSafeSeq, e.cfg.MaskMinBytes) {
+	maxSafeSeq, ok := FindProtectedTailBoundary(in.StoredMessages, activeStored, projected, thresholds.Tier1ProtectedTailTokens)
+	if !ok || maxSafeSeq <= maskState.MaskedUpToSeq ||
+		!hasLargeToolResultInRange(activeStored, activeMsgs, maskState.MaskedUpToSeq, maxSafeSeq, e.cfg.MaskMinBytes) {
 		return projected, modified, nil
 	}
 	if err := ensureLookup(); err != nil {
 		return nil, false, fmt.Errorf("load action references for tier1 masking: %w", err)
 	}
-	newWatermark := selectTier1Watermark(
-		in.StoredMessages, activeStored, activeMsgs, maskState.MaskedUpToSeq, maxSafeSeq,
-		est.Tokens, thresholds.T1HysteresisTarget, e.cfg.MaskMinBytes, pairSeqs, actions,
+	maskableCount, reclaimable := measureMaskableInRange(
+		activeStored, activeMsgs, maskState.MaskedUpToSeq, maxSafeSeq, e.cfg.MaskMinBytes, pairSeqs, actions,
 	)
-	if newWatermark > maskState.MaskedUpToSeq {
-		if _, err := e.AdvanceMaskWatermark(ctx, sessionID, newWatermark); err != nil {
-			return nil, false, fmt.Errorf("persist context mask watermark: %w", err)
-		}
-		nextProjected, _ := applyMaskWatermark(activeStored, activeMsgs, newWatermark, e.cfg.MaskMinBytes, pairSeqs, actions)
-		return nextProjected, true, nil
+	if maskableCount == 0 {
+		return projected, modified, nil
 	}
-	return projected, modified, nil
+	if thresholds.MinReclaimTokens > 0 {
+		requiredReclaim := min(thresholds.MinReclaimTokens, max(int64(0), thresholds.T2Compact-est.Tokens))
+		if reclaimable < requiredReclaim {
+			return projected, modified, nil
+		}
+	}
+	if _, err := e.AdvanceMaskWatermark(ctx, sessionID, maxSafeSeq); err != nil {
+		return nil, false, fmt.Errorf("persist context mask watermark: %w", err)
+	}
+	nextProjected, _ := applyMaskWatermark(activeStored, activeMsgs, maxSafeSeq, e.cfg.MaskMinBytes, pairSeqs, actions)
+	return nextProjected, true, nil
 }
 
 func sliceActiveHistory(stored []store.StoredMessage, msgs []model.Message, latestComp *CompactionRecord) ([]store.StoredMessage, []model.Message, string, int64, time.Time) {

@@ -1,6 +1,7 @@
-// Package context provides SQLite state migrations, three-line context budget
-// thresholds, anchored input token estimation, and Tier 1 zero-model hysteretic
-// observation masking with deterministic blob://<action_id> placeholders.
+// Package context provides SQLite state migrations, physical context budget
+// thresholds, anchored input token estimation, Layer 3 token-protected tail
+// boundary calculation, and Tier 1 zero-model full-clear observation masking
+// with minimalist blob://<action_id> placeholders.
 //
 // All persisted state lives in module-owned tables under migration namespace
 // "context" (context_mask_state and context_compactions) without mutating the

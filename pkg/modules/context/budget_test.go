@@ -2,6 +2,7 @@ package context_test
 
 import (
 	"encoding/json"
+	"math"
 	"strings"
 	"testing"
 	"time"
@@ -13,49 +14,100 @@ import (
 
 func TestComputeThresholds(t *testing.T) {
 	cases := []struct {
-		name                                                   string
-		spec                                                   model.ModelSpec
-		cfg                                                    ctxmod.Config
-		wantWEff, wantROut, wantT2, wantT1, wantHyst, wantHard int64
+		name                                                                               string
+		spec                                                                               model.ModelSpec
+		cfg                                                                                ctxmod.Config
+		wantWEff, wantROut, wantBSafe, wantT2, wantT1, wantReclaim, wantT1Tail, wantT2Tail int64
+		wantHard                                                                           int64
 	}{
-		{"acceptance_100k_exact", model.ModelSpec{Provider: "openai", Model: "gpt-test", ContextWindow: 100000, MaxOutput: 4096}, ctxmod.Config{}, 100000, 4096, 75000, 60000, 51000, 95904},
-		{"unknown_window_defaults_272k", model.ModelSpec{Provider: "anthropic", Model: "claude-x"}, ctxmod.Config{}, 272000, 8192, 204000, 163200, 138720, 263808},
-		{"large_1m_clamped_272k", model.ModelSpec{Provider: "google", Model: "gemini-pro", ContextWindow: 1000000, MaxOutput: 16384}, ctxmod.Config{}, 272000, 16384, 204000, 163200, 138720, 983616},
-		{"global_disable_soft_cap", model.ModelSpec{Provider: "google", Model: "gemini-pro", ContextWindow: 1000000, MaxOutput: 16384}, ctxmod.Config{DisableSoftCap: true}, 1000000, 16384, 750000, 600000, 510000, 983616},
-		{
-			"per_model_provider_qualified_override",
-			model.ModelSpec{Provider: "google", Model: "gemini-pro", ContextWindow: 1000000, MaxOutput: 8192},
-			ctxmod.Config{ModelWindowOverrides: map[string]ctxmod.WindowOverride{"gemini-pro": {DisableSoftCap: true}, "google/gemini-pro": {EffectiveWindow: 400000}}},
-			400000, 8192, 300000, 240000, 204000, 991808,
-		},
-		{
-			"per_model_override_clamped_raw",
-			model.ModelSpec{Provider: "openai", Model: "small", ContextWindow: 128000, MaxOutput: 4096},
-			ctxmod.Config{ModelWindowOverrides: map[string]ctxmod.WindowOverride{"small": {EffectiveWindow: 500000}}},
-			128000, 4096, 96000, 76800, 65280, 123904,
-		},
-		{
-			"per_model_bare_disable_cap",
-			model.ModelSpec{Provider: "anthropic", Model: "claude-1m", ContextWindow: 500000, MaxOutput: 8192},
-			ctxmod.Config{ModelWindowOverrides: map[string]ctxmod.WindowOverride{"claude-1m": {DisableSoftCap: true}}},
-			500000, 8192, 375000, 300000, 255000, 491808,
-		},
-		{"small_window_headroom_wins", model.ModelSpec{Provider: "local", Model: "llama", ContextWindow: 40000, MaxOutput: 8192}, ctxmod.Config{}, 40000, 8192, 15424, 12339, 10488, 31808},
-		{"huge_max_output_bounded", model.ModelSpec{Provider: "openai", Model: "o-huge", ContextWindow: 64000, MaxOutput: 128000}, ctxmod.Config{}, 64000, 16000, 31616, 25292, 21498, 48000},
-		{"tiny_window_stays_positive", model.ModelSpec{Provider: "local", Model: "tiny", ContextWindow: 8000, MaxOutput: 4096}, ctxmod.Config{}, 8000, 2000, 3000, 2400, 2040, 6000},
+		{"unknown_window_defaults_272k", model.ModelSpec{Provider: "anthropic", Model: "claude-x"}, ctxmod.Config{}, 272000, 8192, 20000, 243808, 243808, 0, 40000, 20000, 263808},
+		{"window_200k_reference", model.ModelSpec{Provider: "anthropic", Model: "claude-200k", ContextWindow: 200000, MaxOutput: 8192}, ctxmod.Config{}, 200000, 8192, 20000, 171808, 171808, 0, 40000, 20000, 191808},
+		{"window_128k_adaptive_bsafe", model.ModelSpec{Provider: "openai", Model: "gpt-128k", ContextWindow: 128000, MaxOutput: 8192}, ctxmod.Config{}, 128000, 8192, 16000, 103808, 103808, 0, 25952, 20000, 119808},
+		{"window_100k_maxout_4096", model.ModelSpec{Provider: "openai", Model: "gpt-100k", ContextWindow: 100000, MaxOutput: 4096}, ctxmod.Config{}, 100000, 4096, 12500, 83404, 83404, 0, 20851, 16680, 95904},
+		{"window_32k_small_adaptive", model.ModelSpec{Provider: "local", Model: "llama-32k", ContextWindow: 32000, MaxOutput: 8192}, ctxmod.Config{}, 32000, 8000, 4000, 20000, 20000, 0, 5000, 4000, 24000},
+		{"large_1m_clamped_272k", model.ModelSpec{Provider: "google", Model: "gemini-pro", ContextWindow: 1000000, MaxOutput: 16384}, ctxmod.Config{}, 272000, 16384, 20000, 235616, 235616, 0, 40000, 20000, 983616},
+		{"global_disable_soft_cap", model.ModelSpec{Provider: "google", Model: "gemini-pro", ContextWindow: 1000000, MaxOutput: 16384}, ctxmod.Config{DisableSoftCap: true}, 1000000, 16384, 20000, 963616, 963616, 0, 40000, 20000, 983616},
+		{"per_model_provider_qualified_override", model.ModelSpec{Provider: "google", Model: "gemini-pro", ContextWindow: 1000000, MaxOutput: 8192}, ctxmod.Config{ModelWindowOverrides: map[string]ctxmod.WindowOverride{"gemini-pro": {DisableSoftCap: true}, "google/gemini-pro": {EffectiveWindow: 400000}}}, 400000, 8192, 20000, 371808, 371808, 0, 40000, 20000, 991808},
+		{"per_model_override_clamped_raw", model.ModelSpec{Provider: "openai", Model: "small", ContextWindow: 128000, MaxOutput: 4096}, ctxmod.Config{ModelWindowOverrides: map[string]ctxmod.WindowOverride{"small": {EffectiveWindow: 500000}}}, 128000, 4096, 16000, 107904, 107904, 0, 26976, 20000, 123904},
+		{"per_model_bare_disable_cap", model.ModelSpec{Provider: "anthropic", Model: "claude-1m", ContextWindow: 500000, MaxOutput: 8192}, ctxmod.Config{ModelWindowOverrides: map[string]ctxmod.WindowOverride{"claude-1m": {DisableSoftCap: true}}}, 500000, 8192, 20000, 471808, 471808, 0, 40000, 20000, 491808},
+		{"huge_max_output_bounded_by_quarter_and_32k", model.ModelSpec{Provider: "openai", Model: "o-huge", ContextWindow: 64000, MaxOutput: 128000}, ctxmod.Config{}, 64000, 16000, 8000, 40000, 40000, 0, 10000, 8000, 48000},
+		{"early_ratio_080_272k_reclaim_capped_10k", model.ModelSpec{Provider: "anthropic", Model: "claude-x"}, ctxmod.Config{Tier1TriggerRatio: 0.80}, 272000, 8192, 20000, 243808, 195046, 10000, 40000, 20000, 263808},
+		{"early_ratio_080_100k_reclaim_proportional", model.ModelSpec{Provider: "openai", Model: "gpt-100k", ContextWindow: 100000, MaxOutput: 4096}, ctxmod.Config{Tier1TriggerRatio: 0.80}, 100000, 4096, 12500, 83404, 66723, 5337, 20851, 16680, 95904},
+		{"early_ratio_080_16k_reclaim_floored_1k", model.ModelSpec{Provider: "local", Model: "small-16k", ContextWindow: 16000, MaxOutput: 4096}, ctxmod.Config{Tier1TriggerRatio: 0.80}, 16000, 4000, 2000, 10000, 8000, 1000, 2500, 2000, 12000},
+		{"explicit_safety_buffer_clamped_tiny_window", model.ModelSpec{Provider: "local", Model: "tiny", ContextWindow: 8000, MaxOutput: 4096}, ctxmod.Config{SafetyBuffer: 10000}, 8000, 2000, 3000, 3000, 3000, 0, 750, 600, 6000},
 	}
 
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			got := ctxmod.ComputeThresholds(tc.spec, tc.cfg)
 			if got.EffectiveWindow != tc.wantWEff || got.OutputReserve != tc.wantROut ||
-				got.T2Compact != tc.wantT2 || got.T1Mask != tc.wantT1 ||
-				got.T1HysteresisTarget != tc.wantHyst || got.HardInputLimit != tc.wantHard {
-				t.Fatalf("ComputeThresholds() = %+v, want WEff=%d ROut=%d T2=%d T1=%d Hyst=%d Hard=%d",
-					got, tc.wantWEff, tc.wantROut, tc.wantT2, tc.wantT1, tc.wantHyst, tc.wantHard)
+				got.SafetyBuffer != tc.wantBSafe || got.T2Compact != tc.wantT2 ||
+				got.T1Mask != tc.wantT1 || got.MinReclaimTokens != tc.wantReclaim ||
+				got.Tier1ProtectedTailTokens != tc.wantT1Tail || got.Tier2ProtectedTailTokens != tc.wantT2Tail ||
+				got.HardInputLimit != tc.wantHard {
+				t.Fatalf("ComputeThresholds() = %+v, want WEff=%d ROut=%d BSafe=%d T2=%d T1=%d Reclaim=%d T1Tail=%d T2Tail=%d Hard=%d",
+					got, tc.wantWEff, tc.wantROut, tc.wantBSafe, tc.wantT2, tc.wantT1, tc.wantReclaim, tc.wantT1Tail, tc.wantT2Tail, tc.wantHard)
 			}
-			if got.T1Mask > got.T2Compact || got.T1HysteresisTarget > got.T1Mask || got.T1Mask <= 0 {
+			if got.T1Mask > got.T2Compact || got.T1Mask <= 0 || got.Tier2ProtectedTailTokens > got.Tier1ProtectedTailTokens {
 				t.Fatalf("invalid threshold ordering: %+v", got)
+			}
+		})
+	}
+}
+
+func TestConfigValidationRejectsBadValues(t *testing.T) {
+	st, _ := openTestStore(t)
+	badCfgs := []ctxmod.Config{
+		{Store: st, Tier1TriggerRatio: -0.1},
+		{Store: st, Tier1TriggerRatio: 1.1},
+		{Store: st, Tier1TriggerRatio: math.NaN()},
+		{Store: st, Tier1TriggerRatio: math.Inf(1)},
+		{Store: st, MinReclaimTokens: -1},
+		{Store: st, Tier1ProtectedTailTokens: -1},
+		{Store: st, Tier2ProtectedTailTokens: -1},
+		{Store: st, MaskMinBytes: -1},
+	}
+	for i, cfg := range badCfgs {
+		if _, err := ctxmod.NewEngine(cfg); err == nil {
+			t.Fatalf("case %d: expected validation error for %+v", i, cfg)
+		}
+	}
+}
+
+func TestFindProtectedTailBoundary(t *testing.T) {
+	txt := func(seq int64, role model.Role, n int) store.StoredMessage {
+		return store.StoredMessage{Seq: seq, Role: role, Content: []model.ContentBlock{{Type: model.BlockTypeText, Text: strings.Repeat("x", n)}}}
+	}
+	tuse := func(seq int64, ids ...string) store.StoredMessage {
+		blks := make([]model.ContentBlock, len(ids))
+		for i, id := range ids {
+			blks[i] = model.ContentBlock{Type: model.BlockTypeToolUse, ToolUseID: id, ToolName: "bash", ToolInput: json.RawMessage(`{}`)}
+		}
+		return store.StoredMessage{Seq: seq, Role: model.RoleAssistant, Content: blks}
+	}
+	tres := func(seq int64, id string, n int) store.StoredMessage {
+		return store.StoredMessage{Seq: seq, Role: model.RoleToolResult, Content: []model.ContentBlock{{Type: model.BlockTypeToolResult, ToolUseID: id, ToolName: "bash", ToolOutput: strings.Repeat("y", n)}}}
+	}
+
+	cases := []struct {
+		name    string
+		msgs    []store.StoredMessage
+		budget  int64
+		wantSeq int64
+		wantOK  bool
+	}{
+		{"reverse_layer3_budget_excludes_older_tool_result", []store.StoredMessage{txt(1, model.RoleUser, 40), tuse(2, "c1"), tres(3, "c1", 8000), txt(4, model.RoleAssistant, 4000), txt(5, model.RoleUser, 40)}, 1500, 3, true},
+		{"hard_floor_protects_oversized_unconsumed_latest_tool_step", []store.StoredMessage{txt(1, model.RoleUser, 40), tuse(2, "c1"), tres(3, "c1", 20000), tuse(4, "c2"), tres(5, "c2", 80000)}, 5000, 3, true},
+		{"single_oversized_tool_step_after_user_keeps_tool_step", []store.StoredMessage{txt(1, model.RoleUser, 40), tuse(2, "c1"), tres(3, "c1", 80000)}, 5000, 1, true},
+		{"hard_floor_protects_latest_user_assistant_turn", []store.StoredMessage{txt(1, model.RoleUser, 40), txt(2, model.RoleAssistant, 40), txt(3, model.RoleUser, 40000), txt(4, model.RoleAssistant, 400)}, 1000, 2, true},
+		{"never_splits_multi_tool_use_result_pair", []store.StoredMessage{txt(1, model.RoleUser, 40), tuse(2, "c1", "c2"), tres(3, "c1", 12000), tres(4, "c2", 4000), txt(5, model.RoleAssistant, 400), txt(6, model.RoleUser, 40)}, 2000, 1, true},
+		{"all_messages_fit_within_tail_budget", []store.StoredMessage{txt(1, model.RoleUser, 100), txt(2, model.RoleAssistant, 100)}, 40000, 0, false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			seq, ok := ctxmod.FindProtectedTailBoundary(tc.msgs, tc.msgs, nil, tc.budget)
+			if seq != tc.wantSeq || ok != tc.wantOK {
+				t.Fatalf("FindProtectedTailBoundary = (%d, %v), want (%d, %v)", seq, ok, tc.wantSeq, tc.wantOK)
 			}
 		})
 	}

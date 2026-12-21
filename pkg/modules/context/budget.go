@@ -4,6 +4,7 @@ import (
 	"cmp"
 	"fmt"
 	"maps"
+	"math"
 	"strings"
 	"time"
 	"unicode/utf8"
@@ -19,14 +20,20 @@ const (
 	DefaultOutputReserve int64 = 8192
 	// DefaultMaxOutputReserveCap bounds R_out so huge MaxOutput values never collapse context headroom.
 	DefaultMaxOutputReserveCap int64 = 32768
-	// DefaultSafetyBuffer is the default safety margin B_safe (keeps W=100000, MaxOutput=4096 at T2=75000, T1=60000).
-	DefaultSafetyBuffer int64 = 16384
-	// DefaultMaskMinBytes is the default minimum tool_result payload size eligible for Tier 1 masking (> 1 KiB).
-	DefaultMaskMinBytes = 1024
-	// DefaultProtectedTailMessages is the default count of most recent messages protected from Tier 1 masking.
-	DefaultProtectedTailMessages = 4
-	// DefaultMaskHysteresisRatio sets the Tier 1 batch release target relative to T1 (0.85 * T1).
-	DefaultMaskHysteresisRatio = 0.85
+	// DefaultSafetyBufferCap caps the default adaptive safety margin B_safe = min(20000, W_eff/8).
+	DefaultSafetyBufferCap int64 = 20000
+	// DefaultTier1TriggerRatio is the default unified trigger ratio (T1 = T2).
+	DefaultTier1TriggerRatio = 1.0
+	// DefaultMinReclaimFloor bounds early-trigger debounce from below when Tier1TriggerRatio < 1.0.
+	DefaultMinReclaimFloor int64 = 1000
+	// DefaultMinReclaimCap bounds early-trigger debounce from above when Tier1TriggerRatio < 1.0.
+	DefaultMinReclaimCap int64 = 10000
+	// DefaultTier1ProtectedTailCap caps the Tier 1 Layer 3 token-protected tail: min(40000, 0.25*T2).
+	DefaultTier1ProtectedTailCap int64 = 40000
+	// DefaultTier2ProtectedTailCap caps the Tier 2 Layer 3 token-protected tail: min(20000, 0.20*T2).
+	DefaultTier2ProtectedTailCap int64 = 20000
+	// DefaultMaskMinBytes is the default minimum tool_result payload size eligible for Tier 1 masking (> 2 KiB).
+	DefaultMaskMinBytes = 2048
 
 	messageFramingTokens = 4
 	blockFramingTokens   = 4
@@ -42,21 +49,25 @@ type WindowOverride struct {
 
 // Config configures thresholds, input estimation, Tier 1 observation masking, and persistence for Engine.
 type Config struct {
-	Store                 *store.Store
-	SoftWindowCap         int64
-	DisableSoftCap        bool
-	ModelWindowOverrides  map[string]WindowOverride
-	SafetyBuffer          int64
-	MaskMinBytes          int
-	ProtectedTailMessages int
-	MaskHysteresisRatio   float64
-	Clock                 func() time.Time
+	Store                    *store.Store
+	SoftWindowCap            int64
+	DisableSoftCap           bool
+	ModelWindowOverrides     map[string]WindowOverride
+	SafetyBuffer             int64
+	Tier1TriggerRatio        float64
+	MinReclaimTokens         int64
+	Tier1ProtectedTailTokens int64
+	Tier2ProtectedTailTokens int64
+	MaskMinBytes             int
+	Clock                    func() time.Time
 }
 
 func (c Config) validate() error {
-	if c.SoftWindowCap < 0 || c.SafetyBuffer < 0 || c.MaskMinBytes < 0 || c.ProtectedTailMessages < 0 ||
-		c.MaskHysteresisRatio < 0 || c.MaskHysteresisRatio > 1 {
-		return fmt.Errorf("%w: negative threshold/mask setting or hysteresis ratio outside [0, 1]", ErrInvalidConfig)
+	if c.SoftWindowCap < 0 || c.SafetyBuffer < 0 || c.MinReclaimTokens < 0 ||
+		c.Tier1ProtectedTailTokens < 0 || c.Tier2ProtectedTailTokens < 0 || c.MaskMinBytes < 0 ||
+		math.IsNaN(c.Tier1TriggerRatio) || math.IsInf(c.Tier1TriggerRatio, 0) ||
+		c.Tier1TriggerRatio < 0 || c.Tier1TriggerRatio > 1 {
+		return fmt.Errorf("%w: negative threshold/mask setting or tier1 trigger ratio outside [0, 1]", ErrInvalidConfig)
 	}
 	for k, ov := range c.ModelWindowOverrides {
 		if ov.EffectiveWindow < 0 {
@@ -69,10 +80,8 @@ func (c Config) validate() error {
 func (c Config) normalized() Config {
 	out := c
 	out.SoftWindowCap = cmp.Or(out.SoftWindowCap, DefaultSoftWindowCap)
-	out.SafetyBuffer = cmp.Or(out.SafetyBuffer, DefaultSafetyBuffer)
+	out.Tier1TriggerRatio = cmp.Or(out.Tier1TriggerRatio, DefaultTier1TriggerRatio)
 	out.MaskMinBytes = cmp.Or(out.MaskMinBytes, DefaultMaskMinBytes)
-	out.ProtectedTailMessages = cmp.Or(out.ProtectedTailMessages, DefaultProtectedTailMessages)
-	out.MaskHysteresisRatio = cmp.Or(out.MaskHysteresisRatio, DefaultMaskHysteresisRatio)
 	if out.Clock == nil {
 		out.Clock = func() time.Time { return time.Now().UTC() }
 	}
@@ -82,14 +91,16 @@ func (c Config) normalized() Config {
 	return out
 }
 
-// Thresholds holds the computed three-line min compaction and Tier 1 masking thresholds.
+// Thresholds holds the computed physical compaction, Tier 1 masking, and protected tail budgets.
 type Thresholds struct {
 	RawWindow, EffectiveWindow, OutputReserve, SafetyBuffer int64
-	HardInputLimit, T1Mask, T2Compact, T1HysteresisTarget   int64
+	HardInputLimit, T1Mask, T2Compact, MinReclaimTokens     int64
+	Tier1ProtectedTailTokens, Tier2ProtectedTailTokens      int64
 }
 
-// ComputeThresholds calculates W_eff, T2 = min(W_eff - R_out - B_safe, 0.75 * W_eff),
-// T1 = 0.80 * T2, and the Tier 1 hysteresis release target for spec under cfg.
+// ComputeThresholds calculates W_eff, R_out, B_safe = min(20000, W_eff/8),
+// T2 = W_eff - R_out - B_safe, T1 = T2 (or Tier1TriggerRatio * T2 with MinReclaimTokens debounce),
+// and the Layer 3 token-protected tail budgets for spec under cfg.
 func ComputeThresholds(spec model.ModelSpec, cfg Config) Thresholds {
 	ncfg := cfg.normalized()
 	rawW := int64(spec.ContextWindow)
@@ -102,21 +113,44 @@ func ComputeThresholds(spec model.ModelSpec, cfg Config) Thresholds {
 	if rOut <= 0 {
 		rOut = DefaultOutputReserve
 	}
-	rOut = min(rOut, min(DefaultMaxOutputReserveCap, effW/4))
+	rOut = min(rOut, DefaultMaxOutputReserveCap, effW/4)
 
 	bSafe := ncfg.SafetyBuffer
-	// Prevent degenerate small windows from collapsing headroom to <= 0.
+	if bSafe == 0 {
+		bSafe = min(DefaultSafetyBufferCap, effW/8)
+	}
+	// Prevent an oversized explicit SafetyBuffer from collapsing headroom on tiny windows.
 	if bSafe >= effW-rOut && effW > rOut {
 		bSafe = (effW - rOut) / 2
 	}
 
-	t2 := min(max(int64(1), effW-rOut-bSafe), max(int64(1), (effW*3)/4))
-	t1 := max(int64(1), min((t2*4)/5, t2))
-	hyst := max(int64(1), min(int64(float64(t1)*ncfg.MaskHysteresisRatio), t1))
+	t2 := max(int64(1), effW-rOut-bSafe)
+	t1 := t2
+	if ncfg.Tier1TriggerRatio < 1.0 {
+		t1 = max(int64(1), min(int64(float64(t2)*ncfg.Tier1TriggerRatio), t2))
+	}
+
+	var minReclaim int64
+	if t1 < t2 {
+		minReclaim = ncfg.MinReclaimTokens
+		if minReclaim == 0 {
+			minReclaim = min(DefaultMinReclaimCap, max(DefaultMinReclaimFloor, int64(float64(t1)*0.08)))
+		}
+	}
+
+	tier1Tail := ncfg.Tier1ProtectedTailTokens
+	if tier1Tail == 0 {
+		tier1Tail = min(DefaultTier1ProtectedTailCap, t2/4)
+	}
+	tier2Tail := ncfg.Tier2ProtectedTailTokens
+	if tier2Tail == 0 {
+		tier2Tail = min(DefaultTier2ProtectedTailCap, t2/5)
+	}
 
 	return Thresholds{
 		RawWindow: rawW, EffectiveWindow: effW, OutputReserve: rOut, SafetyBuffer: bSafe,
-		HardInputLimit: max(int64(1), rawW-rOut), T1Mask: t1, T2Compact: t2, T1HysteresisTarget: hyst,
+		HardInputLimit: max(int64(1), rawW-rOut), T1Mask: t1, T2Compact: t2, MinReclaimTokens: minReclaim,
+		Tier1ProtectedTailTokens: tier1Tail, Tier2ProtectedTailTokens: tier2Tail,
 	}
 }
 
@@ -220,10 +254,18 @@ func EstimateInputTokens(in EstimateInput) InputEstimate {
 	if trimmed := strings.TrimSpace(in.Layer2Summary); trimmed != "" {
 		total += messageFramingTokens + estimateStringTokens(trimmed)
 	}
+	total += EstimateLayer3Tokens(msgs)
+	return InputEstimate{Tokens: total, Source: EstimateSourceColdStart}
+}
+
+// EstimateLayer3Tokens estimates total conversation tokens across Layer 3 messages
+// (excluding Layer 1 system prompts, tool schemas, Layer 2 summaries, and Layer 4 prompts).
+func EstimateLayer3Tokens(msgs []model.Message) int64 {
+	var total int64
 	for i := range msgs {
 		total += estimateBlocksTokens(msgs[i].Content)
 	}
-	return InputEstimate{Tokens: total, Source: EstimateSourceColdStart}
+	return total
 }
 
 func findSameModelAnchor(stored []store.StoredMessage, spec model.ModelSpec, compactedUpTo int64, compactedAt time.Time) (int, bool) {

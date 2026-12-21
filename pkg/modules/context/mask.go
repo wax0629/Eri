@@ -4,6 +4,7 @@ import (
 	"cmp"
 	"context"
 	"database/sql"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"strings"
@@ -20,8 +21,10 @@ type actionLookupKey struct {
 }
 
 type actionMeta struct {
-	id, toolName string
-	state        store.ActionState
+	id, toolName     string
+	state            store.ActionState
+	resultIsError    bool
+	manualResolution bool
 }
 
 type resultBlockCoord struct{ msgIdx, blockIdx int }
@@ -32,24 +35,101 @@ type toolUsePairingKey struct {
 	toolUseID string
 }
 
+// FindProtectedTailBoundary computes the largest safe message sequence in activeStored
+// before the Layer 3 token-protected tail of size tailTokenBudget.
+// It sums Layer 3 message tokens in reverse (excluding Layer 1), hard-floors at least
+// the latest complete interaction, and aligns via store.FindSafeBoundarySeq so tool pairs
+// are never split.
+func FindProtectedTailBoundary(
+	allStored, activeStored []store.StoredMessage,
+	activeMsgs []model.Message,
+	tailTokenBudget int64,
+) (int64, bool) {
+	n := len(activeStored)
+	if n <= 1 {
+		return 0, false
+	}
+	msgs := activeMsgs
+	if len(msgs) != n {
+		msgs = storedToModelMessages(activeStored)
+	}
+	if tailTokenBudget < 0 {
+		tailTokenBudget = 0
+	}
+
+	minTailStart := latestInteractionStartIdx(activeStored)
+	var tailTokens int64
+	tailStart := n
+	for i := n - 1; i >= 0; i-- {
+		msgTokens := estimateBlocksTokens(msgs[i].Content)
+		if i >= minTailStart {
+			tailTokens += msgTokens
+			tailStart = i
+			continue
+		}
+		if tailTokens+msgTokens > tailTokenBudget {
+			break
+		}
+		tailTokens += msgTokens
+		tailStart = i
+	}
+	if tailStart <= 0 {
+		return 0, false
+	}
+	safeSeq, ok := store.FindSafeBoundarySeq(allStored, activeStored[tailStart-1].Seq)
+	if !ok || safeSeq < activeStored[0].Seq {
+		return 0, false
+	}
+	return safeSeq, true
+}
+
+func latestInteractionStartIdx(activeStored []store.StoredMessage) int {
+	n := len(activeStored)
+	if n <= 1 {
+		return 0
+	}
+	i := n - 1
+	switch activeStored[i].Role {
+	case model.RoleToolResult:
+		for i > 0 && activeStored[i-1].Role == model.RoleToolResult {
+			i--
+		}
+		if i > 0 && activeStored[i-1].Role == model.RoleAssistant {
+			i--
+		}
+	case model.RoleAssistant:
+		if i > 0 && activeStored[i-1].Role == model.RoleUser {
+			i--
+		}
+	case model.RoleUser:
+		for i > 0 && activeStored[i-1].Role == model.RoleUser {
+			i--
+		}
+	}
+	return i
+}
+
 func maskBlockPlaceholder(
 	blk model.ContentBlock,
 	coord resultBlockCoord,
 	pairSeqs map[resultBlockCoord]int64,
 	actions map[actionLookupKey]actionMeta,
-) (string, int64) {
+) (string, int64, bool) {
 	act, hasAct := actions[actionLookupKey{assistantSeq: pairSeqs[coord], toolUseID: blk.ToolUseID}]
-	name := cmp.Or(strings.TrimSpace(blk.ToolName), strings.TrimSpace(act.toolName), "unknown")
-	var placeholder string
-	if hasAct && act.id != "" && act.state == store.ActionStateAccepted {
-		placeholder = fmt.Sprintf(
-			"[tool_result masked: tool=%s, original_bytes=%d, ref=blob://%s; use read(path=\"blob://%s\", offset=1, limit=200) to inspect full output]",
-			name, len(blk.ToolOutput), act.id, act.id,
-		)
-	} else {
-		placeholder = fmt.Sprintf("[tool_result masked: tool=%s, original_bytes=%d, ref=unavailable]", name, len(blk.ToolOutput))
+	// Non-readable items (missing, non-ACCEPTED, or manually resolved UNKNOWN) are never masked.
+	if !hasAct || act.id == "" || act.state != store.ActionStateAccepted || act.manualResolution {
+		return "", 0, false
 	}
-	return placeholder, max(int64(0), estimateStringTokens(blk.ToolOutput)-estimateStringTokens(placeholder))
+	name := cmp.Or(strings.TrimSpace(blk.ToolName), strings.TrimSpace(act.toolName), "unknown")
+	status := "ok"
+	if blk.IsError || act.resultIsError {
+		status = "error"
+	}
+	placeholder := fmt.Sprintf(
+		"[tool_result masked: tool=%s, status=%s, original_bytes=%d, ref=blob://%s; use read(path=\"blob://%s\", offset=1, limit=200) to inspect full output]",
+		name, status, len(blk.ToolOutput), act.id, act.id,
+	)
+	return placeholder, max(int64(0), estimateStringTokens(blk.ToolOutput)-estimateStringTokens(placeholder)), true
 }
 
 func buildToolResultAssistantSeqs(msgs []store.StoredMessage) map[resultBlockCoord]int64 {
@@ -135,7 +215,7 @@ func loadSessionActionMap(ctx context.Context, st *store.Store, sessionID string
 
 func querySessionActionsTx(ctx context.Context, tx *sql.Tx, sessionID string, maxSeq int64, dst map[actionLookupKey]actionMeta) error {
 	rows, err := tx.QueryContext(ctx,
-		`SELECT a.id, m.seq, a.tool_use_id, a.tool_name, a.state
+		`SELECT a.id, m.seq, a.tool_use_id, a.tool_name, a.state, a.result_is_error, a.result_metadata_json
 		 FROM actions a JOIN messages m ON m.id = a.message_id
 		 WHERE a.session_id = ? AND m.seq <= ?
 		 ORDER BY m.seq ASC, a.action_index ASC`,
@@ -147,31 +227,46 @@ func querySessionActionsTx(ctx context.Context, tx *sql.Tx, sessionID string, ma
 	defer func() { _ = rows.Close() }()
 	for rows.Next() {
 		var (
-			actID, toolUseID, toolName, stateStr string
-			asstSeq                              int64
+			actID, toolUseID, toolName, stateStr, metaRaw string
+			asstSeq                                       int64
+			resIsErr                                      int
 		)
-		if err := rows.Scan(&actID, &asstSeq, &toolUseID, &toolName, &stateStr); err != nil {
+		if err := rows.Scan(&actID, &asstSeq, &toolUseID, &toolName, &stateStr, &resIsErr, &metaRaw); err != nil {
 			return err
 		}
 		k := actionLookupKey{assistantSeq: asstSeq, toolUseID: toolUseID}
 		if _, exists := dst[k]; !exists {
-			dst[k] = actionMeta{id: actID, toolName: toolName, state: store.ActionState(stateStr)}
+			dst[k] = actionMeta{
+				id: actID, toolName: toolName, state: store.ActionState(stateStr),
+				resultIsError: resIsErr != 0, manualResolution: hasManualResolution(metaRaw),
+			}
 		}
 	}
 	return rows.Err()
 }
 
-func hasMaskableBlockInRange(stored []store.StoredMessage, msgs []model.Message, afterSeq, maxSeq int64, minBytes int) bool {
+func hasManualResolution(metaRaw string) bool {
+	if !strings.Contains(metaRaw, "resolution_decision") {
+		return false
+	}
+	var meta struct {
+		ResolutionDecision string `json:"resolution_decision"`
+	}
+	if err := json.Unmarshal([]byte(metaRaw), &meta); err != nil {
+		return false
+	}
+	return strings.TrimSpace(meta.ResolutionDecision) != ""
+}
+
+func hasLargeToolResultInRange(stored []store.StoredMessage, msgs []model.Message, afterSeq, maxSeq int64, minBytes int) bool {
 	for i := range stored {
-		seq := stored[i].Seq
-		if seq <= afterSeq {
+		if seq := stored[i].Seq; seq <= afterSeq {
 			continue
-		}
-		if seq > maxSeq {
+		} else if seq > maxSeq {
 			break
 		}
-		for j := range msgs[i].Content {
-			if blk := msgs[i].Content[j]; blk.Type == model.BlockTypeToolResult && len(blk.ToolOutput) > minBytes {
+		for _, blk := range msgs[i].Content {
+			if blk.Type == model.BlockTypeToolResult && len(blk.ToolOutput) > minBytes {
 				return true
 			}
 		}
@@ -179,13 +274,32 @@ func hasMaskableBlockInRange(stored []store.StoredMessage, msgs []model.Message,
 	return false
 }
 
+func measureMaskableInRange(
+	stored []store.StoredMessage, msgs []model.Message, afterSeq, maxSeq int64, minBytes int,
+	pairSeqs map[resultBlockCoord]int64, actions map[actionLookupKey]actionMeta,
+) (count int, reclaimableTokens int64) {
+	for i := range stored {
+		if seq := stored[i].Seq; seq <= afterSeq {
+			continue
+		} else if seq > maxSeq {
+			break
+		}
+		for j, blk := range msgs[i].Content {
+			if blk.Type != model.BlockTypeToolResult || len(blk.ToolOutput) <= minBytes {
+				continue
+			}
+			if _, saved, ok := maskBlockPlaceholder(blk, resultBlockCoord{i, j}, pairSeqs, actions); ok {
+				count++
+				reclaimableTokens += saved
+			}
+		}
+	}
+	return count, reclaimableTokens
+}
+
 func applyMaskWatermark(
-	stored []store.StoredMessage,
-	msgs []model.Message,
-	watermark int64,
-	minBytes int,
-	pairSeqs map[resultBlockCoord]int64,
-	actions map[actionLookupKey]actionMeta,
+	stored []store.StoredMessage, msgs []model.Message, watermark int64, minBytes int,
+	pairSeqs map[resultBlockCoord]int64, actions map[actionLookupKey]actionMeta,
 ) ([]model.Message, bool) {
 	if watermark <= 0 || len(msgs) == 0 {
 		return msgs, false
@@ -195,12 +309,14 @@ func applyMaskWatermark(
 		if stored[i].Seq > watermark {
 			break
 		}
-		for j := range msgs[i].Content {
-			blk := msgs[i].Content[j]
+		for j, blk := range msgs[i].Content {
 			if blk.Type != model.BlockTypeToolResult || len(blk.ToolOutput) <= minBytes {
 				continue
 			}
-			placeholder, _ := maskBlockPlaceholder(blk, resultBlockCoord{i, j}, pairSeqs, actions)
+			placeholder, _, ok := maskBlockPlaceholder(blk, resultBlockCoord{i, j}, pairSeqs, actions)
+			if !ok {
+				continue
+			}
 			if cloned == nil {
 				cloned = model.CloneMessages(msgs)
 			}
@@ -211,58 +327,4 @@ func applyMaskWatermark(
 		return msgs, false
 	}
 	return cloned, true
-}
-
-func selectTier1Watermark(
-	allStored, activeStored []store.StoredMessage,
-	activeMsgs []model.Message,
-	currentWatermark, maxSafeSeq, runningTokens, hysteresisTarget int64,
-	minBytes int,
-	pairSeqs map[resultBlockCoord]int64,
-	actions map[actionLookupKey]actionMeta,
-) int64 {
-	var (
-		lastMaskedSeq, savedTokens int64
-		hitTarget                  bool
-	)
-	for i := range activeStored {
-		seq := activeStored[i].Seq
-		if seq <= currentWatermark {
-			continue
-		}
-		if seq > maxSafeSeq {
-			break
-		}
-		for j := range activeMsgs[i].Content {
-			blk := activeMsgs[i].Content[j]
-			if blk.Type != model.BlockTypeToolResult || len(blk.ToolOutput) <= minBytes {
-				continue
-			}
-			_, saved := maskBlockPlaceholder(blk, resultBlockCoord{i, j}, pairSeqs, actions)
-			savedTokens += saved
-			lastMaskedSeq = seq
-		}
-		if lastMaskedSeq > 0 && runningTokens-savedTokens <= hysteresisTarget {
-			hitTarget = true
-		}
-		if hitTarget && store.ValidateSafeMessageBoundary(allStored, seq) == nil {
-			return seq
-		}
-	}
-	if lastMaskedSeq == 0 {
-		return currentWatermark
-	}
-	for i := range allStored {
-		seq := allStored[i].Seq
-		if seq < lastMaskedSeq || (i+1 < len(allStored) && allStored[i+1].Seq == seq) {
-			continue
-		}
-		if seq > maxSafeSeq {
-			break
-		}
-		if store.ValidateSafeMessageBoundary(allStored, seq) == nil {
-			return seq
-		}
-	}
-	return maxSafeSeq
 }
