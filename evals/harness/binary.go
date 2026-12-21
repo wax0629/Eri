@@ -36,8 +36,17 @@ var (
 // ResolveBinary returns ERI_EVAL_BIN when set, or builds ./cmd/eri once with CGO_ENABLED=0.
 func ResolveBinary(t testing.TB) string {
 	t.Helper()
+	bin, err := ResolveBinaryPath()
+	if err != nil {
+		t.Fatalf("resolve eri binary: %v", err)
+	}
+	return bin
+}
+
+// ResolveBinaryPath returns ERI_EVAL_BIN when set, or builds ./cmd/eri once with CGO_ENABLED=0.
+func ResolveBinaryPath() (string, error) {
 	if envBin := strings.TrimSpace(os.Getenv(EnvEvalBin)); envBin != "" {
-		return resolveEnvBinary(t, envBin)
+		return resolveEnvBinaryPath(envBin)
 	}
 	buildMu.Lock()
 	defer buildMu.Unlock()
@@ -45,10 +54,7 @@ func ResolveBinary(t testing.TB) string {
 		buildDone = true
 		builtBin, builtBinDir, buildErr = buildRepoBinary()
 	}
-	if buildErr != nil {
-		t.Fatalf("resolve eri binary: %v", buildErr)
-	}
-	return builtBin
+	return builtBin, buildErr
 }
 
 // CleanupBuiltBinary removes the temporary directory created by auto-building ./cmd/eri.
@@ -65,11 +71,10 @@ func CleanupBuiltBinary() {
 	}
 }
 
-func resolveEnvBinary(t testing.TB, raw string) string {
-	t.Helper()
+func resolveEnvBinaryPath(raw string) (string, error) {
 	candidates := []string{raw}
 	if !filepath.IsAbs(raw) {
-		if root, err := findRepoRoot(); err == nil {
+		if root, err := FindRepoRoot(); err == nil {
 			candidates = append(candidates, filepath.Join(root, raw))
 		}
 	}
@@ -80,15 +85,14 @@ func resolveEnvBinary(t testing.TB, raw string) string {
 		}
 		//nolint:gosec // ERI_EVAL_BIN is an explicit test harness binary path override.
 		if info, err := os.Stat(abs); err == nil && !info.IsDir() {
-			return abs
+			return abs, nil
 		}
 	}
-	t.Fatalf("%s=%q is not an accessible binary file (checked %v)", EnvEvalBin, raw, candidates)
-	return ""
+	return "", fmt.Errorf("%s=%q is not an accessible binary file (checked %v)", EnvEvalBin, raw, candidates)
 }
 
 func buildRepoBinary() (string, string, error) {
-	root, err := findRepoRoot()
+	root, err := FindRepoRoot()
 	if err != nil {
 		return "", "", err
 	}
@@ -113,7 +117,8 @@ func buildRepoBinary() (string, string, error) {
 	return outPath, dir, nil
 }
 
-func findRepoRoot() (string, error) {
+// FindRepoRoot walks upward from the current working directory until go.mod is found.
+func FindRepoRoot() (string, error) {
 	dir, err := os.Getwd()
 	if err != nil {
 		return "", fmt.Errorf("getwd: %w", err)
