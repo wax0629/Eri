@@ -1,6 +1,6 @@
 // Command checkcoverage enforces Eri's tiered statement coverage thresholds
 // (pkg/core/... >= 80%, pkg/{tools,modules}/... & internal/{cli,server,builtin} >= 70%)
-// while excluding cmd/, internal/testkit/, internal/webui/, internal/e2e/, and scripts/.
+// while excluding cmd/, internal/testkit/, internal/webui/, internal/e2e/, scripts/, and evals/.
 package main
 
 import (
@@ -238,7 +238,7 @@ func isExcluded(relPkg, filePath string) bool {
 	if strings.HasSuffix(base, "_gen.go") || strings.HasSuffix(base, ".pb.go") {
 		return true
 	}
-	for _, prefix := range []string{"cmd", "internal/testkit", "internal/webui", "internal/e2e", "scripts"} {
+	for _, prefix := range []string{"cmd", "internal/testkit", "internal/webui", "internal/e2e", "scripts", "evals"} {
 		if hasPrefixDir(relPkg, prefix) {
 			return true
 		}

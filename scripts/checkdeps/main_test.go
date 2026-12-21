@@ -485,4 +485,27 @@ func TestRunInDirEnforcesBuildTaggedEvals(t *testing.T) {
 			t.Fatalf("error = %q, want zero-CGO error", err.Error())
 		}
 	})
+
+	t.Run("rejects dual-mode CGO dependency with !cgo stub imported by evals", func(t *testing.T) {
+		t.Parallel()
+		dir := t.TempDir()
+		writeFiles(t, dir, baseFiles)
+		writeFiles(t, dir, map[string]string{
+			"go.mod":                      "module " + modulePath + "\n\ngo 1.24.0\n\nrequire example.com/cgodual v0.0.0\n\nreplace example.com/cgodual => ./third_party/cgodual\n",
+			"third_party/cgodual/go.mod":  "module example.com/cgodual\n\ngo 1.24.0\n",
+			"third_party/cgodual/cgo.go":  "package cgodual\n\nimport \"C\"\n\nconst Marker = 1\n",
+			"third_party/cgodual/stub.go": "//go:build !cgo\n\npackage cgodual\n\nconst Marker = 1\n",
+			"evals/harness/dual.go":       "package harness\n\nimport _ \"example.com/cgodual\"\n",
+		})
+
+		var out bytes.Buffer
+		err := runInDir(dir, modulePath, &out)
+		if err == nil {
+			t.Fatal("runInDir() error = nil, want CgoFiles violation for dual-mode CGO driver")
+		}
+		want := "evals transitive dependency example.com/cgodual uses CGO (cgo.go): zero-CGO invariant"
+		if !strings.Contains(err.Error(), want) {
+			t.Fatalf("error = %q, want substring %q", err.Error(), want)
+		}
+	})
 }

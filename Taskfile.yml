@@ -84,13 +84,13 @@ tasks:
           exit 1
         fi
       - |
-        printf '==> [lint:go] 2/4 运行 golangci-lint (--build-tags e2e)...\n'
+        printf '==> [lint:go] 2/4 运行 golangci-lint (--build-tags e2e,eval,eval_agent)...\n'
         if ! command -v golangci-lint >/dev/null 2>&1; then
           printf '\n✖ [lint:go] 未在 PATH 中找到 golangci-lint\n' >&2
           printf '  HINT: 请安装 golangci-lint v2.15.0（版本见 .github/workflows/ci.yml）\n\n' >&2
           exit 1
         fi
-        if ! golangci-lint run --build-tags e2e ./...; then
+        if ! golangci-lint run --build-tags e2e,eval,eval_agent ./...; then
           printf '\n✖ [lint:go] golangci-lint 发现静态检查问题（详见上方定位）\n\n' >&2
           exit 1
         fi
@@ -207,8 +207,8 @@ tasks:
           printf '==> [eval:agent] 尚未发现 evals/agent 真模型 Eval Runner，跳过执行（待纯 evals/ PR 落地）\n'
           exit 0
         fi
-        printf '==> [eval:agent] 运行真模型 Agent Eval (-tags eval_agent)...\n'
-        if ! go run -tags eval_agent ./evals/agent {{.CLI_ARGS}}; then
+        printf '==> [eval:agent] 运行真模型 Agent Eval (-tags eval_agent, CGO_ENABLED=0)...\n'
+        if ! CGO_ENABLED=0 go run -tags eval_agent ./evals/agent {{.CLI_ARGS}}; then
           printf '\n✖ [eval:agent] 真模型 Agent Eval 未通过或异常退出（详见上方报告）\n' >&2
           printf '  HINT: 示例：task eval:agent -- --case G1 --k 1 --budget 0.50\n\n' >&2
           exit 1

@@ -33,7 +33,7 @@ jobs:
         uses: golangci/golangci-lint-action@v7
         with:
           version: v2.15.0
-          args: --build-tags e2e ./...
+          args: --build-tags e2e,eval,eval_agent ./...
       - name: Check 5-layer package dependency whitelist
         run: go run ./scripts/checkdeps
       - name: Check API docs & markdown links (anti-drift)
@@ -170,10 +170,18 @@ jobs:
           trap 'rm -f "$TEST_JSON"; [ -n "$BASE_WT" ] && (git worktree remove --force "$BASE_WT" 2>/dev/null || rm -rf "$BASE_WT")' EXIT
 
           commit_has_acceptance() {
-            local sha="$1"
-            local tree_files
-            tree_files=$(git ls-tree -r --name-only "$sha" -- evals/acceptance)
-            grep -qE '\.go$' <<< "$tree_files"
+            local sha="$1" entry tree_file
+            tree_file="$(mktemp "${RUNNER_TEMP:-/tmp}/eval-tree.XXXXXX")"
+            if ! git ls-tree -r --name-only -z "$sha" -- evals/acceptance > "$tree_file"; then
+              rm -f "$tree_file"
+              echo "::error::Failed to inspect ${sha} evals/acceptance." >&2
+              exit 1
+            fi
+            while IFS= read -r -d '' entry; do
+              case "$entry" in *.go) rm -f "$tree_file"; return 0 ;; esac
+            done < "$tree_file"
+            rm -f "$tree_file"
+            return 1
           }
 
           worktree_has_acceptance() {

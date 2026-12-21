@@ -36,8 +36,8 @@ Eri 是零 CGO 的单二进制 Go Agent 微内核（SDK 与 Runtime），提供�
 - `pkg/core` 通过 `core.WithTools` 与 `core.Option` 接入工具与模块，不导入 `pkg/tools` 或 `pkg/modules/*`。`pkg/tools` 与各 `pkg/modules/*` 保持 Headless，不互相导入、不跨模块导入且不依赖 `internal/*`。生产代码不引入 `internal/testkit`。`cmd/eri/main.go` 只做入口装配。
 - 交付构建用 `CGO_ENABLED=0`，不引入 `"C"` 或 `mattn/go-sqlite3`。默认 `!embedweb` 无需 Node，`web/` 构建到忽略提交的 `internal/webui/dist/`，单二进制发布使用 `-tags embedweb`。
 - `./.runtime/dev/` 用于本地开发，`t.TempDir()` 用于测试。开发和测试都不读写 `~/.eri/`。默认测试与 CI 使用 `ReplayProvider` 或 `httptest`，不调用外网付费模型。
-- `evals/` 是独立黑盒裁判层：`scripts/checkdeps` 强制 `evals/...`（含生产与测试及传递依赖闭包）严禁导入 `pkg/*`、`internal/*`、`cmd/*`、`scripts/*`（仅允许标准库、纯 Go 三方依赖与 `evals/...` 自身，且受零 CGO 约束）；CI 双硬锁严禁单 PR 同时改 `evals/**` 与任何非 `evals/**` 文件，普通 PR 强制用合并基线 `main` 的密封原卷考 PR 二进制。
-- PR 体积与默认禁注释红线：常规功能 PR 目标 500–1,200 行（硬上限 ≤ 2,000 行），规则/文档/纯 `evals/` PR 目标 50–500 行（硬上限 ≤ 800 行），开 PR 前须自检 `git diff --stat origin/main`。函数与测试默认不写复述行为或步骤编号的废话注释（测试以表驱动与清晰 `t.Run` 命名表达意图），仅保留 `pkg/` 一句话导出 godoc、非显而易见 Why/暗坑/不变量注释及工具指令注释；PR 正文与对话收工汇报均遵守 [delivery.md](.agents/skills/pr-worktree-workflow/references/delivery.md) 的「三不报」（PR 正文用正式四段结构，对话交接用自然口吻简明汇报）。
+- `evals/` 是独立黑盒裁判层：`scripts/checkdeps` 强制 `evals/...`（含生产与测试及传递依赖闭包）严禁导入 `pkg/*`、`internal/*`、`cmd/*`、`scripts/*`（仅允许标准库、纯 Go 三方依赖与 `evals/...` 自身，且受零 CGO 约束）；CI 双硬锁严禁单 PR 同时改 `evals/**` 与任何非 `evals/**` 文件，普通 PR 强制用合并基线 `main` 的密封原卷考 PR 二进制，`evals/acceptance` 优先复用 `ERI_EVAL_BIN` 预编译二进制并按 `ERI_EVAL_TARGET` 过滤切片目标题。
+- PR 体积与默认禁注释红线：常规功能 PR 目标 500–1,200 行（硬上限 ≤ 2,000 行），规则/文档/日常纯 `evals/` PR 目标 50–500 行（硬上限 ≤ 800 行；宿主联调/E2E/Eval 基座等单一内聚大改动按 `delivery.md` 例外执行，不为了凑行数强拆），开 PR 前须自检 `git diff --stat origin/main`。函数与测试默认不写复述行为或步骤编号的废话注释（测试以表驱动与清晰 `t.Run` 命名表达意图），仅保留 `pkg/` 一句话导出 godoc、非显而易见 Why/暗坑/不变量注释及工具指令注释；PR 正文与对话收工汇报均遵守 [delivery.md](.agents/skills/pr-worktree-workflow/references/delivery.md) 的「三不报」（PR 正文用正式四段结构，对话交接用自然口吻简明汇报）。
 
 ## 验证与交付
 

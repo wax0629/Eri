@@ -109,22 +109,30 @@ func listPackages(dir, tags string) ([]goListPkg, error) {
 	return decodePackages(&stdout)
 }
 
-// listEvalDeps resolves the full transitive test/runtime dependency closure of evals/... under CGO_ENABLED=0
-// so explicit imports into testdata/ or transitive CGO external packages cannot bypass checkdeps.
+// listEvalDeps resolves the full transitive test/runtime dependency closure of evals/...;
+// non-race passes enforce CGO_ENABLED=0 buildability while race passes run under CGO_ENABLED=1
+// so dual-mode (!cgo stub + cgo) packages expose CgoFiles and cgo-only testdata imports.
 func listEvalDeps(dir, tags string, evalPkgs []string) ([]goListPkg, error) {
 	args := []string{"list", "-deps", "-test", "-json"}
 	if tags != "" {
 		args = append(args, "-tags="+tags)
 	}
 	args = append(args, evalPkgs...)
+	cgoEnabled := "0"
+	for _, tag := range strings.Split(tags, ",") {
+		if tag == "race" {
+			cgoEnabled = "1"
+			break
+		}
+	}
 	cmd := exec.Command("go", args...)
 	cmd.Dir = dir
-	cmd.Env = append(os.Environ(), "CGO_ENABLED=0")
+	cmd.Env = append(os.Environ(), "CGO_ENABLED="+cgoEnabled)
 	var stdout, stderr bytes.Buffer
 	cmd.Stdout = &stdout
 	cmd.Stderr = &stderr
 	if err := cmd.Run(); err != nil {
-		return nil, fmt.Errorf("evals zero-CGO dependency check (go %s) failed: %w\n%s", strings.Join(args, " "), err, stderr.String())
+		return nil, fmt.Errorf("evals zero-CGO dependency check (CGO_ENABLED=%s go %s) failed: %w\n%s", cgoEnabled, strings.Join(args, " "), err, stderr.String())
 	}
 	return decodePackages(&stdout)
 }
