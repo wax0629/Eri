@@ -2,6 +2,7 @@ package harness
 
 import (
 	"database/sql"
+	"errors"
 	"fmt"
 	"io/fs"
 	"os"
@@ -17,7 +18,11 @@ import (
 // OpenStateDBReadOnly opens <homeDir>/state.db in SQLite read-only mode and registers Close on t.
 func OpenStateDBReadOnly(t testing.TB, homeDir string) *sql.DB {
 	t.Helper()
-	dsn := fmt.Sprintf("file:%s?mode=ro&_pragma=busy_timeout(5000)", filepath.ToSlash(filepath.Join(homeDir, "state.db")))
+	dbPath := filepath.Join(homeDir, "state.db")
+	if _, err := os.Stat(dbPath); err != nil {
+		t.Fatalf("state.db missing at %s: %v", dbPath, err)
+	}
+	dsn := fmt.Sprintf("file:%s?mode=ro&_pragma=busy_timeout(5000)", filepath.ToSlash(dbPath))
 	db, err := sql.Open("sqlite", dsn)
 	if err != nil {
 		t.Fatalf("open read-only sqlite: %v", err)
@@ -26,7 +31,7 @@ func OpenStateDBReadOnly(t testing.TB, homeDir string) *sql.DB {
 	return db
 }
 
-// AssertNoSecretLeak verifies secret does not appear in logs, state.db tables, or blobs/, and checks auth.json 0600 mode.
+// AssertNoSecretLeak verifies required home files exist, auth.json is 0600, and secret never appears in logs, state.db, or blobs/.
 func AssertNoSecretLeak(t testing.TB, secret, homeDir, logs string) {
 	t.Helper()
 	if strings.TrimSpace(secret) == "" {
@@ -35,25 +40,54 @@ func AssertNoSecretLeak(t testing.TB, secret, homeDir, logs string) {
 	if strings.Contains(logs, secret) {
 		t.Errorf("plaintext secret leaked in process logs")
 	}
-	if info, err := os.Stat(filepath.Join(homeDir, "auth.json")); err == nil && runtime.GOOS != "windows" && info.Mode().Perm() != 0o600 {
+	authPath := filepath.Join(homeDir, "auth.json")
+	info, err := os.Stat(authPath)
+	if err != nil {
+		t.Errorf("required auth.json missing or unreadable at %s: %v", authPath, err)
+	} else if runtime.GOOS != "windows" && info.Mode().Perm() != 0o600 {
 		t.Errorf("auth.json permissions = %04o, want 0600", info.Mode().Perm())
 	}
-	if _, err := os.Stat(filepath.Join(homeDir, "state.db")); err == nil {
+
+	dbPath := filepath.Join(homeDir, "state.db")
+	if _, err := os.Stat(dbPath); err != nil {
+		t.Errorf("required state.db missing or unreadable at %s: %v", dbPath, err)
+	} else {
 		db := OpenStateDBReadOnly(t, homeDir)
-		for _, tbl := range listSQLiteTables(t, db) {
+		tables := listSQLiteTables(t, db)
+		if len(tables) == 0 {
+			t.Errorf("state.db at %s contains zero user tables", dbPath)
+		}
+		for _, tbl := range tables {
 			scanTableForSecret(t, db, tbl, secret)
 		}
 	}
-	_ = filepath.WalkDir(filepath.Join(homeDir, "blobs"), func(path string, d fs.DirEntry, err error) error {
-		if err != nil || d.IsDir() {
+
+	blobsDir := filepath.Join(homeDir, "blobs")
+	if _, err := os.Stat(blobsDir); err != nil {
+		if !errors.Is(err, os.ErrNotExist) {
+			t.Errorf("stat blobs dir %s: %v", blobsDir, err)
+		}
+		return
+	}
+	if walkErr := filepath.WalkDir(blobsDir, func(path string, d fs.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		if d.IsDir() {
 			return nil
 		}
 		//nolint:gosec // Path is walked strictly within test-owned blobs directory.
-		if raw, readErr := os.ReadFile(path); readErr == nil && strings.Contains(string(raw), secret) {
+		raw, readErr := os.ReadFile(path)
+		if readErr != nil {
+			return readErr
+		}
+		if strings.Contains(string(raw), secret) {
 			t.Errorf("plaintext secret leaked in blob file %s", filepath.Base(path))
 		}
 		return nil
-	})
+	}); walkErr != nil {
+		t.Errorf("scan blobs dir %s: %v", blobsDir, walkErr)
+	}
 }
 
 func listSQLiteTables(t testing.TB, db *sql.DB) []string {

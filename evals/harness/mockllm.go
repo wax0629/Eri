@@ -19,33 +19,50 @@ type MockToolCall struct {
 
 // ScriptStep defines one scripted OpenAI Chat Completions SSE response turn.
 type ScriptStep struct {
-	Text         string
-	ToolCalls    []MockToolCall
-	FinishReason string
+	Text             string
+	ToolCalls        []MockToolCall
+	FinishReason     string
+	PromptTokens     int
+	CompletionTokens int
 }
 
 // RecordedRequest captures the raw HTTP request sent by eri to MockLLM.
 type RecordedRequest struct {
+	Method string
+	Path   string
 	Header http.Header
 	Body   []byte
 }
 
-// MockLLM serves a scripted OpenAI Chat Completions streaming SSE endpoint over local HTTP.
+// MockLLM serves a strict scripted OpenAI Chat Completions streaming SSE endpoint over local HTTP.
 type MockLLM struct {
-	URL      string
-	srv      *httptest.Server
-	mu       sync.Mutex
-	steps    []ScriptStep
-	requests []RecordedRequest
+	URL        string
+	srv        *httptest.Server
+	mu         sync.Mutex
+	steps      []ScriptStep
+	requests   []RecordedRequest
+	unexpected []string
 }
 
-// NewMockLLM starts a local HTTP Wire Mock LLM server and registers cleanup on t.
+// NewMockLLM starts a strict local HTTP Wire Mock LLM server and asserts full script consumption on cleanup.
 func NewMockLLM(t testing.TB, steps ...ScriptStep) *MockLLM {
 	t.Helper()
 	m := &MockLLM{steps: append([]ScriptStep(nil), steps...)}
 	m.srv = httptest.NewServer(http.HandlerFunc(m.handle))
 	m.URL = m.srv.URL + "/v1"
-	t.Cleanup(m.srv.Close)
+	t.Cleanup(func() {
+		m.srv.Close()
+		m.mu.Lock()
+		unexp := append([]string(nil), m.unexpected...)
+		rem := len(m.steps)
+		m.mu.Unlock()
+		if len(unexp) > 0 {
+			t.Errorf("MockLLM received %d unexpected request(s) after script exhaustion: %v", len(unexp), unexp)
+		}
+		if !t.Failed() && rem > 0 {
+			t.Errorf("MockLLM had %d unconsumed scripted step(s) at test end", rem)
+		}
+	})
 	return m
 }
 
@@ -63,27 +80,48 @@ func (m *MockLLM) ClearPending() {
 	m.steps = nil
 }
 
+// AssertDrained verifies zero unexpected requests occurred and every enqueued step was consumed.
+func (m *MockLLM) AssertDrained(t testing.TB) {
+	t.Helper()
+	m.mu.Lock()
+	unexp := append([]string(nil), m.unexpected...)
+	rem := len(m.steps)
+	m.mu.Unlock()
+	if len(unexp) > 0 {
+		t.Errorf("MockLLM received %d unexpected request(s): %v", len(unexp), unexp)
+	}
+	if rem > 0 {
+		t.Errorf("MockLLM has %d unconsumed scripted step(s)", rem)
+	}
+}
+
 // Requests returns a snapshot of all HTTP requests received by MockLLM.
 func (m *MockLLM) Requests() []RecordedRequest {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	out := make([]RecordedRequest, len(m.requests))
 	for i, r := range m.requests {
-		out[i] = RecordedRequest{Header: r.Header.Clone(), Body: append([]byte(nil), r.Body...)}
+		out[i] = RecordedRequest{
+			Method: r.Method,
+			Path:   r.Path,
+			Header: r.Header.Clone(),
+			Body:   append([]byte(nil), r.Body...),
+		}
 	}
 	return out
 }
 
-func (m *MockLLM) nextStep(rec RecordedRequest) ScriptStep {
+func (m *MockLLM) nextStep(rec RecordedRequest) (ScriptStep, bool) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	m.requests = append(m.requests, rec)
 	if len(m.steps) == 0 {
-		return ScriptStep{Text: "Done."}
+		m.unexpected = append(m.unexpected, fmt.Sprintf("#%d %s %s (%d bytes)", len(m.requests), rec.Method, rec.Path, len(rec.Body)))
+		return ScriptStep{}, false
 	}
 	step := m.steps[0]
 	m.steps = m.steps[1:]
-	return step
+	return step, true
 }
 
 func (m *MockLLM) handle(w http.ResponseWriter, r *http.Request) {
@@ -96,7 +134,11 @@ func (m *MockLLM) handle(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "read body failed", http.StatusBadRequest)
 		return
 	}
-	step := m.nextStep(RecordedRequest{Header: r.Header.Clone(), Body: body})
+	step, ok := m.nextStep(RecordedRequest{Method: r.Method, Path: r.URL.Path, Header: r.Header.Clone(), Body: body})
+	if !ok {
+		http.Error(w, "mockllm: script exhausted; unexpected model request", http.StatusBadRequest)
+		return
+	}
 
 	w.Header().Set("Content-Type", "text/event-stream; charset=utf-8")
 	w.WriteHeader(http.StatusOK)
@@ -144,9 +186,17 @@ func (m *MockLLM) handle(w http.ResponseWriter, r *http.Request) {
 			reason = "tool_calls"
 		}
 	}
+	promptTokens := step.PromptTokens
+	if promptTokens <= 0 {
+		promptTokens = 100
+	}
+	compTokens := step.CompletionTokens
+	if compTokens <= 0 {
+		compTokens = 20
+	}
 	emit(map[string]any{
 		"choices": []map[string]any{{"index": 0, "delta": map[string]any{}, "finish_reason": reason}},
-		"usage":   map[string]any{"prompt_tokens": 100, "completion_tokens": 20},
+		"usage":   map[string]any{"prompt_tokens": promptTokens, "completion_tokens": compTokens},
 	})
 	_, _ = io.WriteString(w, "data: [DONE]\n\n")
 	if flusher != nil {

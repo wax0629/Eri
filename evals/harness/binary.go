@@ -2,16 +2,17 @@
 package harness
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"runtime"
-	"slices"
 	"strings"
 	"sync"
 	"testing"
+	"time"
 )
 
 const (
@@ -25,54 +26,91 @@ const (
 )
 
 var (
-	buildOnce sync.Once
-	builtBin  string
-	buildErr  error
+	buildMu     sync.Mutex
+	builtBin    string
+	builtBinDir string
+	buildErr    error
+	buildDone   bool
 )
 
 // ResolveBinary returns ERI_EVAL_BIN when set, or builds ./cmd/eri once with CGO_ENABLED=0.
 func ResolveBinary(t testing.TB) string {
 	t.Helper()
 	if envBin := strings.TrimSpace(os.Getenv(EnvEvalBin)); envBin != "" {
-		abs, err := filepath.Abs(envBin)
-		if err != nil {
-			t.Fatalf("resolve %s: %v", EnvEvalBin, err)
-		}
-		//nolint:gosec // ERI_EVAL_BIN is an explicit test harness binary path override.
-		if _, err := os.Stat(abs); err != nil {
-			t.Fatalf("%s=%q is not accessible: %v", EnvEvalBin, abs, err)
-		}
-		return abs
+		return resolveEnvBinary(t, envBin)
 	}
-	buildOnce.Do(func() {
-		root, err := findRepoRoot()
-		if err != nil {
-			buildErr = err
-			return
-		}
-		dir, err := os.MkdirTemp("", "eri-eval-bin-*")
-		if err != nil {
-			buildErr = fmt.Errorf("create temp bin dir: %w", err)
-			return
-		}
-		outPath := filepath.Join(dir, "eri")
-		if runtime.GOOS == "windows" {
-			outPath += ".exe"
-		}
-		//nolint:gosec // Harness intentionally builds ./cmd/eri once into a temporary directory.
-		cmd := exec.Command("go", "build", "-o", outPath, "./cmd/eri")
-		cmd.Dir = root
-		cmd.Env = append(os.Environ(), "CGO_ENABLED=0")
-		if output, err := cmd.CombinedOutput(); err != nil {
-			buildErr = fmt.Errorf("build ./cmd/eri: %w\n%s", err, string(output))
-			return
-		}
-		builtBin = outPath
-	})
+	buildMu.Lock()
+	defer buildMu.Unlock()
+	if !buildDone {
+		buildDone = true
+		builtBin, builtBinDir, buildErr = buildRepoBinary()
+	}
 	if buildErr != nil {
 		t.Fatalf("resolve eri binary: %v", buildErr)
 	}
 	return builtBin
+}
+
+// CleanupBuiltBinary removes the temporary directory created by auto-building ./cmd/eri.
+func CleanupBuiltBinary() {
+	buildMu.Lock()
+	dir := builtBinDir
+	builtBinDir = ""
+	builtBin = ""
+	buildDone = false
+	buildErr = nil
+	buildMu.Unlock()
+	if dir != "" {
+		_ = os.RemoveAll(dir)
+	}
+}
+
+func resolveEnvBinary(t testing.TB, raw string) string {
+	t.Helper()
+	candidates := []string{raw}
+	if !filepath.IsAbs(raw) {
+		if root, err := findRepoRoot(); err == nil {
+			candidates = append(candidates, filepath.Join(root, raw))
+		}
+	}
+	for _, cand := range candidates {
+		abs, err := filepath.Abs(cand)
+		if err != nil {
+			continue
+		}
+		//nolint:gosec // ERI_EVAL_BIN is an explicit test harness binary path override.
+		if info, err := os.Stat(abs); err == nil && !info.IsDir() {
+			return abs
+		}
+	}
+	t.Fatalf("%s=%q is not an accessible binary file (checked %v)", EnvEvalBin, raw, candidates)
+	return ""
+}
+
+func buildRepoBinary() (string, string, error) {
+	root, err := findRepoRoot()
+	if err != nil {
+		return "", "", err
+	}
+	dir, err := os.MkdirTemp("", "eri-eval-bin-*")
+	if err != nil {
+		return "", "", fmt.Errorf("create temp bin dir: %w", err)
+	}
+	outPath := filepath.Join(dir, "eri")
+	if runtime.GOOS == "windows" {
+		outPath += ".exe"
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+	defer cancel()
+	//nolint:gosec // Harness intentionally builds ./cmd/eri once into a temporary directory.
+	cmd := exec.CommandContext(ctx, "go", "build", "-o", outPath, "./cmd/eri")
+	cmd.Dir = root
+	cmd.Env = append(os.Environ(), "CGO_ENABLED=0")
+	if output, err := cmd.CombinedOutput(); err != nil {
+		_ = os.RemoveAll(dir)
+		return "", "", fmt.Errorf("build ./cmd/eri: %w\n%s", err, string(output))
+	}
+	return outPath, dir, nil
 }
 
 func findRepoRoot() (string, error) {
@@ -106,25 +144,36 @@ func RequireTarget(t testing.TB, slice string) {
 
 // HomeConfig customizes the isolated --home fixture written for a test.
 type HomeConfig struct {
-	BaseURL string
-	APIKey  string
+	BaseURL       string
+	APIKey        string
+	ContextWindow int
+	MaxOutput     int
 }
 
-// Home holds isolated per-test --home and sandbox working directories.
+// Home holds isolated per-test --home, user home, and sandbox working directories.
 type Home struct {
-	HomeDir  string
-	WorkDir  string
-	APIKey   string
-	ModelRef string
+	HomeDir     string
+	UserHomeDir string
+	WorkDir     string
+	APIKey      string
+	ModelRef    string
 }
 
-// NewIsolatedHome creates isolated t.TempDir() home and workspace directories with models.json and 0600 auth.json.
+// NewIsolatedHome creates isolated t.TempDir() directories with models.json and 0600 auth.json.
 func NewIsolatedHome(t testing.TB, cfg HomeConfig) *Home {
 	t.Helper()
-	homeDir, workDir := t.TempDir(), t.TempDir()
+	homeDir, userHomeDir, workDir := t.TempDir(), t.TempDir(), t.TempDir()
 	apiKey := strings.TrimSpace(cfg.APIKey)
 	if apiKey == "" {
 		apiKey = DefaultAPIKey
+	}
+	ctxWindow := cfg.ContextWindow
+	if ctxWindow <= 0 {
+		ctxWindow = 64000
+	}
+	maxOutput := cfg.MaxOutput
+	if maxOutput <= 0 {
+		maxOutput = 4096
 	}
 	writeJSONFile(t, filepath.Join(homeDir, "models.json"), map[string]any{
 		"version": 1, "favorites": []string{"mock/mock-model"},
@@ -133,7 +182,7 @@ func NewIsolatedHome(t testing.TB, cfg HomeConfig) *Home {
 				"name": "MockEval", "wire_api": "openai-completions", "base_url": cfg.BaseURL,
 				"models": []map[string]any{{
 					"id": "mock-model", "display_name": "Mock Eval Model",
-					"context_window": 64000, "max_output": 4096,
+					"context_window": ctxWindow, "max_output": maxOutput,
 					"supports_tools": true, "inputs": []string{"text"},
 				}},
 			},
@@ -143,7 +192,13 @@ func NewIsolatedHome(t testing.TB, cfg HomeConfig) *Home {
 		"version":   1,
 		"providers": map[string]any{"mock": map[string]any{"type": "bearer", "token": apiKey}},
 	}, 0o600)
-	return &Home{HomeDir: homeDir, WorkDir: workDir, APIKey: apiKey, ModelRef: "mock/mock-model"}
+	return &Home{
+		HomeDir:     homeDir,
+		UserHomeDir: userHomeDir,
+		WorkDir:     workDir,
+		APIKey:      apiKey,
+		ModelRef:    "mock/mock-model",
+	}
 }
 
 func writeJSONFile(t testing.TB, path string, doc any, perm os.FileMode) {
@@ -157,22 +212,49 @@ func writeJSONFile(t testing.TB, path string, doc any, perm os.FileMode) {
 	}
 }
 
-var blockedEnvPrefixes = []string{
-	"ERI_HOME=", "ERI_WEB_", "TAVILY_API_KEY=", "BRAVE_API_KEY=", "EXA_API_KEY=", "SEARXNG_URL=",
-	"HTTP_PROXY=", "HTTPS_PROXY=", "ALL_PROXY=", "NO_PROXY=", "http_proxy=", "https_proxy=", "all_proxy=", "no_proxy=",
+var allowedEnvKeys = map[string]bool{
+	"PATH": true, "TMPDIR": true, "TEMP": true, "TMP": true, "TZ": true,
+	"LANG": true, "TERM": true, "SHELL": true, "USER": true, "LOGNAME": true,
+	"SYSTEMROOT": true, "COMSPEC": true, "WINDIR": true, "PATHEXT": true,
 }
 
-// CleanEnv builds a deterministic subprocess environment without host proxy or search leakage.
-func CleanEnv(extra ...string) []string {
-	env := make([]string, 0, len(os.Environ())+len(extra)+1)
+// CleanEnv builds a minimal allowlisted subprocess environment isolated from host user dirs, proxies, and secrets.
+func CleanEnv(userHomeDir string, extra ...string) []string {
+	merged := make(map[string]string, len(allowedEnvKeys)+len(extra)+6)
+	order := make([]string, 0, len(allowedEnvKeys)+len(extra)+6)
+	set := func(k, v string) {
+		if _, exists := merged[k]; !exists {
+			order = append(order, k)
+		}
+		merged[k] = v
+	}
 	for _, kv := range os.Environ() {
-		if !slices.ContainsFunc(blockedEnvPrefixes, func(p string) bool { return strings.HasPrefix(kv, p) }) {
-			env = append(env, kv)
+		k, v, ok := strings.Cut(kv, "=")
+		if !ok {
+			continue
+		}
+		upper := strings.ToUpper(k)
+		if allowedEnvKeys[upper] || strings.HasPrefix(upper, "LC_") {
+			set(k, v)
 		}
 	}
-	// Default to direct web connections so macOS/Windows OS system proxies never interfere with offline tests.
-	if !slices.ContainsFunc(extra, func(kv string) bool { return strings.HasPrefix(kv, "ERI_WEB_PROXY=") }) {
-		env = append(env, "ERI_WEB_PROXY=direct")
+	if userHomeDir != "" {
+		set("HOME", userHomeDir)
+		set("USERPROFILE", userHomeDir)
+		set("XDG_CONFIG_HOME", filepath.Join(userHomeDir, ".config"))
+		set("XDG_DATA_HOME", filepath.Join(userHomeDir, ".local", "share"))
+		set("XDG_CACHE_HOME", filepath.Join(userHomeDir, ".cache"))
 	}
-	return append(env, extra...)
+	// Default to direct web connections so macOS/Windows OS system proxies never interfere with offline tests.
+	set("ERI_WEB_PROXY", "direct")
+	for _, kv := range extra {
+		if k, v, ok := strings.Cut(kv, "="); ok {
+			set(k, v)
+		}
+	}
+	env := make([]string, 0, len(order))
+	for _, k := range order {
+		env = append(env, k+"="+merged[k])
+	}
+	return env
 }

@@ -12,6 +12,7 @@ import (
 	"net/http"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -48,19 +49,14 @@ type Server struct {
 	stopOnce sync.Once
 }
 
-// StartServer launches a real `eri serve` subprocess on an ephemeral loopback port and waits for /healthz.
+// StartServer launches a real `eri serve` on 127.0.0.1:0, discovers its bound address via server.json, and waits for /healthz.
 func StartServer(t testing.TB, home *Home, extraEnv ...string) *Server {
 	t.Helper()
-	ln, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatalf("listen ephemeral loopback port: %v", err)
-	}
-	addr := ln.Addr().String()
-	_ = ln.Close()
-
 	//nolint:gosec // Black-box test harness intentionally launches compiled eri binary.
-	cmd := exec.Command(ResolveBinary(t), "serve", "--home", home.HomeDir, "--addr", addr)
-	cmd.Dir, cmd.Env = home.WorkDir, CleanEnv(extraEnv...)
+	cmd := exec.Command(ResolveBinary(t), "serve", "--home", home.HomeDir, "--addr", "127.0.0.1:0")
+	cmd.Dir, cmd.Env = home.WorkDir, CleanEnv(home.UserHomeDir, extraEnv...)
+	// WaitDelay prevents inherited stdout/stderr pipes in orphaned children from blocking cmd.Wait after SIGKILL.
+	cmd.WaitDelay = 500 * time.Millisecond
 	logs := &lockedBuffer{}
 	cmd.Stdout, cmd.Stderr = logs, logs
 	if err := cmd.Start(); err != nil {
@@ -69,12 +65,11 @@ func StartServer(t testing.TB, home *Home, extraEnv ...string) *Server {
 
 	doneCh := make(chan struct{})
 	srv := &Server{
-		BaseURL: "http://" + addr,
-		Home:    home,
-		Client:  &http.Client{Timeout: 10 * time.Second, Transport: &http.Transport{Proxy: nil}},
-		cmd:     cmd,
-		logs:    logs,
-		doneCh:  doneCh,
+		Home:   home,
+		Client: &http.Client{Timeout: 10 * time.Second, Transport: &http.Transport{Proxy: nil}},
+		cmd:    cmd,
+		logs:   logs,
+		doneCh: doneCh,
 	}
 	go func() {
 		if err := cmd.Wait(); err != nil {
@@ -84,6 +79,13 @@ func StartServer(t testing.TB, home *Home, extraEnv ...string) *Server {
 	}()
 	t.Cleanup(srv.Stop)
 
+	addr, err := srv.waitServerEndpoint(cmd.Process.Pid, 15*time.Second)
+	if err != nil {
+		srv.Stop()
+		t.Fatalf("eri serve did not publish server.json: %v\nlogs:\n%s", err, srv.Logs())
+	}
+	srv.BaseURL = "http://" + addr
+
 	if err := srv.waitHealthy(15 * time.Second); err != nil {
 		srv.Stop()
 		t.Fatalf("eri serve did not become healthy: %v\nlogs:\n%s", err, srv.Logs())
@@ -91,16 +93,36 @@ func StartServer(t testing.TB, home *Home, extraEnv ...string) *Server {
 	return srv
 }
 
+func (s *Server) waitServerEndpoint(wantPID int, timeout time.Duration) (string, error) {
+	epPath := filepath.Join(s.Home.HomeDir, "server.json")
+	deadline := time.Now().Add(timeout)
+	for time.Now().Before(deadline) {
+		select {
+		case <-s.doneCh:
+			return "", fmt.Errorf("process exited prematurely: %w", s.ExitErr())
+		default:
+		}
+		//nolint:gosec // Path is strictly inside test-owned isolated --home directory.
+		if raw, err := os.ReadFile(epPath); err == nil {
+			var ep struct {
+				PID  int    `json:"pid"`
+				Addr string `json:"addr"`
+			}
+			if json.Unmarshal(raw, &ep) == nil && ep.PID == wantPID && strings.TrimSpace(ep.Addr) != "" {
+				return strings.TrimSpace(ep.Addr), nil
+			}
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+	return "", fmt.Errorf("timeout after %s waiting for pid=%d in server.json", timeout, wantPID)
+}
+
 func (s *Server) waitHealthy(timeout time.Duration) error {
 	deadline := time.Now().Add(timeout)
 	for time.Now().Before(deadline) {
 		select {
 		case <-s.doneCh:
-			var err error
-			if ep := s.exitErr.Load(); ep != nil {
-				err = *ep
-			}
-			return fmt.Errorf("process exited prematurely: %w", err)
+			return fmt.Errorf("process exited prematurely: %w", s.ExitErr())
 		default:
 		}
 		if resp, err := s.Client.Get(s.BaseURL + "/healthz"); err == nil {
@@ -118,7 +140,18 @@ func (s *Server) waitHealthy(timeout time.Duration) error {
 	return fmt.Errorf("timeout after %s", timeout)
 }
 
-// Stop gracefully interrupts `eri serve` and falls back to Kill after a timeout.
+// ExitErr returns the error reported by cmd.Wait once the subprocess has exited.
+func (s *Server) ExitErr() error {
+	if s == nil {
+		return nil
+	}
+	if ep := s.exitErr.Load(); ep != nil {
+		return *ep
+	}
+	return nil
+}
+
+// Stop gracefully interrupts `eri serve` and falls back to bounded Kill on timeout.
 func (s *Server) Stop() {
 	if s == nil {
 		return
@@ -130,7 +163,10 @@ func (s *Server) Stop() {
 			case <-s.doneCh:
 			case <-time.After(5 * time.Second):
 				_ = s.cmd.Process.Kill()
-				<-s.doneCh
+				select {
+				case <-s.doneCh:
+				case <-time.After(5 * time.Second):
+				}
 			}
 		}
 		if tr, ok := s.Client.Transport.(*http.Transport); ok {
@@ -139,7 +175,7 @@ func (s *Server) Stop() {
 	})
 }
 
-// Kill forcefully terminates `eri serve` with SIGKILL/Process.Kill without graceful shutdown.
+// Kill forcefully terminates `eri serve` with SIGKILL/Process.Kill and verifies abnormal exit within a bounded wait.
 func (s *Server) Kill(t testing.TB) {
 	t.Helper()
 	if s == nil || s.cmd == nil || s.cmd.Process == nil {
@@ -149,9 +185,16 @@ func (s *Server) Kill(t testing.TB) {
 		if err := s.cmd.Process.Kill(); err != nil && !errors.Is(err, os.ErrProcessDone) {
 			t.Fatalf("kill eri serve: %v", err)
 		}
-		<-s.doneCh
+		select {
+		case <-s.doneCh:
+		case <-time.After(5 * time.Second):
+			t.Fatalf("timed out waiting for killed eri serve pid=%d to exit", s.cmd.Process.Pid)
+		}
 		if tr, ok := s.Client.Transport.(*http.Transport); ok {
 			tr.CloseIdleConnections()
+		}
+		if s.ExitErr() == nil {
+			t.Fatalf("expected non-nil exit error after SIGKILL of eri serve")
 		}
 	})
 }
@@ -219,6 +262,14 @@ type CapabilitiesDTO struct {
 	Modules []string `json:"modules"`
 }
 
+// SessionDTO mirrors GET /api/sessions/{id}.
+type SessionDTO struct {
+	ID              string         `json:"id"`
+	ParentSessionID string         `json:"parent_session_id"`
+	ForkedUpToSeq   int64          `json:"forked_up_to_seq"`
+	Metadata        map[string]any `json:"metadata"`
+}
+
 // SendMessageResult mirrors POST /api/sessions/{id}/messages.
 type SendMessageResult struct {
 	EventID string `json:"event_id"`
@@ -229,19 +280,25 @@ type SendMessageResult struct {
 type RunDTO struct {
 	ID           string `json:"id"`
 	Status       string `json:"status"`
+	StopReason   string `json:"stop_reason"`
 	ErrorMessage string `json:"error_message"`
 }
 
 // ActionDTO mirrors items in GET /api/runs/{id}/actions and POST /api/actions/{id}/resolve.
 type ActionDTO struct {
 	ID             string            `json:"id"`
+	RunID          string            `json:"run_id"`
+	ToolName       string            `json:"tool_name"`
 	SideEffect     bool              `json:"side_effect"`
 	State          string            `json:"state"`
 	ResultSummary  string            `json:"result_summary"`
+	ErrorMessage   string            `json:"error_message"`
 	ResultContent  string            `json:"result_content"`
 	ResultIsError  bool              `json:"result_is_error"`
 	ResultMetadata map[string]string `json:"result_metadata"`
 	BlobPath       string            `json:"blob_path"`
+	FinishedAt     *string           `json:"finished_at"`
+	UpdatedAt      string            `json:"updated_at"`
 }
 
 // MessageDTO mirrors items in GET /api/sessions/{id}/messages.
@@ -263,6 +320,14 @@ func (s *Server) CreateSession(t testing.TB, modelRef string) string {
 	return resp.ID
 }
 
+// GetSession fetches GET /api/sessions/{sessionID}.
+func (s *Server) GetSession(t testing.TB, sessionID string) SessionDTO {
+	t.Helper()
+	var dto SessionDTO
+	s.mustJSON(t, http.MethodGet, "/api/sessions/"+sessionID, nil, &dto, http.StatusOK)
+	return dto
+}
+
 // BindSessionWorkspace binds a session-dedicated working directory via HTTP API.
 func (s *Server) BindSessionWorkspace(t testing.TB, sessionID, rootPath string) {
 	t.Helper()
@@ -274,6 +339,14 @@ func (s *Server) SendMessage(t testing.TB, sessionID, text string) SendMessageRe
 	t.Helper()
 	var res SendMessageResult
 	s.mustJSON(t, http.MethodPost, "/api/sessions/"+sessionID+"/messages", map[string]any{"text": text}, &res, http.StatusAccepted)
+	return res
+}
+
+// Steer enqueues a steer message on sessionID and returns its inbox event and run attribution.
+func (s *Server) Steer(t testing.TB, sessionID, text string) SendMessageResult {
+	t.Helper()
+	var res SendMessageResult
+	s.mustJSON(t, http.MethodPost, "/api/sessions/"+sessionID+"/steer", map[string]any{"text": text}, &res, http.StatusAccepted)
 	return res
 }
 
@@ -303,6 +376,17 @@ func (s *Server) WaitInboxClaimedRun(t testing.TB, eventID string, timeout time.
 	return runID
 }
 
+// WaitRunTerminal polls GET /api/runs/{runID} until terminal status and returns the run and actions.
+func (s *Server) WaitRunTerminal(t testing.TB, runID string, timeout time.Duration) (RunDTO, []ActionDTO) {
+	t.Helper()
+	var run RunDTO
+	PollUntil(t, timeout, "run terminal "+runID, func() bool {
+		s.mustJSON(t, http.MethodGet, "/api/runs/"+runID, nil, &run, http.StatusOK)
+		return run.Status == "completed" || run.Status == "failed" || run.Status == "aborted"
+	})
+	return run, s.ListActions(t, run.ID)
+}
+
 // SendAndWaitRun sends a user message, waits for run claim and terminal completion, and returns the run and actions.
 func (s *Server) SendAndWaitRun(t testing.TB, sessionID, text string, timeout time.Duration) (RunDTO, []ActionDTO) {
 	t.Helper()
@@ -311,12 +395,7 @@ func (s *Server) SendAndWaitRun(t testing.TB, sessionID, text string, timeout ti
 	if runID == "" {
 		runID = s.WaitInboxClaimedRun(t, sent.EventID, timeout)
 	}
-	var run RunDTO
-	PollUntil(t, timeout, "run terminal "+runID, func() bool {
-		s.mustJSON(t, http.MethodGet, "/api/runs/"+runID, nil, &run, http.StatusOK)
-		return run.Status == "completed" || run.Status == "failed" || run.Status == "aborted"
-	})
-	return run, s.ListActions(t, run.ID)
+	return s.WaitRunTerminal(t, runID, timeout)
 }
 
 // ListActions fetches all actions recorded under runID.
@@ -333,6 +412,7 @@ func (s *Server) ListActions(t testing.TB, runID string) []ActionDTO {
 func (s *Server) ListMessages(t testing.TB, sessionID string) []MessageDTO {
 	t.Helper()
 	var all []MessageDTO
+	seenMarkers := map[string]bool{}
 	for marker := ""; ; {
 		path := "/api/sessions/" + sessionID + "/messages?limit=200"
 		if marker != "" {
@@ -348,6 +428,10 @@ func (s *Server) ListMessages(t testing.TB, sessionID string) []MessageDTO {
 		if !page.HasMore || page.NextMarker == "" {
 			return all
 		}
+		if seenMarkers[page.NextMarker] {
+			t.Fatalf("ListMessages detected repeated pagination marker %q", page.NextMarker)
+		}
+		seenMarkers[page.NextMarker] = true
 		marker = page.NextMarker
 	}
 }
@@ -371,7 +455,7 @@ type SSEReader struct {
 	scanner *bufio.Scanner
 }
 
-// OpenSSE opens a live GET /api/events stream using a dedicated non-timeout HTTP client.
+// OpenSSE opens a live GET /api/events stream with bounded dial/header timeouts and unbounded stream reads.
 func (s *Server) OpenSSE(ctx context.Context, rawQuery string) (*SSEReader, error) {
 	u := s.BaseURL + "/api/events"
 	if rawQuery != "" {
@@ -382,8 +466,13 @@ func (s *Server) OpenSSE(ctx context.Context, rawQuery string) (*SSEReader, erro
 		return nil, err
 	}
 	req.Header.Set("Accept", "text/event-stream")
+	tr := &http.Transport{
+		Proxy:                 nil,
+		DialContext:           (&net.Dialer{Timeout: 5 * time.Second}).DialContext,
+		ResponseHeaderTimeout: 5 * time.Second,
+	}
 	//nolint:bodyclose // Caller owns response body lifetime via SSEReader.Close.
-	resp, err := (&http.Client{Transport: &http.Transport{Proxy: nil}}).Do(req)
+	resp, err := (&http.Client{Transport: tr}).Do(req)
 	if err != nil {
 		return nil, err
 	}
@@ -457,7 +546,8 @@ func RunCLIJSON(t testing.TB, home *Home, extraEnv []string, extraArgs ...string
 	defer cancel()
 	//nolint:gosec // Black-box test harness intentionally launches compiled eri binary.
 	cmd := exec.CommandContext(ctx, ResolveBinary(t), append([]string{"run", "--home", home.HomeDir, "--json"}, extraArgs...)...)
-	cmd.Dir, cmd.Env = home.WorkDir, CleanEnv(extraEnv...)
+	cmd.Dir, cmd.Env = home.WorkDir, CleanEnv(home.UserHomeDir, extraEnv...)
+	cmd.WaitDelay = 500 * time.Millisecond
 	var stdout, stderr bytes.Buffer
 	cmd.Stdout, cmd.Stderr = &stdout, &stderr
 
