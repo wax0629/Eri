@@ -1,6 +1,7 @@
 package cli
 
 import (
+	"bytes"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -28,6 +29,7 @@ type reconciledMessage struct {
 	ErrorMessage  string               `json:"error_message"`
 	Usage         *model.Usage         `json:"usage"`
 	Cost          model.Cost           `json:"cost"`
+	Metadata      json.RawMessage      `json:"metadata"`
 	CreatedAt     time.Time            `json:"created_at"`
 }
 
@@ -239,6 +241,7 @@ func (t *runOutputTracker) reconcileMessages(msgs []reconciledMessage) error {
 				ErrorMessage:  m.ErrorMessage,
 				Usage:         m.Usage.Clone(),
 				Cost:          m.Cost.Clone(),
+				Metadata:      normalizeCLIMessageMetadata(m.Metadata),
 			})
 			if err != nil {
 				return err
@@ -413,10 +416,18 @@ func storedMessagesToReconciled(msgs []store.StoredMessage) []reconciledMessage 
 			ErrorMessage:  m.ErrorMessage,
 			Usage:         m.Usage,
 			Cost:          m.Cost,
+			Metadata:      normalizeCLIMessageMetadata(m.Metadata),
 			CreatedAt:     m.CreatedAt,
 		}
 	}
 	return out
+}
+
+func normalizeCLIMessageMetadata(raw json.RawMessage) json.RawMessage {
+	if trimmed := bytes.TrimSpace(raw); len(trimmed) > 0 && !bytes.Equal(trimmed, []byte("null")) {
+		return append(json.RawMessage(nil), trimmed...)
+	}
+	return json.RawMessage("{}")
 }
 
 func storeRunToReconciled(r store.Run) reconciledRun {

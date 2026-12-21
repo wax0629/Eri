@@ -102,6 +102,7 @@
     * `"loop_hook"`：未声明特定 `source` 的通用 `BeforeRunEnd` 钩子续跑提示；
     * `"length_continue"`：`StopReasonLength` 文本截断后的自动续写提示。
   * 真人用户输入与 `Steer` 插话绝不设置 `"synthetic": true`，也绝不使用上述内部 `source` 枚举值，供工作台前端区分气泡渲染/Fork 边界及上下文压缩摘要识别真实用户指令。
+  * **历史兼容边界**：上述标记仅对升级到本契约后新落库的消息保证；受不可变消息历史约束（Issue `#5`），旧版本已落库的既有合成消息仍保持 `{}`（含经由 `Fork` 复制的历史行），因此历史消息缺少 `synthetic` 字段不能作为真人输入的绝对证明。
 
 ### 2.3 `session.updated` 领域事件载荷（`data`）
 

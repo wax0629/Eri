@@ -1436,10 +1436,10 @@ func TestSessionMessagesAndSSE_SyntheticUserMetadataConsistency(t *testing.T) {
 	}{
 		{label: "human_initial", wantSynth: false, wantSource: ""},
 		{label: "human_steer", wantSynth: false, wantSource: ""},
-		{label: "completion_check", wantSynth: true, wantSource: core.MessageSourceCompletionCheck},
-		{label: "generic_loop_hook", wantSynth: true, wantSource: core.MessageSourceLoopHook},
+		{label: "completion_check", wantSynth: true, wantSource: "completion_check"},
+		{label: "generic_loop_hook", wantSynth: true, wantSource: "loop_hook"},
 		{label: "human_run2", wantSynth: false, wantSource: ""},
-		{label: "length_continue", wantSynth: true, wantSource: core.MessageSourceLengthContinue},
+		{label: "length_continue", wantSynth: true, wantSource: "length_continue"},
 	}
 	if len(httpUsers) != len(wantSpecs) {
 		t.Fatalf("GET /messages user count = %d, want %d", len(httpUsers), len(wantSpecs))
@@ -1456,7 +1456,13 @@ func TestSessionMessagesAndSSE_SyntheticUserMetadataConsistency(t *testing.T) {
 			if len(raw) == 0 || string(raw) == "null" {
 				t.Fatalf("%s %s seq=%d missing/null metadata: %q", channel, sp.label, msg.Seq, string(raw))
 			}
-			if core.IsSyntheticMessage(raw) != sp.wantSynth || core.MessageSource(raw) != sp.wantSource {
+			var decoded map[string]any
+			if err := json.Unmarshal(raw, &decoded); err != nil {
+				t.Fatalf("%s %s seq=%d invalid metadata JSON %q: %v", channel, sp.label, msg.Seq, string(raw), err)
+			}
+			syn, _ := decoded["synthetic"].(bool)
+			src, _ := decoded["source"].(string)
+			if syn != sp.wantSynth || src != sp.wantSource {
 				t.Fatalf("%s %s seq=%d metadata=%s, want synthetic=%v source=%q",
 					channel, sp.label, msg.Seq, string(raw), sp.wantSynth, sp.wantSource)
 			}

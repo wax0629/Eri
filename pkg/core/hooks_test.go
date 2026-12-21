@@ -213,20 +213,29 @@ func TestSyntheticMessageMetadataHelpers(t *testing.T) {
 			input      string
 			wantSource string
 		}{
-			{input: core.MessageSourceCompletionCheck, wantSource: core.MessageSourceCompletionCheck},
-			{input: core.MessageSourceLoopHook, wantSource: core.MessageSourceLoopHook},
-			{input: core.MessageSourceLengthContinue, wantSource: core.MessageSourceLengthContinue},
-			{input: "", wantSource: core.MessageSourceLoopHook},
-			{input: "   ", wantSource: core.MessageSourceLoopHook},
-			{input: " custom_hook ", wantSource: "custom_hook"},
+			{input: core.MessageSourceCompletionCheck, wantSource: "completion_check"},
+			{input: "  completion_check  ", wantSource: "completion_check"},
+			{input: core.MessageSourceLoopHook, wantSource: "loop_hook"},
+			{input: core.MessageSourceLengthContinue, wantSource: "length_continue"},
+			{input: "", wantSource: "loop_hook"},
+			{input: "   ", wantSource: "loop_hook"},
+			{input: " custom_hook ", wantSource: "loop_hook"},
+			{input: "user", wantSource: "loop_hook"},
 		}
 		for _, tc := range cases {
 			raw := core.SyntheticMessageMetadata(tc.input)
-			if !core.IsSyntheticMessage(raw) {
-				t.Fatalf("SyntheticMessageMetadata(%q) = %s: IsSyntheticMessage=false", tc.input, string(raw))
+			var decoded map[string]any
+			if err := json.Unmarshal(raw, &decoded); err != nil {
+				t.Fatalf("unmarshal SyntheticMessageMetadata(%q): %v", tc.input, err)
 			}
-			if got := core.MessageSource(raw); got != tc.wantSource {
-				t.Fatalf("SyntheticMessageMetadata(%q) source = %q, want %q", tc.input, got, tc.wantSource)
+			if syn, ok := decoded["synthetic"].(bool); !ok || !syn {
+				t.Fatalf("SyntheticMessageMetadata(%q) = %s: synthetic=%v, want true", tc.input, string(raw), decoded["synthetic"])
+			}
+			if src, ok := decoded["source"].(string); !ok || src != tc.wantSource {
+				t.Fatalf("SyntheticMessageMetadata(%q) = %s: source=%v, want %q", tc.input, string(raw), decoded["source"], tc.wantSource)
+			}
+			if !core.IsSyntheticMessage(raw) || core.MessageSource(raw) != tc.wantSource {
+				t.Fatalf("helpers mismatch for %s: synthetic=%v source=%q", string(raw), core.IsSyntheticMessage(raw), core.MessageSource(raw))
 			}
 		}
 	})

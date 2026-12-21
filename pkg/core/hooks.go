@@ -40,20 +40,28 @@ type syntheticMessageMeta struct {
 }
 
 // SyntheticMessageMetadata builds canonical JSON metadata marking a system-synthesized message.
-// An empty or whitespace-only source falls back to MessageSourceLoopHook.
+// Only frozen internal sources (completion_check, loop_hook, length_continue) are preserved;
+// empty or unrecognized values fall back to MessageSourceLoopHook.
 func SyntheticMessageMetadata(source string) json.RawMessage {
-	src := strings.TrimSpace(source)
-	if src == "" {
-		src = MessageSourceLoopHook
-	}
 	raw, err := json.Marshal(syntheticMessageMeta{
 		Synthetic: true,
-		Source:    src,
+		Source:    normalizeSyntheticSource(source),
 	})
 	if err != nil {
 		return json.RawMessage(`{"synthetic":true,"source":"loop_hook"}`)
 	}
 	return raw
+}
+
+func normalizeSyntheticSource(source string) string {
+	switch strings.TrimSpace(source) {
+	case MessageSourceCompletionCheck:
+		return MessageSourceCompletionCheck
+	case MessageSourceLengthContinue:
+		return MessageSourceLengthContinue
+	default:
+		return MessageSourceLoopHook
+	}
 }
 
 // IsSyntheticMessage reports whether metadata marks a system-synthesized message (synthetic == true).

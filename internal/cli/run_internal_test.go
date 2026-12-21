@@ -446,6 +446,79 @@ func TestRunOutputTrackerResyncDefersInFlightStepAndPreservesInstanceID(t *testi
 				if msgData.ThinkingLevel != model.ThinkingLevelHigh {
 					t.Fatalf("recovered message thinking_level = %q, want high", msgData.ThinkingLevel)
 				}
+				if string(msgData.Metadata) != "{}" {
+					t.Fatalf("recovered message metadata = %s, want {}", string(msgData.Metadata))
+				}
+			}
+		}
+	})
+
+	t.Run("json_mode_recovered_events_preserve_synthetic_metadata", func(t *testing.T) {
+		t.Parallel()
+		var stdout, stderr bytes.Buffer
+		tr := newRunOutputTracker("sess_1", "ev_1", "run_1", "inst_1", true, &stdout)
+
+		storeBatch := storedMessagesToReconciled([]store.StoredMessage{
+			{
+				ID: "m_human", SessionID: "sess_1", Seq: 1, RunID: "run_1", StepNo: 0,
+				Role: model.RoleUser, Content: []model.ContentBlock{{Type: model.BlockTypeText, Text: "hi"}},
+			},
+			{
+				ID: "m_len", SessionID: "sess_1", Seq: 2, RunID: "run_1", StepNo: 2,
+				Role:     model.RoleUser,
+				Content:  []model.ContentBlock{{Type: model.BlockTypeText, Text: "continue"}},
+				Metadata: core.SyntheticMessageMetadata(core.MessageSourceLengthContinue),
+			},
+		})
+		if err := tr.reconcileMessages(storeBatch); err != nil {
+			t.Fatal(err)
+		}
+
+		var httpBatch []reconciledMessage
+		if err := json.Unmarshal([]byte(`[{
+			"id":"m_comp","session_id":"sess_1","seq":3,"run_id":"run_1","step_no":3,
+			"role":"user","content":[{"type":"text","text":"verify"}],
+			"cost":{"cost_usd":null,"status":"unknown"},
+			"metadata":{"synthetic":true,"source":"completion_check"}
+		}]`), &httpBatch); err != nil {
+			t.Fatalf("unmarshal http snapshot: %v", err)
+		}
+		if err := tr.reconcileMessages(httpBatch); err != nil {
+			t.Fatal(err)
+		}
+		if code := tr.finish(store.RunStatusCompleted, "", &stderr); code != 0 {
+			t.Fatalf("finish code = %d, want 0", code)
+		}
+
+		lines := strings.Split(strings.TrimSpace(stdout.String()), "\n")
+		if len(lines) != 3 {
+			t.Fatalf("got %d NDJSON lines, want 3: %s", len(lines), stdout.String())
+		}
+		want := []struct {
+			wantSynth  bool
+			wantSource string
+		}{
+			{wantSynth: false, wantSource: ""},
+			{wantSynth: true, wantSource: "length_continue"},
+			{wantSynth: true, wantSource: "completion_check"},
+		}
+		for i, w := range want {
+			var ev core.Event
+			if err := json.Unmarshal([]byte(lines[i]), &ev); err != nil {
+				t.Fatalf("unmarshal line[%d]: %v", i, err)
+			}
+			var msgData core.MessageEventData
+			if err := json.Unmarshal(ev.Data, &msgData); err != nil {
+				t.Fatalf("unmarshal data[%d]: %v", i, err)
+			}
+			var meta map[string]any
+			if err := json.Unmarshal(msgData.Metadata, &meta); err != nil {
+				t.Fatalf("unmarshal metadata[%d] (%q): %v", i, string(msgData.Metadata), err)
+			}
+			syn, _ := meta["synthetic"].(bool)
+			src, _ := meta["source"].(string)
+			if syn != w.wantSynth || src != w.wantSource {
+				t.Fatalf("line[%d] metadata = %s, want synthetic=%v source=%q", i, string(msgData.Metadata), w.wantSynth, w.wantSource)
 			}
 		}
 	})

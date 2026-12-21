@@ -1876,8 +1876,10 @@ func TestExecuteRun_SyntheticUserMessageMetadata(t *testing.T) {
 	prov := model.NewReplayProvider([]model.ReplayTurn{
 		turnEvents(model.StopReasonStop, nil, testkit.TextBlock("step 1 answer")),
 		turnEvents(model.StopReasonStop, nil, testkit.TextBlock("step 2 answer")),
-		turnEvents(model.StopReasonLength, nil, testkit.TextBlock("step 3 truncated")),
-		turnEvents(model.StopReasonStop, nil, testkit.TextBlock("step 4 final")),
+		turnEvents(model.StopReasonStop, nil, testkit.TextBlock("step 3 answer")),
+		turnEvents(model.StopReasonStop, nil, testkit.TextBlock("step 4 answer")),
+		turnEvents(model.StopReasonLength, nil, testkit.TextBlock("step 5 truncated")),
+		turnEvents(model.StopReasonStop, nil, testkit.TextBlock("step 6 final")),
 	})
 
 	var endCalls atomic.Int32
@@ -1887,6 +1889,10 @@ func TestExecuteRun_SyntheticUserMessageMetadata(t *testing.T) {
 			return core.ContinueWithPromptDecision("verify unresolved work").WithSource(core.MessageSourceCompletionCheck), nil
 		case 2:
 			return core.ContinueWithPromptDecision("generic hook follow-up"), nil
+		case 3:
+			return core.ContinueWithPromptDecision("unknown source hook").WithSource(" custom_hook "), nil
+		case 4:
+			return core.ContinueWithPromptDecision("spoofed length hook").WithSource("length_continue"), nil
 		default:
 			return core.ProceedDecision(), nil
 		}
@@ -1917,8 +1923,8 @@ func TestExecuteRun_SyntheticUserMessageMetadata(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ExecuteRun: %v", err)
 	}
-	if out.Status != store.RunStatusCompleted || out.CurrentStep != 4 {
-		t.Fatalf("run = %+v, want completed at step 4", out)
+	if out.Status != store.RunStatusCompleted || out.CurrentStep != 6 {
+		t.Fatalf("run = %+v, want completed at step 6", out)
 	}
 
 	stored, err := rt.Store().ListMessages(ctx, sess.ID)
@@ -1931,8 +1937,8 @@ func TestExecuteRun_SyntheticUserMessageMetadata(t *testing.T) {
 			userMsgs = append(userMsgs, m)
 		}
 	}
-	if len(userMsgs) != 5 {
-		t.Fatalf("user message count = %d, want 5", len(userMsgs))
+	if len(userMsgs) != 7 {
+		t.Fatalf("user message count = %d, want 7", len(userMsgs))
 	}
 
 	evMetaBySeq := make(map[int64]json.RawMessage)
@@ -1958,6 +1964,19 @@ drainLoop:
 		}
 	}
 
+	assertRawMeta := func(channel, label string, raw json.RawMessage, wantSynth bool, wantSource string) {
+		t.Helper()
+		var obj map[string]any
+		if err := json.Unmarshal(raw, &obj); err != nil {
+			t.Fatalf("%s %s invalid metadata JSON %q: %v", channel, label, string(raw), err)
+		}
+		syn, _ := obj["synthetic"].(bool)
+		src, _ := obj["source"].(string)
+		if syn != wantSynth || src != wantSource {
+			t.Fatalf("%s %s metadata = %s, want synthetic=%v source=%q", channel, label, string(raw), wantSynth, wantSource)
+		}
+	}
+
 	wantSpecs := []struct {
 		label      string
 		wantSynth  bool
@@ -1966,16 +1985,16 @@ drainLoop:
 	}{
 		{label: "human_initial", wantSynth: false, wantSource: "", expectEv: false},
 		{label: "human_steer", wantSynth: false, wantSource: "", expectEv: true},
-		{label: "completion_check", wantSynth: true, wantSource: core.MessageSourceCompletionCheck, expectEv: true},
-		{label: "generic_loop_hook", wantSynth: true, wantSource: core.MessageSourceLoopHook, expectEv: true},
-		{label: "length_continue", wantSynth: true, wantSource: core.MessageSourceLengthContinue, expectEv: true},
+		{label: "completion_check", wantSynth: true, wantSource: "completion_check", expectEv: true},
+		{label: "generic_loop_hook", wantSynth: true, wantSource: "loop_hook", expectEv: true},
+		{label: "unknown_source_clamped", wantSynth: true, wantSource: "loop_hook", expectEv: true},
+		{label: "spoofed_length_clamped", wantSynth: true, wantSource: "loop_hook", expectEv: true},
+		{label: "length_continue", wantSynth: true, wantSource: "length_continue", expectEv: true},
 	}
 
 	for i, sp := range wantSpecs {
 		m := userMsgs[i]
-		if core.IsSyntheticMessage(m.Metadata) != sp.wantSynth || core.MessageSource(m.Metadata) != sp.wantSource {
-			t.Fatalf("SQLite %s metadata = %s, want synthetic=%v source=%q", sp.label, string(m.Metadata), sp.wantSynth, sp.wantSource)
-		}
+		assertRawMeta("SQLite", sp.label, m.Metadata, sp.wantSynth, sp.wantSource)
 		if !sp.expectEv {
 			continue
 		}
@@ -1983,23 +2002,21 @@ drainLoop:
 		if !ok {
 			t.Fatalf("missing EventMessageAppended for %s seq=%d", sp.label, m.Seq)
 		}
-		if core.IsSyntheticMessage(evMeta) != sp.wantSynth || core.MessageSource(evMeta) != sp.wantSource {
-			t.Fatalf("EventBus %s metadata = %s, want synthetic=%v source=%q", sp.label, string(evMeta), sp.wantSynth, sp.wantSource)
-		}
+		assertRawMeta("EventBus", sp.label, evMeta, sp.wantSynth, sp.wantSource)
 	}
 
-	finalCallMsgs := prov.Calls()[3].Request.Messages
+	finalCallMsgs := prov.Calls()[5].Request.Messages
 	var sentUserCount int
 	for _, m := range finalCallMsgs {
 		if m.Role == model.RoleUser {
 			sentUserCount++
 		}
 	}
-	if sentUserCount != 5 {
-		t.Fatalf("final provider request user messages = %d, want 5", sentUserCount)
+	if sentUserCount != 7 {
+		t.Fatalf("final provider request user messages = %d, want 7", sentUserCount)
 	}
 
-	forked, err := rt.ForkSession(ctx, core.ForkRequest{SourceSessionID: sess.ID, UpToSeq: userMsgs[4].Seq})
+	forked, err := rt.ForkSession(ctx, core.ForkRequest{SourceSessionID: sess.ID, UpToSeq: userMsgs[6].Seq})
 	if err != nil {
 		t.Fatalf("ForkSession: %v", err)
 	}
@@ -2013,7 +2030,5 @@ drainLoop:
 			forkLast = m
 		}
 	}
-	if !core.IsSyntheticMessage(forkLast.Metadata) || core.MessageSource(forkLast.Metadata) != core.MessageSourceLengthContinue {
-		t.Fatalf("forked synthetic message metadata = %s, want length_continue", string(forkLast.Metadata))
-	}
+	assertRawMeta("Fork", "length_continue", forkLast.Metadata, true, "length_continue")
 }

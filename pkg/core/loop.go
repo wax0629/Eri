@@ -499,7 +499,7 @@ func (r *Runtime) runBeforeRunEndHooks(
 					StepNo:   stepNo + 1,
 					Role:     model.RoleUser,
 					Content:  []model.ContentBlock{{Type: model.BlockTypeText, Text: dec.Prompt}},
-					Metadata: SyntheticMessageMetadata(dec.Source),
+					Metadata: SyntheticMessageMetadata(beforeRunEndSyntheticSource(dec.Source)),
 				}},
 			})
 			if err != nil {
@@ -516,6 +516,13 @@ func (r *Runtime) runBeforeRunEndHooks(
 		}
 	}
 	return run, false, false, nil
+}
+
+func beforeRunEndSyntheticSource(source string) string {
+	if strings.TrimSpace(source) == MessageSourceCompletionCheck {
+		return MessageSourceCompletionCheck
+	}
+	return MessageSourceLoopHook
 }
 
 func (r *Runtime) handleLengthBranch(ctx context.Context, run store.Run, stepNo, maxSteps int, msg store.StoredMessage) (store.Run, bool, error) {

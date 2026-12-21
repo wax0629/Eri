@@ -1150,8 +1150,8 @@ func TestCompletionChecker_SyntheticMessageSourceMetadata(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Check: %v", err)
 	}
-	if directDec.Kind != core.LoopDecisionContinueWithPrompt || directDec.Source != core.MessageSourceCompletionCheck {
-		t.Fatalf("Check decision = %+v, want continue_with_prompt with source=%q", directDec, core.MessageSourceCompletionCheck)
+	if directDec.Kind != core.LoopDecisionContinueWithPrompt || directDec.Source != "completion_check" {
+		t.Fatalf("Check decision = %+v, want continue_with_prompt with source=%q", directDec, "completion_check")
 	}
 
 	rtStore := openTestStore(t)
@@ -1225,12 +1225,21 @@ func TestCompletionChecker_SyntheticMessageSourceMetadata(t *testing.T) {
 	if len(userMsgs) != 2 {
 		t.Fatalf("user messages = %d, want 2", len(userMsgs))
 	}
-	if core.IsSyntheticMessage(userMsgs[0].Metadata) || core.MessageSource(userMsgs[0].Metadata) != "" {
-		t.Fatalf("human user metadata = %s, want non-synthetic", string(userMsgs[0].Metadata))
+	assertMetaLiteral := func(label string, raw json.RawMessage, wantSynth bool, wantSource string) {
+		t.Helper()
+		var obj map[string]any
+		if err := json.Unmarshal(raw, &obj); err != nil {
+			t.Fatalf("%s invalid metadata JSON %q: %v", label, string(raw), err)
+		}
+		syn, _ := obj["synthetic"].(bool)
+		src, _ := obj["source"].(string)
+		if syn != wantSynth || src != wantSource {
+			t.Fatalf("%s metadata = %s, want synthetic=%v source=%q", label, string(raw), wantSynth, wantSource)
+		}
 	}
-	if !core.IsSyntheticMessage(userMsgs[1].Metadata) || core.MessageSource(userMsgs[1].Metadata) != core.MessageSourceCompletionCheck {
-		t.Fatalf("completion_check metadata = %s, want synthetic completion_check", string(userMsgs[1].Metadata))
-	}
+
+	assertMetaLiteral("SQLite human", userMsgs[0].Metadata, false, "")
+	assertMetaLiteral("SQLite completion_check", userMsgs[1].Metadata, true, "completion_check")
 
 	var sawEvent bool
 drain:
@@ -1242,9 +1251,7 @@ drain:
 			}
 			var data core.MessageEventData
 			if err := json.Unmarshal(ev.Data, &data); err == nil && data.Seq == userMsgs[1].Seq {
-				if !core.IsSyntheticMessage(data.Metadata) || core.MessageSource(data.Metadata) != core.MessageSourceCompletionCheck {
-					t.Fatalf("EventMessageAppended metadata = %s, want synthetic completion_check", string(data.Metadata))
-				}
+				assertMetaLiteral("EventMessageAppended completion_check", data.Metadata, true, "completion_check")
 				sawEvent = true
 			}
 		default:
