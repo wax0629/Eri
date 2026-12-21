@@ -180,20 +180,92 @@ func TestLoopDecisionsAndJSONRoundtrip(t *testing.T) {
 	t.Parallel()
 
 	decisions := []struct {
-		got  core.LoopDecision
-		want core.LoopDecisionKind
+		got        core.LoopDecision
+		want       core.LoopDecisionKind
+		wantSource string
 	}{
 		{got: core.ProceedDecision(), want: core.LoopDecisionProceed},
 		{got: core.ContinueWithPromptDecision("try another approach"), want: core.LoopDecisionContinueWithPrompt},
+		{
+			got:        core.ContinueWithPromptDecision("verify gaps").WithSource("  " + core.MessageSourceCompletionCheck + "  "),
+			want:       core.LoopDecisionContinueWithPrompt,
+			wantSource: core.MessageSourceCompletionCheck,
+		},
 		{got: core.HaltDecision("repeated doom loop"), want: core.LoopDecisionHalt},
 	}
 	for _, tc := range decisions {
-		if tc.got.Kind != tc.want || !tc.got.Kind.IsValid() {
-			t.Fatalf("decision %+v: want valid kind=%q", tc.got, tc.want)
+		if tc.got.Kind != tc.want || !tc.got.Kind.IsValid() || tc.got.Source != tc.wantSource {
+			t.Fatalf("decision %+v: want valid kind=%q source=%q", tc.got, tc.want, tc.wantSource)
 		}
 		testkit.AssertJSONRoundtrip(t, tc.got)
 	}
 	if core.LoopDecisionKind("").IsValid() || core.LoopDecisionKind("unknown").IsValid() {
 		t.Fatalf("invalid LoopDecisionKind unexpectedly reported valid")
 	}
+}
+
+func TestSyntheticMessageMetadataHelpers(t *testing.T) {
+	t.Parallel()
+
+	t.Run("build_and_parse_canonical_sources", func(t *testing.T) {
+		t.Parallel()
+		cases := []struct {
+			input      string
+			wantSource string
+		}{
+			{input: core.MessageSourceCompletionCheck, wantSource: "completion_check"},
+			{input: "  completion_check  ", wantSource: "completion_check"},
+			{input: core.MessageSourceLoopHook, wantSource: "loop_hook"},
+			{input: core.MessageSourceLengthContinue, wantSource: "length_continue"},
+			{input: "", wantSource: "loop_hook"},
+			{input: "   ", wantSource: "loop_hook"},
+			{input: " custom_hook ", wantSource: "loop_hook"},
+			{input: "user", wantSource: "loop_hook"},
+		}
+		for _, tc := range cases {
+			raw := core.SyntheticMessageMetadata(tc.input)
+			var decoded map[string]any
+			if err := json.Unmarshal(raw, &decoded); err != nil {
+				t.Fatalf("unmarshal SyntheticMessageMetadata(%q): %v", tc.input, err)
+			}
+			if syn, ok := decoded["synthetic"].(bool); !ok || !syn {
+				t.Fatalf("SyntheticMessageMetadata(%q) = %s: synthetic=%v, want true", tc.input, string(raw), decoded["synthetic"])
+			}
+			if src, ok := decoded["source"].(string); !ok || src != tc.wantSource {
+				t.Fatalf("SyntheticMessageMetadata(%q) = %s: source=%v, want %q", tc.input, string(raw), decoded["source"], tc.wantSource)
+			}
+			if !core.IsSyntheticMessage(raw) || core.MessageSource(raw) != tc.wantSource {
+				t.Fatalf("helpers mismatch for %s: synthetic=%v source=%q", string(raw), core.IsSyntheticMessage(raw), core.MessageSource(raw))
+			}
+		}
+	})
+
+	t.Run("defensive_parse_for_non_synthetic_and_malformed_metadata", func(t *testing.T) {
+		t.Parallel()
+		cases := []struct {
+			name       string
+			raw        json.RawMessage
+			wantSynth  bool
+			wantSource string
+		}{
+			{name: "nil", raw: nil},
+			{name: "empty_object", raw: json.RawMessage(`{}`)},
+			{name: "null_literal", raw: json.RawMessage(`null`)},
+			{name: "invalid_json", raw: json.RawMessage(`{broken`)},
+			{name: "non_object_array", raw: json.RawMessage(`[]`)},
+			{name: "synthetic_false", raw: json.RawMessage(`{"synthetic":false,"source":"web"}`), wantSource: "web"},
+			{name: "synthetic_string_ignored", raw: json.RawMessage(`{"synthetic":"true","source":"completion_check"}`), wantSource: "completion_check"},
+			{name: "source_number_ignored", raw: json.RawMessage(`{"synthetic":true,"source":42}`), wantSynth: true},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				if got := core.IsSyntheticMessage(tc.raw); got != tc.wantSynth {
+					t.Fatalf("IsSyntheticMessage(%s) = %v, want %v", string(tc.raw), got, tc.wantSynth)
+				}
+				if got := core.MessageSource(tc.raw); got != tc.wantSource {
+					t.Fatalf("MessageSource(%s) = %q, want %q", string(tc.raw), got, tc.wantSource)
+				}
+			})
+		}
+	})
 }

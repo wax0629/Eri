@@ -1128,3 +1128,137 @@ func TestCompletionChecker_RuntimeLoopAndBoundarySteerInvariant7(t *testing.T) {
 		}
 	})
 }
+
+func TestCompletionChecker_SyntheticMessageSourceMetadata(t *testing.T) {
+	t.Parallel()
+
+	st := openTestStore(t)
+	checker, err := reliability.NewCompletionChecker(reliability.CompletionConfig{Store: st})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	sess, run := seedSessionAndRun(t, st)
+	commitSeedActions(t, st, run, actionSeed{
+		StepNo:        1,
+		ToolName:      "read",
+		State:         store.ActionStateAccepted,
+		ResultIsError: true,
+		ErrorMessage:  "open missing.txt: no such file",
+	})
+	_, directDec, err := checker.Check(context.Background(), makeEndCtx(sess, run, 1, 10, "All done."))
+	if err != nil {
+		t.Fatalf("Check: %v", err)
+	}
+	if directDec.Kind != core.LoopDecisionContinueWithPrompt || directDec.Source != "completion_check" {
+		t.Fatalf("Check decision = %+v, want continue_with_prompt with source=%q", directDec, "completion_check")
+	}
+
+	rtStore := openTestStore(t)
+	rtChecker, err := reliability.NewCompletionChecker(reliability.CompletionConfig{Store: rtStore})
+	if err != nil {
+		t.Fatal(err)
+	}
+	failRead := &compTestTool{
+		name:       "read",
+		sideEffect: core.SideEffectReadOnly,
+		execFn: func(context.Context, core.Call) (core.Result, error) {
+			return core.Result{Output: "file not found", IsError: true}, nil
+		},
+	}
+	spec := testkit.Spec("anthropic", model.WireAPIAnthropicMessages, "claude-sonnet-4-5")
+	prov := model.NewReplayProvider([]model.ReplayTurn{
+		turnEvents(model.StopReasonToolUse, testkit.ToolUseBlock("tu_1", "read", `{"path":"missing.txt"}`)),
+		turnEvents(model.StopReasonStop, testkit.TextBlock("All done.")),
+		turnEvents(model.StopReasonStop, testkit.TextBlock("Blocked by missing file; cannot proceed.")),
+	})
+	rt, err := core.New(
+		core.WithStore(rtStore),
+		core.WithDefaultModel("anthropic/claude-sonnet-4-5"),
+		core.WithModelSpec("anthropic/claude-sonnet-4-5", spec),
+		core.WithProvider("anthropic", prov),
+		core.WithTools(failRead),
+		core.WithLoopHooks(rtChecker),
+	)
+	if err != nil {
+		t.Fatalf("core.New: %v", err)
+	}
+	t.Cleanup(func() { _ = rt.Shutdown(context.Background()) })
+
+	ctx := context.Background()
+	rtSess, err := rtStore.CreateSession(ctx, store.Session{Title: "completion-metadata"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := rtStore.AppendMessage(ctx, store.StoredMessage{
+		SessionID: rtSess.ID,
+		Role:      model.RoleUser,
+		Content:   []model.ContentBlock{testkit.TextBlock("Check missing.txt")},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	rtRun, err := rtStore.CreateRun(ctx, store.Run{SessionID: rtSess.ID, Status: store.RunStatusQueued})
+	if err != nil {
+		t.Fatal(err)
+	}
+	sub, err := rt.Events().Subscribe(ctx, core.SubscribeOptions{SessionID: rtSess.ID})
+	if err != nil {
+		t.Fatalf("Subscribe: %v", err)
+	}
+	t.Cleanup(func() { _ = sub.Close() })
+
+	out, err := rt.ExecuteRun(ctx, rtRun, core.RunExecOptions{})
+	if err != nil || out.Status != store.RunStatusCompleted {
+		t.Fatalf("ExecuteRun = (%+v, %v), want completed", out, err)
+	}
+
+	msgs, err := rtStore.ListMessages(ctx, rtSess.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var userMsgs []store.StoredMessage
+	for _, m := range msgs {
+		if m.Role == model.RoleUser {
+			userMsgs = append(userMsgs, m)
+		}
+	}
+	if len(userMsgs) != 2 {
+		t.Fatalf("user messages = %d, want 2", len(userMsgs))
+	}
+	assertMetaLiteral := func(label string, raw json.RawMessage, wantSynth bool, wantSource string) {
+		t.Helper()
+		var obj map[string]any
+		if err := json.Unmarshal(raw, &obj); err != nil {
+			t.Fatalf("%s invalid metadata JSON %q: %v", label, string(raw), err)
+		}
+		syn, _ := obj["synthetic"].(bool)
+		src, _ := obj["source"].(string)
+		if syn != wantSynth || src != wantSource {
+			t.Fatalf("%s metadata = %s, want synthetic=%v source=%q", label, string(raw), wantSynth, wantSource)
+		}
+	}
+
+	assertMetaLiteral("SQLite human", userMsgs[0].Metadata, false, "")
+	assertMetaLiteral("SQLite completion_check", userMsgs[1].Metadata, true, "completion_check")
+
+	var sawEvent bool
+drain:
+	for {
+		select {
+		case ev := <-sub.Events():
+			if ev.Type != core.EventMessageAppended {
+				continue
+			}
+			var data core.MessageEventData
+			if err := json.Unmarshal(ev.Data, &data); err == nil && data.Seq == userMsgs[1].Seq {
+				assertMetaLiteral("EventMessageAppended completion_check", data.Metadata, true, "completion_check")
+				sawEvent = true
+			}
+		default:
+			break drain
+		}
+	}
+	if !sawEvent {
+		t.Fatalf("missing EventMessageAppended for completion_check seq=%d", userMsgs[1].Seq)
+	}
+}

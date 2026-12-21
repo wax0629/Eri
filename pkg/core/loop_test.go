@@ -1868,3 +1868,167 @@ func TestExecuteRun_CompactionUsagePersistedBeforeMainDispatchAndCrashRecovery(t
 	}
 	assertFiniteNear(t, *recoveredRun.UsageTotal.Cost.CostUSD, 0.02, 1e-9)
 }
+
+func TestExecuteRun_SyntheticUserMessageMetadata(t *testing.T) {
+	t.Parallel()
+
+	ctx := context.Background()
+	prov := model.NewReplayProvider([]model.ReplayTurn{
+		turnEvents(model.StopReasonStop, nil, testkit.TextBlock("step 1 answer")),
+		turnEvents(model.StopReasonStop, nil, testkit.TextBlock("step 2 answer")),
+		turnEvents(model.StopReasonStop, nil, testkit.TextBlock("step 3 answer")),
+		turnEvents(model.StopReasonStop, nil, testkit.TextBlock("step 4 answer")),
+		turnEvents(model.StopReasonLength, nil, testkit.TextBlock("step 5 truncated")),
+		turnEvents(model.StopReasonStop, nil, testkit.TextBlock("step 6 final")),
+	})
+
+	var endCalls atomic.Int32
+	hook := beforeRunEndHook(func(_ context.Context, _ core.RunEndHookContext) (core.LoopDecision, error) {
+		switch endCalls.Add(1) {
+		case 1:
+			return core.ContinueWithPromptDecision("verify unresolved work").WithSource(core.MessageSourceCompletionCheck), nil
+		case 2:
+			return core.ContinueWithPromptDecision("generic hook follow-up"), nil
+		case 3:
+			return core.ContinueWithPromptDecision("unknown source hook").WithSource(" custom_hook "), nil
+		case 4:
+			return core.ContinueWithPromptDecision("spoofed length hook").WithSource("length_continue"), nil
+		default:
+			return core.ProceedDecision(), nil
+		}
+	})
+
+	rt := newTestRuntime(t,
+		core.WithDefaultModel("p/m"),
+		core.WithProvider("p", prov),
+		core.WithLoopHooks(hook),
+	)
+	sess, run := seedLoopSessionAndRun(t, rt, "", store.RunStatusRunning, "human initial prompt")
+
+	sub, err := rt.Events().Subscribe(ctx, core.SubscribeOptions{SessionID: sess.ID})
+	if err != nil {
+		t.Fatalf("Subscribe: %v", err)
+	}
+	t.Cleanup(func() { _ = sub.Close() })
+
+	var steerDelivered atomic.Bool
+	out, err := rt.ExecuteRun(ctx, run, core.RunExecOptions{
+		DrainSteers: func() []core.SteerInput {
+			if steerDelivered.CompareAndSwap(false, true) {
+				return []core.SteerInput{{Text: "human steer input"}}
+			}
+			return nil
+		},
+	})
+	if err != nil {
+		t.Fatalf("ExecuteRun: %v", err)
+	}
+	if out.Status != store.RunStatusCompleted || out.CurrentStep != 6 {
+		t.Fatalf("run = %+v, want completed at step 6", out)
+	}
+
+	stored, err := rt.Store().ListMessages(ctx, sess.ID)
+	if err != nil {
+		t.Fatalf("ListMessages: %v", err)
+	}
+	var userMsgs []store.StoredMessage
+	for _, m := range stored {
+		if m.Role == model.RoleUser {
+			userMsgs = append(userMsgs, m)
+		}
+	}
+	if len(userMsgs) != 7 {
+		t.Fatalf("user message count = %d, want 7", len(userMsgs))
+	}
+
+	evMetaBySeq := make(map[int64]json.RawMessage)
+drainLoop:
+	for {
+		select {
+		case ev := <-sub.Events():
+			if ev.Type != core.EventMessageAppended {
+				continue
+			}
+			var data core.MessageEventData
+			if err := json.Unmarshal(ev.Data, &data); err != nil {
+				t.Fatalf("unmarshal EventMessageAppended: %v", err)
+			}
+			if len(data.Metadata) == 0 || string(data.Metadata) == "null" {
+				t.Fatalf("EventMessageAppended seq=%d emitted empty/null metadata: %s", data.Seq, string(ev.Data))
+			}
+			if data.Role == model.RoleUser {
+				evMetaBySeq[data.Seq] = data.Metadata
+			}
+		default:
+			break drainLoop
+		}
+	}
+
+	assertRawMeta := func(channel, label string, raw json.RawMessage, wantSynth bool, wantSource string) {
+		t.Helper()
+		var obj map[string]any
+		if err := json.Unmarshal(raw, &obj); err != nil {
+			t.Fatalf("%s %s invalid metadata JSON %q: %v", channel, label, string(raw), err)
+		}
+		syn, _ := obj["synthetic"].(bool)
+		src, _ := obj["source"].(string)
+		if syn != wantSynth || src != wantSource {
+			t.Fatalf("%s %s metadata = %s, want synthetic=%v source=%q", channel, label, string(raw), wantSynth, wantSource)
+		}
+	}
+
+	wantSpecs := []struct {
+		label      string
+		wantSynth  bool
+		wantSource string
+		expectEv   bool
+	}{
+		{label: "human_initial", wantSynth: false, wantSource: "", expectEv: false},
+		{label: "human_steer", wantSynth: false, wantSource: "", expectEv: true},
+		{label: "completion_check", wantSynth: true, wantSource: "completion_check", expectEv: true},
+		{label: "generic_loop_hook", wantSynth: true, wantSource: "loop_hook", expectEv: true},
+		{label: "unknown_source_clamped", wantSynth: true, wantSource: "loop_hook", expectEv: true},
+		{label: "spoofed_length_clamped", wantSynth: true, wantSource: "loop_hook", expectEv: true},
+		{label: "length_continue", wantSynth: true, wantSource: "length_continue", expectEv: true},
+	}
+
+	for i, sp := range wantSpecs {
+		m := userMsgs[i]
+		assertRawMeta("SQLite", sp.label, m.Metadata, sp.wantSynth, sp.wantSource)
+		if !sp.expectEv {
+			continue
+		}
+		evMeta, ok := evMetaBySeq[m.Seq]
+		if !ok {
+			t.Fatalf("missing EventMessageAppended for %s seq=%d", sp.label, m.Seq)
+		}
+		assertRawMeta("EventBus", sp.label, evMeta, sp.wantSynth, sp.wantSource)
+	}
+
+	finalCallMsgs := prov.Calls()[5].Request.Messages
+	var sentUserCount int
+	for _, m := range finalCallMsgs {
+		if m.Role == model.RoleUser {
+			sentUserCount++
+		}
+	}
+	if sentUserCount != 7 {
+		t.Fatalf("final provider request user messages = %d, want 7", sentUserCount)
+	}
+
+	forked, err := rt.ForkSession(ctx, core.ForkRequest{SourceSessionID: sess.ID, UpToSeq: userMsgs[6].Seq})
+	if err != nil {
+		t.Fatalf("ForkSession: %v", err)
+	}
+	forkMsgs, err := rt.Store().ListMessages(ctx, forked.ID)
+	if err != nil {
+		t.Fatalf("ListMessages(forked): %v", err)
+	}
+	var forkLast store.StoredMessage
+	for _, m := range forkMsgs {
+		if m.Role == model.RoleUser {
+			forkLast = m
+		}
+	}
+	assertRawMeta("Fork", "length_continue", forkLast.Metadata, true, "length_continue")
+}

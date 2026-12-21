@@ -1,6 +1,7 @@
 package core
 
 import (
+	"bytes"
 	"cmp"
 	"context"
 	"encoding/json"
@@ -96,6 +97,7 @@ type MessageEventData struct {
 	ErrorMessage  string               `json:"error_message,omitempty"`
 	Usage         *model.Usage         `json:"usage,omitempty"`
 	Cost          model.Cost           `json:"cost"`
+	Metadata      json.RawMessage      `json:"metadata,omitempty"`
 }
 
 // ExecuteRun drives a single Run through multi-step inference, tool execution, LoopHooks,
@@ -494,8 +496,10 @@ func (r *Runtime) runBeforeRunEndHooks(
 			res, err := r.commitRunStepAndPublish(ctx, store.CommitRunStepParams{
 				RunID: run.ID, ExpectedEpoch: run.Epoch,
 				Messages: []store.StoredMessage{{
-					StepNo: stepNo + 1, Role: model.RoleUser,
-					Content: []model.ContentBlock{{Type: model.BlockTypeText, Text: dec.Prompt}},
+					StepNo:   stepNo + 1,
+					Role:     model.RoleUser,
+					Content:  []model.ContentBlock{{Type: model.BlockTypeText, Text: dec.Prompt}},
+					Metadata: SyntheticMessageMetadata(beforeRunEndSyntheticSource(dec.Source)),
 				}},
 			})
 			if err != nil {
@@ -514,6 +518,13 @@ func (r *Runtime) runBeforeRunEndHooks(
 	return run, false, false, nil
 }
 
+func beforeRunEndSyntheticSource(source string) string {
+	if strings.TrimSpace(source) == MessageSourceCompletionCheck {
+		return MessageSourceCompletionCheck
+	}
+	return MessageSourceLoopHook
+}
+
 func (r *Runtime) handleLengthBranch(ctx context.Context, run store.Run, stepNo, maxSteps int, msg store.StoredMessage) (store.Run, bool, error) {
 	toolUses := extractToolUseBlocks(msg.Content)
 	reachedLimit := maxSteps > 0 && stepNo >= maxSteps
@@ -529,8 +540,10 @@ func (r *Runtime) handleLengthBranch(ctx context.Context, run store.Run, stepNo,
 	stepMsgs := durableMsgs
 	if len(toolUses) == 0 && !reachedLimit {
 		stepMsgs = append(append([]store.StoredMessage(nil), durableMsgs...), store.StoredMessage{
-			StepNo: stepNo + 1, Role: model.RoleUser,
-			Content: []model.ContentBlock{{Type: model.BlockTypeText, Text: truncatedTextContinue}},
+			StepNo:   stepNo + 1,
+			Role:     model.RoleUser,
+			Content:  []model.ContentBlock{{Type: model.BlockTypeText, Text: truncatedTextContinue}},
+			Metadata: SyntheticMessageMetadata(MessageSourceLengthContinue),
 		})
 	}
 
@@ -987,8 +1000,15 @@ func (r *Runtime) publishMessageAppended(m store.StoredMessage) {
 		MessageID: m.ID, SessionID: m.SessionID, Seq: m.Seq, RunID: m.RunID, StepNo: m.StepNo,
 		Role: m.Role, Content: content, Provider: m.Provider, WireAPI: m.WireAPI, Model: m.Model,
 		ThinkingLevel: m.ThinkingLevel, StopReason: m.StopReason, ErrorMessage: m.ErrorMessage,
-		Usage: m.Usage.Clone(), Cost: m.Cost.Clone(),
+		Usage: m.Usage.Clone(), Cost: m.Cost.Clone(), Metadata: normalizeMessageMetadata(m.Metadata),
 	})
+}
+
+func normalizeMessageMetadata(raw json.RawMessage) json.RawMessage {
+	if trimmed := bytes.TrimSpace(raw); len(trimmed) > 0 && !bytes.Equal(trimmed, []byte("null")) {
+		return append(json.RawMessage(nil), trimmed...)
+	}
+	return json.RawMessage("{}")
 }
 
 func applySteerThinking(opts *RunExecOptions, steers []SteerInput) {

@@ -96,6 +96,13 @@
 
 * **`cost.cost_usd == null` 不变量（Issue `#5 §3.2 #6`）**：当单次调用缺少用量或任一非零 token 桶缺少单价时，`cost.status` 为 `"unknown"` 且 `cost.cost_usd` **严格保持 `null`**，绝不按 `0` 混算；仅当 `status` 为 `"exact"` 或 `"estimated"` 时 `cost.cost_usd` 为非负有限浮点数。
 * **溯源可选字段**：`run_id`、`provider`、`wire_api`、`model`、`thinking_level`、`stop_reason`、`error_message` 仅在值为空时省略（例如通过 `AppendMessage` 独立写入或被 `fork` 复制出的历史消息不包含 `run_id`；通过 `CommitRunStep` 提交的 `user` / `assistant` / `tool_result` 消息均会保留 `run_id`）；`usage` 在无用量记录时为 `null`；`content` 永不为 `null`（空数组为 `[]`）。
+* **内部合成 `user` 消息来源标记（`metadata`）**：`metadata` 恒为 JSON 对象（默认 `{}`），与 SQLite `messages.metadata_json` 及 SSE `message.appended` 的 `data.metadata` 三端完全一致：
+  * 系统为兼容 LLM 协议而自动合成落库的 `role = "user"` 消息固定携带 `"synthetic": true`（布尔值）与 `"source"` 枚举字符串：
+    * `"completion_check"`：`CompletionChecker` 在 `BeforeRunEnd` 注入的同 Run 完成性复核提示；
+    * `"loop_hook"`：未声明特定 `source` 的通用 `BeforeRunEnd` 钩子续跑提示；
+    * `"length_continue"`：`StopReasonLength` 文本截断后的自动续写提示。
+  * 真人用户输入与 `Steer` 插话绝不设置 `"synthetic": true`，也绝不使用上述内部 `source` 枚举值，供工作台前端区分气泡渲染/Fork 边界及上下文压缩摘要识别真实用户指令。
+  * **历史兼容边界**：上述标记仅对升级到本契约后新落库的消息保证；受不可变消息历史约束（Issue `#5`），旧版本已落库的既有合成消息仍保持 `{}`（含经由 `Fork` 复制的历史行），因此历史消息缺少 `synthetic` 字段不能作为真人输入的绝对证明。
 
 ### 2.3 `session.updated` 领域事件载荷（`data`）
 

@@ -298,7 +298,7 @@ func (c *CompletionChecker) Check(ctx context.Context, info core.RunEndHookConte
 	result.CheckCount = state.checks
 	result.AllowedToEnd = false
 	result.FollowUpPrompt = prompt
-	return result, core.ContinueWithPromptDecision(prompt), nil
+	return result, core.ContinueWithPromptDecision(prompt).WithSource(core.MessageSourceCompletionCheck), nil
 }
 
 // ForgetRun releases any tracked in-memory state for runID (safe to call for unknown or empty IDs).
