@@ -1,0 +1,22 @@
+package g3pipe
+
+import (
+	"slices"
+	"testing"
+)
+
+func TestParseTags(t *testing.T) {
+	got := ParseTags(" alpha ,  , beta , gamma ")
+	want := []string{"alpha", "beta", "gamma"}
+	if !slices.Equal(got, want) {
+		t.Fatalf("ParseTags() = %#v, want %#v", got, want)
+	}
+}
+
+func TestFormatTags(t *testing.T) {
+	got := FormatTags([]string{"alpha", "beta"})
+	want := "ALPHA | BETA"
+	if got != want {
+		t.Fatalf("FormatTags() = %q, want %q", got, want)
+	}
+}

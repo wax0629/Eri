@@ -1,0 +1,19 @@
+package g1calc
+
+import "testing"
+
+func TestSumInclusive(t *testing.T) {
+	cases := []struct {
+		start, end, want int
+	}{
+		{1, 5, 15},
+		{3, 3, 3},
+		{5, 2, 0},
+		{-2, 2, 0},
+	}
+	for _, tc := range cases {
+		if got := SumInclusive(tc.start, tc.end); got != tc.want {
+			t.Fatalf("SumInclusive(%d, %d) = %d, want %d", tc.start, tc.end, got, tc.want)
+		}
+	}
+}
