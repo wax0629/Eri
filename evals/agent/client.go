@@ -38,8 +38,8 @@ func startEvalServer(ctx context.Context, env caseEnv, extraEnv []string) (*eval
 	if env.MaxSteps > 0 {
 		args = append(args, "--max-steps", strconv.Itoa(env.MaxSteps))
 	}
-	if env.MaxBudgetUSD > 0 {
-		args = append(args, "--max-budget", strconv.FormatFloat(env.MaxBudgetUSD, 'f', 6, 64))
+	if env.ServerMaxBudgetUSD > 0 {
+		args = append(args, "--max-budget", strconv.FormatFloat(env.ServerMaxBudgetUSD, 'f', 6, 64))
 	}
 	logPath := filepath.Join(filepath.Dir(env.HomeDir), "serve.log")
 	//nolint:gosec // Writing subprocess logs inside isolated temp trial directory.
@@ -58,7 +58,8 @@ func startEvalServer(ctx context.Context, env caseEnv, extraEnv []string) (*eval
 	s := &evalServer{
 		homeDir: env.HomeDir, logPath: logPath, logFile: logFile, secrets: env.Secrets,
 		cmd: cmd, doneCh: make(chan struct{}),
-		client: &http.Client{Timeout: 15 * time.Second, Transport: &http.Transport{Proxy: nil}},
+		// No client-wide timeout so synchronous endpoints like POST /compact obey per-call ctx (trialCtx).
+		client: &http.Client{Transport: &http.Transport{Proxy: nil}},
 	}
 	go func() {
 		if wErr := cmd.Wait(); wErr != nil {
@@ -86,8 +87,11 @@ func startEvalServer(ctx context.Context, env caseEnv, extraEnv []string) (*eval
 			}
 			return false, nil
 		}
+		probeCtx, probeCancel := context.WithTimeout(ctx, 5*time.Second)
 		var h struct{ Status string }
-		return s.httpJSON(ctx, http.MethodGet, "/healthz", http.StatusOK, nil, &h) == nil && h.Status == "ok", nil
+		err := s.httpJSON(probeCtx, http.MethodGet, "/healthz", http.StatusOK, nil, &h)
+		probeCancel()
+		return err == nil && h.Status == "ok", nil
 	}); err != nil {
 		s.stop()
 		return nil, err

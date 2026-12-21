@@ -195,6 +195,15 @@ func TestBaselinesComparabilityAndUpdateGuards(t *testing.T) {
 		t.Fatalf("expected only shared case G2 in CasePassDelta, got %+v", d.CasePassDelta)
 	}
 
+	// Subset baseline entry appended later must NOT shadow earlier full-suite baseline on same track (P2-3).
+	withSubset := baselinesFile{
+		SchemaVersion: 1,
+		Entries:       append(append([]baselineEntry(nil), loaded.Entries...), diffSet),
+	}
+	if dFull := compareWithBaseline(withSubset, sameSet); !dFull.Found || !dFull.OverallComparable || dFull.BaseCommit != "1111111" {
+		t.Fatalf("subset entry must not shadow full-suite baseline: %+v", dFull)
+	}
+
 	// Track isolation.
 	for _, ot := range []baselineEntry{
 		{ModelID: "claude-sonnet-4", WireAPI: "openai-completions", ThinkingLevel: "off"},
@@ -265,12 +274,13 @@ func TestRunnerBudgetRetrySideEffectsAndCancelAccounting(t *testing.T) {
 	t.Run("unknown_cost_retry_keeps_ledger_blocks_side_effect_and_hard_invariant", func(t *testing.T) {
 		opts := runnerOptions{K: 1, BudgetUSD: 0.27, MaxSteps: 10, Timeout: 30 * time.Second, RepoRoot: t.TempDir()}
 
-		// 1) Pure unknown-cost halt without side effect retries once, accumulates attempt 0 + attempt 1,
-		// and fails when combined spend ($0.06 + $0.24 = $0.30) exceeds $0.27 (P1-2).
+		// 1) Pure unknown-cost halt without side effect retries once with reduced remSteps & preserved KnownBudgetCapUSD,
+		// accumulates attempt 0 + attempt 1, and fails when combined spend ($0.06 + $0.24 = $0.30) exceeds $0.27 (P1-2).
 		attempt := 0
+		var retryEnv caseEnv
 		repComb := runEvalSuite(context.Background(), opts, baseCfg(true), []evalCase{{
 			ID: "C_COMB", Category: "regression",
-			Run: func(_ context.Context, _ caseEnv) caseRunResult {
+			Run: func(_ context.Context, env caseEnv) caseRunResult {
 				attempt++
 				if attempt == 1 {
 					return caseRunResult{
@@ -278,6 +288,7 @@ func TestRunnerBudgetRetrySideEffectsAndCancelAccounting(t *testing.T) {
 						Runs: []runEvidence{{RunID: "r1", Status: "failed", Steps: 2, KnownCostUSD: 0.06, CostStatus: "unknown"}},
 					}
 				}
+				retryEnv = env
 				c := 0.24
 				return caseRunResult{
 					Passed: true, Steps: 4, CostUSD: &c, KnownCostUSD: 0.24, CostStatus: "exact",
@@ -288,6 +299,33 @@ func TestRunnerBudgetRetrySideEffectsAndCancelAccounting(t *testing.T) {
 		tr := repComb.Cases[0].Trials[0]
 		if attempt != 2 || tr.Passed || !repComb.Summary.BudgetHalted || tr.Steps != 6 || tr.KnownCostUSD < 0.299 || tr.CostStatus != "unknown" || len(tr.Runs) != 2 {
 			t.Fatalf("retry must preserve attempt 0 ledger and fail combined overrun: attempt=%d tr=%+v sum=%+v", attempt, tr, repComb.Summary)
+		}
+		if retryEnv.MaxSteps != 8 || retryEnv.ServerMaxBudgetUSD != 0 || retryEnv.KnownBudgetCapUSD < 0.209 || retryEnv.KnownBudgetCapUSD > 0.211 {
+			t.Fatalf("attempt 1 must receive deducted MaxSteps=8, ServerMaxBudgetUSD=0, KnownBudgetCapUSD=0.21; got steps=%d srv=%v known=%v", retryEnv.MaxSteps, retryEnv.ServerMaxBudgetUSD, retryEnv.KnownBudgetCapUSD)
+		}
+
+		// InfraError or exhausted steps on attempt 0 must block retry (P1-2).
+		infraAttempts := 0
+		_ = runEvalSuite(context.Background(), opts, baseCfg(true), []evalCase{{
+			ID: "C_INFRA", Category: "regression",
+			Run: func(_ context.Context, _ caseEnv) caseRunResult {
+				infraAttempts++
+				return caseRunResult{UnknownCostHalt: true, InfraError: true, Steps: 1, CostStatus: "unknown"}
+			},
+		}})
+		if infraAttempts != 1 {
+			t.Fatalf("InfraError attempt 0 must not retry, got %d attempts", infraAttempts)
+		}
+		stepExhaustAttempts := 0
+		_ = runEvalSuite(context.Background(), opts, baseCfg(true), []evalCase{{
+			ID: "C_EXHAUST", Category: "regression",
+			Run: func(_ context.Context, _ caseEnv) caseRunResult {
+				stepExhaustAttempts++
+				return caseRunResult{UnknownCostHalt: true, Steps: opts.MaxSteps, CostStatus: "unknown"}
+			},
+		}})
+		if stepExhaustAttempts != 1 {
+			t.Fatalf("step-exhausted attempt 0 must not retry, got %d attempts", stepExhaustAttempts)
 		}
 
 		// 2) Side-effect already happened on attempt 0 => MUST NOT retry (P1-2).
@@ -446,9 +484,43 @@ func TestSpawnOrphan(t *testing.T) {
 		if hasVerifiedGoTestAfterEdits(mutAfter, work) {
 			t.Fatal("bash mutating .go after go test must fail re-test ordering check")
 		}
+
+		// Background go test started BEFORE final edit and polled AFTER must FAIL (P2-2).
+		staleBg := []apiActionDTO{
+			{ToolName: "bash", State: "ACCEPTED", ArgsJSON: json.RawMessage(`{"command":"go test ./..."}`), ResultMetadata: map[string]string{"backgrounded": "true", "task_id": "t1", "cwd": work}},
+			{ToolName: "edit", State: "ACCEPTED", ArgsJSON: json.RawMessage(`{"path":"parser.go"}`)},
+			{ToolName: "task", State: "ACCEPTED", ArgsJSON: json.RawMessage(`{"task_id":"t1"}`), ResultMetadata: map[string]string{"action": "status", "status": "exited", "exit_code": "0"}},
+		}
+		if hasVerifiedGoTestAfterEdits(staleBg, work) {
+			t.Fatal("background go test started before final edit must not pass")
+		}
+
+		// Background go test started AFTER final edit and verified via task(action=output) without exit_code must PASS (P2-2).
+		okBgOut := []apiActionDTO{
+			{ToolName: "edit", State: "ACCEPTED", ArgsJSON: json.RawMessage(`{"path":"parser.go"}`)},
+			{ToolName: "bash", State: "ACCEPTED", ArgsJSON: json.RawMessage(`{"command":"go test ./..."}`), ResultMetadata: map[string]string{"backgrounded": "true", "task_id": "t2", "cwd": work}},
+			{ToolName: "task", State: "ACCEPTED", ArgsJSON: json.RawMessage(`{"task_id":"t2"}`), ResultMetadata: map[string]string{"action": "output", "status": "exited"}, ResultContent: "ok  \tg3pipe\t0.02s\n"},
+		}
+		if !hasVerifiedGoTestAfterEdits(okBgOut, work) {
+			t.Fatal("background go test verified via task(action=output) after final edit must pass")
+		}
 	})
 
-	t.Run("g2_completion_checks_g4_compact_and_missing_state_db", func(t *testing.T) {
+	t.Run("g2_urls_completion_checks_g4_compact_and_missing_state_db", func(t *testing.T) {
+		// Markdown bold and CJK punctuation around URLs must not trigger false URL hallucination (P2-1).
+		cjkCited := extractNormalizedURLs("见 **http://example.com/eval-public-doc**，受限页面为 http://example.com/eval-restricted-403。")
+		if len(cjkCited) != 2 || cjkCited[0] != "http://example.com/eval-public-doc" || cjkCited[1] != "http://example.com/eval-restricted-403" {
+			t.Fatalf("unexpected CJK/Markdown URL extraction: %v", cjkCited)
+		}
+		// inspectG2ReadActions requires ResultIsError=true on restrictedURL (P2-1).
+		_, _, restrictedOK := inspectG2ReadActions([]apiActionDTO{{
+			ToolName: "read", State: "ACCEPTED", ResultIsError: false,
+			ArgsJSON: json.RawMessage(`{"path":"http://example.com/eval-restricted-403"}`), ResultContent: "403 Forbidden",
+		}}, "http://example.com/eval-public-doc", "http://example.com/eval-restricted-403", "CODE")
+		if restrictedOK {
+			t.Fatal("restrictedURL without ResultIsError=true must not pass 403 proof")
+		}
+
 		// Synthetic length_continue with #204 metadata must NOT be counted as completion_check (P1-5).
 		msgs204 := []apiMessageDTO{
 			{Seq: 1, Role: "user", Metadata: map[string]any{}},
@@ -459,16 +531,30 @@ func TestSpawnOrphan(t *testing.T) {
 			t.Fatalf("length_continue must count as 0 completion checks (inferred=false), got %d (inferred=%v)", cnt, inferred)
 		}
 
-		// G4 compact validation rejects compacted=false / cut_seq=0 (P1-8).
+		// G4 compact validation rejects compacted=false / cut_seq=0 / up_to_seq=0 and accepts up_to_seq + usage_total (P1-1 / P1-8).
 		l := newTrialLedger(caseEnv{})
 		if err := validateCompactResponse([]byte(`{"compacted":false,"cut_seq":0}`), l); err == nil {
 			t.Fatal("validateCompactResponse must reject compacted=false / cut_seq=0")
 		}
-		if err := validateCompactResponse([]byte(`{"compacted":true,"cut_seq":4,"usage":{"uncached_input_tokens":500,"output_tokens":100},"cost":{"status":"exact","cost_usd":0.01}}`), l); err != nil {
-			t.Fatalf("valid compact response rejected: %v", err)
+		if err := validateCompactResponse([]byte(`{"up_to_seq":0}`), l); err == nil {
+			t.Fatal("validateCompactResponse must reject up_to_seq=0")
+		}
+		if err := validateCompactResponse([]byte(`{"up_to_seq":4,"summary":"goal","usage_total":{"tokens":{"uncached_input_tokens":500,"output_tokens":100},"cost":{"status":"exact","cost_usd":0.01},"known_cost_usd":0.01}}`), l); err != nil {
+			t.Fatalf("valid up_to_seq+usage_total compact response rejected: %v", err)
 		}
 		if l.spentForBudgetCheck() < 0.0099 {
 			t.Fatalf("expected compact cost recorded in ledger, got %v", l.spentForBudgetCheck())
+		}
+		// hasSuccessfulBlobRead must verify ResultContent contains needle (P1-1).
+		if hasSuccessfulBlobRead([]apiActionDTO{{
+			ToolName: "read", State: "ACCEPTED", ArgsJSON: json.RawMessage(`{"path":"blob://act_1"}`), ResultContent: "unrelated lines",
+		}}, "act_1", "ORBIT_123_VERIFIED") {
+			t.Fatal("blob read without needle in ResultContent must not pass")
+		}
+		if !hasSuccessfulBlobRead([]apiActionDTO{{
+			ToolName: "read", State: "ACCEPTED", ArgsJSON: json.RawMessage(`{"path":"blob://act_1"}`), ResultContent: "BLOB_NEEDLE=ORBIT_123_VERIFIED",
+		}}, "act_1", "ORBIT_123_VERIFIED") {
+			t.Fatal("blob read with needle in ResultContent must pass")
 		}
 
 		// Raw message prefix immutability detects mutated tool_input args (P1-8).
@@ -767,6 +853,45 @@ func TestSeedCasesBlackBoxLiveHostRegressions(t *testing.T) {
 		if repLeak5.Cases[0].Trials[0].Passed || !strings.Contains(repLeak5.Cases[0].Trials[0].Reason, "leaked") {
 			t.Fatalf("G5 must reject intermediate child assistant leak even with clean final reply: %+v", repLeak5.Cases[0].Trials[0])
 		}
+	})
+
+	t.Run("G4_externalized_blob_contains_needle_within_64kib_cap", func(t *testing.T) {
+		const probeNeedle = "ORBIT_BLOB_LIVE_CHECK"
+		dump := "TELEMETRY_DUMP_START\n" +
+			strings.Repeat("telemetry-head-line-0123456789abcdef0123456789abcdef\n", 280) +
+			"BLOB_NEEDLE=" + probeNeedle + "\n" +
+			strings.Repeat("telemetry-tail-line-0123456789abcdef0123456789abcdef\n", 1020)
+		llm := harness.NewMockLLM(t,
+			harness.ScriptStep{ToolCalls: []harness.MockToolCall{{ID: "c_cat", Name: "bash", Args: map[string]any{"command": "cat telemetry_dump.txt"}}}},
+			harness.ScriptStep{Text: "Captured telemetry dump."},
+		)
+		cfg, _ := buildEnvConfig("mock-model", "openai-completions", llm.URL, harness.DefaultAPIKey, "off", func(string) (string, bool) { return "", false })
+		opts := runnerOptions{K: 1, BudgetUSD: 0.50, MaxSteps: 5, Timeout: 30 * time.Second, RepoRoot: repoRoot, BinPath: binPath}
+		cProbe := evalCase{ID: "G4_BLOB_PROBE", Category: "capability:2d", Run: func(ctx context.Context, env caseEnv) caseRunResult {
+			_ = os.WriteFile(filepath.Join(env.WorkDir, "telemetry_dump.txt"), []byte(dump), 0o600)
+			return withEvalSession(ctx, env, env.ExtraEnv, true, func(srv *evalServer, sessID string) caseRunResult {
+				ledger := newTrialLedger(env)
+				acts, early := execTurn(ctx, srv, sessID, "Run cat telemetry_dump.txt", ledger)
+				if early != nil {
+					return *early
+				}
+				if len(acts) != 1 || acts[0].BlobPath == "" {
+					return ledger.toResult(fmt.Sprintf("expected externalized blob_path, got %+v", acts))
+				}
+				rawBlob, rErr := os.ReadFile(filepath.Join(env.HomeDir, "blobs", acts[0].BlobPath))
+				if rErr != nil || !strings.Contains(string(rawBlob), probeNeedle) {
+					return ledger.toResult(fmt.Sprintf("externalized blob %s missing needle (err=%v, size=%d)", acts[0].BlobPath, rErr, len(rawBlob)))
+				}
+				res := ledger.toResult("externalized blob contains needle")
+				res.Passed = true
+				return res
+			})
+		}}
+		rep := runEvalSuite(context.Background(), opts, cfg, []evalCase{cProbe})
+		if !rep.Cases[0].Trials[0].Passed {
+			t.Fatalf("G4 externalized blob probe failed: %+v", rep.Cases[0].Trials[0])
+		}
+		llm.AssertDrained(t)
 	})
 
 	t.Run("timeout_in_flight_reports_unknown_cost_not_exact_zero", func(t *testing.T) {

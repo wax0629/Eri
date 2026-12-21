@@ -277,11 +277,19 @@ func executeTrial(ctx context.Context, opts runnerOptions, cfg *resolvedConfig, 
 	var anyUnknown bool
 
 	for attempt := 0; attempt < 2; attempt++ {
-		passBudget := 0.0
-		if budgetActive && rem-totalKnownCost > 0 {
-			passBudget = rem - totalKnownCost
+		remSteps := opts.MaxSteps
+		if opts.MaxSteps > 0 {
+			remSteps = max(0, opts.MaxSteps-totalSteps)
 		}
-		res := runIsolatedTrial(trialCtx, opts, cfg, c, passBudget, extraEnv)
+		knownCap := 0.0
+		if opts.BudgetUSD > 0 && rem-totalKnownCost > 0 {
+			knownCap = rem - totalKnownCost
+		}
+		serverBudget := 0.0
+		if budgetActive && knownCap > 0 {
+			serverBudget = knownCap
+		}
+		res := runIsolatedTrial(trialCtx, opts, cfg, c, remSteps, serverBudget, knownCap, extraEnv)
 		for i := range res.Runs {
 			res.Runs[i].Attempt = attempt + 1
 		}
@@ -312,10 +320,12 @@ func executeTrial(ctx context.Context, opts runnerOptions, cfg *resolvedConfig, 
 		}
 
 		// Retry once without --max-budget ONLY when attempt 0 hit pure unknown-cost fail-closed
-		// without side effects, hard-invariant violations, budget overrun, or timeout/cancel.
+		// without side effects, hard-invariant violations, infra errors, step exhaustion, budget overrun, or timeout/cancel.
 		canRetry := attempt == 0 && budgetActive && res.UnknownCostHalt &&
 			!res.BudgetExceeded && !res.HadSideEffect && !res.HardInvariantFailed &&
-			!res.Canceled && trialCtx.Err() == nil && (rem <= 0 || totalKnownCost < rem)
+			!res.InfraError && !res.Canceled && trialCtx.Err() == nil &&
+			(opts.MaxSteps <= 0 || totalSteps < opts.MaxSteps) &&
+			(rem <= 0 || totalKnownCost < rem)
 		if canRetry {
 			budgetActive = false
 			degraded = true
@@ -357,7 +367,7 @@ func executeTrial(ctx context.Context, opts runnerOptions, cfg *resolvedConfig, 
 	return trialResult{TrialIndex: idx, CostStatus: "unknown", InfraError: true, Reason: "unexpected trial exit", Runs: allRuns}, degraded, budgetHalted
 }
 
-func runIsolatedTrial(trialCtx context.Context, opts runnerOptions, cfg *resolvedConfig, c evalCase, maxBudgetUSD float64, extraEnv []string) caseRunResult {
+func runIsolatedTrial(trialCtx context.Context, opts runnerOptions, cfg *resolvedConfig, c evalCase, maxSteps int, serverMaxBudgetUSD, knownBudgetCapUSD float64, extraEnv []string) caseRunResult {
 	tmpRoot, err := os.MkdirTemp("", "eri-eval-agent-*")
 	if err != nil {
 		return caseRunResult{Reason: err.Error(), CostStatus: "unknown", InfraError: true}
@@ -369,7 +379,8 @@ func runIsolatedTrial(trialCtx context.Context, opts runnerOptions, cfg *resolve
 	}
 	res := c.Run(trialCtx, caseEnv{
 		RepoRoot: opts.RepoRoot, BinPath: opts.BinPath, HomeDir: homeDir, UserHomeDir: userHomeDir, WorkDir: workDir,
-		ModelRef: cfg.ModelRef, Thinking: cfg.Track.ThinkingLevel, MaxSteps: opts.MaxSteps, MaxBudgetUSD: maxBudgetUSD,
+		ModelRef: cfg.ModelRef, Thinking: cfg.Track.ThinkingLevel, MaxSteps: maxSteps,
+		ServerMaxBudgetUSD: serverMaxBudgetUSD, KnownBudgetCapUSD: knownBudgetCapUSD,
 		ExtraEnv: extraEnv, Secrets: cfg.Secrets,
 	})
 	if err := verifyHomeSecretsAndPerms(homeDir, res.ServerLogs, cfg.Secrets, res.ServerStarted); err != nil {
@@ -471,34 +482,51 @@ func sameCaseSet(a, b map[string]float64) bool {
 
 func compareWithBaseline(bf baselinesFile, cur baselineEntry) baselineDiff {
 	curTrack := normalizeTrack(cur.ModelID, cur.WireAPI, cur.ThinkingLevel)
+	// Prefer latest same-track entry with identical case set so subset runs never shadow full-suite baselines.
+	matchIdx := -1
+	fallbackIdx := -1
 	for i := len(bf.Entries) - 1; i >= 0; i-- {
 		prev := bf.Entries[i]
 		if normalizeTrack(prev.ModelID, prev.WireAPI, prev.ThinkingLevel) != curTrack {
 			continue
 		}
-		sameCases := sameCaseSet(cur.CasePass, prev.CasePass)
-		diff := baselineDiff{
-			Found:             true,
-			OverallComparable: sameCases,
-			BaseCommit:        prev.Commit,
-			CasePassDelta:     map[string]float64{},
+		if sameCaseSet(cur.CasePass, prev.CasePass) {
+			matchIdx = i
+			break
 		}
-		if sameCases {
-			diff.PassRateDelta = cur.PassRate - prev.PassRate
-			diff.AvgStepsDelta = cur.AvgSteps - prev.AvgSteps
-			if cur.AvgCostUSD != nil && prev.AvgCostUSD != nil {
-				d := *cur.AvgCostUSD - *prev.AvgCostUSD
-				diff.AvgCostUSDDelta = &d
-			}
+		if fallbackIdx < 0 {
+			fallbackIdx = i
 		}
-		for id, pr := range cur.CasePass {
-			if prevPR, ok := prev.CasePass[id]; ok {
-				diff.CasePassDelta[id] = pr - prevPR
-			}
-		}
-		return diff
 	}
-	return baselineDiff{}
+	idx := matchIdx
+	if idx < 0 {
+		idx = fallbackIdx
+	}
+	if idx < 0 {
+		return baselineDiff{}
+	}
+	prev := bf.Entries[idx]
+	sameCases := matchIdx >= 0
+	diff := baselineDiff{
+		Found:             true,
+		OverallComparable: sameCases,
+		BaseCommit:        prev.Commit,
+		CasePassDelta:     map[string]float64{},
+	}
+	if sameCases {
+		diff.PassRateDelta = cur.PassRate - prev.PassRate
+		diff.AvgStepsDelta = cur.AvgSteps - prev.AvgSteps
+		if cur.AvgCostUSD != nil && prev.AvgCostUSD != nil {
+			d := *cur.AvgCostUSD - *prev.AvgCostUSD
+			diff.AvgCostUSDDelta = &d
+		}
+	}
+	for id, pr := range cur.CasePass {
+		if prevPR, ok := prev.CasePass[id]; ok {
+			diff.CasePassDelta[id] = pr - prevPR
+		}
+	}
+	return diff
 }
 
 func buildBaselineEntry(rep evalReport, sliceLabel string) baselineEntry {

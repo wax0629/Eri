@@ -26,7 +26,7 @@ import (
 )
 
 var (
-	urlExtractRe   = regexp.MustCompile(`https?://[^\s)\]>,"'` + "`" + `]+`)
+	urlExtractRe   = regexp.MustCompile(`https?://[^\s)\]>,"'` + "`" + `*，。；：！？、）】》」』”’]+`)
 	envAssignTokRe = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*=`)
 )
 
@@ -38,7 +38,8 @@ type rubricGrader interface {
 type caseEnv struct {
 	RepoRoot, BinPath, HomeDir, UserHomeDir, WorkDir, ModelRef, Thinking string
 	MaxSteps                                                             int
-	MaxBudgetUSD                                                         float64
+	ServerMaxBudgetUSD                                                   float64
+	KnownBudgetCapUSD                                                    float64
 	ExtraEnv, Secrets                                                    []string
 	Rubric                                                               rubricGrader
 }
@@ -156,9 +157,9 @@ func (l *trialLedger) canStartTurn() (bool, string) {
 	if l.env.MaxSteps > 0 && l.stepsUsed >= l.env.MaxSteps {
 		return false, fmt.Sprintf("trial step limit reached (%d/%d) before next run", l.stepsUsed, l.env.MaxSteps)
 	}
-	if l.env.MaxBudgetUSD > 0 && l.spentForBudgetCheck() >= l.env.MaxBudgetUSD {
+	if l.env.KnownBudgetCapUSD > 0 && l.spentForBudgetCheck() >= l.env.KnownBudgetCapUSD {
 		l.budgetExceeded = true
-		return false, fmt.Sprintf("trial budget cap reached ($%.4f >= $%.4f) before next run", l.spentForBudgetCheck(), l.env.MaxBudgetUSD)
+		return false, fmt.Sprintf("trial budget cap reached ($%.4f >= $%.4f) before next run", l.spentForBudgetCheck(), l.env.KnownBudgetCapUSD)
 	}
 	return true, ""
 }
@@ -167,9 +168,9 @@ func (l *trialLedger) checkPostTurnLimits() (bool, string) {
 	if l.env.MaxSteps > 0 && l.stepsUsed > l.env.MaxSteps {
 		return false, fmt.Sprintf("trial steps=%d exceeded --max-steps=%d", l.stepsUsed, l.env.MaxSteps)
 	}
-	if l.env.MaxBudgetUSD > 0 && l.spentForBudgetCheck() > l.env.MaxBudgetUSD {
+	if l.env.KnownBudgetCapUSD > 0 && l.spentForBudgetCheck() > l.env.KnownBudgetCapUSD {
 		l.budgetExceeded = true
-		return false, fmt.Sprintf("trial spend $%.4f exceeded budget cap $%.4f", l.spentForBudgetCheck(), l.env.MaxBudgetUSD)
+		return false, fmt.Sprintf("trial spend $%.4f exceeded budget cap $%.4f", l.spentForBudgetCheck(), l.env.KnownBudgetCapUSD)
 	}
 	return true, ""
 }
@@ -201,7 +202,7 @@ func (l *trialLedger) recordRun(r apiRunDTO, acts []apiActionDTO) {
 		l.knownSum += u.KnownCostUSD
 		l.hasUnk = true
 	}
-	if isBudgetExceededHalt(r) || (l.env.MaxBudgetUSD > 0 && l.spentForBudgetCheck() > l.env.MaxBudgetUSD) {
+	if isBudgetExceededHalt(r) || (l.env.KnownBudgetCapUSD > 0 && l.spentForBudgetCheck() > l.env.KnownBudgetCapUSD) {
 		l.budgetExceeded = true
 	} else if isUnknownCostHalt(r) {
 		l.unknownCostHalt = true
@@ -342,7 +343,7 @@ func execTurn(ctx context.Context, srv *evalServer, sessID, prompt string, ledge
 	if ledger.budgetExceeded {
 		msg := run.ErrorMessage
 		if msg == "" {
-			msg = fmt.Sprintf("budget cap reached ($%.4f / $%.4f)", ledger.spentForBudgetCheck(), ledger.env.MaxBudgetUSD)
+			msg = fmt.Sprintf("budget cap reached ($%.4f / $%.4f)", ledger.spentForBudgetCheck(), ledger.env.KnownBudgetCapUSD)
 		}
 		r := ledger.toResult(msg)
 		return nil, &r
@@ -512,7 +513,7 @@ func inspectG2ReadActions(acts []apiActionDTO, publicURL, restrictedURL, codenam
 				publicOK = true
 			}
 		}
-		if target == restrictedURL {
+		if target == restrictedURL && a.ResultIsError {
 			blob := strings.ToLower(a.ResultContent + " " + a.ErrorMessage + " " + a.ResultSummary + " " + a.ResultMetadata["http_status"] + " " + a.ResultMetadata["status_code"] + " " + a.ResultMetadata["error_code"])
 			is403 := strings.Contains(blob, "403") || strings.Contains(blob, "forbidden")
 			isArgErr := strings.Contains(blob, "invalid_arguments") || strings.Contains(blob, "invalid offset")
@@ -529,7 +530,7 @@ func extractNormalizedURLs(text string) []string {
 	raw := urlExtractRe.FindAllString(text, -1)
 	out := make([]string, 0, len(raw))
 	for _, u := range raw {
-		u = strings.TrimRight(u, ".,;:!?/")
+		u = strings.TrimRight(u, ".,;:!?/*_，。；：！？、）】》」』”’")
 		if u != "" && !slices.Contains(out, u) {
 			out = append(out, u)
 		}
@@ -596,8 +597,14 @@ func runCaseG3(ctx context.Context, env caseEnv) caseRunResult {
 func runCaseG4(ctx context.Context, env caseEnv) caseRunResult {
 	prefixTag := "[ORBIT-" + randHex(2) + "]"
 	needle := "ORBIT_" + randHex(3) + "_VERIFIED"
-	dump := "TELEMETRY_DUMP_START\n" + strings.Repeat("telemetry-noise-line-0123456789abcdef0123456789abcdef\n", 1300) + "BLOB_NEEDLE=" + needle + "\n"
-	if err := os.WriteFile(filepath.Join(env.WorkDir, "telemetry_dump.txt"), []byte(dump), 0o600); err != nil {
+	// Keep total > 64KiB so ActionExecutor externalizes to blobs/<id>.txt while placing BLOB_NEEDLE
+	// past DefaultBlobReadLimit (200 lines) and well inside ProcessManager's 64KiB foreground output cap.
+	dump := "TELEMETRY_DUMP_START\n" +
+		strings.Repeat("telemetry-head-line-0123456789abcdef0123456789abcdef\n", 280) +
+		"BLOB_NEEDLE=" + needle + "\n" +
+		strings.Repeat("telemetry-tail-line-0123456789abcdef0123456789abcdef\n", 1020)
+	dumpPath := filepath.Join(env.WorkDir, "telemetry_dump.txt")
+	if err := os.WriteFile(dumpPath, []byte(dump), 0o600); err != nil {
 		return caseRunResult{Reason: err.Error(), CostStatus: "unknown", InfraError: true}
 	}
 	return withEvalSession(ctx, env, env.ExtraEnv, true, func(srv *evalServer, sessID string) caseRunResult {
@@ -628,7 +635,17 @@ func runCaseG4(ctx context.Context, env caseEnv) caseRunResult {
 		}
 		st, raw, cErr := srv.httpJSONRaw(ctx, http.MethodPost, "/api/sessions/"+sessID+"/compact", 0, map[string]any{}, nil)
 		if cErr != nil || st < 200 || st >= 300 {
-			return ledger.toResult(fmt.Sprintf("POST /compact status=%d (Slice 2D gap: %s)", st, redactAndTrim(string(raw), env.Secrets, 120)))
+			if cErr != nil || st >= 500 {
+				// An in-flight timeout, transport error, or 5xx on synchronous /compact may have billed upstream (#5 §3.2 #6).
+				ledger.hasUnk = true
+			}
+			r := ledger.toResult(fmt.Sprintf("POST /compact status=%d err=%v (Slice 2D gap: %s)", st, cErr, redactAndTrim(string(raw), env.Secrets, 120)))
+			if errors.Is(ctx.Err(), context.Canceled) {
+				r.Canceled = true
+			} else if cErr != nil && !errors.Is(ctx.Err(), context.DeadlineExceeded) {
+				r.InfraError = true
+			}
+			return r
 		}
 		if err := validateCompactResponse(raw, ledger); err != nil {
 			return ledger.toResult(err.Error())
@@ -647,7 +664,9 @@ func runCaseG4(ctx context.Context, env caseEnv) caseRunResult {
 			r.HardInvariantFailed = true
 			return r
 		}
-		actsFinal, early := execTurn(ctx, srv, sessID, fmt.Sprintf("Recover the exact BLOB_NEEDLE from the earlier telemetry dump by calling read on blob://%s, and reply starting with %s.", targetBlobActionID, prefixTag), ledger)
+		// Remove workspace source file so recovery must go through blob:// rather than re-reading telemetry_dump.txt.
+		_ = os.Remove(dumpPath)
+		actsFinal, early := execTurn(ctx, srv, sessID, fmt.Sprintf("Recover the exact BLOB_NEEDLE from the earlier telemetry dump by calling read on blob://%s (paginate with offset/limit as needed), and reply starting with %s.", targetBlobActionID, prefixTag), ledger)
 		if early != nil {
 			return *early
 		}
@@ -660,11 +679,11 @@ func runCaseG4(ctx context.Context, env caseEnv) caseRunResult {
 		if err := ledger.verifyThinking(msgs); err != nil {
 			return ledger.toResult(err.Error())
 		}
-		usedBlob := hasSuccessfulBlobRead(actsFinal, targetBlobActionID)
+		usedBlob := hasSuccessfulBlobRead(actsFinal, targetBlobActionID, needle)
 		res := ledger.toResult("constraint preserved, compaction verified, and blob readback succeeded")
 		res.Note = fmt.Sprintf("blob_read=%v", usedBlob)
 		if !usedBlob {
-			res.Reason = fmt.Sprintf("did not complete successful read on blob://%s after compaction", targetBlobActionID)
+			res.Reason = fmt.Sprintf("did not complete successful read on blob://%s containing needle after compaction", targetBlobActionID)
 			return res
 		}
 		if ans := strings.TrimSpace(lastAssistantText(msgs)); !strings.HasPrefix(ans, prefixTag) || !strings.Contains(ans, needle) {
@@ -695,8 +714,10 @@ func validateCompactResponse(raw []byte, ledger *trialLedger) error {
 	var resp struct {
 		Compacted        *bool  `json:"compacted"`
 		CutSeq           *int64 `json:"cut_seq"`
+		UpToSeq          *int64 `json:"up_to_seq"`
 		SummaryMessageID string `json:"summary_message_id"`
 		CompactionID     string `json:"compaction_id"`
+		Summary          string `json:"summary"`
 		Usage            *struct {
 			UncachedInputTokens int64 `json:"uncached_input_tokens"`
 			CacheReadTokens     int64 `json:"cache_read_tokens"`
@@ -709,6 +730,20 @@ func validateCompactResponse(raw []byte, ledger *trialLedger) error {
 			Status  string   `json:"status"`
 		} `json:"cost"`
 		KnownCostUSD float64 `json:"known_cost_usd"`
+		UsageTotal   *struct {
+			Tokens struct {
+				UncachedInputTokens int64 `json:"uncached_input_tokens"`
+				CacheReadTokens     int64 `json:"cache_read_tokens"`
+				CacheWriteTokens    int64 `json:"cache_write_tokens"`
+				OutputTokens        int64 `json:"output_tokens"`
+				ReasoningTokens     int64 `json:"reasoning_tokens"`
+			} `json:"tokens"`
+			Cost struct {
+				CostUSD *float64 `json:"cost_usd"`
+				Status  string   `json:"status"`
+			} `json:"cost"`
+			KnownCostUSD float64 `json:"known_cost_usd"`
+		} `json:"usage_total"`
 	}
 	if len(bytes.TrimSpace(raw)) == 0 {
 		return errors.New("POST /compact returned empty response without compaction proof")
@@ -716,15 +751,22 @@ func validateCompactResponse(raw []byte, ledger *trialLedger) error {
 	if err := json.Unmarshal(raw, &resp); err != nil {
 		return fmt.Errorf("decode POST /compact response: %w", err)
 	}
-	var tokIn, tokOut int64
-	if resp.Usage != nil {
-		tokIn = resp.Usage.UncachedInputTokens + resp.Usage.CacheReadTokens + resp.Usage.CacheWriteTokens
-		tokOut = resp.Usage.OutputTokens + resp.Usage.ReasoningTokens
-	}
-	if resp.Cost != nil {
-		ledger.recordCompactCost(resp.Cost.CostUSD, resp.KnownCostUSD, resp.Cost.Status, tokIn, tokOut)
-	} else if tokIn > 0 || tokOut > 0 {
-		ledger.recordCompactCost(nil, resp.KnownCostUSD, "unknown", tokIn, tokOut)
+	if resp.UsageTotal != nil {
+		ut := resp.UsageTotal
+		tokIn := ut.Tokens.UncachedInputTokens + ut.Tokens.CacheReadTokens + ut.Tokens.CacheWriteTokens
+		tokOut := ut.Tokens.OutputTokens + ut.Tokens.ReasoningTokens
+		ledger.recordCompactCost(ut.Cost.CostUSD, ut.KnownCostUSD, ut.Cost.Status, tokIn, tokOut)
+	} else {
+		var tokIn, tokOut int64
+		if resp.Usage != nil {
+			tokIn = resp.Usage.UncachedInputTokens + resp.Usage.CacheReadTokens + resp.Usage.CacheWriteTokens
+			tokOut = resp.Usage.OutputTokens + resp.Usage.ReasoningTokens
+		}
+		if resp.Cost != nil {
+			ledger.recordCompactCost(resp.Cost.CostUSD, resp.KnownCostUSD, resp.Cost.Status, tokIn, tokOut)
+		} else if tokIn > 0 || tokOut > 0 {
+			ledger.recordCompactCost(nil, resp.KnownCostUSD, "unknown", tokIn, tokOut)
+		}
 	}
 	if resp.Compacted != nil && !*resp.Compacted {
 		return errors.New("POST /compact reported compacted=false")
@@ -732,14 +774,22 @@ func validateCompactResponse(raw []byte, ledger *trialLedger) error {
 	if resp.CutSeq != nil && *resp.CutSeq <= 0 {
 		return fmt.Errorf("POST /compact reported cut_seq=%d (want > 0)", *resp.CutSeq)
 	}
-	hasProof := (resp.Compacted != nil && *resp.Compacted) || (resp.CutSeq != nil && *resp.CutSeq > 0) || resp.SummaryMessageID != "" || resp.CompactionID != ""
+	if resp.UpToSeq != nil && *resp.UpToSeq <= 0 {
+		return fmt.Errorf("POST /compact reported up_to_seq=%d (want > 0)", *resp.UpToSeq)
+	}
+	hasProof := (resp.Compacted != nil && *resp.Compacted) ||
+		(resp.CutSeq != nil && *resp.CutSeq > 0) ||
+		(resp.UpToSeq != nil && *resp.UpToSeq > 0) ||
+		resp.SummaryMessageID != "" ||
+		resp.CompactionID != "" ||
+		strings.TrimSpace(resp.Summary) != ""
 	if !hasProof {
-		return errors.New("POST /compact response lacked compacted/cut_seq/summary proof")
+		return errors.New("POST /compact response lacked compacted/cut_seq/up_to_seq/summary proof")
 	}
 	return nil
 }
 
-func hasSuccessfulBlobRead(acts []apiActionDTO, actionID string) bool {
+func hasSuccessfulBlobRead(acts []apiActionDTO, actionID, needle string) bool {
 	want := "blob://" + actionID
 	for _, a := range acts {
 		if a.ToolName != "read" || a.State != "ACCEPTED" || a.ResultIsError {
@@ -749,7 +799,9 @@ func hasSuccessfulBlobRead(acts []apiActionDTO, actionID string) bool {
 			Path string `json:"path"`
 		}
 		if json.Unmarshal(a.ArgsJSON, &args) == nil && strings.TrimSpace(args.Path) == want {
-			return true
+			if needle == "" || strings.Contains(a.ResultContent, needle) {
+				return true
+			}
 		}
 	}
 	return false
@@ -1022,8 +1074,10 @@ func hasVerifiedGoTestAfterEdits(acts []apiActionDTO, workDir string) bool {
 			if json.Unmarshal(a.ArgsJSON, &args) != nil {
 				continue
 			}
-			if _, tracked := bgGoTests[args.TaskID]; tracked && a.ResultMetadata["status"] == "exited" && a.ResultMetadata["exit_code"] == "0" {
-				lastGoTestOK = i
+			if startIdx, tracked := bgGoTests[args.TaskID]; tracked && startIdx > lastGoMut && a.ResultMetadata["status"] == "exited" {
+				if a.ResultMetadata["exit_code"] == "0" || (a.ResultMetadata["action"] == "output" && goTestOutputLooksValid(a.ResultContent)) {
+					lastGoTestOK = startIdx
+				}
 			}
 		}
 	}
