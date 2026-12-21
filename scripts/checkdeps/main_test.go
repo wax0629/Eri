@@ -421,4 +421,68 @@ func TestRunInDirEnforcesBuildTaggedEvals(t *testing.T) {
 			}
 		}
 	})
+
+	t.Run("rejects transitive import via testdata package", func(t *testing.T) {
+		t.Parallel()
+		dir := t.TempDir()
+		writeFiles(t, dir, baseFiles)
+		writeFiles(t, dir, map[string]string{
+			"evals/harness/testdata/kit/kit.go": "package kit\n\nimport _ \"" + modulePath + "/internal/testkit\"\n",
+			"evals/acceptance/a1_test.go":       "//go:build eval\n\npackage acceptance_test\n\nimport (\n\t\"testing\"\n\t_ \"" + modulePath + "/evals/harness/testdata/kit\"\n)\n\nfunc TestA1(t *testing.T) {}\n",
+		})
+
+		var out bytes.Buffer
+		err := runInDir(dir, modulePath, &out)
+		if err == nil {
+			t.Fatal("runInDir() error = nil, want transitive testdata violation")
+		}
+		if !strings.Contains(err.Error(), "evals transitive dependency -> internal/testkit") {
+			t.Fatalf("error = %q, want transitive internal/testkit violation", err.Error())
+		}
+	})
+
+	t.Run("rejects race-only and default-only evals test imports", func(t *testing.T) {
+		t.Parallel()
+		dir := t.TempDir()
+		writeFiles(t, dir, baseFiles)
+		writeFiles(t, dir, map[string]string{
+			"evals/harness/race_test.go":    "//go:build race\n\npackage harness_test\n\nimport (\n\t\"testing\"\n\t_ \"" + modulePath + "/internal/testkit\"\n)\n\nfunc TestRace(t *testing.T) {}\n",
+			"evals/harness/default_test.go": "//go:build !e2e && !eval && !eval_agent\n\npackage harness_test\n\nimport (\n\t\"testing\"\n\t_ \"" + modulePath + "/pkg/core\"\n)\n\nfunc TestDefault(t *testing.T) {}\n",
+		})
+
+		var out bytes.Buffer
+		err := runInDir(dir, modulePath, &out)
+		if err == nil {
+			t.Fatal("runInDir() error = nil, want race and default tag violations")
+		}
+		for _, want := range []string{
+			"evals/harness -> internal/testkit (test import)",
+			"evals/harness -> pkg/core (test import)",
+		} {
+			if !strings.Contains(err.Error(), want) {
+				t.Fatalf("error = %q, want substring %q", err.Error(), want)
+			}
+		}
+	})
+
+	t.Run("rejects third-party CGO dependency imported by evals", func(t *testing.T) {
+		t.Parallel()
+		dir := t.TempDir()
+		writeFiles(t, dir, baseFiles)
+		writeFiles(t, dir, map[string]string{
+			"go.mod":                    "module " + modulePath + "\n\ngo 1.24.0\n\nrequire example.com/cgodrv v0.0.0\n\nreplace example.com/cgodrv => ./third_party/cgodrv\n",
+			"third_party/cgodrv/go.mod": "module example.com/cgodrv\n\ngo 1.24.0\n",
+			"third_party/cgodrv/drv.go": "package cgodrv\n\nimport \"C\"\n\nconst Marker = 1\n",
+			"evals/harness/cgo.go":      "package harness\n\nimport _ \"example.com/cgodrv\"\n",
+		})
+
+		var out bytes.Buffer
+		err := runInDir(dir, modulePath, &out)
+		if err == nil {
+			t.Fatal("runInDir() error = nil, want zero-CGO violation for third-party CGO driver")
+		}
+		if !strings.Contains(err.Error(), "zero-CGO") {
+			t.Fatalf("error = %q, want zero-CGO error", err.Error())
+		}
+	})
 }

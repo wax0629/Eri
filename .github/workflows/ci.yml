@@ -120,43 +120,65 @@ jobs:
         if: github.event_name == 'pull_request'
         shell: bash
         env:
-          BASE_SHA: ${{ github.event.pull_request.base.sha }}
           HEAD_SHA: ${{ github.event.pull_request.head.sha }}
         run: |
           set -euo pipefail
-          git cat-file -e "${BASE_SHA}^{commit}" 2>/dev/null || git fetch --no-tags origin "${BASE_SHA}"
-          git cat-file -e "${HEAD_SHA}^{commit}" 2>/dev/null || git fetch --no-tags origin "${HEAD_SHA}"
+          ACTUAL_BASE=$(git rev-parse --verify HEAD^1)
+          ACTUAL_HEAD=$(git rev-parse --verify HEAD^2)
+          if [ "$ACTUAL_HEAD" != "$HEAD_SHA" ]; then
+            echo "::error::Expected PR merge commit with HEAD^2=${HEAD_SHA}, got ${ACTUAL_HEAD}."
+            exit 1
+          fi
+          echo "base_sha=${ACTUAL_BASE}" >> "$GITHUB_OUTPUT"
+          echo "head_sha=${ACTUAL_HEAD}" >> "$GITHUB_OUTPUT"
 
-          CHANGED=$(git -c core.quotepath=false diff --no-renames --name-only "${BASE_SHA}...${HEAD_SHA}")
+          DIFF_FILE="$(mktemp "${RUNNER_TEMP:-/tmp}/eval-diff.XXXXXX")"
+          trap 'rm -f "$DIFF_FILE"' EXIT
+          git diff --no-renames --name-only -z "${ACTUAL_BASE}...${ACTUAL_HEAD}" > "$DIFF_FILE"
+
           TOUCHED_EVALS=0
-          TOUCHED_BIZ=0
-          while IFS= read -r path; do
+          TOUCHED_NON_EVALS=0
+          while IFS= read -r -d '' path; do
             case "$path" in
               evals/*) TOUCHED_EVALS=1 ;;
-              pkg/*|internal/*|cmd/*|web/*) TOUCHED_BIZ=1 ;;
+              *) TOUCHED_NON_EVALS=1 ;;
             esac
-          done <<< "$CHANGED"
+          done < "$DIFF_FILE"
 
-          if [ "$TOUCHED_EVALS" -eq 1 ] && [ "$TOUCHED_BIZ" -eq 1 ]; then
-            echo "::error::Hard Lock 2 violated: PR must not modify evals/** and business code (pkg/, internal/, cmd/, web/) together. Split into separate PRs."
+          if [ "$TOUCHED_EVALS" -eq 1 ] && [ "$TOUCHED_NON_EVALS" -eq 1 ]; then
+            echo "::error::Hard Lock 2 violated: PRs touching evals/** must not modify any file outside evals/**. Split into a pure evals/ PR."
             exit 1
           fi
 
           if [ "$TOUCHED_EVALS" -eq 1 ]; then
             echo "mode=pr_evals_against_base_bin" >> "$GITHUB_OUTPUT"
-            echo "Eval Guard: pure evals/ PR detected (verifying PR evals/acceptance against base eri binary)."
+            echo "Eval Guard: pure evals/ PR detected (verifying PR evals/acceptance against actual base ${ACTUAL_BASE} eri binary)."
           else
             echo "mode=base_evals_against_pr_bin" >> "$GITHUB_OUTPUT"
-            echo "Eval Guard: non-evals PR detected (Hard Lock 1: verifying PR eri binary against sealed base evals/acceptance)."
+            echo "Eval Guard: non-evals PR detected (Hard Lock 1: verifying PR eri binary against sealed base ${ACTUAL_BASE} evals/acceptance)."
           fi
       - name: Run black-box acceptance (Hard Lock 1)
         shell: bash
         env:
           EVAL_MODE: ${{ steps.guard.outputs.mode || 'main_self' }}
-          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          BASE_SHA: ${{ steps.guard.outputs.base_sha }}
         run: |
           set -euo pipefail
           EVAL_BIN="${RUNNER_TEMP:-/tmp}/eri-eval"
+          BASE_WT=""
+          TEST_JSON="$(mktemp "${RUNNER_TEMP:-/tmp}/eval-test.XXXXXX.json")"
+          trap 'rm -f "$TEST_JSON"; [ -n "$BASE_WT" ] && (git worktree remove --force "$BASE_WT" 2>/dev/null || rm -rf "$BASE_WT")' EXIT
+
+          commit_has_acceptance() {
+            local sha="$1"
+            local tree_files
+            tree_files=$(git ls-tree -r --name-only "$sha" -- evals/acceptance)
+            grep -qE '\.go$' <<< "$tree_files"
+          }
+
+          worktree_has_acceptance() {
+            [ -d evals/acceptance ] && [ -n "$(find evals/acceptance -name '*.go' -print -quit)" ]
+          }
 
           case "$EVAL_MODE" in
             base_evals_against_pr_bin)
@@ -164,24 +186,31 @@ jobs:
               if git cat-file -e "${BASE_SHA}:evals" 2>/dev/null; then
                 git checkout "${BASE_SHA}" -- evals
               fi
-              if [ ! -d evals/acceptance ] || [ -z "$(find evals/acceptance -name '*.go' -print -quit)" ]; then
-                echo "No Go acceptance tests found in base (${BASE_SHA}) evals/acceptance; skipping."
+              if ! worktree_has_acceptance; then
+                echo "No Go acceptance tests found in actual base (${BASE_SHA}) evals/acceptance; skipping."
                 exit 0
               fi
               CGO_ENABLED=0 go build -o "$EVAL_BIN" ./cmd/eri
               ;;
             pr_evals_against_base_bin)
-              if [ ! -d evals/acceptance ] || [ -z "$(find evals/acceptance -name '*.go' -print -quit)" ]; then
-                echo "No Go acceptance tests found in PR evals/acceptance; skipping."
+              if ! worktree_has_acceptance; then
+                if commit_has_acceptance "${BASE_SHA}"; then
+                  echo "::error::evals/acceptance already exists on base (${BASE_SHA}); PR must not empty the acceptance suite."
+                  exit 1
+                fi
+                echo "No Go acceptance tests found in base or PR evals/acceptance; skipping."
                 exit 0
               fi
               BASE_WT="$(mktemp -d "${RUNNER_TEMP:-/tmp}/eri-base.XXXXXX")"
-              trap 'git worktree remove --force "$BASE_WT" 2>/dev/null || rm -rf "$BASE_WT"' EXIT
               git worktree add --detach "$BASE_WT" "${BASE_SHA}"
               (cd "$BASE_WT" && CGO_ENABLED=0 go build -o "$EVAL_BIN" ./cmd/eri)
               ;;
             main_self)
-              if [ ! -d evals/acceptance ] || [ -z "$(find evals/acceptance -name '*.go' -print -quit)" ]; then
+              if ! worktree_has_acceptance; then
+                if git rev-parse --verify HEAD~1 >/dev/null 2>&1 && commit_has_acceptance HEAD~1; then
+                  echo "::error::evals/acceptance existed on HEAD~1; main must not empty the acceptance suite."
+                  exit 1
+                fi
                 echo "No Go acceptance tests found in evals/acceptance; skipping."
                 exit 0
               fi
@@ -193,4 +222,36 @@ jobs:
               ;;
           esac
 
-          ERI_EVAL_BIN="$EVAL_BIN" ERI_EVAL_TARGET="" go test -tags eval -count=1 -v ./evals/acceptance/...
+          set +e
+          CGO_ENABLED=0 ERI_EVAL_BIN="$EVAL_BIN" ERI_EVAL_TARGET="" go test -json -tags eval -count=1 -v ./evals/acceptance/... > "$TEST_JSON"
+          TEST_RC=$?
+          set -e
+
+          python3 - "$TEST_JSON" "$TEST_RC" <<'PY'
+          import json, sys
+
+          path, rc = sys.argv[1], int(sys.argv[2])
+          passed = []
+          with open(path, "r", encoding="utf-8") as f:
+              for line in f:
+                  line = line.strip()
+                  if not line:
+                      continue
+                  try:
+                      ev = json.loads(line)
+                  except json.JSONDecodeError:
+                      print(line)
+                      continue
+                  if "Output" in ev:
+                      sys.stdout.write(ev["Output"])
+                  test_name = ev.get("Test", "")
+                  if ev.get("Action") == "pass" and test_name and "/" not in test_name:
+                      passed.append(test_name)
+
+          if rc != 0:
+              sys.exit(rc)
+          if not passed:
+              print("::error::Black-box acceptance passed zero Test* cases ([no test files] or all skipped). At least one required test must pass.", file=sys.stderr)
+              sys.exit(1)
+          print(f"Black-box acceptance verified: {len(passed)} required test(s) passed.")
+          PY

@@ -14,10 +14,14 @@ import (
 
 const modulePath = "github.com/wax0629/eri"
 
-var checkTagSets = []string{"e2e", "eval", "eval_agent"}
+var checkTagSets = []string{"", "e2e", "eval", "eval_agent", "race", "eval,race", "eval_agent,race"}
 
 type goListPkg struct {
 	ImportPath   string   `json:"ImportPath"`
+	Name         string   `json:"Name"`
+	ForTest      string   `json:"ForTest"`
+	Standard     bool     `json:"Standard"`
+	CgoFiles     []string `json:"CgoFiles"`
 	Imports      []string `json:"Imports"`
 	TestImports  []string `json:"TestImports"`
 	XTestImports []string `json:"XTestImports"`
@@ -44,20 +48,39 @@ func runInDir(dir, mod string, w io.Writer) error {
 	seenViolations := make(map[string]struct{})
 	var violations []string
 
+	addViolation := func(v string) {
+		if _, dup := seenViolations[v]; dup {
+			return
+		}
+		seenViolations[v] = struct{}{}
+		violations = append(violations, v)
+	}
+
 	for _, tags := range checkTagSets {
 		pkgs, err := listPackages(dir, tags)
 		if err != nil {
 			return err
 		}
+		var evalPkgs []string
 		for _, p := range pkgs {
 			seenPkgs[p.ImportPath] = struct{}{}
+			if rel, ok := trimModule(mod, p.ImportPath); ok && hasPrefixDir(rel, "evals") {
+				evalPkgs = append(evalPkgs, p.ImportPath)
+			}
 		}
 		for _, v := range validatePackages(mod, pkgs) {
-			if _, dup := seenViolations[v]; dup {
-				continue
-			}
-			seenViolations[v] = struct{}{}
-			violations = append(violations, v)
+			addViolation(v)
+		}
+		if len(evalPkgs) == 0 {
+			continue
+		}
+		depPkgs, err := listEvalDeps(dir, tags, evalPkgs)
+		if err != nil {
+			addViolation("  - " + err.Error())
+			continue
+		}
+		for _, v := range validateEvalClosure(mod, depPkgs) {
+			addViolation(v)
 		}
 	}
 
@@ -65,20 +88,71 @@ func runInDir(dir, mod string, w io.Writer) error {
 		return errors.New(strings.Join(violations, "\n"))
 	}
 
-	_, _ = fmt.Fprintf(w, "checkdeps: OK (%d packages verified across tags %v)\n", len(seenPkgs), checkTagSets)
+	_, _ = fmt.Fprintf(w, "checkdeps: OK (%d packages verified across %d tag sets)\n", len(seenPkgs), len(checkTagSets))
 	return nil
 }
 
 func listPackages(dir, tags string) ([]goListPkg, error) {
-	cmd := exec.Command("go", "list", "-json", "-tags="+tags, "./...")
+	args := []string{"list", "-json"}
+	if tags != "" {
+		args = append(args, "-tags="+tags)
+	}
+	args = append(args, "./...")
+	cmd := exec.Command("go", args...)
 	cmd.Dir = dir
 	var stdout, stderr bytes.Buffer
 	cmd.Stdout = &stdout
 	cmd.Stderr = &stderr
 	if err := cmd.Run(); err != nil {
-		return nil, fmt.Errorf("go list -json -tags=%s ./... failed: %w\n%s", tags, err, stderr.String())
+		return nil, fmt.Errorf("go %s failed: %w\n%s", strings.Join(args, " "), err, stderr.String())
 	}
 	return decodePackages(&stdout)
+}
+
+// listEvalDeps resolves the full transitive test/runtime dependency closure of evals/... under CGO_ENABLED=0
+// so explicit imports into testdata/ or transitive CGO external packages cannot bypass checkdeps.
+func listEvalDeps(dir, tags string, evalPkgs []string) ([]goListPkg, error) {
+	args := []string{"list", "-deps", "-test", "-json"}
+	if tags != "" {
+		args = append(args, "-tags="+tags)
+	}
+	args = append(args, evalPkgs...)
+	cmd := exec.Command("go", args...)
+	cmd.Dir = dir
+	cmd.Env = append(os.Environ(), "CGO_ENABLED=0")
+	var stdout, stderr bytes.Buffer
+	cmd.Stdout = &stdout
+	cmd.Stderr = &stderr
+	if err := cmd.Run(); err != nil {
+		return nil, fmt.Errorf("evals zero-CGO dependency check (go %s) failed: %w\n%s", strings.Join(args, " "), err, stderr.String())
+	}
+	return decodePackages(&stdout)
+}
+
+func validateEvalClosure(mod string, pkgs []goListPkg) []string {
+	var violations []string
+	for _, p := range pkgs {
+		if p.Standard {
+			continue
+		}
+		ownerPath := p.ImportPath
+		if p.ForTest != "" {
+			ownerPath = p.ForTest
+		} else if p.Name == "main" && strings.HasSuffix(ownerPath, ".test") {
+			ownerPath = strings.TrimSuffix(ownerPath, ".test")
+		}
+
+		if reason, bad := forbiddenExternalImports[ownerPath]; bad {
+			violations = append(violations, fmt.Sprintf("  - evals transitive dependency %q: %s", ownerPath, reason))
+		}
+		if len(p.CgoFiles) > 0 {
+			violations = append(violations, fmt.Sprintf("  - evals transitive dependency %s uses CGO (%s): zero-CGO invariant", ownerPath, strings.Join(p.CgoFiles, ", ")))
+		}
+		if rel, ok := trimModule(mod, ownerPath); ok && !hasPrefixDir(rel, "evals") {
+			violations = append(violations, fmt.Sprintf("  - evals transitive dependency -> %s: evals/ must remain black-box (only evals/..., stdlib, or pure-Go external modules allowed)", rel))
+		}
+	}
+	return violations
 }
 
 func decodePackages(r io.Reader) ([]goListPkg, error) {

@@ -164,25 +164,28 @@ tasks:
       TARGET: '{{.TARGET | default ""}}'
     cmds:
       - |
-        has_go=0
-        for f in evals/acceptance/*.go evals/acceptance/*/*.go; do
-          if [ -f "$f" ]; then
-            has_go=1
-            break
-          fi
-        done
-        if [ "$has_go" -eq 0 ]; then
+        has_go_files() {
+          for entry in "$1"/*; do
+            if [ -f "$entry" ]; then
+              case "$entry" in *.go) return 0 ;; esac
+            elif [ -d "$entry" ] && [ ! -L "$entry" ]; then
+              has_go_files "$entry" && return 0
+            fi
+          done
+          return 1
+        }
+        if [ ! -d evals/acceptance ] || ! has_go_files evals/acceptance; then
           printf '==> [eval:acceptance] 尚未发现 evals/acceptance 考题，跳过执行（待纯 evals/ 考卷 PR 落地）\n'
           exit 0
         fi
         if [ -n '{{.TARGET}}' ]; then
-          printf '==> [eval:acceptance] 运行 required + target:%s 离线黑盒验收 (-tags eval)...\n' '{{.TARGET}}'
+          printf '==> [eval:acceptance] 运行 required + target:%s 离线黑盒验收 (-tags eval, CGO_ENABLED=0)...\n' '{{.TARGET}}'
         else
-          printf '==> [eval:acceptance] 运行 required 离线黑盒验收 (-tags eval)...\n'
+          printf '==> [eval:acceptance] 运行 required 离线黑盒验收 (-tags eval, CGO_ENABLED=0)...\n'
         fi
-        if ! ERI_EVAL_TARGET='{{.TARGET}}' go test -tags eval -count=1 -v ./evals/acceptance/...; then
+        if ! CGO_ENABLED=0 ERI_EVAL_TARGET='{{.TARGET}}' go test -tags eval -count=1 -v ./evals/acceptance/...; then
           printf '\n✖ [eval:acceptance] 离线黑盒验收未通过（详见上方 FAIL 用例）\n' >&2
-          printf '  HINT: 单跑失败用例：ERI_EVAL_TARGET=%s go test -tags eval -count=1 -v -run <TestName> ./evals/acceptance/...\n\n' '{{.TARGET}}' >&2
+          printf '  HINT: 单跑失败用例：CGO_ENABLED=0 ERI_EVAL_TARGET=%s go test -tags eval -count=1 -v -run <TestName> ./evals/acceptance/...\n\n' '{{.TARGET}}' >&2
           exit 1
         fi
 
@@ -190,14 +193,17 @@ tasks:
     desc: 按需运行真模型 Agent Eval（-tags eval_agent，支持 -- --model/--k/--case/--budget）
     cmds:
       - |
-        has_go=0
-        for f in evals/agent/*.go evals/agent/*/*.go; do
-          if [ -f "$f" ]; then
-            has_go=1
-            break
-          fi
-        done
-        if [ "$has_go" -eq 0 ]; then
+        has_go_files() {
+          for entry in "$1"/*; do
+            if [ -f "$entry" ]; then
+              case "$entry" in *.go) return 0 ;; esac
+            elif [ -d "$entry" ] && [ ! -L "$entry" ]; then
+              has_go_files "$entry" && return 0
+            fi
+          done
+          return 1
+        }
+        if [ ! -d evals/agent ] || ! has_go_files evals/agent; then
           printf '==> [eval:agent] 尚未发现 evals/agent 真模型 Eval Runner，跳过执行（待纯 evals/ PR 落地）\n'
           exit 0
         fi
