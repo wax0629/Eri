@@ -243,11 +243,11 @@ func TestA4_SyntheticMsgAnd2D(t *testing.T) {
 	t.Run("two_level_compaction_three_position_fork_handoff_and_telemetry", func(t *testing.T) {
 		const bodySecretProbe = "sk-bodyprobe12345678"
 		llm := harness.NewMockLLM(t)
-		// W=20000, MaxOutput=1024 fixes T2=min(W-R_out-B_safe, 0.75*W)=15000 and T1=0.80*T2=12000.
+		// W=100000, MaxOutput=4096 keeps T2=75000 and T1=60000 for any B_safe<=20904.
 		home := harness.NewIsolatedHome(t, harness.HomeConfig{
 			BaseURL:       llm.URL,
-			ContextWindow: 20000,
-			MaxOutput:     1024,
+			ContextWindow: 100000,
+			MaxOutput:     4096,
 		})
 		srv := harness.StartServer(t, home)
 		sessID := srv.CreateSession(t, home.ModelRef)
@@ -265,8 +265,8 @@ func TestA4_SyntheticMsgAnd2D(t *testing.T) {
 
 		reqStart := len(llm.Requests())
 		llm.Enqueue(
-			harness.ScriptStep{ToolCalls: []harness.MockToolCall{{ID: "call_early_alpha", Name: "bash", Args: map[string]any{"command": "cat early_alpha.txt"}}}, PromptTokens: 3000},
-			harness.ScriptStep{Text: "Recorded early alpha.", PromptTokens: 5000},
+			harness.ScriptStep{ToolCalls: []harness.MockToolCall{{ID: "call_early_alpha", Name: "bash", Args: map[string]any{"command": "cat early_alpha.txt"}}}, PromptTokens: 12000},
+			harness.ScriptStep{Text: "Recorded early alpha.", PromptTokens: 16000},
 		)
 		run1, acts1 := srv.SendAndWaitRun(t, sessID, "Honor CONSTRAINT_KEEP_ALPHA_01 and read early_alpha.txt", 20*time.Second)
 		if run1.Status != "completed" || len(acts1) != 1 {
@@ -274,22 +274,44 @@ func TestA4_SyntheticMsgAnd2D(t *testing.T) {
 		}
 		trackCalls(reqStart, sessID, "main")
 
-		// Push usage anchor into (T1=12000, T2=15000) to trigger Level 1 masking without Level 2 summary call.
+		msgsAfterTurn1 := srv.ListMessages(t, sessID)
+		if len(msgsAfterTurn1) < 3 {
+			t.Fatalf("expected >= 3 messages after turn1, got %d", len(msgsAfterTurn1))
+		}
+		// Sample before BETA_BEFORE_C1 and tail buffers so seqPreCompact < cut_seq_1 holds under #199 ForkHook (<= up_to_seq).
+		seqPreCompact := msgsAfterTurn1[len(msgsAfterTurn1)-1].Seq
+		toolSplitSeq := findToolUseSeq(t, msgsAfterTurn1)
+
+		// Add substantial compactable prose plus trailing buffer turns, pushing usage into (T1=60000, T2=75000).
 		for _, turn := range []struct {
 			msg    string
+			reply  string
 			tokens int
 		}{
-			{msg: "Keep working buffer 1.", tokens: 9000},
-			{msg: "Keep working buffer 2.", tokens: 13200},
+			{
+				msg:    "Record BETA_BEFORE_C1 context:\n" + strings.Repeat("beta-context-record-0123456789abcdef-detail-line\n", 90),
+				reply:  "Ack BETA_BEFORE_C1:\n" + strings.Repeat("beta-summary-ack-0123456789abcdef-retained-line\n", 75),
+				tokens: 32000,
+			},
+			{
+				msg:    "Keep working buffer C1-1:\n" + strings.Repeat("c1-working-buffer-one-0123456789abcdef\n", 60),
+				reply:  "Ack buffer C1-1:\n" + strings.Repeat("c1-buffer-one-reply-0123456789abcdef\n", 40),
+				tokens: 48000,
+			},
+			{
+				msg:    "Keep working buffer C1-2:\n" + strings.Repeat("c1-working-buffer-two-0123456789abcdef\n", 60),
+				reply:  "Ack buffer C1-2:\n" + strings.Repeat("c1-buffer-two-reply-0123456789abcdef\n", 40),
+				tokens: 66000,
+			},
 		} {
 			reqStart = len(llm.Requests())
-			llm.Enqueue(harness.ScriptStep{Text: "Ack " + turn.msg, PromptTokens: turn.tokens})
+			llm.Enqueue(harness.ScriptStep{Text: turn.reply, PromptTokens: turn.tokens})
 			_, _ = srv.SendAndWaitRun(t, sessID, turn.msg, 20*time.Second)
 			trackCalls(reqStart, sessID, "main")
 		}
 
 		reqStart = len(llm.Requests())
-		llm.Enqueue(harness.ScriptStep{Text: "Observed Level 1 masking.", PromptTokens: 11000})
+		llm.Enqueue(harness.ScriptStep{Text: "Observed Level 1 masking.", PromptTokens: 58000})
 		_, _ = srv.SendAndWaitRun(t, sessID, "Verify Level 1 masking active", 20*time.Second)
 		if reqs := llm.Requests()[reqStart:]; len(reqs) != 1 {
 			t.Errorf("Level 1 masking turn issued %d LLM call(s), want 1 (zero summary call)", len(reqs))
@@ -298,16 +320,10 @@ func TestA4_SyntheticMsgAnd2D(t *testing.T) {
 		}
 		trackCalls(reqStart, sessID, "main")
 
-		msgsBeforeC1 := srv.ListMessages(t, sessID)
-		if len(msgsBeforeC1) < 3 {
-			t.Fatalf("expected >= 3 messages after turn1, got %d", len(msgsBeforeC1))
-		}
-		seqPreCompact := msgsBeforeC1[len(msgsBeforeC1)-1].Seq
-		toolSplitSeq := findToolUseSeq(t, msgsBeforeC1)
 		snapBeforeC1 := snapshotMessagesFromDB(t, home.HomeDir, sessID)
 
 		reqStart = len(llm.Requests())
-		llm.Enqueue(harness.ScriptStep{Text: "## Goal\nKeep CONSTRAINT_KEEP_ALPHA_01.\n## Summary\nCOMPACTION_SUMMARY_V1", PromptTokens: 2000})
+		llm.Enqueue(harness.ScriptStep{Text: "## Goal\nKeep CONSTRAINT_KEEP_ALPHA_01.\n## Summary\nCOMPACTION_SUMMARY_V1", PromptTokens: 8000})
 		if st, raw := srv.DoJSON(t, http.MethodPost, "/api/sessions/"+sessID+"/compact", map[string]any{}, nil); st < 200 || st >= 300 {
 			llm.ClearPending()
 			t.Errorf("first POST /compact status=%d body=%s, want 2xx (Slice 2D gap)", st, string(raw))
@@ -320,8 +336,8 @@ func TestA4_SyntheticMsgAnd2D(t *testing.T) {
 
 		reqStart = len(llm.Requests())
 		llm.Enqueue(
-			harness.ScriptStep{ToolCalls: []harness.MockToolCall{{ID: "call_mid_gamma", Name: "bash", Args: map[string]any{"command": "cat mid_gamma.txt"}}}, PromptTokens: 4000},
-			harness.ScriptStep{Text: "Recorded mid gamma.", PromptTokens: 6000},
+			harness.ScriptStep{ToolCalls: []harness.MockToolCall{{ID: "call_mid_gamma", Name: "bash", Args: map[string]any{"command": "cat mid_gamma.txt"}}}, PromptTokens: 12000},
+			harness.ScriptStep{Text: "Recorded mid gamma.", PromptTokens: 18000},
 		)
 		run2, _ := srv.SendAndWaitRun(t, sessID, "Remember MID_CANARY_BETWEEN_COMPACTIONS and read mid_gamma.txt", 20*time.Second)
 		if run2.Status != "completed" {
@@ -332,12 +348,46 @@ func TestA4_SyntheticMsgAnd2D(t *testing.T) {
 		}
 		trackCalls(reqStart, sessID, "main")
 
-		msgsBeforeC2 := srv.ListMessages(t, sessID)
-		seqBetweenCompactions := msgsBeforeC2[len(msgsBeforeC2)-1].Seq
+		msgsAfterMid := srv.ListMessages(t, sessID)
+		// Sample before DELTA_BEFORE_C2 and C2 tail buffers so cut_seq_1 < seqBetweenCompactions < cut_seq_2 holds.
+		seqBetweenCompactions := msgsAfterMid[len(msgsAfterMid)-1].Seq
+
+		for _, turn := range []struct {
+			msg    string
+			reply  string
+			tokens int
+		}{
+			{
+				msg:    "Record DELTA_BEFORE_C2 context:\n" + strings.Repeat("delta-context-record-0123456789abcdef-detail-line\n", 90),
+				reply:  "Ack DELTA_BEFORE_C2:\n" + strings.Repeat("delta-summary-ack-0123456789abcdef-retained-line\n", 75),
+				tokens: 28000,
+			},
+			{
+				msg:    "Keep working buffer C2-1:\n" + strings.Repeat("c2-working-buffer-one-0123456789abcdef\n", 60),
+				reply:  "Ack buffer C2-1:\n" + strings.Repeat("c2-buffer-one-reply-0123456789abcdef\n", 40),
+				tokens: 34000,
+			},
+			{
+				msg:    "Keep working buffer C2-2:\n" + strings.Repeat("c2-working-buffer-two-0123456789abcdef\n", 60),
+				reply:  "Ack buffer C2-2:\n" + strings.Repeat("c2-buffer-two-reply-0123456789abcdef\n", 40),
+				tokens: 40000,
+			},
+			{
+				msg:    "Keep working buffer C2-3.",
+				reply:  "Ack buffer C2-3.",
+				tokens: 42000,
+			},
+		} {
+			reqStart = len(llm.Requests())
+			llm.Enqueue(harness.ScriptStep{Text: turn.reply, PromptTokens: turn.tokens})
+			_, _ = srv.SendAndWaitRun(t, sessID, turn.msg, 20*time.Second)
+			trackCalls(reqStart, sessID, "main")
+		}
+
 		snapBeforeC2 := snapshotMessagesFromDB(t, home.HomeDir, sessID)
 
 		reqStart = len(llm.Requests())
-		llm.Enqueue(harness.ScriptStep{Text: "## Goal\nKeep CONSTRAINT_KEEP_ALPHA_01.\n## Summary\nCOMPACTION_SUMMARY_V2 preserving MID_CANARY_BETWEEN_COMPACTIONS", PromptTokens: 2100})
+		llm.Enqueue(harness.ScriptStep{Text: "## Goal\nKeep CONSTRAINT_KEEP_ALPHA_01.\n## Summary\nCOMPACTION_SUMMARY_V2 preserving MID_CANARY_BETWEEN_COMPACTIONS", PromptTokens: 8200})
 		if st, raw := srv.DoJSON(t, http.MethodPost, "/api/sessions/"+sessID+"/compact", map[string]any{}, nil); st < 200 || st >= 300 {
 			llm.ClearPending()
 			t.Errorf("second POST /compact status=%d body=%s, want 2xx (Slice 2D gap)", st, string(raw))
@@ -349,7 +399,7 @@ func TestA4_SyntheticMsgAnd2D(t *testing.T) {
 		assertMessagesDBPrefixImmutable(t, snapBeforeC2, snapshotMessagesFromDB(t, home.HomeDir, sessID))
 
 		reqStart = len(llm.Requests())
-		llm.Enqueue(harness.ScriptStep{Text: "Acknowledged post-C2 canary.", PromptTokens: 2500})
+		llm.Enqueue(harness.ScriptStep{Text: "Acknowledged post-C2 canary.", PromptTokens: 9000})
 		_, _ = srv.SendAndWaitRun(t, sessID, "Record POST_C2_SECRET_CANARY with probe "+bodySecretProbe, 20*time.Second)
 		if reqs := llm.Requests()[reqStart:]; len(reqs) == 0 || !bytes.Contains(reqs[0].Body, []byte("COMPACTION_SUMMARY_V2")) || bytes.Contains(reqs[0].Body, []byte("MID_GAMMA_START")) {
 			t.Errorf("post-compact#2 wire request did not advance watermark to summary V2 or still included compacted mid_gamma payload")
@@ -373,13 +423,13 @@ func TestA4_SyntheticMsgAnd2D(t *testing.T) {
 				name:        "before_compaction_1",
 				upToSeq:     seqPreCompact,
 				mustContain: []string{"CONSTRAINT_KEEP_ALPHA_01"},
-				mustOmit:    []string{"COMPACTION_SUMMARY_V1", "COMPACTION_SUMMARY_V2", "MID_CANARY_BETWEEN_COMPACTIONS", "POST_C2_SECRET_CANARY"},
+				mustOmit:    []string{"BETA_BEFORE_C1", "COMPACTION_SUMMARY_V1", "COMPACTION_SUMMARY_V2", "MID_CANARY_BETWEEN_COMPACTIONS", "POST_C2_SECRET_CANARY"},
 			},
 			{
 				name:        "between_compaction_1_and_2",
 				upToSeq:     seqBetweenCompactions,
 				mustContain: []string{"COMPACTION_SUMMARY_V1", "MID_CANARY_BETWEEN_COMPACTIONS"},
-				mustOmit:    []string{"COMPACTION_SUMMARY_V2", "POST_C2_SECRET_CANARY"},
+				mustOmit:    []string{"DELTA_BEFORE_C2", "COMPACTION_SUMMARY_V2", "POST_C2_SECRET_CANARY"},
 			},
 			{
 				name:        "after_compaction_2",
@@ -577,10 +627,12 @@ func assertMessageSourceContract(t *testing.T, label string, meta map[string]any
 func produceExactActionOutput(t *testing.T, srv *harness.Server, llm *harness.MockLLM, sessID string, home *harness.Home, targetBytes int) (harness.ActionDTO, []byte) {
 	t.Helper()
 	fileName := fmt.Sprintf("exact_%d.txt", targetBytes)
-	writeWorkFile(t, home.WorkDir, fileName, buildExactPayload(targetBytes, 240))
-	for attempt := 0; attempt < 4; attempt++ {
+	curLen := max(240, targetBytes-220)
+	writeWorkFile(t, home.WorkDir, fileName, buildExactPayload(targetBytes, curLen))
+	seenLens := map[int]int{curLen: 1}
+	for attempt := 0; attempt < 8; attempt++ {
 		llm.Enqueue(
-			harness.ScriptStep{ToolCalls: []harness.MockToolCall{{ID: fmt.Sprintf("call_%d_%d", targetBytes, attempt), Name: "bash", Args: map[string]any{"command": "cat " + fileName}}}},
+			harness.ScriptStep{ToolCalls: []harness.MockToolCall{{ID: fmt.Sprintf("call_%d_%d", targetBytes, attempt), Name: "bash", Args: map[string]any{"command": "sh -c 'sleep 0.03 && cat " + fileName + "'"}}}},
 			harness.ScriptStep{Text: fmt.Sprintf("Captured %d.", targetBytes)},
 		)
 		run, acts := srv.SendAndWaitRun(t, sessID, fmt.Sprintf("produce %d bytes attempt %d", targetBytes, attempt), 20*time.Second)
@@ -588,21 +640,23 @@ func produceExactActionOutput(t *testing.T, srv *harness.Server, llm *harness.Mo
 			t.Fatalf("produce %d bytes run=%s actions=%d", targetBytes, run.Status, len(acts))
 		}
 		orig := readPersistedActionOutput(t, home.HomeDir, acts[0])
-		if len(orig) == targetBytes {
+		delta := targetBytes - len(orig)
+		if delta == 0 {
 			return acts[0], orig
 		}
-		// Recalibrate payload by exact delta so bash wrapper header + payload hits targetBytes without ProcessManager truncation.
-		curFile, err := os.ReadFile(filepath.Join(home.WorkDir, fileName))
-		if err != nil {
-			t.Fatalf("read %s: %v", fileName, err)
+		// Recalibrate by exact delta; hold length once on +-1B oscillation from duration_ms digit-width jitter.
+		nextLen := curLen + delta
+		if nextLen < 64 {
+			t.Fatalf("calibrated payload length %d too small for target %d", nextLen, targetBytes)
 		}
-		nextPayloadLen := len(curFile) + (targetBytes - len(orig))
-		if nextPayloadLen < 64 {
-			t.Fatalf("calibrated payload length %d too small for target %d", nextPayloadLen, targetBytes)
+		if (delta == 1 || delta == -1) && seenLens[nextLen] > 0 && seenLens[curLen] < 2 {
+			nextLen = curLen
 		}
-		writeWorkFile(t, home.WorkDir, fileName, buildExactPayload(targetBytes, nextPayloadLen))
+		curLen = nextLen
+		seenLens[curLen]++
+		writeWorkFile(t, home.WorkDir, fileName, buildExactPayload(targetBytes, curLen))
 	}
-	t.Fatalf("failed to converge exact persisted action output size=%d after 4 attempts", targetBytes)
+	t.Fatalf("failed to converge exact persisted action output size=%d after 8 attempts", targetBytes)
 	return harness.ActionDTO{}, nil
 }
 
@@ -829,6 +883,9 @@ func verifyTelemetryFullReconstruction(
 			}
 			if expected[i].Purpose == "compaction" && c.purpose != "compaction" {
 				t.Errorf("call[%d] purpose=%q, want compaction", i, c.purpose)
+			}
+			if expected[i].Purpose == "handoff" && c.purpose != "handoff" && c.purpose != "compaction" {
+				t.Errorf("call[%d] purpose=%q, want handoff or compaction", i, c.purpose)
 			}
 			if expected[i].Purpose == "main" && c.purpose != "main" {
 				t.Errorf("call[%d] purpose=%q, want main", i, c.purpose)

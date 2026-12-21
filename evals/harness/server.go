@@ -158,7 +158,9 @@ func (s *Server) Stop() {
 	}
 	s.stopOnce.Do(func() {
 		if s.cmd != nil && s.cmd.Process != nil {
-			_ = s.cmd.Process.Signal(os.Interrupt)
+			if err := s.cmd.Process.Signal(os.Interrupt); err != nil {
+				_ = s.cmd.Process.Kill()
+			}
 			select {
 			case <-s.doneCh:
 			case <-time.After(5 * time.Second):
