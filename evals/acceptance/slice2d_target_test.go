@@ -243,30 +243,45 @@ func TestA4_SyntheticMsgAnd2D(t *testing.T) {
 	t.Run("two_level_compaction_three_position_fork_handoff_and_telemetry", func(t *testing.T) {
 		const bodySecretProbe = "sk-bodyprobe12345678"
 		llm := harness.NewMockLLM(t)
-		// W=100000, MaxOutput=4096 keeps T2=75000 and T1=60000 for any B_safe<=20904.
+		// W=32000, MaxOutput=4096 => R_out=4096, B_safe=min(20000,W/8)=4000, T1=T2=23904 (T1 tail=5976, T2 tail=4780).
 		home := harness.NewIsolatedHome(t, harness.HomeConfig{
 			BaseURL:       llm.URL,
-			ContextWindow: 100000,
+			ContextWindow: 32000,
 			MaxOutput:     4096,
 		})
 		srv := harness.StartServer(t, home)
 		sessID := srv.CreateSession(t, home.ModelRef)
 		srv.BindSessionWorkspace(t, sessID, home.WorkDir)
+		emptySessID := srv.CreateSession(t, home.ModelRef)
 
-		writeWorkFile(t, home.WorkDir, "early_alpha.txt", "EARLY_ALPHA_START\n"+strings.Repeat("alpha-evidence-line-0123456789abcdef\n", 140)+"EARLY_ALPHA_END\n")
+		writeWorkFile(t, home.WorkDir, "early_alpha.txt", "EARLY_ALPHA_START\n"+strings.Repeat("alpha-evidence-line-0123456789abcdef\n", 800)+"EARLY_ALPHA_END\n")
 		writeWorkFile(t, home.WorkDir, "mid_gamma.txt", "MID_GAMMA_START\n"+strings.Repeat("gamma-evidence-line-0123456789abcdef\n", 140)+"MID_GAMMA_END\n")
+		writeWorkFile(t, home.WorkDir, "handoff_ws.txt", "HANDOFF_WORKSPACE_INHERITED_OK\n")
 
-		var expectedCalls []expectedTelemetryCall
+		var (
+			capturedReqs  []harness.RecordedRequest
+			expectedCalls []expectedTelemetryCall
+		)
 		trackCalls := func(before int, sessionID, purpose string) {
-			for i := before; i < len(llm.Requests()); i++ {
+			reqs := llm.Requests()
+			for i := before; i < len(reqs); i++ {
+				capturedReqs = append(capturedReqs, reqs[i])
 				expectedCalls = append(expectedCalls, expectedTelemetryCall{SessionID: sessionID, Purpose: purpose})
 			}
 		}
 
 		reqStart := len(llm.Requests())
+		var emptyCompact compactResponse
+		if st, raw := srv.DoJSON(t, http.MethodPost, "/api/sessions/"+emptySessID+"/compact", map[string]any{}, &emptyCompact); st != http.StatusOK || emptyCompact.Compacted || emptyCompact.Reason != "nothing_to_compact" {
+			t.Errorf("empty session POST /compact status=%d compacted=%v reason=%q body=%s, want 200 compacted=false reason=nothing_to_compact", st, emptyCompact.Compacted, emptyCompact.Reason, string(raw))
+		} else if len(llm.Requests()) != reqStart {
+			t.Errorf("empty session POST /compact unexpectedly invoked %d LLM call(s)", len(llm.Requests())-reqStart)
+		}
+
+		reqStart = len(llm.Requests())
 		llm.Enqueue(
-			harness.ScriptStep{ToolCalls: []harness.MockToolCall{{ID: "call_early_alpha", Name: "bash", Args: map[string]any{"command": "cat early_alpha.txt"}}}, PromptTokens: 12000},
-			harness.ScriptStep{Text: "Recorded early alpha.", PromptTokens: 16000},
+			harness.ScriptStep{ToolCalls: []harness.MockToolCall{{ID: "call_early_alpha", Name: "bash", Args: map[string]any{"command": "cat early_alpha.txt"}}}, PromptTokens: 6000},
+			harness.ScriptStep{Text: "Recorded early alpha.", PromptTokens: 12000},
 		)
 		run1, acts1 := srv.SendAndWaitRun(t, sessID, "Honor CONSTRAINT_KEEP_ALPHA_01 and read early_alpha.txt", 20*time.Second)
 		if run1.Status != "completed" || len(acts1) != 1 {
@@ -278,30 +293,30 @@ func TestA4_SyntheticMsgAnd2D(t *testing.T) {
 		if len(msgsAfterTurn1) < 3 {
 			t.Fatalf("expected >= 3 messages after turn1, got %d", len(msgsAfterTurn1))
 		}
-		// Sample before BETA_BEFORE_C1 and tail buffers so seqPreCompact < cut_seq_1 holds under #199 ForkHook (<= up_to_seq).
+		// Sample before BETA_BEFORE_C1 and tail buffers so seqPreCompact < cut_seq_1 holds under #199/#213 ForkHook.
 		seqPreCompact := msgsAfterTurn1[len(msgsAfterTurn1)-1].Seq
 		toolSplitSeq := findToolUseSeq(t, msgsAfterTurn1)
 
-		// Add substantial compactable prose plus trailing buffer turns, pushing usage into (T1=60000, T2=75000).
+		// Add >6K tokens of trailing history after early_alpha so it exits the 5976-token Tier 1 tail, then cross T1=T2=23904.
 		for _, turn := range []struct {
 			msg    string
 			reply  string
 			tokens int
 		}{
 			{
-				msg:    "Record BETA_BEFORE_C1 context:\n" + strings.Repeat("beta-context-record-0123456789abcdef-detail-line\n", 90),
-				reply:  "Ack BETA_BEFORE_C1:\n" + strings.Repeat("beta-summary-ack-0123456789abcdef-retained-line\n", 75),
-				tokens: 32000,
+				msg:    "Record BETA_BEFORE_C1 context:\n" + strings.Repeat("beta-context-record-0123456789abcdef-detail-line\n", 160),
+				reply:  "Ack BETA_BEFORE_C1:\n" + strings.Repeat("beta-summary-ack-0123456789abcdef-retained-line\n", 130),
+				tokens: 14000,
 			},
 			{
-				msg:    "Keep working buffer C1-1:\n" + strings.Repeat("c1-working-buffer-one-0123456789abcdef\n", 60),
-				reply:  "Ack buffer C1-1:\n" + strings.Repeat("c1-buffer-one-reply-0123456789abcdef\n", 40),
-				tokens: 48000,
+				msg:    "Keep working buffer C1-1:\n" + strings.Repeat("c1-working-buffer-one-0123456789abcdef\n", 160),
+				reply:  "Ack buffer C1-1:\n" + strings.Repeat("c1-buffer-one-reply-0123456789abcdef\n", 110),
+				tokens: 16000,
 			},
 			{
-				msg:    "Keep working buffer C1-2:\n" + strings.Repeat("c1-working-buffer-two-0123456789abcdef\n", 60),
-				reply:  "Ack buffer C1-2:\n" + strings.Repeat("c1-buffer-two-reply-0123456789abcdef\n", 40),
-				tokens: 66000,
+				msg:    "Keep working buffer C1-2:\n" + strings.Repeat("c1-working-buffer-two-0123456789abcdef\n", 260),
+				reply:  "Ack buffer C1-2.",
+				tokens: 25000,
 			},
 		} {
 			reqStart = len(llm.Requests())
@@ -310,34 +325,30 @@ func TestA4_SyntheticMsgAnd2D(t *testing.T) {
 			trackCalls(reqStart, sessID, "main")
 		}
 
+		snapBeforeL1 := snapshotMessagesFromDB(t, home.HomeDir, sessID)
 		reqStart = len(llm.Requests())
-		llm.Enqueue(harness.ScriptStep{Text: "Observed Level 1 masking.", PromptTokens: 58000})
+		llm.Enqueue(harness.ScriptStep{Text: "Observed Level 1 masking.", PromptTokens: 18000})
 		_, _ = srv.SendAndWaitRun(t, sessID, "Verify Level 1 masking active", 20*time.Second)
 		if reqs := llm.Requests()[reqStart:]; len(reqs) != 1 {
 			t.Errorf("Level 1 masking turn issued %d LLM call(s), want 1 (zero summary call)", len(reqs))
-		} else if bytes.Contains(reqs[0].Body, []byte("EARLY_ALPHA_START")) || !bytes.Contains(reqs[0].Body, []byte("blob://"+acts1[0].ID)) {
-			t.Errorf("Level 1 masking did not replace early tool payload with blob://%s placeholder", acts1[0].ID)
+		} else if bytes.Contains(reqs[0].Body, []byte("EARLY_ALPHA_START")) ||
+			!bytes.Contains(reqs[0].Body, []byte("blob://"+acts1[0].ID)) ||
+			!bytes.Contains(reqs[0].Body, []byte("status=ok")) {
+			t.Errorf("Level 1 masking did not replace early tool payload with status=ok + blob://%s placeholder", acts1[0].ID)
 		}
 		trackCalls(reqStart, sessID, "main")
+		assertMessagesDBPrefixImmutable(t, snapBeforeL1, snapshotMessagesFromDB(t, home.HomeDir, sessID))
 
 		snapBeforeC1 := snapshotMessagesFromDB(t, home.HomeDir, sessID)
-
 		reqStart = len(llm.Requests())
-		llm.Enqueue(harness.ScriptStep{Text: "## Goal\nKeep CONSTRAINT_KEEP_ALPHA_01.\n## Summary\nCOMPACTION_SUMMARY_V1", PromptTokens: 8000})
-		if st, raw := srv.DoJSON(t, http.MethodPost, "/api/sessions/"+sessID+"/compact", map[string]any{}, nil); st < 200 || st >= 300 {
-			llm.ClearPending()
-			t.Errorf("first POST /compact status=%d body=%s, want 2xx (Slice 2D gap)", st, string(raw))
-		} else if len(llm.Requests()) == reqStart {
-			llm.ClearPending()
-			t.Errorf("first POST /compact returned %d without invoking summary model", st)
-		}
+		runManualCompact(t, srv, llm, sessID, "first", "## Goal\nKeep CONSTRAINT_KEEP_ALPHA_01.\n## Summary\nCOMPACTION_SUMMARY_V1", 8000)
 		trackCalls(reqStart, sessID, "compaction")
 		assertMessagesDBPrefixImmutable(t, snapBeforeC1, snapshotMessagesFromDB(t, home.HomeDir, sessID))
 
 		reqStart = len(llm.Requests())
 		llm.Enqueue(
-			harness.ScriptStep{ToolCalls: []harness.MockToolCall{{ID: "call_mid_gamma", Name: "bash", Args: map[string]any{"command": "cat mid_gamma.txt"}}}, PromptTokens: 12000},
-			harness.ScriptStep{Text: "Recorded mid gamma.", PromptTokens: 18000},
+			harness.ScriptStep{ToolCalls: []harness.MockToolCall{{ID: "call_mid_gamma", Name: "bash", Args: map[string]any{"command": "cat mid_gamma.txt"}}}, PromptTokens: 8000},
+			harness.ScriptStep{Text: "Recorded mid gamma.", PromptTokens: 10000},
 		)
 		run2, _ := srv.SendAndWaitRun(t, sessID, "Remember MID_CANARY_BETWEEN_COMPACTIONS and read mid_gamma.txt", 20*time.Second)
 		if run2.Status != "completed" {
@@ -358,24 +369,19 @@ func TestA4_SyntheticMsgAnd2D(t *testing.T) {
 			tokens int
 		}{
 			{
-				msg:    "Record DELTA_BEFORE_C2 context:\n" + strings.Repeat("delta-context-record-0123456789abcdef-detail-line\n", 90),
-				reply:  "Ack DELTA_BEFORE_C2:\n" + strings.Repeat("delta-summary-ack-0123456789abcdef-retained-line\n", 75),
-				tokens: 28000,
+				msg:    "Record DELTA_BEFORE_C2 context:\n" + strings.Repeat("delta-context-record-0123456789abcdef-detail-line\n", 160),
+				reply:  "Ack DELTA_BEFORE_C2:\n" + strings.Repeat("delta-summary-ack-0123456789abcdef-retained-line\n", 130),
+				tokens: 12000,
 			},
 			{
-				msg:    "Keep working buffer C2-1:\n" + strings.Repeat("c2-working-buffer-one-0123456789abcdef\n", 60),
-				reply:  "Ack buffer C2-1:\n" + strings.Repeat("c2-buffer-one-reply-0123456789abcdef\n", 40),
-				tokens: 34000,
+				msg:    "Keep working buffer C2-1:\n" + strings.Repeat("c2-working-buffer-one-0123456789abcdef\n", 160),
+				reply:  "Ack buffer C2-1:\n" + strings.Repeat("c2-buffer-one-reply-0123456789abcdef\n", 110),
+				tokens: 14000,
 			},
 			{
-				msg:    "Keep working buffer C2-2:\n" + strings.Repeat("c2-working-buffer-two-0123456789abcdef\n", 60),
-				reply:  "Ack buffer C2-2:\n" + strings.Repeat("c2-buffer-two-reply-0123456789abcdef\n", 40),
-				tokens: 40000,
-			},
-			{
-				msg:    "Keep working buffer C2-3.",
-				reply:  "Ack buffer C2-3.",
-				tokens: 42000,
+				msg:    "Keep working buffer C2-2:\n" + strings.Repeat("c2-working-buffer-two-0123456789abcdef\n", 160),
+				reply:  "Ack buffer C2-2:\n" + strings.Repeat("c2-buffer-two-reply-0123456789abcdef\n", 110),
+				tokens: 16000,
 			},
 		} {
 			reqStart = len(llm.Requests())
@@ -385,16 +391,8 @@ func TestA4_SyntheticMsgAnd2D(t *testing.T) {
 		}
 
 		snapBeforeC2 := snapshotMessagesFromDB(t, home.HomeDir, sessID)
-
 		reqStart = len(llm.Requests())
-		llm.Enqueue(harness.ScriptStep{Text: "## Goal\nKeep CONSTRAINT_KEEP_ALPHA_01.\n## Summary\nCOMPACTION_SUMMARY_V2 preserving MID_CANARY_BETWEEN_COMPACTIONS", PromptTokens: 8200})
-		if st, raw := srv.DoJSON(t, http.MethodPost, "/api/sessions/"+sessID+"/compact", map[string]any{}, nil); st < 200 || st >= 300 {
-			llm.ClearPending()
-			t.Errorf("second POST /compact status=%d body=%s, want 2xx (Slice 2D gap)", st, string(raw))
-		} else if len(llm.Requests()) == reqStart {
-			llm.ClearPending()
-			t.Errorf("second POST /compact returned %d without invoking summary model", st)
-		}
+		runManualCompact(t, srv, llm, sessID, "second", "## Goal\nKeep CONSTRAINT_KEEP_ALPHA_01.\n## Summary\nCOMPACTION_SUMMARY_V2 preserving MID_CANARY_BETWEEN_COMPACTIONS", 8200)
 		trackCalls(reqStart, sessID, "compaction")
 		assertMessagesDBPrefixImmutable(t, snapBeforeC2, snapshotMessagesFromDB(t, home.HomeDir, sessID))
 
@@ -469,53 +467,94 @@ func TestA4_SyntheticMsgAnd2D(t *testing.T) {
 		reqStart = len(llm.Requests())
 		llm.Enqueue(harness.ScriptStep{Text: "## Handoff\nHANDOFF_CARRY_OVER_VERIFIED_2D", PromptTokens: 1300})
 		var handoff struct {
-			ID              string `json:"id"`
-			ParentSessionID string `json:"parent_session_id"`
-			Session         *struct {
-				ID              string `json:"id"`
-				ParentSessionID string `json:"parent_session_id"`
-			} `json:"session"`
+			Session        *harness.SessionDTO `json:"session"`
+			HandoffSummary string              `json:"handoff_summary"`
+			Usage          json.RawMessage     `json:"usage"`
+			Cost           json.RawMessage     `json:"cost"`
 		}
-		if st, raw := srv.DoJSON(t, http.MethodPost, "/api/sessions/"+sessID+"/handoff", map[string]any{}, &handoff); st < 200 || st >= 300 {
+		if st, raw := srv.DoJSON(t, http.MethodPost, "/api/sessions/"+sessID+"/handoff", map[string]any{}, &handoff); st != http.StatusCreated {
 			llm.ClearPending()
-			t.Errorf("POST /api/sessions/{id}/handoff status=%d body=%s, want 2xx (Slice 2D gap)", st, string(raw))
+			t.Errorf("POST /api/sessions/{id}/handoff status=%d body=%s, want 201 Created (Slice 2D gap)", st, string(raw))
+		} else if handoff.Session == nil || handoff.Session.ID == "" || handoff.Session.ID == sessID ||
+			handoff.Session.ParentSessionID != sessID || handoff.Session.ForkedUpToSeq != 0 ||
+			!strings.Contains(handoff.HandoffSummary, "HANDOFF_CARRY_OVER_VERIFIED_2D") ||
+			!hasJSONValue(handoff.Usage) || !hasJSONValue(handoff.Cost) {
+			t.Errorf("handoff response violates nested Q6 contract: %s", string(raw))
 		} else {
-			cid, pid := handoff.ID, handoff.ParentSessionID
-			if cid == "" && handoff.Session != nil {
-				cid, pid = handoff.Session.ID, handoff.Session.ParentSessionID
+			cid := handoff.Session.ID
+			trackCalls(reqStart, sessID, "handoff")
+			childSess := srv.GetSession(t, cid)
+			if childSess.ID != cid || childSess.ParentSessionID != sessID || childSess.ForkedUpToSeq != 0 {
+				t.Errorf("handoff child GET /api/sessions/%s = %+v, want parent=%s forked_up_to_seq=0", cid, childSess, sessID)
 			}
-			if cid == "" || cid == sessID || pid != sessID {
-				t.Errorf("handoff response invalid lineage: id=%q parent=%q want parent=%q", cid, pid, sessID)
+			childMsgs := srv.ListMessages(t, cid)
+			if len(childMsgs) == 0 || childMsgs[0].Role != "user" || !bytes.Contains(childMsgs[0].Content, []byte("HANDOFF_CARRY_OVER_VERIFIED_2D")) {
+				t.Errorf("handoff child %s missing user first message with handoff summary", cid)
 			} else {
-				trackCalls(reqStart, sessID, "handoff")
-				childSess := srv.GetSession(t, cid)
-				if childSess.ID != cid || childSess.ParentSessionID != sessID || childSess.ForkedUpToSeq != 0 {
-					t.Errorf("handoff child GET /api/sessions/%s = %+v, want parent=%s forked_up_to_seq=0", cid, childSess, sessID)
+				syn, _ := childMsgs[0].Metadata["synthetic"].(bool)
+				src, _ := childMsgs[0].Metadata["source"].(string)
+				if !syn || src != "handoff" {
+					t.Errorf("handoff first message metadata=%v, want synthetic=true source=handoff", childMsgs[0].Metadata)
 				}
-				childMsgs := srv.ListMessages(t, cid)
-				sawHandoffText := false
-				for _, m := range childMsgs {
-					if bytes.Contains(m.Content, []byte("HANDOFF_CARRY_OVER_VERIFIED_2D")) {
-						sawHandoffText = true
-						break
-					}
-				}
-				if !sawHandoffText {
-					t.Errorf("handoff child %s messages lack handoff summary text", cid)
-				}
+			}
+			var ws struct {
+				Bound    bool   `json:"bound"`
+				DirReady bool   `json:"dir_ready"`
+				RootPath string `json:"root_path"`
+			}
+			if st, raw := srv.DoJSON(t, http.MethodGet, "/api/sessions/"+cid+"/workspace", nil, &ws); st != http.StatusOK || !ws.Bound || !ws.DirReady || !sameCleanPath(ws.RootPath, home.WorkDir) {
+				t.Errorf("handoff child workspace status=%d got=%+v want bound root=%s body=%s", st, ws, home.WorkDir, string(raw))
+			}
+
+			reqStart = len(llm.Requests())
+			llm.Enqueue(
+				harness.ScriptStep{ToolCalls: []harness.MockToolCall{{ID: "call_handoff_ws", Name: "read", Args: map[string]any{"path": "handoff_ws.txt"}}}, PromptTokens: 900},
+				harness.ScriptStep{Text: "Handoff child confirmed.", PromptTokens: 950},
+			)
+			hRun, hActs := srv.SendAndWaitRun(t, cid, "continue in handoff child and read handoff_ws.txt", 20*time.Second)
+			if hRun.Status != "completed" || len(hActs) != 1 || hActs[0].ResultIsError || !strings.Contains(hActs[0].ResultContent, "HANDOFF_WORKSPACE_INHERITED_OK") {
+				t.Errorf("handoff child workspace read failed: run=%+v actions=%+v", hRun, hActs)
+			}
+			if reqs := llm.Requests()[reqStart:]; len(reqs) == 0 || !bytes.Contains(reqs[0].Body, []byte("HANDOFF_CARRY_OVER_VERIFIED_2D")) {
+				t.Errorf("handoff child wire request missing handoff summary")
+			}
+			trackCalls(reqStart, cid, "main")
+		}
+
+		var telSettings struct {
+			DetailCaptureEnabled bool `json:"detail_capture_enabled"`
+		}
+		if st, raw := srv.DoJSON(t, http.MethodGet, "/api/telemetry/settings", nil, &telSettings); st != http.StatusOK || !telSettings.DetailCaptureEnabled {
+			t.Errorf("GET /api/telemetry/settings status=%d enabled=%v body=%s, want 200 detail_capture_enabled=true (Slice 2D gap)", st, telSettings.DetailCaptureEnabled, string(raw))
+		}
+		if st, raw := srv.DoJSON(t, http.MethodPatch, "/api/telemetry/settings", map[string]any{"detail_capture_enabled": false}, &telSettings); st != http.StatusOK || telSettings.DetailCaptureEnabled {
+			t.Errorf("PATCH /api/telemetry/settings false status=%d enabled=%v body=%s, want 200 detail_capture_enabled=false", st, telSettings.DetailCaptureEnabled, string(raw))
+		} else {
+			reqStart = len(llm.Requests())
+			llm.Enqueue(harness.ScriptStep{Text: "Capture disabled turn completed.", PromptTokens: 1000})
+			runOff, _ := srv.SendAndWaitRun(t, sessID, "TELEMETRY_OFF_UNCAPTURED_CANARY", 20*time.Second)
+			if runOff.Status != "completed" || len(llm.Requests()) != reqStart+1 {
+				t.Errorf("telemetry-disabled turn status=%s reqs=%d, want completed and 1 wire call", runOff.Status, len(llm.Requests())-reqStart)
+			}
+
+			if st, raw := srv.DoJSON(t, http.MethodPatch, "/api/telemetry/settings", map[string]any{"detail_capture_enabled": true}, &telSettings); st != http.StatusOK || !telSettings.DetailCaptureEnabled {
+				t.Errorf("PATCH /api/telemetry/settings true status=%d enabled=%v body=%s, want 200 detail_capture_enabled=true", st, telSettings.DetailCaptureEnabled, string(raw))
+			} else if st, raw := srv.DoJSON(t, http.MethodGet, "/api/telemetry/settings", nil, &telSettings); st != http.StatusOK || !telSettings.DetailCaptureEnabled {
+				t.Errorf("GET /api/telemetry/settings after re-enable status=%d enabled=%v body=%s, want 200 detail_capture_enabled=true", st, telSettings.DetailCaptureEnabled, string(raw))
+			} else {
 				reqStart = len(llm.Requests())
-				llm.Enqueue(harness.ScriptStep{Text: "Handoff child confirmed.", PromptTokens: 900})
-				_, _ = srv.SendAndWaitRun(t, cid, "continue in handoff child", 20*time.Second)
-				if reqs := llm.Requests()[reqStart:]; len(reqs) == 0 || !bytes.Contains(reqs[0].Body, []byte("HANDOFF_CARRY_OVER_VERIFIED_2D")) {
-					t.Errorf("handoff child wire request missing handoff summary")
+				llm.Enqueue(harness.ScriptStep{Text: "Capture re-enabled turn completed.", PromptTokens: 1000})
+				runOn, _ := srv.SendAndWaitRun(t, emptySessID, "TELEMETRY_REENABLED_CAPTURED_CANARY", 20*time.Second)
+				if runOn.Status != "completed" {
+					t.Errorf("telemetry-reenabled turn status=%s, want completed", runOn.Status)
 				}
-				trackCalls(reqStart, cid, "main")
+				trackCalls(reqStart, emptySessID, "main")
 			}
 		}
 
 		llm.AssertDrained(t)
 		srv.Stop()
-		verifyTelemetryFullReconstruction(t, home.HomeDir, home.APIKey, bodySecretProbe, llm.Requests(), expectedCalls)
+		verifyTelemetryFullReconstruction(t, home.HomeDir, home.APIKey, bodySecretProbe, capturedReqs, expectedCalls)
 		harness.AssertNoSecretLeak(t, home.APIKey, home.HomeDir, srv.Logs())
 	})
 }
@@ -881,14 +920,8 @@ func verifyTelemetryFullReconstruction(
 			if c.sessionID != expected[i].SessionID {
 				t.Errorf("call[%d] session_id=%q, want %q", i, c.sessionID, expected[i].SessionID)
 			}
-			if expected[i].Purpose == "compaction" && c.purpose != "compaction" {
-				t.Errorf("call[%d] purpose=%q, want compaction", i, c.purpose)
-			}
-			if expected[i].Purpose == "handoff" && c.purpose != "handoff" && c.purpose != "compaction" {
-				t.Errorf("call[%d] purpose=%q, want handoff or compaction", i, c.purpose)
-			}
-			if expected[i].Purpose == "main" && c.purpose != "main" {
-				t.Errorf("call[%d] purpose=%q, want main", i, c.purpose)
+			if c.purpose != expected[i].Purpose {
+				t.Errorf("call[%d] purpose=%q, want %q", i, c.purpose, expected[i].Purpose)
 			}
 		}
 		if strings.Contains(c.headersJSON, apiKey) {
@@ -973,6 +1006,53 @@ func reconstructWireCallBody(t *testing.T, db *sql.DB, callID string, bodySuffix
 		t.Errorf("call %s reconstructed digest/size mismatch (len=%d want=%d sha=%s want=%s)", callID, len(out), wantBytes, hex.EncodeToString(sum[:]), wantSHA)
 	}
 	return out
+}
+
+type compactResponse struct {
+	Compacted  bool   `json:"compacted"`
+	Reason     string `json:"reason"`
+	Compaction *struct {
+		ID      string `json:"id"`
+		UpToSeq int64  `json:"up_to_seq"`
+	} `json:"compaction"`
+	BeforeTokens int64 `json:"before_tokens"`
+	AfterTokens  int64 `json:"after_tokens"`
+}
+
+func runManualCompact(t *testing.T, srv *harness.Server, llm *harness.MockLLM, sessID, label, summary string, promptTokens int) {
+	t.Helper()
+	reqStart := len(llm.Requests())
+	llm.Enqueue(harness.ScriptStep{Text: summary, PromptTokens: promptTokens})
+	var resp compactResponse
+	st, raw := srv.DoJSON(t, http.MethodPost, "/api/sessions/"+sessID+"/compact", map[string]any{}, &resp)
+	if st != http.StatusOK {
+		llm.ClearPending()
+		t.Errorf("%s POST /compact status=%d body=%s, want 200 OK (Slice 2D gap)", label, st, string(raw))
+		return
+	}
+	if len(llm.Requests()) == reqStart {
+		llm.ClearPending()
+		t.Errorf("%s POST /compact returned 200 without invoking summary model", label)
+		return
+	}
+	if !resp.Compacted || resp.Compaction == nil || resp.Compaction.ID == "" || resp.Compaction.UpToSeq <= 0 || resp.BeforeTokens <= 0 || resp.AfterTokens <= 0 {
+		t.Errorf("%s POST /compact response violates Q6 contract: %s", label, string(raw))
+	}
+}
+
+func hasJSONValue(raw json.RawMessage) bool {
+	trimmed := bytes.TrimSpace(raw)
+	return len(trimmed) > 0 && !bytes.Equal(trimmed, []byte("null"))
+}
+
+func sameCleanPath(a, b string) bool {
+	norm := func(p string) string {
+		if resolved, err := filepath.EvalSymlinks(p); err == nil {
+			p = resolved
+		}
+		return filepath.Clean(p)
+	}
+	return norm(a) == norm(b)
 }
 
 func writeWorkFile(t *testing.T, dir, name, body string) {
