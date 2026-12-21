@@ -1,0 +1,328 @@
+package context
+
+import (
+	"context"
+	"database/sql"
+	"errors"
+	"fmt"
+	"strings"
+	"time"
+
+	"github.com/wax0629/eri/pkg/core"
+	"github.com/wax0629/eri/pkg/core/model"
+	"github.com/wax0629/eri/pkg/core/store"
+)
+
+var _ core.ContextHook = (*Engine)(nil)
+
+// Engine manages persistent context compaction state, three-line budget thresholds,
+// anchored input token estimation, and Tier 1 zero-model hysteretic observation masking.
+type Engine struct {
+	store              *store.Store
+	cfg                Config
+	unmigratedReadOnly bool
+}
+
+// NewEngine validates cfg, idempotently applies context SQLite migrations on writable stores,
+// and returns a concurrency-safe Engine implementing core.ContextHook.
+func NewEngine(cfg Config) (*Engine, error) {
+	if cfg.Store == nil {
+		return nil, fmt.Errorf("%w: store is nil", ErrInvalidConfig)
+	}
+	if err := cfg.validate(); err != nil {
+		return nil, err
+	}
+	unmigratedRO := false
+	if !cfg.Store.ReadOnly() {
+		if err := RegisterMigrations(cfg.Store); err != nil {
+			return nil, fmt.Errorf("register context migrations: %w", err)
+		}
+	} else {
+		hasTables, err := hasContextTables(context.Background(), cfg.Store)
+		if err != nil {
+			return nil, fmt.Errorf("inspect context schema: %w", err)
+		}
+		unmigratedRO = !hasTables
+	}
+	return &Engine{store: cfg.Store, cfg: cfg.normalized(), unmigratedReadOnly: unmigratedRO}, nil
+}
+
+// Thresholds computes the three-line min thresholds for spec using the engine's configuration.
+func (e *Engine) Thresholds(spec model.ModelSpec) Thresholds {
+	if e == nil {
+		return ComputeThresholds(spec, Config{})
+	}
+	return ComputeThresholds(spec, e.cfg)
+}
+
+func (e *Engine) requireSession(sessionID string) (string, error) {
+	if e == nil || e.store == nil {
+		return "", fmt.Errorf("%w: context engine is nil", ErrInvalidConfig)
+	}
+	trimmed := strings.TrimSpace(sessionID)
+	if trimmed == "" {
+		return "", fmt.Errorf("%w: session_id is required", ErrInvalidInput)
+	}
+	return trimmed, nil
+}
+
+// MaskState returns the persisted Tier 1 masking watermark for sessionID (zero watermark if unset).
+func (e *Engine) MaskState(ctx context.Context, sessionID string) (MaskState, error) {
+	sid, err := e.requireSession(sessionID)
+	if err != nil {
+		return MaskState{}, err
+	}
+	if e.unmigratedReadOnly {
+		return MaskState{SessionID: sid}, nil
+	}
+	c := ctxOrBG(ctx)
+	var out MaskState
+	err = e.store.WithReadTx(c, func(tx *sql.Tx) error {
+		var qErr error
+		out, qErr = loadMaskStateTx(c, tx, sid)
+		return qErr
+	})
+	return out, err
+}
+
+// AdvanceMaskWatermark monotonically advances and persists masked_up_to_seq for sessionID.
+func (e *Engine) AdvanceMaskWatermark(ctx context.Context, sessionID string, upToSeq int64) (MaskState, error) {
+	sid, err := e.requireSession(sessionID)
+	if err != nil {
+		return MaskState{}, err
+	}
+	if upToSeq < 0 {
+		return MaskState{}, fmt.Errorf("%w: up_to_seq must be >= 0", ErrInvalidInput)
+	}
+	c := ctxOrBG(ctx)
+	var out MaskState
+	err = e.store.WithTx(c, func(tx *sql.Tx) error {
+		var wErr error
+		out, wErr = advanceMaskWatermarkTx(c, tx, sid, upToSeq, e.cfg.Clock())
+		return wErr
+	})
+	return out, err
+}
+
+// RecordCompaction persists a new immutable anchored compaction summary in context_compactions.
+func (e *Engine) RecordCompaction(ctx context.Context, rec CompactionRecord) (CompactionRecord, error) {
+	if e == nil || e.store == nil {
+		return CompactionRecord{}, fmt.Errorf("%w: context engine is nil", ErrInvalidConfig)
+	}
+	c := ctxOrBG(ctx)
+	var out CompactionRecord
+	err := e.store.WithTx(c, func(tx *sql.Tx) error {
+		var wErr error
+		out, wErr = insertCompactionTx(c, tx, rec, e.cfg.Clock())
+		return wErr
+	})
+	return out, err
+}
+
+// LatestCompaction returns the latest compaction record for sessionID, or (nil, nil) if none exists.
+func (e *Engine) LatestCompaction(ctx context.Context, sessionID string) (*CompactionRecord, error) {
+	sid, err := e.requireSession(sessionID)
+	if err != nil {
+		return nil, err
+	}
+	if e.unmigratedReadOnly {
+		return nil, nil
+	}
+	c := ctxOrBG(ctx)
+	var out *CompactionRecord
+	err = e.store.WithReadTx(c, func(tx *sql.Tx) error {
+		rec, qErr := scanCompaction(tx.QueryRowContext(c,
+			`SELECT `+compactionCols+` FROM context_compactions WHERE session_id = ?
+			 ORDER BY up_to_seq DESC, created_at DESC, id DESC LIMIT 1`, sid,
+		).Scan)
+		if errors.Is(qErr, sql.ErrNoRows) {
+			return nil
+		}
+		if qErr != nil {
+			return qErr
+		}
+		out = &rec
+		return nil
+	})
+	return out, err
+}
+
+// ListCompactions returns all compaction records for sessionID ordered by up_to_seq ASC.
+func (e *Engine) ListCompactions(ctx context.Context, sessionID string) ([]CompactionRecord, error) {
+	return e.listCompactions(ctx, sessionID, 0, false)
+}
+
+// ListCompactionsUpTo returns all compaction records for sessionID with up_to_seq <= upToSeq.
+func (e *Engine) ListCompactionsUpTo(ctx context.Context, sessionID string, upToSeq int64) ([]CompactionRecord, error) {
+	if upToSeq < 0 {
+		return nil, fmt.Errorf("%w: up_to_seq must be >= 0", ErrInvalidInput)
+	}
+	if upToSeq == 0 {
+		if _, err := e.requireSession(sessionID); err != nil {
+			return nil, err
+		}
+		return []CompactionRecord{}, nil
+	}
+	return e.listCompactions(ctx, sessionID, upToSeq, true)
+}
+
+func (e *Engine) listCompactions(ctx context.Context, sessionID string, upToSeq int64, bounded bool) ([]CompactionRecord, error) {
+	sid, err := e.requireSession(sessionID)
+	if err != nil {
+		return nil, err
+	}
+	if e.unmigratedReadOnly {
+		return []CompactionRecord{}, nil
+	}
+	c := ctxOrBG(ctx)
+	items := []CompactionRecord{}
+	err = e.store.WithReadTx(c, func(tx *sql.Tx) error {
+		query, args := `SELECT `+compactionCols+` FROM context_compactions WHERE session_id = ?`, []any{sid}
+		if bounded {
+			query += ` AND up_to_seq <= ?`
+			args = append(args, upToSeq)
+		}
+		rows, qErr := tx.QueryContext(c, query+` ORDER BY up_to_seq ASC, created_at ASC, id ASC`, args...)
+		if qErr != nil {
+			return qErr
+		}
+		defer func() { _ = rows.Close() }()
+		for rows.Next() {
+			rec, sErr := scanCompaction(rows.Scan)
+			if sErr != nil {
+				return sErr
+			}
+			items = append(items, rec)
+		}
+		return rows.Err()
+	})
+	return items, err
+}
+
+// BuildContext evaluates input budget thresholds and applies read-only Tier 1 observation masking
+// (and any previously persisted Layer 2 summary projection) without mutating stored messages.
+func (e *Engine) BuildContext(ctx context.Context, in core.ContextHookInput) (core.ContextContribution, error) {
+	sid, err := e.requireSession(in.Session.ID)
+	if err != nil {
+		return core.ContextContribution{}, err
+	}
+	c := ctxOrBG(ctx)
+	if err := c.Err(); err != nil {
+		return core.ContextContribution{}, err
+	}
+	if len(in.StoredMessages) == 0 {
+		return core.ContextContribution{}, nil
+	}
+
+	maskState, err := e.MaskState(c, sid)
+	if err != nil {
+		return core.ContextContribution{}, fmt.Errorf("load context mask state: %w", err)
+	}
+	latestComp, err := e.LatestCompaction(c, sid)
+	if err != nil {
+		return core.ContextContribution{}, fmt.Errorf("load latest compaction: %w", err)
+	}
+
+	baseMsgs := in.Messages
+	if len(baseMsgs) != len(in.StoredMessages) {
+		baseMsgs = storedToModelMessages(in.StoredMessages)
+	}
+	activeStored, activeMsgs, layer2Summary, compactedUpTo, compactedAt := sliceActiveHistory(in.StoredMessages, baseMsgs, latestComp)
+	if len(activeStored) == 0 {
+		if latestComp != nil {
+			return core.ContextContribution{Layer2Summary: layer2Summary, Layer3Messages: []model.Message{}}, nil
+		}
+		return core.ContextContribution{}, nil
+	}
+
+	projected, modified, err := e.applyTier1(c, sid, in, activeStored, activeMsgs, maskState, layer2Summary, compactedUpTo, compactedAt)
+	if err != nil {
+		return core.ContextContribution{}, err
+	}
+	if !modified && latestComp == nil {
+		return core.ContextContribution{}, nil
+	}
+	return core.ContextContribution{Layer2Summary: layer2Summary, Layer3Messages: projected}, nil
+}
+
+func (e *Engine) applyTier1(
+	ctx context.Context, sessionID string, in core.ContextHookInput,
+	activeStored []store.StoredMessage, activeMsgs []model.Message,
+	maskState MaskState, layer2Summary string, compactedUpTo int64, compactedAt time.Time,
+) ([]model.Message, bool, error) {
+	projected, modified := activeMsgs, false
+	var (
+		pairSeqs map[resultBlockCoord]int64
+		actions  map[actionLookupKey]actionMeta
+	)
+	maxActiveSeq := activeStored[len(activeStored)-1].Seq
+	ensureLookup := func() error {
+		if pairSeqs == nil {
+			pairSeqs = buildToolResultAssistantSeqs(activeStored)
+		}
+		if actions == nil {
+			var err error
+			actions, err = loadSessionActionMap(ctx, e.store, sessionID, maxActiveSeq)
+			return err
+		}
+		return nil
+	}
+
+	if maskState.MaskedUpToSeq > 0 && hasMaskableBlockInRange(activeStored, activeMsgs, 0, maskState.MaskedUpToSeq, e.cfg.MaskMinBytes) {
+		if err := ensureLookup(); err != nil {
+			return nil, false, fmt.Errorf("load action references for existing mask watermark: %w", err)
+		}
+		projected, modified = applyMaskWatermark(activeStored, activeMsgs, maskState.MaskedUpToSeq, e.cfg.MaskMinBytes, pairSeqs, actions)
+	}
+
+	thresholds := ComputeThresholds(in.ModelSpec, e.cfg)
+	est := EstimateInputTokens(EstimateInput{
+		ModelSpec: in.ModelSpec, Layer1System: in.Layer1System, Tools: in.Tools, Layer2Summary: layer2Summary,
+		StoredMessages: activeStored, Messages: projected, Layer4Prompts: in.Layer4Prompts,
+		CompactedUpTo: compactedUpTo, CompactedAt: compactedAt, MaskedUpTo: maskState.MaskedUpToSeq, MaskedAt: maskState.UpdatedAt,
+	})
+	if est.Tokens < thresholds.T1Mask || len(activeStored) <= e.cfg.ProtectedTailMessages {
+		return projected, modified, nil
+	}
+
+	maxSafeSeq, ok := store.FindSafeBoundarySeq(in.StoredMessages, activeStored[len(activeStored)-e.cfg.ProtectedTailMessages-1].Seq)
+	if !ok || maxSafeSeq <= maskState.MaskedUpToSeq || !hasMaskableBlockInRange(activeStored, activeMsgs, maskState.MaskedUpToSeq, maxSafeSeq, e.cfg.MaskMinBytes) {
+		return projected, modified, nil
+	}
+	if err := ensureLookup(); err != nil {
+		return nil, false, fmt.Errorf("load action references for tier1 masking: %w", err)
+	}
+	newWatermark := selectTier1Watermark(
+		in.StoredMessages, activeStored, activeMsgs, maskState.MaskedUpToSeq, maxSafeSeq,
+		est.Tokens, thresholds.T1HysteresisTarget, e.cfg.MaskMinBytes, pairSeqs, actions,
+	)
+	if newWatermark > maskState.MaskedUpToSeq {
+		if _, err := e.AdvanceMaskWatermark(ctx, sessionID, newWatermark); err != nil {
+			return nil, false, fmt.Errorf("persist context mask watermark: %w", err)
+		}
+		nextProjected, _ := applyMaskWatermark(activeStored, activeMsgs, newWatermark, e.cfg.MaskMinBytes, pairSeqs, actions)
+		return nextProjected, true, nil
+	}
+	return projected, modified, nil
+}
+
+func sliceActiveHistory(stored []store.StoredMessage, msgs []model.Message, latestComp *CompactionRecord) ([]store.StoredMessage, []model.Message, string, int64, time.Time) {
+	if latestComp == nil || latestComp.UpToSeq <= 0 {
+		return stored, msgs, "", 0, time.Time{}
+	}
+	start := len(stored)
+	for i := range stored {
+		if stored[i].Seq > latestComp.UpToSeq {
+			start = i
+			break
+		}
+	}
+	return stored[start:], msgs[start:], latestComp.SummaryText, latestComp.UpToSeq, latestComp.CreatedAt
+}
+
+func ctxOrBG(ctx context.Context) context.Context {
+	if ctx == nil {
+		return context.Background()
+	}
+	return ctx
+}
