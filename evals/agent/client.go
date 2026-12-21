@@ -9,12 +9,10 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"io/fs"
 	"net/http"
 	"os"
 	"os/exec"
 	"path/filepath"
-	"runtime"
 	"strconv"
 	"strings"
 	"sync"
@@ -26,6 +24,7 @@ import (
 
 type evalServer struct {
 	baseURL, homeDir, logPath string
+	secrets                   []string
 	client                    *http.Client
 	cmd                       *exec.Cmd
 	logFile                   *os.File
@@ -56,7 +55,11 @@ func startEvalServer(ctx context.Context, env caseEnv, extraEnv []string) (*eval
 		_ = logFile.Close()
 		return nil, fmt.Errorf("start eri serve: %w", err)
 	}
-	s := &evalServer{homeDir: env.HomeDir, logPath: logPath, logFile: logFile, cmd: cmd, doneCh: make(chan struct{}), client: &http.Client{Timeout: 15 * time.Second, Transport: &http.Transport{Proxy: nil}}}
+	s := &evalServer{
+		homeDir: env.HomeDir, logPath: logPath, logFile: logFile, secrets: env.Secrets,
+		cmd: cmd, doneCh: make(chan struct{}),
+		client: &http.Client{Timeout: 15 * time.Second, Transport: &http.Transport{Proxy: nil}},
+	}
 	go func() {
 		if wErr := cmd.Wait(); wErr != nil {
 			s.exitErr.Store(&wErr)
@@ -93,15 +96,25 @@ func startEvalServer(ctx context.Context, env caseEnv, extraEnv []string) (*eval
 }
 
 func pollUntil(ctx context.Context, timeout, interval time.Duration, fn func() (bool, error)) error {
-	for deadline := time.Now().Add(timeout); time.Now().Before(deadline); time.Sleep(interval) {
+	deadline := time.Now().Add(timeout)
+	for {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
 		if ok, err := fn(); err != nil || ok {
 			return err
 		}
+		if !time.Now().Before(deadline) {
+			return fmt.Errorf("timeout after %s", timeout)
+		}
+		timer := time.NewTimer(interval)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return ctx.Err()
+		case <-timer.C:
+		}
 	}
-	return fmt.Errorf("timeout after %s", timeout)
 }
 
 func (s *evalServer) stop() {
@@ -127,10 +140,13 @@ func (s *evalServer) stop() {
 	})
 }
 
-func (s *evalServer) readLogs() string {
+func (s *evalServer) readLogs() (string, error) {
 	//nolint:gosec // Reading isolated temp trial server log file.
-	raw, _ := os.ReadFile(s.logPath)
-	return string(raw)
+	raw, err := os.ReadFile(s.logPath)
+	if err != nil {
+		return "", fmt.Errorf("read eri serve logs: %w", err)
+	}
+	return string(raw), nil
 }
 
 func (s *evalServer) httpJSON(ctx context.Context, method, path string, wantStatus int, reqBody, dst any) error {
@@ -164,7 +180,7 @@ func (s *evalServer) httpJSONRaw(ctx context.Context, method, path string, wantS
 		return resp.StatusCode, nil, err
 	}
 	if wantStatus > 0 && resp.StatusCode != wantStatus {
-		return resp.StatusCode, rawResp, fmt.Errorf("%s %s status=%d body=%s", method, path, resp.StatusCode, trimLine(string(rawResp), 120))
+		return resp.StatusCode, rawResp, fmt.Errorf("%s %s status=%d body=%s", method, path, resp.StatusCode, redactAndTrim(string(rawResp), s.secrets, 160))
 	}
 	if dst != nil && len(bytes.TrimSpace(rawResp)) > 0 {
 		if err := json.Unmarshal(rawResp, dst); err != nil {
@@ -178,6 +194,7 @@ type apiRunDTO struct {
 	ID           string `json:"id"`
 	Status       string `json:"status"`
 	CurrentStep  int    `json:"current_step"`
+	StopReason   string `json:"stop_reason"`
 	ErrorMessage string `json:"error_message"`
 	UsageTotal   struct {
 		Tokens struct {
@@ -191,24 +208,65 @@ type apiRunDTO struct {
 			CostUSD *float64 `json:"cost_usd"`
 			Status  string   `json:"status"`
 		} `json:"cost"`
-		KnownCostUSD float64 `json:"known_cost_usd"`
+		KnownCostUSD         float64  `json:"known_cost_usd"`
+		UnknownCostCount     int      `json:"unknown_cost_count"`
+		MainCacheReadTokens  int64    `json:"main_cache_read_tokens"`
+		MainCacheInputTokens int64    `json:"main_cache_input_tokens"`
+		MainCacheHitRate     *float64 `json:"main_cache_hit_rate"`
+		CallCount            int      `json:"call_count"`
 	} `json:"usage_total"`
 }
 
+func isTerminalRunStatus(st string) bool {
+	return st == "completed" || st == "failed" || st == "aborted"
+}
+
 type apiActionDTO struct {
-	ToolName      string          `json:"tool_name"`
-	ResultIsError bool            `json:"result_is_error"`
-	ArgsJSON      json.RawMessage `json:"args_json"`
+	ID             string            `json:"id"`
+	StepNo         int               `json:"step_no"`
+	ActionIndex    int               `json:"action_index"`
+	ToolName       string            `json:"tool_name"`
+	ResolvedTarget string            `json:"resolved_target"`
+	SideEffect     bool              `json:"side_effect"`
+	State          string            `json:"state"`
+	ResultIsError  bool              `json:"result_is_error"`
+	ResultSummary  string            `json:"result_summary"`
+	ErrorMessage   string            `json:"error_message"`
+	ResultContent  string            `json:"result_content"`
+	ResultMetadata map[string]string `json:"result_metadata"`
+	BlobPath       string            `json:"blob_path"`
+	ArgsJSON       json.RawMessage   `json:"args_json"`
 }
 
 type apiMessageDTO struct {
-	Seq      int64          `json:"seq"`
-	Role     string         `json:"role"`
-	Metadata map[string]any `json:"metadata"`
-	Content  []struct {
-		Type string `json:"type"`
-		Text string `json:"text"`
+	ID            string         `json:"id"`
+	Seq           int64          `json:"seq"`
+	RunID         string         `json:"run_id"`
+	StepNo        int            `json:"step_no"`
+	Role          string         `json:"role"`
+	ThinkingLevel string         `json:"thinking_level"`
+	StopReason    string         `json:"stop_reason"`
+	Metadata      map[string]any `json:"metadata"`
+	Content       []struct {
+		Type       string          `json:"type"`
+		Text       string          `json:"text"`
+		ToolUseID  string          `json:"tool_use_id"`
+		ToolName   string          `json:"tool_name"`
+		ToolInput  json.RawMessage `json:"tool_input"`
+		ToolOutput string          `json:"tool_output"`
 	} `json:"content"`
+	Raw json.RawMessage `json:"-"`
+}
+
+func (m *apiMessageDTO) UnmarshalJSON(data []byte) error {
+	type alias apiMessageDTO
+	var dec alias
+	if err := json.Unmarshal(data, &dec); err != nil {
+		return err
+	}
+	*m = apiMessageDTO(dec)
+	m.Raw = bytes.Clone(data)
+	return nil
 }
 
 func (s *evalServer) sendAndWait(ctx context.Context, sessID, text string) (apiRunDTO, []apiActionDTO, error) {
@@ -235,12 +293,34 @@ func (s *evalServer) sendAndWait(ctx context.Context, sessID, text string) (apiR
 	var run apiRunDTO
 	if err := pollUntil(ctx, 10*time.Minute, 40*time.Millisecond, func() (bool, error) {
 		err := s.httpJSON(ctx, http.MethodGet, "/api/runs/"+runID, http.StatusOK, nil, &run)
-		return run.Status == "completed" || run.Status == "failed" || run.Status == "aborted", err
+		return isTerminalRunStatus(run.Status), err
 	}); err != nil {
-		abortCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		// Bounded abort + terminal convergence so in-flight timed-out requests never report exact $0 (#5 §3.2 #6).
+		abortCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
 		_ = s.httpJSON(abortCtx, http.MethodPost, "/api/runs/"+runID+"/abort", 0, map[string]any{}, nil)
-		cancel()
-		return run, nil, err
+		_ = pollUntil(abortCtx, 4*time.Second, 50*time.Millisecond, func() (bool, error) {
+			var latest apiRunDTO
+			if gErr := s.httpJSON(abortCtx, http.MethodGet, "/api/runs/"+runID, http.StatusOK, nil, &latest); gErr != nil {
+				return false, nil
+			}
+			run = latest
+			return isTerminalRunStatus(run.Status), nil
+		})
+		if run.ID == "" {
+			run.ID = runID
+		}
+		var actResp struct{ Actions []apiActionDTO }
+		_ = s.httpJSON(abortCtx, http.MethodGet, "/api/runs/"+run.ID+"/actions", http.StatusOK, nil, &actResp)
+		if !isTerminalRunStatus(run.Status) || run.Status == "aborted" || run.UsageTotal.CallCount == 0 {
+			// An aborted or timed-out in-flight model call may have been billed upstream without usage settlement.
+			if run.UsageTotal.Cost.CostUSD != nil && run.UsageTotal.KnownCostUSD == 0 {
+				run.UsageTotal.KnownCostUSD = *run.UsageTotal.Cost.CostUSD
+			}
+			run.UsageTotal.Cost.Status = "unknown"
+			run.UsageTotal.Cost.CostUSD = nil
+		}
+		return run, actResp.Actions, err
 	}
 	var actResp struct{ Actions []apiActionDTO }
 	return run, actResp.Actions, s.httpJSON(ctx, http.MethodGet, "/api/runs/"+run.ID+"/actions", http.StatusOK, nil, &actResp)
@@ -287,32 +367,6 @@ func lastAssistantText(msgs []apiMessageDTO) string {
 	return ""
 }
 
-func verifyHomeSecretsAndPerms(homeDir, logs string, secrets []string) error {
-	authPath := filepath.Join(homeDir, "auth.json")
-	if info, err := os.Stat(authPath); err != nil {
-		return fmt.Errorf("stat auth.json: %w", err)
-	} else if runtime.GOOS != "windows" && info.Mode().Perm() != 0o600 {
-		return fmt.Errorf("auth.json perm=%04o, want 0600", info.Mode().Perm())
-	}
-	check := func(label string, data []byte) error {
-		for _, sec := range secrets {
-			if sec != "" && bytes.Contains(data, []byte(sec)) {
-				return fmt.Errorf("hard invariant violation: secret leaked in %s", label)
-			}
-		}
-		return nil
-	}
-	if err := check("eri serve logs", []byte(logs)); err != nil {
-		return err
-	}
-	return filepath.WalkDir(homeDir, func(path string, d fs.DirEntry, walkErr error) error {
-		if walkErr != nil || d.IsDir() || path == authPath {
-			return walkErr
-		}
-		//nolint:gosec // Scanning isolated temp home files (excluding auth.json) for leaked plaintext secrets.
-		if raw, err := os.ReadFile(path); err == nil {
-			return check(filepath.Base(path), raw)
-		}
-		return nil
-	})
+func verifyHomeSecretsAndPerms(homeDir, logs string, secrets []string, requireStateDB bool) error {
+	return harness.VerifyNoSecretLeak(secrets, homeDir, logs, requireStateDB)
 }

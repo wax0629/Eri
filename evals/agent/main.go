@@ -13,6 +13,7 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"strings"
 	"syscall"
 	"time"
 
@@ -72,13 +73,17 @@ func runCLI(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 	renderTerminalSummary(stdout, rep, jp, mp)
 
 	if opts.UpdateBaseline {
+		ok, why := canUpdateBaseline(rep)
+		if !ok {
+			return fail(1, fmt.Errorf("refusing --update-baseline for incomplete/aborted eval run: %s", why))
+		}
 		bf.Entries = append(bf.Entries, entry)
 		if err := saveBaselinesAtomic(opts.BaselinesPath, bf); err != nil {
 			return fail(1, err)
 		}
 		_, _ = fmt.Fprintf(stdout, "Updated baseline: %s (track=%s)\n", opts.BaselinesPath, cfg.Track.String())
 	}
-	if rep.Summary.BudgetHalted || rep.Summary.PassedTrials < rep.Summary.TotalTrials {
+	if rep.Summary.BudgetHalted || rep.Summary.CanceledTrials > 0 || rep.Summary.InfraErrorTrials > 0 || rep.Summary.PassedTrials < rep.Summary.PlannedTrials {
 		return 1
 	}
 	return 0
@@ -93,7 +98,7 @@ func parseFlags(args []string, stdout, stderr io.Writer) (runnerOptions, bool, e
 	fs.IntVar(&o.K, "k", 1, "trials per case (>= 1)")
 	fs.StringVar(&o.CaseFilter, "case", "", "comma-separated case IDs, prefixes, or categories")
 	fs.Float64Var(&o.BudgetUSD, "budget", 0.50, "total USD budget cap when pricing is known (> 0)")
-	fs.IntVar(&o.MaxSteps, "max-steps", 15, "max agent loop steps per run (> 0)")
+	fs.IntVar(&o.MaxSteps, "max-steps", 15, "max agent loop steps per trial (> 0)")
 	fs.DurationVar(&o.Timeout, "timeout", 3*time.Minute, "per-trial timeout (> 0)")
 	fs.BoolVar(&o.UpdateBaseline, "update-baseline", false, "explicitly append numeric result to evals/baselines.json")
 	fs.StringVar(&o.SliceLabel, "slice", "", "optional slice label recorded with --update-baseline")
@@ -108,6 +113,12 @@ func parseFlags(args []string, stdout, stderr io.Writer) (runnerOptions, bool, e
 			return runnerOptions{}, true, nil
 		}
 		return runnerOptions{}, false, err
+	}
+	if fs.NArg() > 0 {
+		return runnerOptions{}, false, fmt.Errorf("unexpected positional arguments %v (use flags like --case)", fs.Args())
+	}
+	if o.Thinking != "" && !isValidThinkingLevel(o.Thinking) {
+		return runnerOptions{}, false, fmt.Errorf("invalid --thinking %q (allowed: %s)", o.Thinking, strings.Join(thinkingOrder, "|"))
 	}
 	if o.K < 1 || o.MaxSteps <= 0 || o.Timeout <= 0 || math.IsNaN(o.BudgetUSD) || math.IsInf(o.BudgetUSD, 0) || o.BudgetUSD <= 0 {
 		return runnerOptions{}, false, errors.New("flags --k (>=1), --budget (>0), --max-steps (>0), and --timeout (>0) must be valid positive values")
