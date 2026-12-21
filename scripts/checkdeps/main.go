@@ -1,4 +1,4 @@
-// Command checkdeps enforces Eri's 5-layer package dependency whitelist and zero-CGO import rules.
+// Command checkdeps enforces Eri's 5-layer dependency whitelist, evals/ black-box boundary, and zero-CGO rules.
 package main
 
 import (
@@ -14,8 +14,14 @@ import (
 
 const modulePath = "github.com/wax0629/eri"
 
+var checkTagSets = []string{"", "e2e", "eval", "eval_agent", "race", "eval,race", "eval_agent,race"}
+
 type goListPkg struct {
 	ImportPath   string   `json:"ImportPath"`
+	Name         string   `json:"Name"`
+	ForTest      string   `json:"ForTest"`
+	Standard     bool     `json:"Standard"`
+	CgoFiles     []string `json:"CgoFiles"`
 	Imports      []string `json:"Imports"`
 	TestImports  []string `json:"TestImports"`
 	XTestImports []string `json:"XTestImports"`
@@ -34,26 +40,127 @@ func main() {
 }
 
 func run(w io.Writer) error {
-	cmd := exec.Command("go", "list", "-json", "-tags=e2e", "./...")
-	var stdout, stderr bytes.Buffer
-	cmd.Stdout = &stdout
-	cmd.Stderr = &stderr
-	if err := cmd.Run(); err != nil {
-		return fmt.Errorf("go list -json ./... failed: %w\n%s", err, stderr.String())
+	return runInDir(".", modulePath, w)
+}
+
+func runInDir(dir, mod string, w io.Writer) error {
+	seenPkgs := make(map[string]struct{})
+	seenViolations := make(map[string]struct{})
+	var violations []string
+
+	addViolation := func(v string) {
+		if _, dup := seenViolations[v]; dup {
+			return
+		}
+		seenViolations[v] = struct{}{}
+		violations = append(violations, v)
 	}
 
-	pkgs, err := decodePackages(&stdout)
-	if err != nil {
-		return err
+	for _, tags := range checkTagSets {
+		pkgs, err := listPackages(dir, tags)
+		if err != nil {
+			return err
+		}
+		var evalPkgs []string
+		for _, p := range pkgs {
+			seenPkgs[p.ImportPath] = struct{}{}
+			if rel, ok := trimModule(mod, p.ImportPath); ok && hasPrefixDir(rel, "evals") {
+				evalPkgs = append(evalPkgs, p.ImportPath)
+			}
+		}
+		for _, v := range validatePackages(mod, pkgs) {
+			addViolation(v)
+		}
+		if len(evalPkgs) == 0 {
+			continue
+		}
+		depPkgs, err := listEvalDeps(dir, tags, evalPkgs)
+		if err != nil {
+			addViolation("  - " + err.Error())
+			continue
+		}
+		for _, v := range validateEvalClosure(mod, depPkgs) {
+			addViolation(v)
+		}
 	}
 
-	violations := validatePackages(modulePath, pkgs)
 	if len(violations) > 0 {
 		return errors.New(strings.Join(violations, "\n"))
 	}
 
-	_, _ = fmt.Fprintf(w, "checkdeps: OK (%d packages verified against 5-layer whitelist)\n", len(pkgs))
+	_, _ = fmt.Fprintf(w, "checkdeps: OK (%d packages verified across %d tag sets)\n", len(seenPkgs), len(checkTagSets))
 	return nil
+}
+
+func listPackages(dir, tags string) ([]goListPkg, error) {
+	args := []string{"list", "-json"}
+	if tags != "" {
+		args = append(args, "-tags="+tags)
+	}
+	args = append(args, "./...")
+	cmd := exec.Command("go", args...)
+	cmd.Dir = dir
+	var stdout, stderr bytes.Buffer
+	cmd.Stdout = &stdout
+	cmd.Stderr = &stderr
+	if err := cmd.Run(); err != nil {
+		return nil, fmt.Errorf("go %s failed: %w\n%s", strings.Join(args, " "), err, stderr.String())
+	}
+	return decodePackages(&stdout)
+}
+
+// listEvalDeps resolves the full transitive test/runtime dependency closure of evals/...;
+// non-race passes enforce CGO_ENABLED=0 buildability while race passes run under CGO_ENABLED=1
+// so dual-mode (!cgo stub + cgo) packages expose CgoFiles and cgo-only testdata imports.
+func listEvalDeps(dir, tags string, evalPkgs []string) ([]goListPkg, error) {
+	args := []string{"list", "-deps", "-test", "-json"}
+	if tags != "" {
+		args = append(args, "-tags="+tags)
+	}
+	args = append(args, evalPkgs...)
+	cgoEnabled := "0"
+	for _, tag := range strings.Split(tags, ",") {
+		if tag == "race" {
+			cgoEnabled = "1"
+			break
+		}
+	}
+	cmd := exec.Command("go", args...)
+	cmd.Dir = dir
+	cmd.Env = append(os.Environ(), "CGO_ENABLED="+cgoEnabled)
+	var stdout, stderr bytes.Buffer
+	cmd.Stdout = &stdout
+	cmd.Stderr = &stderr
+	if err := cmd.Run(); err != nil {
+		return nil, fmt.Errorf("evals zero-CGO dependency check (CGO_ENABLED=%s go %s) failed: %w\n%s", cgoEnabled, strings.Join(args, " "), err, stderr.String())
+	}
+	return decodePackages(&stdout)
+}
+
+func validateEvalClosure(mod string, pkgs []goListPkg) []string {
+	var violations []string
+	for _, p := range pkgs {
+		if p.Standard {
+			continue
+		}
+		ownerPath := p.ImportPath
+		if p.ForTest != "" {
+			ownerPath = p.ForTest
+		} else if p.Name == "main" && strings.HasSuffix(ownerPath, ".test") {
+			ownerPath = strings.TrimSuffix(ownerPath, ".test")
+		}
+
+		if reason, bad := forbiddenExternalImports[ownerPath]; bad {
+			violations = append(violations, fmt.Sprintf("  - evals transitive dependency %q: %s", ownerPath, reason))
+		}
+		if len(p.CgoFiles) > 0 {
+			violations = append(violations, fmt.Sprintf("  - evals transitive dependency %s uses CGO (%s): zero-CGO invariant", ownerPath, strings.Join(p.CgoFiles, ", ")))
+		}
+		if rel, ok := trimModule(mod, ownerPath); ok && !hasPrefixDir(rel, "evals") {
+			violations = append(violations, fmt.Sprintf("  - evals transitive dependency -> %s: evals/ must remain black-box (only evals/..., stdlib, or pure-Go external modules allowed)", rel))
+		}
+	}
+	return violations
 }
 
 func decodePackages(r io.Reader) ([]goListPkg, error) {
@@ -80,7 +187,7 @@ func validatePackages(mod string, pkgs []goListPkg) []string {
 			continue
 		}
 		if !isAllowedTopLevel(relPkg) {
-			violations = append(violations, fmt.Sprintf("  - %s: public Go packages are only allowed under pkg/ (plus cmd/, internal/, scripts/)", relPkg))
+			violations = append(violations, fmt.Sprintf("  - %s: public Go packages are only allowed under pkg/ (plus cmd/, internal/, scripts/, evals/)", relPkg))
 			continue
 		}
 		if !isAllowedPackage(relPkg) {
@@ -112,16 +219,25 @@ func checkImport(mod, relPkg, imp string, isTest bool) string {
 		return ""
 	}
 
-	// Self-import (e.g. XTestImports importing its own package under test) is always valid.
 	if relImp == relPkg {
 		return ""
 	}
 
-	// Production code must never import internal/testkit.
+	// Checked before the testkit allowance so tests under evals/ stay strictly black-box.
+	if hasPrefixDir(relPkg, "evals") {
+		if hasPrefixDir(relImp, "evals") {
+			return ""
+		}
+		kind := "import"
+		if isTest {
+			kind = "test import"
+		}
+		return fmt.Sprintf("%s -> %s (%s): evals/ must remain black-box (only evals/..., stdlib, or pure-Go external modules allowed)", relPkg, relImp, kind)
+	}
+
 	if !isTest && hasPrefixDir(relImp, "internal/testkit") && !hasPrefixDir(relPkg, "internal/testkit") && !hasPrefixDir(relPkg, "internal/e2e") {
 		return fmt.Sprintf("%s imports %s: production code must not import internal/testkit", relPkg, relImp)
 	}
-	// Tests across the repo may import internal/testkit.
 	if isTest && hasPrefixDir(relImp, "internal/testkit") {
 		return ""
 	}
@@ -140,7 +256,8 @@ func isAllowedTopLevel(rel string) bool {
 	return hasPrefixDir(rel, "cmd") ||
 		hasPrefixDir(rel, "pkg") ||
 		hasPrefixDir(rel, "internal") ||
-		hasPrefixDir(rel, "scripts")
+		hasPrefixDir(rel, "scripts") ||
+		hasPrefixDir(rel, "evals")
 }
 
 func isAllowedPackage(rel string) bool {
@@ -156,7 +273,8 @@ func isAllowedPackage(rel string) bool {
 		hasPrefixDir(rel, "internal/testkit") ||
 		hasPrefixDir(rel, "internal/e2e") ||
 		hasPrefixDir(rel, "cmd/eri") ||
-		hasPrefixDir(rel, "scripts")
+		hasPrefixDir(rel, "scripts") ||
+		hasPrefixDir(rel, "evals")
 }
 
 func isAllowedEdge(src, dst string) bool {
@@ -213,6 +331,9 @@ func isAllowedEdge(src, dst string) bool {
 
 	case hasPrefixDir(src, "scripts"):
 		return hasPrefixDir(dst, src)
+
+	case hasPrefixDir(src, "evals"):
+		return hasPrefixDir(dst, "evals")
 
 	default:
 		return false

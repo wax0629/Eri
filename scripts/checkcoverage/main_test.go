@@ -27,6 +27,8 @@ func TestEvaluateCoverageThresholds(t *testing.T) {
 			modulePath + "/internal/builtin/embed.go:11.1,15.2 3 0",
 			modulePath + "/cmd/eri/main.go:1.1,20.2 10 0",
 			modulePath + "/internal/webui/embed_dev.go:1.1,10.2 5 0",
+			modulePath + "/evals/harness/harness.go:1.1,15.2 12 0",
+			modulePath + "/evals/agent/runner.go:1.1,20.2 15 0",
 		}, "\n")
 
 		var out bytes.Buffer
@@ -165,6 +167,11 @@ func TestEvaluateCoverageThresholds(t *testing.T) {
 				name:    "bare_pkg_modules_root",
 				file:    modulePath + "/pkg/modules/orphan.go:1.1,5.2 5 1",
 				wantPkg: "pkg/modules",
+			},
+			{
+				name:    "evals_prefix_spoof",
+				file:    modulePath + "/evals_fake/foo.go:1.1,5.2 3 1",
+				wantPkg: "evals_fake",
 			},
 		}
 
