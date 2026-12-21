@@ -180,20 +180,83 @@ func TestLoopDecisionsAndJSONRoundtrip(t *testing.T) {
 	t.Parallel()
 
 	decisions := []struct {
-		got  core.LoopDecision
-		want core.LoopDecisionKind
+		got        core.LoopDecision
+		want       core.LoopDecisionKind
+		wantSource string
 	}{
 		{got: core.ProceedDecision(), want: core.LoopDecisionProceed},
 		{got: core.ContinueWithPromptDecision("try another approach"), want: core.LoopDecisionContinueWithPrompt},
+		{
+			got:        core.ContinueWithPromptDecision("verify gaps").WithSource("  " + core.MessageSourceCompletionCheck + "  "),
+			want:       core.LoopDecisionContinueWithPrompt,
+			wantSource: core.MessageSourceCompletionCheck,
+		},
 		{got: core.HaltDecision("repeated doom loop"), want: core.LoopDecisionHalt},
 	}
 	for _, tc := range decisions {
-		if tc.got.Kind != tc.want || !tc.got.Kind.IsValid() {
-			t.Fatalf("decision %+v: want valid kind=%q", tc.got, tc.want)
+		if tc.got.Kind != tc.want || !tc.got.Kind.IsValid() || tc.got.Source != tc.wantSource {
+			t.Fatalf("decision %+v: want valid kind=%q source=%q", tc.got, tc.want, tc.wantSource)
 		}
 		testkit.AssertJSONRoundtrip(t, tc.got)
 	}
 	if core.LoopDecisionKind("").IsValid() || core.LoopDecisionKind("unknown").IsValid() {
 		t.Fatalf("invalid LoopDecisionKind unexpectedly reported valid")
 	}
+}
+
+func TestSyntheticMessageMetadataHelpers(t *testing.T) {
+	t.Parallel()
+
+	t.Run("build_and_parse_canonical_sources", func(t *testing.T) {
+		t.Parallel()
+		cases := []struct {
+			input      string
+			wantSource string
+		}{
+			{input: core.MessageSourceCompletionCheck, wantSource: core.MessageSourceCompletionCheck},
+			{input: core.MessageSourceLoopHook, wantSource: core.MessageSourceLoopHook},
+			{input: core.MessageSourceLengthContinue, wantSource: core.MessageSourceLengthContinue},
+			{input: "", wantSource: core.MessageSourceLoopHook},
+			{input: "   ", wantSource: core.MessageSourceLoopHook},
+			{input: " custom_hook ", wantSource: "custom_hook"},
+		}
+		for _, tc := range cases {
+			raw := core.SyntheticMessageMetadata(tc.input)
+			if !core.IsSyntheticMessage(raw) {
+				t.Fatalf("SyntheticMessageMetadata(%q) = %s: IsSyntheticMessage=false", tc.input, string(raw))
+			}
+			if got := core.MessageSource(raw); got != tc.wantSource {
+				t.Fatalf("SyntheticMessageMetadata(%q) source = %q, want %q", tc.input, got, tc.wantSource)
+			}
+		}
+	})
+
+	t.Run("defensive_parse_for_non_synthetic_and_malformed_metadata", func(t *testing.T) {
+		t.Parallel()
+		cases := []struct {
+			name       string
+			raw        json.RawMessage
+			wantSynth  bool
+			wantSource string
+		}{
+			{name: "nil", raw: nil},
+			{name: "empty_object", raw: json.RawMessage(`{}`)},
+			{name: "null_literal", raw: json.RawMessage(`null`)},
+			{name: "invalid_json", raw: json.RawMessage(`{broken`)},
+			{name: "non_object_array", raw: json.RawMessage(`[]`)},
+			{name: "synthetic_false", raw: json.RawMessage(`{"synthetic":false,"source":"web"}`), wantSource: "web"},
+			{name: "synthetic_string_ignored", raw: json.RawMessage(`{"synthetic":"true","source":"completion_check"}`), wantSource: "completion_check"},
+			{name: "source_number_ignored", raw: json.RawMessage(`{"synthetic":true,"source":42}`), wantSynth: true},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				if got := core.IsSyntheticMessage(tc.raw); got != tc.wantSynth {
+					t.Fatalf("IsSyntheticMessage(%s) = %v, want %v", string(tc.raw), got, tc.wantSynth)
+				}
+				if got := core.MessageSource(tc.raw); got != tc.wantSource {
+					t.Fatalf("MessageSource(%s) = %q, want %q", string(tc.raw), got, tc.wantSource)
+				}
+			})
+		}
+	})
 }

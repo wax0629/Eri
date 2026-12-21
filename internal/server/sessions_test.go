@@ -1233,3 +1233,236 @@ func TestSessionAndRunThinkingLevelHTTPContract(t *testing.T) {
 		t.Fatalf("run 4 provider thinking_level = %q, want off for non-reasoning model", got)
 	}
 }
+
+type serverLoopHookStub struct {
+	beforeRunEnd func(context.Context, core.RunEndHookContext) (core.LoopDecision, error)
+}
+
+func (h serverLoopHookStub) BeforeStep(context.Context, core.StepHookContext) (core.LoopDecision, error) {
+	return core.ProceedDecision(), nil
+}
+
+func (h serverLoopHookStub) BeforeRunEnd(ctx context.Context, info core.RunEndHookContext) (core.LoopDecision, error) {
+	if h.beforeRunEnd != nil {
+		return h.beforeRunEnd(ctx, info)
+	}
+	return core.ProceedDecision(), nil
+}
+
+type serverBlockingTool struct {
+	started chan struct{}
+	release chan struct{}
+}
+
+func (t *serverBlockingTool) Name() string                { return "wait_gate" }
+func (t *serverBlockingTool) Description() string         { return "blocks until released" }
+func (t *serverBlockingTool) Schema() json.RawMessage     { return json.RawMessage(`{"type":"object"}`) }
+func (t *serverBlockingTool) SideEffect() core.SideEffect { return core.SideEffectReadOnly }
+func (t *serverBlockingTool) Execute(ctx context.Context, _ core.Call) (core.Result, error) {
+	close(t.started)
+	select {
+	case <-t.release:
+		return core.Result{Output: "gate released"}, nil
+	case <-ctx.Done():
+		return core.Result{}, ctx.Err()
+	}
+}
+
+func TestSessionMessagesAndSSE_SyntheticUserMetadataConsistency(t *testing.T) {
+	t.Parallel()
+
+	gate := &serverBlockingTool{started: make(chan struct{}), release: make(chan struct{})}
+	spec := testkit.Spec("anthropic", model.WireAPIAnthropicMessages, "claude-sonnet-4-5")
+	prov := model.NewReplayProvider([]model.ReplayTurn{
+		{Events: []model.StreamEvent{
+			{Type: model.StreamEventToolUseStart, ToolUseID: "call_gate", ToolName: "wait_gate"},
+			{Type: model.StreamEventToolUseDelta, ToolUseID: "call_gate", Delta: `{}`},
+			{Type: model.StreamEventToolUseEnd, ToolUseID: "call_gate"},
+			{Type: model.StreamEventDone, StopReason: model.StopReasonToolUse},
+		}},
+		{Events: []model.StreamEvent{
+			{Type: model.StreamEventTextDelta, Delta: "after steer"},
+			{Type: model.StreamEventDone, StopReason: model.StopReasonStop},
+		}},
+		{Events: []model.StreamEvent{
+			{Type: model.StreamEventTextDelta, Delta: "after completion check"},
+			{Type: model.StreamEventDone, StopReason: model.StopReasonStop},
+		}},
+		{Events: []model.StreamEvent{
+			{Type: model.StreamEventTextDelta, Delta: "after generic hook"},
+			{Type: model.StreamEventDone, StopReason: model.StopReasonStop},
+		}},
+		{Events: []model.StreamEvent{
+			{Type: model.StreamEventTextDelta, Delta: "truncated half"},
+			{Type: model.StreamEventDone, StopReason: model.StopReasonLength},
+		}},
+		{Events: []model.StreamEvent{
+			{Type: model.StreamEventTextDelta, Delta: "completed second half"},
+			{Type: model.StreamEventDone, StopReason: model.StopReasonStop},
+		}},
+	})
+
+	var hookCalls atomic.Int32
+	hook := serverLoopHookStub{
+		beforeRunEnd: func(_ context.Context, _ core.RunEndHookContext) (core.LoopDecision, error) {
+			switch hookCalls.Add(1) {
+			case 1:
+				return core.ContinueWithPromptDecision("verify completion").WithSource(core.MessageSourceCompletionCheck), nil
+			case 2:
+				return core.ContinueWithPromptDecision("generic review"), nil
+			default:
+				return core.ProceedDecision(), nil
+			}
+		},
+	}
+
+	srv, rt, ts := newSSEServer(t,
+		core.WithDefaultModel("anthropic/claude-sonnet-4-5"),
+		core.WithModelSpec("anthropic/claude-sonnet-4-5", spec),
+		core.WithProvider("anthropic", prov),
+		core.WithTools(gate),
+		core.WithLoopHooks(hook),
+	)
+	if err := rt.Start(context.Background()); err != nil {
+		t.Fatalf("rt.Start: %v", err)
+	}
+	handler := srv.Handler()
+
+	createRec := doSessionRequest(handler, http.MethodPost, "/api/sessions", `{"title":"synthetic-consistency"}`)
+	if createRec.Code != http.StatusCreated {
+		t.Fatalf("POST /api/sessions status=%d body=%s", createRec.Code, createRec.Body.String())
+	}
+	sess := decodeBodyJSON[sessionResponse](t, createRec)
+
+	status, _, reader, closeStream := openSSEStream(t, ts.URL, "/api/events?session_id="+sess.ID, "")
+	defer closeStream()
+	if status != http.StatusOK {
+		t.Fatalf("GET /api/events status = %d, want 200", status)
+	}
+	if _, err := reader.next(t); err != nil {
+		t.Fatalf("initial SSE comment: %v", err)
+	}
+
+	sseDone := make(chan map[int64]json.RawMessage, 1)
+	sseErr := make(chan error, 1)
+	go func() {
+		bySeq := make(map[int64]json.RawMessage)
+		finishedRuns := 0
+		for finishedRuns < 2 {
+			_, ev, err := reader.nextEventErr()
+			if err != nil {
+				sseErr <- err
+				return
+			}
+			switch ev.Type {
+			case core.EventMessageAppended:
+				var data core.MessageEventData
+				if err := json.Unmarshal(ev.Data, &data); err != nil {
+					sseErr <- err
+					return
+				}
+				if data.Role == model.RoleUser {
+					bySeq[data.Seq] = data.Metadata
+				}
+			case core.EventRunFinished:
+				finishedRuns++
+			}
+		}
+		sseDone <- bySeq
+	}()
+
+	send1 := doSessionRequest(handler, http.MethodPost, "/api/sessions/"+sess.ID+"/messages",
+		`{"idempotency_key":"synth-run-1","text":"human initial"}`)
+	if send1.Code != http.StatusAccepted {
+		t.Fatalf("POST /messages run1 status=%d body=%s", send1.Code, send1.Body.String())
+	}
+	select {
+	case <-gate.started:
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for gate tool execution")
+	}
+
+	steerRec := doSessionRequest(handler, http.MethodPost, "/api/sessions/"+sess.ID+"/steer",
+		`{"idempotency_key":"synth-steer-1","text":"human steer"}`)
+	if steerRec.Code != http.StatusAccepted {
+		t.Fatalf("POST /steer status=%d body=%s", steerRec.Code, steerRec.Body.String())
+	}
+	close(gate.release)
+	waitForRunStatus(t, rt, sess.ID, 1, store.RunStatusCompleted)
+
+	send2 := doSessionRequest(handler, http.MethodPost, "/api/sessions/"+sess.ID+"/messages",
+		`{"idempotency_key":"synth-run-2","text":"trigger length"}`)
+	if send2.Code != http.StatusAccepted {
+		t.Fatalf("POST /messages run2 status=%d body=%s", send2.Code, send2.Body.String())
+	}
+	waitForRunStatus(t, rt, sess.ID, 2, store.RunStatusCompleted)
+
+	var sseMetaBySeq map[int64]json.RawMessage
+	select {
+	case err := <-sseErr:
+		t.Fatalf("SSE reader error: %v", err)
+	case sseMetaBySeq = <-sseDone:
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for SSE run.finished frames")
+	}
+
+	listRec := doSessionRequest(handler, http.MethodGet, "/api/sessions/"+sess.ID+"/messages?limit=50", "")
+	if listRec.Code != http.StatusOK {
+		t.Fatalf("GET /messages status=%d body=%s", listRec.Code, listRec.Body.String())
+	}
+	page := decodeBodyJSON[PageResponse[messageResponse]](t, listRec)
+	var httpUsers []messageResponse
+	for _, m := range page.Items {
+		if m.Role == model.RoleUser {
+			httpUsers = append(httpUsers, m)
+		}
+	}
+
+	stored, err := rt.Store().ListMessages(context.Background(), sess.ID)
+	if err != nil {
+		t.Fatalf("ListMessages: %v", err)
+	}
+	dbMetaBySeq := make(map[int64]json.RawMessage)
+	for _, m := range stored {
+		if m.Role == model.RoleUser {
+			dbMetaBySeq[m.Seq] = m.Metadata
+		}
+	}
+
+	wantSpecs := []struct {
+		label      string
+		wantSynth  bool
+		wantSource string
+	}{
+		{label: "human_initial", wantSynth: false, wantSource: ""},
+		{label: "human_steer", wantSynth: false, wantSource: ""},
+		{label: "completion_check", wantSynth: true, wantSource: core.MessageSourceCompletionCheck},
+		{label: "generic_loop_hook", wantSynth: true, wantSource: core.MessageSourceLoopHook},
+		{label: "human_run2", wantSynth: false, wantSource: ""},
+		{label: "length_continue", wantSynth: true, wantSource: core.MessageSourceLengthContinue},
+	}
+	if len(httpUsers) != len(wantSpecs) {
+		t.Fatalf("GET /messages user count = %d, want %d", len(httpUsers), len(wantSpecs))
+	}
+
+	for i, sp := range wantSpecs {
+		msg := httpUsers[i]
+		sources := map[string]json.RawMessage{
+			"HTTP":   msg.Metadata,
+			"SSE":    sseMetaBySeq[msg.Seq],
+			"SQLite": dbMetaBySeq[msg.Seq],
+		}
+		for channel, raw := range sources {
+			if len(raw) == 0 || string(raw) == "null" {
+				t.Fatalf("%s %s seq=%d missing/null metadata: %q", channel, sp.label, msg.Seq, string(raw))
+			}
+			if core.IsSyntheticMessage(raw) != sp.wantSynth || core.MessageSource(raw) != sp.wantSource {
+				t.Fatalf("%s %s seq=%d metadata=%s, want synthetic=%v source=%q",
+					channel, sp.label, msg.Seq, string(raw), sp.wantSynth, sp.wantSource)
+			}
+			if !sp.wantSynth && string(raw) != "{}" {
+				t.Fatalf("%s %s seq=%d metadata=%s, want {}", channel, sp.label, msg.Seq, string(raw))
+			}
+		}
+	}
+}

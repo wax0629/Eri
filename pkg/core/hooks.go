@@ -1,7 +1,9 @@
 package core
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"slices"
@@ -18,7 +20,69 @@ const (
 	// Run.ErrorMessage and RunEventData.ErrorCode when context compaction trips the
 	// no-gain or hard-limit circuit breaker.
 	ErrorCodeContextExhausted = "context_exhausted"
+
+	// MessageMetadataKeySynthetic is the boolean metadata key marking system-synthesized messages.
+	MessageMetadataKeySynthetic = "synthetic"
+	// MessageMetadataKeySource is the string metadata key identifying the internal origin of a message.
+	MessageMetadataKeySource = "source"
+
+	// MessageSourceCompletionCheck marks a synthetic user prompt injected by CompletionChecker.
+	MessageSourceCompletionCheck = "completion_check"
+	// MessageSourceLoopHook marks a synthetic user prompt injected by a generic BeforeRunEnd LoopHook.
+	MessageSourceLoopHook = "loop_hook"
+	// MessageSourceLengthContinue marks a synthetic user prompt injected after StopReasonLength text truncation.
+	MessageSourceLengthContinue = "length_continue"
 )
+
+type syntheticMessageMeta struct {
+	Synthetic bool   `json:"synthetic"`
+	Source    string `json:"source"`
+}
+
+// SyntheticMessageMetadata builds canonical JSON metadata marking a system-synthesized message.
+// An empty or whitespace-only source falls back to MessageSourceLoopHook.
+func SyntheticMessageMetadata(source string) json.RawMessage {
+	src := strings.TrimSpace(source)
+	if src == "" {
+		src = MessageSourceLoopHook
+	}
+	raw, err := json.Marshal(syntheticMessageMeta{
+		Synthetic: true,
+		Source:    src,
+	})
+	if err != nil {
+		return json.RawMessage(`{"synthetic":true,"source":"loop_hook"}`)
+	}
+	return raw
+}
+
+// IsSyntheticMessage reports whether metadata marks a system-synthesized message (synthetic == true).
+func IsSyntheticMessage(metadata json.RawMessage) bool {
+	trimmed := bytes.TrimSpace(metadata)
+	if len(trimmed) == 0 {
+		return false
+	}
+	var obj map[string]any
+	if err := json.Unmarshal(trimmed, &obj); err != nil {
+		return false
+	}
+	syn, _ := obj[MessageMetadataKeySynthetic].(bool)
+	return syn
+}
+
+// MessageSource returns the string value of the metadata "source" field, or "" when absent or non-string.
+func MessageSource(metadata json.RawMessage) string {
+	trimmed := bytes.TrimSpace(metadata)
+	if len(trimmed) == 0 {
+		return ""
+	}
+	var obj map[string]any
+	if err := json.Unmarshal(trimmed, &obj); err != nil {
+		return ""
+	}
+	src, _ := obj[MessageMetadataKeySource].(string)
+	return src
+}
 
 // ErrContextExhausted is the structured sentinel error returned by a ContextHook when
 // two-level compaction cannot reclaim enough context budget or the assembled prompt
@@ -92,6 +156,13 @@ type LoopDecision struct {
 	Kind   LoopDecisionKind `json:"kind"`
 	Prompt string           `json:"prompt,omitempty"`
 	Reason string           `json:"reason,omitempty"`
+	Source string           `json:"source,omitempty"`
+}
+
+// WithSource returns a copy of d annotated with an optional internal message source tag.
+func (d LoopDecision) WithSource(source string) LoopDecision {
+	d.Source = strings.TrimSpace(source)
+	return d
 }
 
 // ProceedDecision returns a LoopDecision allowing normal loop progression.

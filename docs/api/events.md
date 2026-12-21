@@ -67,7 +67,7 @@ X-Eri-Snapshot-Seq: 42
 ```text
 id: eb_9f3a1c2d4e5f6a7b:43
 event: message.appended
-data: {"instance_id":"eb_9f3a1c2d4e5f6a7b","seq":43,"type":"message.appended","timestamp":"2026-12-11T04:00:00Z","session_id":"ses_01abc","run_id":"run_01xyz","step_no":1,"data":{"message_id":"msg_01"}}
+data: {"instance_id":"eb_9f3a1c2d4e5f6a7b","seq":43,"type":"message.appended","timestamp":"2026-12-11T04:00:00Z","session_id":"ses_01abc","run_id":"run_01xyz","step_no":1,"data":{"message_id":"msg_01","metadata":{}}}
 
 ```
 
@@ -110,7 +110,7 @@ data: {"instance_id":"eb_new9876543210ab","seq":0,"type":"resync_required","time
 | `run.started` | `session_id`, `run_id`, `data` | Run 已被调度器认领并开始执行。 |
 | `run.step.started` | `session_id`, `run_id`, `step_no`, `data` | Run 内新推理/工具执行步骤开始（`step_no >= 1`，含钳位后的生效 `thinking_level`）。 |
 | `run.stream` | `session_id`, `run_id`, `step_no`, `stream` | 模型增量流式片段（`stream.type` 支持 `text_delta`、`thinking_delta`、`thinking_signature`、`redacted_thinking`、`tool_use_start`、`tool_use_delta`、`tool_use_end`、`usage`、`done`、`error`）。 |
-| `message.appended` | `session_id`, `run_id`, `step_no`, `data` | 规范化 IR 消息已事务落盘到会话历史（`assistant` 消息含生效 `thinking_level`）。 |
+| `message.appended` | `session_id`, `run_id`, `step_no`, `data` | 规范化 IR 消息已事务落盘到会话历史（`assistant` 消息含生效 `thinking_level`；`data.metadata` 与 `GET /api/sessions/{session_id}/messages` 及 SQLite `messages.metadata_json` 保持一致，默认 `{}`；内核合成 `role = "user"` 消息携带 `{"synthetic": true, "source": "completion_check" \| "loop_hook" \| "length_continue"}`，真人输入与 Steer 绝不设置 `synthetic: true` 或上述内部 `source`）。 |
 | `action.updated` | `session_id`, `run_id`, `step_no`, `data` | 工具动作状态变更（`pending` / `running` / `ACCEPTED` / `BLOCKED` / `UNKNOWN`）。 |
 | `run.finished` | `session_id`, `run_id`, `step_no`, `data` | Run 达到终态（`completed` / `aborted` / `failed`）。 |
 | `resync_required` | `seq=0`, `resync`, 可选 `session_id` | 带外重同步控制帧，指示客户端重拉 HTTP 快照并重新建连。 |
