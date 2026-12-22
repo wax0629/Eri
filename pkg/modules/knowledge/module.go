@@ -37,10 +37,9 @@ type Module struct {
 	workspaceDir   WorkspaceDirResolver
 	sessionProject SessionProjectResolver
 	packSkills     []PackSkillSource
-
-	mu    sync.RWMutex
-	cache map[string]sessionL1Snapshot
-	gen   map[string]uint64
+	mu             sync.RWMutex
+	cache          map[string]sessionL1Snapshot
+	gen            map[string]uint64
 }
 
 var _ core.ContextHook = (*Module)(nil)
@@ -139,7 +138,6 @@ func (m *Module) BuildContext(ctx context.Context, in core.ContextHookInput) (co
 			return core.ContextContribution{Layer1Segments: slices.Clone(snap.segments)}, nil
 		}
 	}
-
 	var segments []string
 	skills, err := scanFourSourceSkills(c, m.homeDir, boundDir, m.packSkills)
 	if err != nil {
@@ -166,10 +164,10 @@ func (m *Module) BuildContext(ctx context.Context, in core.ContextHookInput) (co
 			segments = append(segments, seg)
 		}
 	}
-
 	if sid != "" {
 		m.mu.Lock()
 		if m.gen[sid] == startGen {
+			m.gen[sid]++
 			m.cache[sid] = sessionL1Snapshot{boundDir: boundDir, projectID: pid, segments: slices.Clone(segments)}
 		}
 		m.mu.Unlock()
@@ -181,21 +179,28 @@ func (m *Module) loadMemoryIndexSegment(ctx context.Context, scope MemoryScope, 
 	if m.memory == nil {
 		return "", nil
 	}
-	res, err := m.memory.Read(ctx, ReadMemoryRequest{Scope: scope, ProjectID: projectID, RelPath: "MEMORY.md"})
+	content, err := "", error(nil)
+	if fsStore, ok := m.memory.(*FileMemoryStore); ok {
+		content, err = fsStore.readBoundedPrefix(ctx, scope, projectID, "MEMORY.md", MaxMemoryIndexBytes+4096)
+	} else if res, rErr := m.memory.Read(ctx, ReadMemoryRequest{Scope: scope, ProjectID: projectID, RelPath: "MEMORY.md"}); rErr == nil {
+		content = res.Content
+	} else {
+		err = rErr
+	}
 	if err != nil {
-		if errors.Is(err, ErrNotFound) || errors.Is(err, ErrNoProject) {
+		if errors.Is(err, ErrNotFound) || errors.Is(err, ErrNoProject) || errors.Is(err, ErrInvalidPath) || errors.Is(err, ErrInvalidInput) {
 			return "", nil
 		}
 		return "", err
 	}
-	if strings.TrimSpace(res.Content) == "" {
+	if strings.TrimSpace(content) == "" {
 		return "", nil
 	}
 	uri := FormatMemoryURI(scope, "MEMORY.md")
-	body, _ := truncateLinesAndBytes(res.Content, MaxMemoryIndexLines, MaxMemoryIndexBytes, func(nextLine int) string {
+	body, _ := truncateLinesAndBytes(content, MaxMemoryIndexLines, MaxMemoryIndexBytes, func(nextLine int) string {
 		return fmt.Sprintf("\n\n[Truncated %s at limit (%d lines / 25 KiB). Use read(%q, offset=%d) to continue reading.]", uri, MaxMemoryIndexLines, uri, nextLine)
 	})
-	return fmt.Sprintf("# %s (%s)\n%s", title, uri, strings.TrimRight(body, "\n")), nil
+	return fmt.Sprintf("# %s (%s)\n%s", title, uri, strings.TrimRight(body, "\r\n")), nil
 }
 
 func (m *Module) resolveBoundDir(ctx context.Context, sessionID, projectID string) (string, error) {
@@ -204,13 +209,16 @@ func (m *Module) resolveBoundDir(ctx context.Context, sessionID, projectID strin
 	}
 	ws, err := m.workspaceDir(ctx, sessionID, projectID)
 	if err != nil {
-		// Invariant #3: missing or inaccessible bound directory skips workspace rules/skills without fallback.
-		return "", ctx.Err()
+		return "", fmt.Errorf("resolve workspace dir: %w", err)
 	}
 	if !ws.Bound || !ws.DirReady || strings.TrimSpace(ws.Dir) == "" {
 		return "", nil
 	}
-	return filepath.Clean(strings.TrimSpace(ws.Dir)), nil
+	absDir, err := filepath.Abs(strings.TrimSpace(ws.Dir))
+	if err != nil {
+		return "", fmt.Errorf("resolve workspace dir: %w", err)
+	}
+	return filepath.Clean(absDir), nil
 }
 
 // ModuleOption returns a core.Option registering m as a Layer 1 ContextHook and declaring CapabilityModule.

@@ -104,16 +104,26 @@ var builtinSecretRules = []struct {
 	{"url_credentials", regexp.MustCompile(`https?://[^/\s:@]+:[^/\s@]+@`)},
 }
 
+const minKnownSecretLen = 8
+
 type secretDetector struct {
 	staticSecrets []string
 	dynamicFn     KnownSecretsFunc
 }
 
+func normalizeKnownSecret(raw string) (string, bool) {
+	s := strings.TrimSpace(raw)
+	if len(s) < minKnownSecretLen || (strings.HasPrefix(s, "${") && strings.HasSuffix(s, "}") && !strings.Contains(s[2:len(s)-1], "}")) {
+		return "", false
+	}
+	return s, true
+}
+
 func newSecretDetector(staticSecrets []string, dynamicFn KnownSecretsFunc) *secretDetector {
 	var cleaned []string
 	for _, s := range staticSecrets {
-		if strings.TrimSpace(s) != "" {
-			cleaned = append(cleaned, s)
+		if norm, ok := normalizeKnownSecret(s); ok {
+			cleaned = append(cleaned, norm)
 		}
 	}
 	return &secretDetector{staticSecrets: cleaned, dynamicFn: dynamicFn}
@@ -138,7 +148,7 @@ func (d *secretDetector) check(content string) error {
 	}
 	if d.dynamicFn != nil {
 		for _, s := range d.dynamicFn() {
-			if strings.TrimSpace(s) != "" && strings.Contains(content, s) {
+			if norm, ok := normalizeKnownSecret(s); ok && strings.Contains(content, norm) {
 				return &SecretDetectedError{Rule: "known_secret"}
 			}
 		}

@@ -20,16 +20,13 @@ import (
 	"unicode/utf8"
 )
 
-const (
-	// DefaultMaxMemoryFileBytes is the default maximum size for a single Markdown memory file (1 MiB).
-	DefaultMaxMemoryFileBytes int64       = 1 << 20
-	memoryDirPerm             os.FileMode = 0o750
-)
-
 // MemoryScope identifies whether a memory file lives in global or project-isolated storage.
 type MemoryScope string
 
 const (
+	// DefaultMaxMemoryFileBytes is the default maximum size for a single Markdown memory file (1 MiB).
+	DefaultMaxMemoryFileBytes int64       = 1 << 20
+	memoryDirPerm             os.FileMode = 0o750
 	// ScopeGlobal stores user-wide personal memories under <HomeDir>/memory/global/.
 	ScopeGlobal MemoryScope = "global"
 	// ScopeProject stores project-scoped memories under <HomeDir>/memory/projects/<project_id>/.
@@ -95,10 +92,9 @@ type ReadMemoryResult struct {
 
 // WriteMemoryRequest configures an atomic create or optimistic-locked overwrite of a memory file.
 type WriteMemoryRequest struct {
-	Scope                                  MemoryScope
-	ProjectID, SessionID, RelPath, Content string
-	ExpectedVersion                        string
-	CreateOnly, SaveConflictDraft          bool
+	Scope                                                   MemoryScope
+	ProjectID, SessionID, RelPath, Content, ExpectedVersion string
+	CreateOnly, SaveConflictDraft                           bool
 }
 
 // WriteMemoryResult reports the outcome of a memory write.
@@ -115,10 +111,9 @@ type WriteMemoryResult struct {
 
 // EditMemoryRequest configures an exact text replacement on an existing memory file.
 type EditMemoryRequest struct {
-	Scope                                           MemoryScope
-	ProjectID, SessionID, RelPath, OldText, NewText string
-	ExpectedVersion                                 string
-	ReplaceAll                                      bool
+	Scope                                                            MemoryScope
+	ProjectID, SessionID, RelPath, OldText, NewText, ExpectedVersion string
+	ReplaceAll                                                       bool
 }
 
 // EditMemoryResult reports the outcome of a memory edit.
@@ -194,7 +189,13 @@ func ParseMemoryURI(raw string) (MemoryScope, string, error) {
 	if !utf8.ValidString(raw) || strings.IndexFunc(raw, unicode.IsControl) >= 0 {
 		return "", "", fmt.Errorf("%w: invalid memory URI", ErrInvalidPath)
 	}
-	trimmed := strings.TrimPrefix(strings.TrimPrefix(strings.TrimSpace(raw), "memory://"), "memory:")
+	trimmed := strings.TrimSpace(raw)
+	for _, pfx := range []string{"memory://", "memory:"} {
+		if rest, ok := strings.CutPrefix(trimmed, pfx); ok {
+			trimmed = rest
+			break
+		}
+	}
 	scopeStr, rel, ok := strings.Cut(strings.ReplaceAll(trimmed, `\`, "/"), "/")
 	if !ok || !MemoryScope(scopeStr).IsValid() {
 		return "", "", fmt.Errorf("%w: memory target %q must use global/<path>.md or project/<path>.md", ErrInvalidPath, raw)
@@ -237,7 +238,8 @@ func (s *FileMemoryStore) resolveScopeDir(ctx context.Context, scope MemoryScope
 	if scope == ScopeGlobal {
 		return filepath.Join(s.rootDir, "global"), "", nil
 	}
-	if sid, pid := strings.TrimSpace(sessionID), strings.TrimSpace(projectID); sid != "" {
+	pid := strings.TrimSpace(projectID)
+	if sid := strings.TrimSpace(sessionID); sid != "" {
 		if s.sessionProject == nil {
 			return "", "", ErrNoProject
 		}
@@ -251,9 +253,8 @@ func (s *FileMemoryStore) resolveScopeDir(ctx context.Context, scope MemoryScope
 		if pid != "" && pid != resolved {
 			return "", "", fmt.Errorf("%w: session %q does not belong to project %q", ErrInvalidInput, sid, pid)
 		}
-		projectID = resolved
+		pid = resolved
 	}
-	pid := strings.TrimSpace(projectID)
 	if pid == "" {
 		return "", "", ErrNoProject
 	}
@@ -316,12 +317,12 @@ func (s *FileMemoryStore) List(ctx context.Context, req ListMemoryRequest) (List
 			return nil
 		}
 		unlock := lockMemory(filepath.Join(scopeDir, filepath.FromSlash(rel)), false)
-		data, info, rErr := readRegularInRoot(root, rel, s.maxFileBytes)
+		data, info, rErr := readRegularInRoot(root, rel, s.maxFileBytes, true)
 		unlock()
-		if errors.Is(rErr, ErrNotFound) {
-			return nil
-		}
 		if rErr != nil {
+			if errors.Is(rErr, ErrNotFound) || errors.Is(rErr, ErrInvalidPath) || errors.Is(rErr, ErrInvalidInput) {
+				return nil
+			}
 			return rErr
 		}
 		res.Items = append(res.Items, MemoryEntry{Scope: req.Scope, ProjectID: pid, RelPath: rel, URI: FormatMemoryURI(req.Scope, rel), Version: ContentVersion(data), SizeBytes: info.Size(), UpdatedAt: info.ModTime().UTC()})
@@ -333,17 +334,21 @@ func (s *FileMemoryStore) List(ctx context.Context, req ListMemoryRequest) (List
 	return res, nil
 }
 
+func (s *FileMemoryStore) withLockedTarget(ctx context.Context, scope MemoryScope, sid, pid, rawRel string, writeLock bool, fn func(resolvedTarget, *os.Root) error) error {
+	t, err := s.prepareTarget(ctx, scope, sid, pid, rawRel)
+	if err != nil {
+		return err
+	}
+	unlock := lockMemory(t.absPath, writeLock)
+	defer unlock()
+	return withScopeRoot(t.scopeDir, scope, t.relPath, false, func(root *os.Root) error { return fn(t, root) })
+}
+
 // Read returns a memory file's content and SHA-256 version under a path-level read lock.
 func (s *FileMemoryStore) Read(ctx context.Context, req ReadMemoryRequest) (ReadMemoryResult, error) {
-	t, err := s.prepareTarget(ctx, req.Scope, req.SessionID, req.ProjectID, req.RelPath)
-	if err != nil {
-		return ReadMemoryResult{}, err
-	}
-	unlock := lockMemory(t.absPath, false)
-	defer unlock()
 	var res ReadMemoryResult
-	err = withScopeRoot(t.scopeDir, req.Scope, t.relPath, false, func(root *os.Root) error {
-		data, info, rErr := readRegularInRoot(root, t.relPath, s.maxFileBytes)
+	err := s.withLockedTarget(ctx, req.Scope, req.SessionID, req.ProjectID, req.RelPath, false, func(t resolvedTarget, root *os.Root) error {
+		data, info, rErr := readRegularInRoot(root, t.relPath, s.maxFileBytes, true)
 		if rErr != nil {
 			return rErr
 		}
@@ -362,6 +367,10 @@ func (s *FileMemoryStore) validateContent(content string) error {
 
 // Write atomically creates or overwrites a memory file after secret detection and optimistic lock checks.
 func (s *FileMemoryStore) Write(ctx context.Context, req WriteMemoryRequest) (WriteMemoryResult, error) {
+	expected := strings.TrimSpace(req.ExpectedVersion)
+	if req.CreateOnly && expected != "" {
+		return WriteMemoryResult{}, fmt.Errorf("%w: create_only and expected_version cannot both be set", ErrInvalidInput)
+	}
 	t, err := s.prepareTarget(ctx, req.Scope, req.SessionID, req.ProjectID, req.RelPath)
 	if err != nil {
 		return WriteMemoryResult{}, err
@@ -371,14 +380,9 @@ func (s *FileMemoryStore) Write(ctx context.Context, req WriteMemoryRequest) (Wr
 	}
 	unlock := lockMemory(t.absPath, true)
 	defer unlock()
-
-	var (
-		exists         bool
-		currentBytes   []byte
-		currentVersion string
-	)
+	exists, currentBytes, currentVersion := false, []byte(nil), ""
 	err = withScopeRoot(t.scopeDir, req.Scope, t.relPath, false, func(root *os.Root) error {
-		data, _, rErr := readRegularInRoot(root, t.relPath, s.maxFileBytes)
+		data, _, rErr := readRegularInRoot(root, t.relPath, s.maxFileBytes, true)
 		if errors.Is(rErr, ErrNotFound) {
 			return nil
 		}
@@ -393,10 +397,10 @@ func (s *FileMemoryStore) Write(ctx context.Context, req WriteMemoryRequest) (Wr
 	switch {
 	case exists && req.CreateOnly:
 		return WriteMemoryResult{}, fmt.Errorf("%w: %s", ErrAlreadyExists, t.uri)
-	case exists && (req.ExpectedVersion == "" || req.ExpectedVersion != currentVersion):
-		return WriteMemoryResult{}, buildConflictError(req.Scope, t.scopeDir, t.relPath, req.ExpectedVersion, currentVersion, string(currentBytes), req.Content, false, req.SaveConflictDraft)
-	case !exists && req.ExpectedVersion != "":
-		return WriteMemoryResult{}, buildConflictError(req.Scope, t.scopeDir, t.relPath, req.ExpectedVersion, "", "", req.Content, true, req.SaveConflictDraft)
+	case exists && (expected == "" || expected != currentVersion):
+		return WriteMemoryResult{}, buildConflictError(req.Scope, t.scopeDir, t.relPath, expected, currentVersion, string(currentBytes), req.Content, false, req.SaveConflictDraft)
+	case !exists && expected != "":
+		return WriteMemoryResult{}, buildConflictError(req.Scope, t.scopeDir, t.relPath, expected, "", "", req.Content, true, req.SaveConflictDraft)
 	}
 	newBytes := []byte(req.Content)
 	if err := withScopeRoot(t.scopeDir, req.Scope, t.relPath, true, func(*os.Root) error { return atomicWriteFile(t.absPath, newBytes) }); err != nil {
@@ -407,28 +411,22 @@ func (s *FileMemoryStore) Write(ctx context.Context, req WriteMemoryRequest) (Wr
 
 // Edit performs an exact text replacement on an existing memory file under path lock and secret detection.
 func (s *FileMemoryStore) Edit(ctx context.Context, req EditMemoryRequest) (EditMemoryResult, error) {
-	t, err := s.prepareTarget(ctx, req.Scope, req.SessionID, req.ProjectID, req.RelPath)
-	if err != nil {
-		return EditMemoryResult{}, err
-	}
 	if req.OldText == "" || req.OldText == req.NewText {
 		return EditMemoryResult{}, fmt.Errorf("%w: old_text must be non-empty and differ from new_text", ErrInvalidInput)
 	}
 	if err := s.secrets.check(req.NewText); err != nil {
 		return EditMemoryResult{}, err
 	}
-	unlock := lockMemory(t.absPath, true)
-	defer unlock()
-
+	expected := strings.TrimSpace(req.ExpectedVersion)
 	var res EditMemoryResult
-	err = withScopeRoot(t.scopeDir, req.Scope, t.relPath, false, func(root *os.Root) error {
-		oldBytes, _, rErr := readRegularInRoot(root, t.relPath, s.maxFileBytes)
+	err := s.withLockedTarget(ctx, req.Scope, req.SessionID, req.ProjectID, req.RelPath, true, func(t resolvedTarget, root *os.Root) error {
+		oldBytes, _, rErr := readRegularInRoot(root, t.relPath, s.maxFileBytes, true)
 		if rErr != nil {
 			return rErr
 		}
 		currentVersion, oldContent := ContentVersion(oldBytes), string(oldBytes)
-		if req.ExpectedVersion != "" && req.ExpectedVersion != currentVersion {
-			return &VersionConflictError{Scope: req.Scope, RelPath: t.relPath, ExpectedVersion: req.ExpectedVersion, CurrentVersion: currentVersion, CurrentContent: oldContent}
+		if expected != "" && expected != currentVersion {
+			return &VersionConflictError{Scope: req.Scope, RelPath: t.relPath, ExpectedVersion: expected, CurrentVersion: currentVersion, CurrentContent: oldContent}
 		}
 		idx := strings.Index(oldContent, req.OldText)
 		if idx < 0 {
@@ -458,28 +456,36 @@ func (s *FileMemoryStore) Edit(ctx context.Context, req EditMemoryRequest) (Edit
 
 // Delete permanently removes a memory file from disk after verifying ExpectedVersion.
 func (s *FileMemoryStore) Delete(ctx context.Context, req DeleteMemoryRequest) error {
-	if strings.TrimSpace(req.ExpectedVersion) == "" {
+	expected := strings.TrimSpace(req.ExpectedVersion)
+	if expected == "" {
 		return fmt.Errorf("%w: expected_version is required for delete", ErrInvalidInput)
 	}
-	t, err := s.prepareTarget(ctx, req.Scope, req.SessionID, req.ProjectID, req.RelPath)
-	if err != nil {
-		return err
-	}
-	unlock := lockMemory(t.absPath, true)
-	defer unlock()
-	return withScopeRoot(t.scopeDir, req.Scope, t.relPath, false, func(root *os.Root) error {
-		oldBytes, _, rErr := readRegularInRoot(root, t.relPath, s.maxFileBytes)
+	return s.withLockedTarget(ctx, req.Scope, req.SessionID, req.ProjectID, req.RelPath, true, func(t resolvedTarget, root *os.Root) error {
+		oldBytes, _, rErr := readRegularInRoot(root, t.relPath, s.maxFileBytes, true)
 		if rErr != nil {
 			return rErr
 		}
-		if currentVersion := ContentVersion(oldBytes); req.ExpectedVersion != currentVersion {
-			return &VersionConflictError{Scope: req.Scope, RelPath: t.relPath, ExpectedVersion: req.ExpectedVersion, CurrentVersion: currentVersion, CurrentContent: string(oldBytes)}
+		if currentVersion := ContentVersion(oldBytes); expected != currentVersion {
+			return &VersionConflictError{Scope: req.Scope, RelPath: t.relPath, ExpectedVersion: expected, CurrentVersion: currentVersion, CurrentContent: string(oldBytes)}
 		}
 		if err := root.Remove(t.relPath); err != nil && !errors.Is(err, os.ErrNotExist) {
 			return fmt.Errorf("delete memory %s: %w", t.relPath, err)
 		}
 		return nil
 	})
+}
+
+func (s *FileMemoryStore) readBoundedPrefix(ctx context.Context, scope MemoryScope, projectID, relPath string, maxBytes int64) (string, error) {
+	var content string
+	err := s.withLockedTarget(ctx, scope, "", projectID, relPath, false, func(t resolvedTarget, root *os.Root) error {
+		data, _, rErr := readRegularInRoot(root, t.relPath, maxBytes, false)
+		content = string(data)
+		return rErr
+	})
+	if errors.Is(err, ErrNoProject) || errors.Is(err, ErrNotFound) || errors.Is(err, ErrInvalidPath) {
+		return "", nil
+	}
+	return content, err
 }
 
 func withScopeRoot(scopeDir string, scope MemoryScope, relPath string, createParents bool, fn func(*os.Root) error) error {
@@ -529,10 +535,7 @@ func buildConflictError(scope MemoryScope, scopeDir, relPath, expectedVersion, c
 	if _, err := rand.Read(raw[:]); err != nil {
 		return fmt.Errorf("generate conflict draft id: %w", err)
 	}
-	draftRel := fmt.Sprintf("%s.conflict-%s.md", strings.TrimSuffix(path.Base(relPath), ".md"), hex.EncodeToString(raw[:]))
-	if dir := path.Dir(relPath); dir != "." && dir != "" {
-		draftRel = path.Join(dir, draftRel)
-	}
+	draftRel := path.Join(path.Dir(relPath), fmt.Sprintf("%s.conflict-%s.md", strings.TrimSuffix(path.Base(relPath), ".md"), hex.EncodeToString(raw[:])))
 	if err := withScopeRoot(scopeDir, scope, draftRel, true, func(*os.Root) error {
 		return atomicWriteFile(filepath.Join(scopeDir, filepath.FromSlash(draftRel)), []byte(draftContent))
 	}); err != nil {
@@ -542,7 +545,7 @@ func buildConflictError(scope MemoryScope, scopeDir, relPath, expectedVersion, c
 	return conflictErr
 }
 
-func readRegularInRoot(root *os.Root, relPath string, maxBytes int64) ([]byte, fs.FileInfo, error) {
+func readRegularInRoot(root *os.Root, relPath string, maxBytes int64, strictSize bool) ([]byte, fs.FileInfo, error) {
 	info, err := root.Lstat(relPath)
 	if err != nil {
 		return nil, nil, wrapNotExist(err, relPath)
@@ -550,7 +553,7 @@ func readRegularInRoot(root *os.Root, relPath string, maxBytes int64) ([]byte, f
 	if info.Mode()&os.ModeSymlink != 0 || !info.Mode().IsRegular() {
 		return nil, nil, fmt.Errorf("%w: %s is not a regular file", ErrInvalidPath, relPath)
 	}
-	if info.Size() > maxBytes {
+	if strictSize && info.Size() > maxBytes {
 		return nil, nil, fmt.Errorf("%w: %s exceeds size limit (%d bytes)", ErrInvalidInput, relPath, maxBytes)
 	}
 	f, err := root.Open(relPath)
@@ -558,8 +561,12 @@ func readRegularInRoot(root *os.Root, relPath string, maxBytes int64) ([]byte, f
 		return nil, nil, wrapNotExist(err, relPath)
 	}
 	defer func() { _ = f.Close() }()
-	data, err := io.ReadAll(io.LimitReader(f, maxBytes+1))
-	if err == nil && int64(len(data)) > maxBytes {
+	limit := maxBytes
+	if strictSize {
+		limit++
+	}
+	data, err := io.ReadAll(io.LimitReader(f, limit))
+	if err == nil && strictSize && int64(len(data)) > maxBytes {
 		err = fmt.Errorf("%w: %s exceeds size limit (%d bytes)", ErrInvalidInput, relPath, maxBytes)
 	}
 	return data, info, err
@@ -573,11 +580,10 @@ func wrapNotExist(err error, target string) error {
 }
 
 func atomicWriteFile(dstPath string, data []byte) (retErr error) {
-	dir := filepath.Dir(dstPath)
-	if err := os.MkdirAll(dir, memoryDirPerm); err != nil {
+	if err := os.MkdirAll(filepath.Dir(dstPath), memoryDirPerm); err != nil {
 		return err
 	}
-	tmp, err := os.CreateTemp(dir, ".eri-tmp-*")
+	tmp, err := os.CreateTemp(filepath.Dir(dstPath), ".eri-tmp-*")
 	if err != nil {
 		return err
 	}
@@ -588,13 +594,13 @@ func atomicWriteFile(dstPath string, data []byte) (retErr error) {
 			_ = os.Remove(tmpPath)
 		}
 	}()
-	if _, err := tmp.Write(data); err != nil {
-		return err
+	if _, err = tmp.Write(data); err == nil {
+		err = tmp.Sync()
 	}
-	if err := tmp.Sync(); err != nil {
-		return err
+	if err == nil {
+		err = tmp.Close()
 	}
-	if err := tmp.Close(); err != nil {
+	if err != nil {
 		return err
 	}
 	return os.Rename(tmpPath, dstPath)

@@ -1,6 +1,7 @@
 package knowledge
 
 import (
+	"bytes"
 	"cmp"
 	"context"
 	"errors"
@@ -8,12 +9,17 @@ import (
 	"io"
 	"io/fs"
 	"os"
+	"path"
 	"path/filepath"
 	"slices"
 	"strconv"
 	"strings"
+	"unicode"
 	"unicode/utf8"
 )
+
+// SkillSource identifies one of the four real-disk skill origins.
+type SkillSource string
 
 const (
 	// MaxSkillDescriptionRunes is the per-skill description truncation budget in the L0 index.
@@ -30,15 +36,6 @@ const (
 	MaxMemoryIndexLines = 200
 	// MaxMemoryIndexBytes is the independent byte budget for global or project MEMORY.md (25 KiB).
 	MaxMemoryIndexBytes = 25 * 1024
-
-	maxSkillFileBytes int64 = 1 << 20
-	skillTruncHint          = "\n[Skill index truncated due to L0 budget limit (max 50 entries / 8 KiB). Read additional SKILL.md files by local path when needed.]"
-)
-
-// SkillSource identifies one of the four real-disk skill origins.
-type SkillSource string
-
-const (
 	// SkillSourceWorkspace scans <bound_workspace>/.agents/skills/<name>/SKILL.md.
 	SkillSourceWorkspace SkillSource = "workspace"
 	// SkillSourcePersonal scans <HomeDir>/skills/<name>/SKILL.md.
@@ -47,6 +44,9 @@ const (
 	SkillSourcePack SkillSource = "pack"
 	// SkillSourceBuiltin scans <HomeDir>/builtin/skills/<name>/SKILL.md.
 	SkillSourceBuiltin SkillSource = "builtin"
+
+	maxSkillFileBytes int64 = 1 << 20
+	skillTruncHint          = "\n[Skill index truncated due to L0 budget limit (max 50 entries / 8 KiB). Read additional SKILL.md files by local path when needed.]"
 )
 
 // PackSkillSource configures one enabled pack's read-only skill directory.
@@ -106,6 +106,11 @@ func SyncBuiltinSkills(ctx context.Context, builtinFS fs.FS, targetDir string) e
 	if err := os.MkdirAll(absTarget, memoryDirPerm); err != nil {
 		return fmt.Errorf("create builtin skill target directory: %w", err)
 	}
+	targetRoot, err := os.OpenRoot(absTarget)
+	if err != nil {
+		return fmt.Errorf("open builtin skill target directory: %w", err)
+	}
+	defer func() { _ = targetRoot.Close() }()
 	expected := make(map[string]struct{})
 	if err := fs.WalkDir(builtinFS, ".", func(rel string, d fs.DirEntry, walkErr error) error {
 		if walkErr != nil {
@@ -119,14 +124,37 @@ func SyncBuiltinSkills(ctx context.Context, builtinFS fs.FS, targetDir string) e
 			return fmt.Errorf("read builtin asset %s: %w", rel, err)
 		}
 		expected[rel] = struct{}{}
+		parts, cur := strings.Split(rel, "/"), ""
+		for _, seg := range parts[:len(parts)-1] {
+			cur = path.Join(cur, seg)
+			if info, sErr := targetRoot.Lstat(cur); sErr == nil && info.Mode()&os.ModeSymlink == 0 && info.IsDir() {
+				continue
+			} else if sErr == nil {
+				if rErr := targetRoot.Remove(cur); rErr != nil {
+					return rErr
+				}
+			} else if !errors.Is(sErr, os.ErrNotExist) {
+				return sErr
+			}
+			if mErr := targetRoot.Mkdir(cur, memoryDirPerm); mErr != nil {
+				return mErr
+			}
+		}
 		dstPath := filepath.Join(absTarget, filepath.FromSlash(rel))
-		if info, statErr := os.Lstat(dstPath); statErr == nil {
-			if info.Mode().IsRegular() {
-				if existing, rErr := os.ReadFile(dstPath); rErr == nil && ContentVersion(existing) == ContentVersion(srcBytes) { //nolint:gosec // dstPath anchored under absTarget
+		if info, statErr := targetRoot.Lstat(rel); statErr == nil {
+			switch {
+			case info.Mode().IsRegular():
+				if existing, _, rErr := readBoundedStat(targetRoot.Stat, targetRoot.Open, rel, int64(len(srcBytes))+1); rErr == nil && bytes.Equal(existing, srcBytes) {
 					return nil
 				}
-			} else if err := os.RemoveAll(dstPath); err != nil {
-				return err
+			case info.IsDir():
+				if err := os.RemoveAll(dstPath); err != nil {
+					return err
+				}
+			default:
+				if err := targetRoot.Remove(rel); err != nil {
+					return err
+				}
 			}
 		} else if !errors.Is(statErr, os.ErrNotExist) {
 			return statErr
@@ -135,17 +163,12 @@ func SyncBuiltinSkills(ctx context.Context, builtinFS fs.FS, targetDir string) e
 	}); err != nil {
 		return err
 	}
-	targetRoot, err := os.OpenRoot(absTarget)
-	if err != nil {
-		return fmt.Errorf("open builtin skill target directory: %w", err)
-	}
-	defer func() { _ = targetRoot.Close() }()
 	var dirs []string
 	if err := fs.WalkDir(targetRoot.FS(), ".", func(rel string, d fs.DirEntry, walkErr error) error {
-		if walkErr != nil {
+		if walkErr != nil || rel == "." {
 			return walkErr
 		}
-		if err := c.Err(); err != nil || rel == "." {
+		if err := c.Err(); err != nil {
 			return err
 		}
 		if d.IsDir() {
@@ -194,44 +217,61 @@ func scanFourSourceSkills(ctx context.Context, homeDir, boundDir string, packs [
 	if homeDir != "" {
 		specs = append(specs, sourceSpec{SkillSourceBuiltin, "builtin", "", filepath.Join(homeDir, "builtin", "skills")})
 	}
-
-	seen := make(map[string]struct{})
-	var out []SkillEntry
+	seen, out := make(map[string]struct{}), []SkillEntry{}
 	for _, spec := range specs {
 		if err := ctxOrBG(ctx).Err(); err != nil {
 			return nil, err
 		}
-		entries, err := os.ReadDir(spec.dir)
+		out = append(out, scanOneSkillSource(spec.source, spec.label, spec.packID, spec.dir, boundDir, seen)...)
+	}
+	return out, nil
+}
+
+func scanOneSkillSource(source SkillSource, label, packID, dir, boundDir string, seen map[string]struct{}) []SkillEntry {
+	var wsRoot *os.Root
+	entries, err := ([]fs.DirEntry)(nil), error(nil)
+	if source == SkillSourceWorkspace {
+		if wsRoot, err = os.OpenRoot(boundDir); err != nil {
+			return nil
+		}
+		defer func() { _ = wsRoot.Close() }()
+		entries, err = fs.ReadDir(wsRoot.FS(), ".agents/skills")
+	} else {
+		entries, err = os.ReadDir(dir)
+	}
+	if err != nil {
+		return nil
+	}
+	var found []SkillEntry
+	for _, de := range entries {
+		if strings.HasPrefix(de.Name(), ".") || (!de.IsDir() && de.Type()&os.ModeSymlink == 0) {
+			continue
+		}
+		skillPath := filepath.Join(dir, de.Name(), "SKILL.md")
+		var data []byte
+		if wsRoot != nil {
+			data, _, err = readBoundedStat(wsRoot.Stat, wsRoot.Open, path.Join(".agents/skills", de.Name(), "SKILL.md"), maxSkillFileBytes)
+		} else {
+			data, _, err = readBoundedStat(os.Stat, os.Open, skillPath, maxSkillFileBytes)
+		}
 		if err != nil {
 			continue
 		}
-		var batch []SkillEntry
-		for _, de := range entries {
-			if strings.HasPrefix(de.Name(), ".") || (!de.IsDir() && de.Type()&os.ModeSymlink == 0) {
-				continue
-			}
-			skillPath := filepath.Join(spec.dir, de.Name(), "SKILL.md")
-			data, _, err := readRegularBoundedStat(skillPath, maxSkillFileBytes)
-			if err != nil {
-				continue
-			}
-			name, desc, archived, ok := parseSkillFrontmatter(string(data))
-			if !ok {
-				continue
-			}
-			if _, exists := seen[name]; exists {
-				continue
-			}
-			seen[name] = struct{}{}
-			if absPath, err := filepath.Abs(skillPath); err == nil {
-				skillPath = absPath
-			}
-			batch = append(batch, SkillEntry{Name: name, Description: desc, Source: spec.source, SourceLabel: spec.label, PackID: spec.packID, Path: filepath.Clean(skillPath), Archived: archived})
+		name, desc, archived, ok := parseSkillFrontmatter(string(data))
+		if !ok {
+			continue
 		}
-		slices.SortFunc(batch, func(a, b SkillEntry) int { return cmp.Compare(a.Name, b.Name) })
-		out = append(out, batch...)
+		if _, exists := seen[name]; exists {
+			continue
+		}
+		seen[name] = struct{}{}
+		if absPath, aErr := filepath.Abs(skillPath); aErr == nil {
+			skillPath = absPath
+		}
+		found = append(found, SkillEntry{Name: name, Description: desc, Source: source, SourceLabel: label, PackID: packID, Path: filepath.Clean(skillPath), Archived: archived})
 	}
-	return out, nil
+	slices.SortFunc(found, func(a, b SkillEntry) int { return cmp.Compare(a.Name, b.Name) })
+	return found
 }
 
 func parseSkillFrontmatter(raw string) (name, desc string, archived, ok bool) {
@@ -257,7 +297,10 @@ func parseSkillFrontmatter(raw string) (name, desc string, archived, ok bool) {
 		switch {
 		case val == "|" || val == "|-" || val == ">" || val == ">-":
 			var block []string
-			indent, j, folded := -1, i+1, val[0] == '>'
+			indent, j, sep := -1, i+1, "\n"
+			if val[0] == '>' {
+				sep = " "
+			}
 			for ; j < endIdx; j++ {
 				if strings.TrimSpace(lines[j]) == "" {
 					block = append(block, "")
@@ -271,10 +314,6 @@ func parseSkillFrontmatter(raw string) (name, desc string, archived, ok bool) {
 					indent = lead
 				}
 				block = append(block, lines[j][min(indent, len(lines[j])):])
-			}
-			sep := "\n"
-			if folded {
-				sep = " "
 			}
 			val, i = strings.TrimSpace(strings.Join(block, sep)), j-1
 		case len(val) >= 2 && val[0] == '"' && val[len(val)-1] == '"':
@@ -301,16 +340,11 @@ func parseSkillFrontmatter(raw string) (name, desc string, archived, ok bool) {
 			}
 		}
 	}
-	return name, desc, archived, name != "" && desc != ""
+	return name, desc, archived, name != "" && desc != "" && strings.IndexFunc(name, unicode.IsControl) < 0
 }
 
 func formatSkillL0Index(entries []SkillEntry) string {
-	var active []SkillEntry
-	for _, e := range entries {
-		if !e.Archived {
-			active = append(active, e)
-		}
-	}
+	active := slices.DeleteFunc(slices.Clone(entries), func(e SkillEntry) bool { return e.Archived })
 	if len(active) == 0 {
 		return ""
 	}
@@ -326,8 +360,7 @@ func formatSkillL0Index(entries []SkillEntry) string {
 		if utf8.RuneCountInString(desc) > MaxSkillDescriptionRunes {
 			desc = string([]rune(desc)[:MaxSkillDescriptionRunes-3]) + "..."
 		}
-		line := fmt.Sprintf("- %s [%s] (%s): %s\n", item.Name, item.SourceLabel, item.Path, desc)
-		budget := MaxSkillIndexBytes
+		line, budget := fmt.Sprintf("- %s [%s] (%s): %s\n", item.Name, item.SourceLabel, item.Path, desc), MaxSkillIndexBytes
 		if idx+1 < len(active) {
 			budget -= len(skillTruncHint)
 		}
@@ -348,8 +381,13 @@ func loadRootAgentsMD(boundDir string) (string, AgentsMDStatus) {
 	if boundDir == "" {
 		return "", AgentsMDStatus{}
 	}
+	root, err := os.OpenRoot(boundDir)
+	if err != nil {
+		return "", AgentsMDStatus{}
+	}
+	defer func() { _ = root.Close() }()
 	agentsPath := filepath.Join(boundDir, "AGENTS.md")
-	data, info, err := readRegularBoundedStat(agentsPath, MaxAgentsMDBytes+4096)
+	data, info, err := readBoundedStat(root.Stat, root.Open, "AGENTS.md", MaxAgentsMDBytes+4096)
 	if err != nil {
 		return "", AgentsMDStatus{}
 	}
@@ -360,7 +398,7 @@ func loadRootAgentsMD(boundDir string) (string, AgentsMDStatus) {
 	body, truncated := truncateLinesAndBytes(content, MaxAgentsMDLines, MaxAgentsMDBytes, func(nextLine int) string {
 		return fmt.Sprintf("\n\n[Truncated AGENTS.md at limit (%d lines / 32 KiB). Use read(\"AGENTS.md\", offset=%d) to continue reading.]", MaxAgentsMDLines, nextLine)
 	})
-	return "# Workspace Rules (AGENTS.md)\n" + strings.TrimRight(body, "\n"), AgentsMDStatus{Loaded: true, Path: agentsPath, SizeBytes: info.Size(), Truncated: truncated}
+	return "# Workspace Rules (AGENTS.md)\n" + strings.TrimRight(body, "\r\n"), AgentsMDStatus{Loaded: true, Path: agentsPath, SizeBytes: info.Size(), Truncated: truncated}
 }
 
 func truncateLinesAndBytes(content string, maxLines, maxBytes int, hintFn func(nextLine int) string) (string, bool) {
@@ -372,7 +410,7 @@ func truncateLinesAndBytes(content string, maxLines, maxBytes int, hintFn func(n
 		return content, false
 	}
 	effectiveMaxBytes := maxBytes
-	if len(content) > maxBytes && hintFn != nil {
+	if hintFn != nil {
 		effectiveMaxBytes = max(0, maxBytes-len(hintFn(len(rawLines)+1)))
 	}
 	var b strings.Builder
@@ -398,22 +436,22 @@ func truncateLinesAndBytes(content string, maxLines, maxBytes int, hintFn func(n
 		kept++
 		nextLine = kept + 1
 	}
-	out := strings.TrimRight(b.String(), "\n")
+	out := strings.TrimRight(b.String(), "\r\n")
 	if hintFn != nil {
 		out += hintFn(nextLine)
 	}
 	return out, true
 }
 
-func readRegularBoundedStat(filePath string, maxBytes int64) ([]byte, fs.FileInfo, error) {
-	info, err := os.Stat(filePath)
+func readBoundedStat(statFn func(string) (fs.FileInfo, error), openFn func(string) (*os.File, error), target string, maxBytes int64) ([]byte, fs.FileInfo, error) {
+	info, err := statFn(target)
 	if err != nil || !info.Mode().IsRegular() {
 		if err == nil {
-			err = fmt.Errorf("%w: %s is not a regular file", ErrInvalidPath, filePath)
+			err = fmt.Errorf("%w: %s is not a regular file", ErrInvalidPath, target)
 		}
 		return nil, nil, err
 	}
-	f, err := os.Open(filePath) //nolint:gosec // explicit local skill or workspace AGENTS.md path
+	f, err := openFn(target)
 	if err != nil {
 		return nil, nil, err
 	}
