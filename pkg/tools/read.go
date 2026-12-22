@@ -20,7 +20,7 @@ const (
 	ToolNameRead = "read"
 )
 
-var readToolSchema = []byte(`{"type":"object","properties":{"path":{"type":"string","description":"Resource path or URI to read: local file path relative to the session working directory (e.g. src/main.go), absolute or ~/ local path, blob://<action_id>, http(s)://<url>, memory://<path>, or skill://<path>."},"offset":{"type":"integer","minimum":1,"description":"Optional 1-based starting line number for paginated reads."},"limit":{"type":"integer","minimum":1,"description":"Optional maximum number of lines to return."}},"required":["path"],"additionalProperties":false}`)
+var readToolSchema = []byte(`{"type":"object","properties":{"path":{"type":"string","description":"Resource path or URI to read: local file path relative to the session working directory (e.g. src/main.go), absolute or ~/ local path, blob://<action_id>, http(s)://<url>, or memory://global/<rel> / memory://project/<rel>."},"offset":{"type":"integer","minimum":1,"description":"Optional 1-based starting line number for paginated reads."},"limit":{"type":"integer","minimum":1,"description":"Optional maximum number of lines to return."}},"required":["path"],"additionalProperties":false}`)
 
 // ReadDeps wires optional narrow resource readers into ReadTool.
 // Any nil reader returns a structured capability-unavailable error for its ResourceKind without panicking.
@@ -47,7 +47,7 @@ func (t *ReadTool) Name() string { return ToolNameRead }
 
 // Description returns the model-facing description of the read tool.
 func (t *ReadTool) Description() string {
-	return "Read a bounded slice of a local file (relative to the session working directory, absolute, or ~ path), externalized action output blob (blob://<action_id>), web page (http(s)://), memory (memory://), or skill (skill://). Returns line bounds, truncation hints, and version fingerprints for safe follow-up edit/write calls."
+	return "Read a bounded slice of a local file (relative to the session working directory, absolute, or ~ path), externalized action output blob (blob://<action_id>), web page (http(s)://), or Markdown memory resource (memory://global/<rel> or memory://project/<rel>). Returns line bounds, truncation hints, and version fingerprints for safe follow-up edit/write calls."
 }
 
 // Schema returns a cloned copy of the read tool's JSON Schema.
@@ -83,7 +83,7 @@ func parseReadInput(raw json.RawMessage) (readInput, ResourceTarget, error) {
 	return in, parsed, nil
 }
 
-// ClassifyCall resolves the canonical target (workspace:..., blob:..., web:..., memory:..., skill:...)
+// ClassifyCall resolves the canonical target (workspace:..., file:..., blob:..., web:..., memory:...)
 // while preserving SideEffectReadOnly.
 func (t *ReadTool) ClassifyCall(ctx context.Context, call core.Call) (core.CallMetadata, error) {
 	ctx = normalizeContext(ctx)
@@ -119,7 +119,7 @@ func (t *ReadTool) Execute(ctx context.Context, call core.Call) (core.Result, er
 		return t.execBlobRead(ctx, call, in, target)
 	case ResourceKindWebURL:
 		return t.execWebRead(ctx, call, in, target)
-	case ResourceKindMemory, ResourceKindSkill:
+	case ResourceKindMemory:
 		return t.execKnowledgeRead(ctx, call, in, target)
 	default:
 		return errorResult("unsupported_target", target.ResolvedTarget, fmt.Sprintf("unsupported read resource kind %q", target.Kind)), nil
@@ -303,11 +303,10 @@ func (t *ReadTool) execWebRead(ctx context.Context, call core.Call, in readInput
 
 func (t *ReadTool) execKnowledgeRead(ctx context.Context, call core.Call, in readInput, target ResourceTarget) (core.Result, error) {
 	if t.deps.Knowledge == nil {
-		return unavailableResult(target, fmt.Sprintf("%s reader is not enabled in this runtime", target.Kind)), nil
+		return unavailableResult(target, "memory reader is not enabled in this runtime"), nil
 	}
 	res, err := t.deps.Knowledge.ReadKnowledge(ctx, ReadKnowledgeRequest{
 		SessionID: call.SessionID,
-		Kind:      target.Kind,
 		Path:      target.Locator,
 		Offset:    in.Offset,
 		Limit:     in.Limit,
@@ -329,8 +328,14 @@ func (t *ReadTool) execKnowledgeRead(ctx context.Context, call core.Call, in rea
 	if res.Version != "" {
 		meta["version"] = res.Version
 	}
+	if res.TotalBytes > 0 {
+		meta["total_bytes"] = strconv.FormatInt(res.TotalBytes, 10)
+	}
 	if res.Truncated && res.NextOffset > 0 {
 		meta["next_offset"] = strconv.Itoa(res.NextOffset)
+	}
+	if res.WrappedLongLines {
+		meta["wrapped_long_lines"] = "true"
 	}
 
 	var b strings.Builder
@@ -338,7 +343,7 @@ func (t *ReadTool) execKnowledgeRead(ctx context.Context, call core.Call, in rea
 	if res.Version != "" {
 		fmt.Fprintf(&b, "version: %s\n", res.Version)
 	}
-	writeLineHeader(&b, in.Offset, res.StartLine, res.EndLine, res.TotalLines, res.Truncated, res.NextOffset, false)
+	writeLineHeader(&b, in.Offset, res.StartLine, res.EndLine, res.TotalLines, res.Truncated, res.NextOffset, res.WrappedLongLines)
 	if res.Content != "" || res.StartLine > 0 {
 		b.WriteString("\n---\n")
 		b.WriteString(res.Content)
@@ -353,6 +358,8 @@ func handleReadError(ctx context.Context, target ResourceTarget, err error) (cor
 	switch {
 	case errors.Is(err, ErrCapabilityUnavailable):
 		return unavailableResult(target, err.Error()), nil
+	case errors.Is(err, ErrInvalidResourceTarget):
+		return errorResult("invalid_arguments", target.ResolvedTarget, fmt.Sprintf("invalid read target %s: %v", target.ResolvedTarget, err), "resource_kind", string(target.Kind)), nil
 	case errors.Is(err, ErrNotFound), errors.Is(err, fs.ErrNotExist):
 		return errorResult("not_found", target.ResolvedTarget, fmt.Sprintf("resource %s was not found: %v", target.ResolvedTarget, err), "resource_kind", string(target.Kind)), nil
 	case errors.Is(err, ErrBinaryFile):

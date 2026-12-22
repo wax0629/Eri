@@ -112,6 +112,9 @@ func TestStandardTools_ActionExecutorPolicyAndConcurrencyIntegration(t *testing.
 		"README.md":   "hello workspace\n",
 		"src/main.go": "package main\nconst msg = \"old\"\n",
 	})
+	memKnowledge := newInMemoryWorkspace(map[string]string{
+		"global/MEMORY.md": "# Global\npref=old\n",
+	})
 	var trusted atomic.Bool
 
 	// Mimics pkg/modules/workspace PolicyHook (#138) matching the canonical "workspace:" prefix.
@@ -125,11 +128,12 @@ func TestStandardTools_ActionExecutorPolicyAndConcurrencyIntegration(t *testing.
 	reg := core.NewRegistry()
 	if err := reg.Register(
 		tools.NewReadTool(tools.ReadDeps{
-			Files: memFS,
-			Blobs: tools.NewFSBlobReader(blobsDir),
+			Files:     memFS,
+			Blobs:     tools.NewFSBlobReader(blobsDir),
+			Knowledge: memKnowledge,
 		}),
-		tools.NewWriteTool(memFS),
-		tools.NewEditTool(memFS),
+		tools.NewWriteToolWithDeps(tools.WriteDeps{Files: memFS, Knowledge: memKnowledge}),
+		tools.NewEditToolWithDeps(tools.EditDeps{Files: memFS, Knowledge: memKnowledge}),
 	); err != nil {
 		t.Fatalf("Register: %v", err)
 	}
@@ -157,6 +161,9 @@ func TestStandardTools_ActionExecutorPolicyAndConcurrencyIntegration(t *testing.
 		{Type: model.BlockTypeToolUse, ToolUseID: "u_untrusted_read", ToolName: "read", ToolInput: json.RawMessage(`{"path":"README.md"}`)},
 		{Type: model.BlockTypeToolUse, ToolUseID: "u_ro_write", ToolName: "write", ToolInput: json.RawMessage(`{"path":"x.go","content":"hi"}`)},
 		{Type: model.BlockTypeToolUse, ToolUseID: "u_ro_edit", ToolName: "edit", ToolInput: json.RawMessage(`{"path":"src/main.go","old_text":"old","new_text":"new"}`)},
+		{Type: model.BlockTypeToolUse, ToolUseID: "u_ro_mem_read", ToolName: "read", ToolInput: json.RawMessage(`{"path":"memory://global/MEMORY.md"}`)},
+		{Type: model.BlockTypeToolUse, ToolUseID: "u_ro_mem_write", ToolName: "write", ToolInput: json.RawMessage(`{"path":"memory://global/new.md","content":"x"}`)},
+		{Type: model.BlockTypeToolUse, ToolUseID: "u_ro_mem_edit", ToolName: "edit", ToolInput: json.RawMessage(`{"path":"memory://global/MEMORY.md","old_text":"old","new_text":"new"}`)},
 	})
 	if roResults[0].IsError || !strings.Contains(roResults[0].ToolOutput, "seed-line-1") {
 		t.Fatalf("blob read under readonly failed: %+v", roResults[0])
@@ -170,8 +177,20 @@ func TestStandardTools_ActionExecutorPolicyAndConcurrencyIntegration(t *testing.
 	if !roResults[3].IsError || !strings.Contains(roResults[3].ToolOutput, "not allowed under profile") {
 		t.Fatalf("edit under readonly should be denied: %+v", roResults[3])
 	}
-	if memFS.writes.Load() != 0 || memFS.edits.Load() != 0 {
-		t.Fatalf("blocked mutating tools should never call backend: writes=%d edits=%d", memFS.writes.Load(), memFS.edits.Load())
+	if roResults[4].IsError || !strings.Contains(roResults[4].ToolOutput, "pref=old") {
+		t.Fatalf("memory read under readonly failed: %+v", roResults[4])
+	}
+	if gotSess := memKnowledge.lastSession(); gotSess != sess.ID {
+		t.Fatalf("memory read SessionID = %q, want %q", gotSess, sess.ID)
+	}
+	if !roResults[5].IsError || !strings.Contains(roResults[5].ToolOutput, "not allowed under profile") {
+		t.Fatalf("memory write under readonly should be denied: %+v", roResults[5])
+	}
+	if !roResults[6].IsError || !strings.Contains(roResults[6].ToolOutput, "not allowed under profile") {
+		t.Fatalf("memory edit under readonly should be denied: %+v", roResults[6])
+	}
+	if memFS.writes.Load() != 0 || memFS.edits.Load() != 0 || memKnowledge.writes.Load() != 0 || memKnowledge.edits.Load() != 0 {
+		t.Fatalf("blocked mutating tools should never call backend: fs(%d,%d) mem(%d,%d)", memFS.writes.Load(), memFS.edits.Load(), memKnowledge.writes.Load(), memKnowledge.edits.Load())
 	}
 
 	// 2) Grant trust and verify full profile: read -> write -> edit (with persisted EditDiffRef) and non-workspace write block.
@@ -239,6 +258,35 @@ func TestStandardTools_ActionExecutorPolicyAndConcurrencyIntegration(t *testing.
 	}
 	if step2Acts[2].State != store.ActionStateBlocked {
 		t.Fatalf("non-workspace write action should be BLOCKED, got %+v", step2Acts[2])
+	}
+
+	trusted.Store(false)
+	vMem := memKnowledge.versionOf("global/MEMORY.md")
+	memEditInput, _ := json.Marshal(map[string]any{
+		"path":             "memory://global/MEMORY.md",
+		"old_text":         "pref=old",
+		"new_text":         "pref=new",
+		"expected_version": vMem,
+	})
+	memBlocks := executeTestStep(ctx, t, st, exec, fullRun, 3, []model.ContentBlock{
+		{Type: model.BlockTypeToolUse, ToolUseID: "u_m_write", ToolName: "write", ToolInput: json.RawMessage(`{"path":"memory://global/notes.md","content":"# Notes\n","create_only":true}`)},
+		{Type: model.BlockTypeToolUse, ToolUseID: "u_m_edit", ToolName: "edit", ToolInput: memEditInput},
+	})
+	if memBlocks[0].IsError || !strings.Contains(memBlocks[0].ToolOutput, "status: created") {
+		t.Fatalf("memory write under full failed: %+v", memBlocks[0])
+	}
+	if memBlocks[1].IsError || !strings.Contains(memBlocks[1].ToolOutput, "status: edited") {
+		t.Fatalf("memory edit under full failed: %+v", memBlocks[1])
+	}
+	if gotSess := memKnowledge.lastSession(); gotSess != fullSess.ID {
+		t.Fatalf("memory mutate SessionID = %q, want %q", gotSess, fullSess.ID)
+	}
+	step3Acts := listStepActions(ctx, t, st, fullRun.ID, 3)
+	if len(step3Acts) != 2 || step3Acts[0].ResolvedTarget != "memory:global/notes.md" || step3Acts[0].State != store.ActionStateAccepted || step3Acts[0].EditDiffRef == "" {
+		t.Fatalf("unexpected memory write action: %+v", step3Acts)
+	}
+	if step3Acts[1].ResolvedTarget != "memory:global/MEMORY.md" || step3Acts[1].State != store.ActionStateAccepted || step3Acts[1].EditDiffRef == "" {
+		t.Fatalf("unexpected memory edit action: %+v", step3Acts)
 	}
 }
 
@@ -365,11 +413,12 @@ func defNames(defs []core.Definition) []string {
 }
 
 type inMemoryWorkspace struct {
-	mu     sync.Mutex
-	files  map[string]string
-	seq    int
-	writes atomic.Int32
-	edits  atomic.Int32
+	mu            sync.Mutex
+	files         map[string]string
+	seq           int
+	lastSessionID string
+	writes        atomic.Int32
+	edits         atomic.Int32
 }
 
 func newInMemoryWorkspace(seed map[string]string) *inMemoryWorkspace {
@@ -391,9 +440,16 @@ func (w *inMemoryWorkspace) versionOf(p string) string {
 	return versionHash(w.files[p])
 }
 
+func (w *inMemoryWorkspace) lastSession() string {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return w.lastSessionID
+}
+
 func (w *inMemoryWorkspace) ReadFile(_ context.Context, req tools.ReadFileRequest) (tools.ReadFileResult, error) {
 	w.mu.Lock()
 	defer w.mu.Unlock()
+	w.lastSessionID = req.SessionID
 	content, ok := w.files[req.Path]
 	if !ok {
 		return tools.ReadFileResult{}, tools.ErrNotFound
@@ -417,6 +473,7 @@ func (w *inMemoryWorkspace) WriteFile(_ context.Context, req tools.WriteFileRequ
 	w.writes.Add(1)
 	w.mu.Lock()
 	defer w.mu.Unlock()
+	w.lastSessionID = req.SessionID
 
 	cur, exists := w.files[req.Path]
 	if req.CreateOnly && exists {
@@ -444,6 +501,7 @@ func (w *inMemoryWorkspace) EditFile(_ context.Context, req tools.EditFileReques
 	w.edits.Add(1)
 	w.mu.Lock()
 	defer w.mu.Unlock()
+	w.lastSessionID = req.SessionID
 
 	cur, exists := w.files[req.Path]
 	if !exists {
@@ -474,4 +532,33 @@ func (w *inMemoryWorkspace) EditFile(_ context.Context, req tools.EditFileReques
 		EditDiffRef:  fmt.Sprintf("diff:e:%d:%s", w.seq, req.Path),
 		DiffSummary:  fmt.Sprintf("%d replacement(s)", count),
 	}, nil
+}
+
+func (w *inMemoryWorkspace) ReadKnowledge(ctx context.Context, req tools.ReadKnowledgeRequest) (tools.ReadKnowledgeResult, error) {
+	res, err := w.ReadFile(ctx, tools.ReadFileRequest(req))
+	if err != nil {
+		return tools.ReadKnowledgeResult{}, err
+	}
+	return tools.ReadKnowledgeResult{
+		Path:             res.Path,
+		Content:          res.Content,
+		Version:          res.Version,
+		StartLine:        res.StartLine,
+		EndLine:          res.EndLine,
+		TotalLines:       res.TotalLines,
+		TotalBytes:       res.TotalBytes,
+		Truncated:        res.Truncated,
+		NextOffset:       res.NextOffset,
+		WrappedLongLines: res.WrappedLongLines,
+	}, nil
+}
+
+func (w *inMemoryWorkspace) WriteKnowledge(ctx context.Context, req tools.WriteKnowledgeRequest) (tools.WriteKnowledgeResult, error) {
+	res, err := w.WriteFile(ctx, tools.WriteFileRequest(req))
+	return tools.WriteKnowledgeResult(res), err
+}
+
+func (w *inMemoryWorkspace) EditKnowledge(ctx context.Context, req tools.EditKnowledgeRequest) (tools.EditKnowledgeResult, error) {
+	res, err := w.EditFile(ctx, tools.EditFileRequest(req))
+	return tools.EditKnowledgeResult(res), err
 }

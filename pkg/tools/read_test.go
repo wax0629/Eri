@@ -53,6 +53,12 @@ func TestReadTool_SchemaIsolationAndClassifyCall(t *testing.T) {
 
 	rt := tools.NewReadTool(tools.ReadDeps{})
 	schema1 := rt.Schema()
+	if strings.Contains(string(schema1), "skill://") || strings.Contains(rt.Description(), "skill://") {
+		t.Fatalf("read schema/description must not advertise removed skill:// scheme")
+	}
+	if !strings.Contains(string(schema1), "memory://") || !strings.Contains(rt.Description(), "memory://") {
+		t.Fatalf("read schema/description must mention memory://")
+	}
 	schema1[0] = 'X'
 	if bytes.Equal(rt.Schema(), schema1) {
 		t.Fatalf("Schema() did not return an independent clone")
@@ -70,10 +76,9 @@ func TestReadTool_SchemaIsolationAndClassifyCall(t *testing.T) {
 		{"canonical_echo_blob", `{"path":"blob:act_123"}`, "blob:act_123"},
 		{"web_uri", `{"path":"https://example.com/guide"}`, "web:https://example.com/guide"},
 		{"canonical_echo_web", `{"path":"web:https://example.com/guide"}`, "web:https://example.com/guide"},
-		{"memory_uri", `{"path":"memory://global/MEMORY.md"}`, "memory:global/MEMORY.md"},
+		{"memory_global_uri", `{"path":"memory://global/MEMORY.md"}`, "memory:global/MEMORY.md"},
+		{"memory_project_uri", `{"path":"memory://project/decisions.md"}`, "memory:project/decisions.md"},
 		{"canonical_echo_memory", `{"path":"memory:global/MEMORY.md"}`, "memory:global/MEMORY.md"},
-		{"skill_uri", `{"path":"skill://dream/SKILL.md"}`, "skill:dream/SKILL.md"},
-		{"canonical_echo_skill", `{"path":"skill:dream/SKILL.md"}`, "skill:dream/SKILL.md"},
 	}
 
 	for _, tc := range validCases {
@@ -106,6 +111,8 @@ func TestReadTool_SchemaIsolationAndClassifyCall(t *testing.T) {
 		{"negative_limit", `{"path":"a.go","limit":-5}`},
 		{"canonical_file_relative", `{"path":"file:relative.txt"}`},
 		{"drive_relative", `{"path":"c:foo.txt"}`},
+		{"removed_skill_uri", `{"path":"skill://dream/SKILL.md"}`},
+		{"removed_skill_canonical", `{"path":"skill:dream/SKILL.md"}`},
 	}
 
 	for _, tc := range invalidCases {
@@ -264,9 +271,8 @@ func TestReadTool_BlobWebKnowledgeAndMissingBackends(t *testing.T) {
 	t.Parallel()
 	ctx := context.Background()
 
-	// All readers nil -> structured capability_unavailable, never panics.
 	unwired := tools.NewReadTool(tools.ReadDeps{})
-	for _, rawTarget := range []string{"src/main.go", "blob://act_1", "https://example.com", "memory://global/MEMORY.md", "skill://dream/SKILL.md"} {
+	for _, rawTarget := range []string{"src/main.go", "blob://act_1", "https://example.com", "memory://global/MEMORY.md"} {
 		in, _ := json.Marshal(map[string]string{"path": rawTarget})
 		res, err := unwired.Execute(ctx, core.Call{ToolName: tools.ToolNameRead, Input: in})
 		if err != nil {
@@ -277,10 +283,12 @@ func TestReadTool_BlobWebKnowledgeAndMissingBackends(t *testing.T) {
 		}
 	}
 
-	// Invalid arguments return IsError result cleanly.
-	badRes, err := unwired.Execute(ctx, core.Call{Input: json.RawMessage(`{"path":"file:escape"}`)})
-	if err != nil || !badRes.IsError || badRes.Metadata["error_code"] != "invalid_arguments" {
-		t.Fatalf("invalid args res=%+v err=%v", badRes, err)
+	for _, invalidTarget := range []string{"file:escape", "skill://dream/SKILL.md", "skill:dream/SKILL.md"} {
+		in, _ := json.Marshal(map[string]string{"path": invalidTarget})
+		badRes, err := unwired.Execute(ctx, core.Call{Input: in})
+		if err != nil || !badRes.IsError || badRes.Metadata["error_code"] != "invalid_arguments" {
+			t.Fatalf("invalid args(%s) res=%+v err=%v", invalidTarget, badRes, err)
+		}
 	}
 
 	// Wired blob, web, and knowledge readers.
@@ -321,14 +329,18 @@ func TestReadTool_BlobWebKnowledgeAndMissingBackends(t *testing.T) {
 		}},
 		Knowledge: stubKnowledgeReader{fn: func(_ context.Context, req tools.ReadKnowledgeRequest) (tools.ReadKnowledgeResult, error) {
 			capturedKnowledge = append(capturedKnowledge, req)
+			if req.Path == "project/no-project.md" {
+				return tools.ReadKnowledgeResult{}, fmt.Errorf("%w: session has no bound project; use memory://global", tools.ErrInvalidResourceTarget)
+			}
 			return tools.ReadKnowledgeResult{
-				Kind:       req.Kind,
-				Path:       req.Path,
-				Content:    "remembered fact",
-				Version:    "mem:v3",
-				StartLine:  1,
-				EndLine:    1,
-				TotalLines: 1,
+				Path:             req.Path,
+				Content:          "remembered fact",
+				Version:          "sha256:memv3",
+				StartLine:        1,
+				EndLine:          1,
+				TotalLines:       1,
+				TotalBytes:       15,
+				WrappedLongLines: true,
 			}, nil
 		}},
 	})
@@ -384,14 +396,12 @@ func TestReadTool_BlobWebKnowledgeAndMissingBackends(t *testing.T) {
 		t.Fatalf("parent canceled web read err = %v, want context.Canceled", err)
 	}
 
-	// Valid memory and skill reads route through KnowledgeReader with exact Kind and Path asserted.
 	wantKnowledge := []struct {
 		uri      string
-		wantKind tools.ResourceKind
 		wantPath string
 	}{
-		{"memory://global/MEMORY.md", tools.ResourceKindMemory, "global/MEMORY.md"},
-		{"skill://dream/SKILL.md", tools.ResourceKindSkill, "dream/SKILL.md"},
+		{"memory://global/MEMORY.md", "global/MEMORY.md"},
+		{"memory://project/decisions.md", "project/decisions.md"},
 	}
 	for i, tc := range wantKnowledge {
 		in, _ := json.Marshal(map[string]string{"path": tc.uri})
@@ -399,13 +409,30 @@ func TestReadTool_BlobWebKnowledgeAndMissingBackends(t *testing.T) {
 		if err != nil || kRes.IsError {
 			t.Fatalf("knowledge read(%s) failed: res=%+v err=%v", tc.uri, kRes, err)
 		}
-		if kRes.Metadata["version"] != "mem:v3" || !strings.Contains(kRes.Output, "remembered fact") {
+		if kRes.Metadata["version"] != "sha256:memv3" || kRes.Metadata["total_bytes"] != "15" || kRes.Metadata["wrapped_long_lines"] != "true" || !strings.Contains(kRes.Output, "remembered fact") {
 			t.Fatalf("knowledge read(%s) unexpected result: %+v", tc.uri, kRes)
 		}
 		gotReq := capturedKnowledge[i]
-		if gotReq.SessionID != "sess_k" || gotReq.Kind != tc.wantKind || gotReq.Path != tc.wantPath {
-			t.Fatalf("knowledge req[%d] = %+v, want kind=%q path=%q", i, gotReq, tc.wantKind, tc.wantPath)
+		if gotReq.SessionID != "sess_k" || gotReq.Path != tc.wantPath {
+			t.Fatalf("knowledge req[%d] = %+v, want path=%q", i, gotReq, tc.wantPath)
 		}
+	}
+
+	noProjRes, err := rt.Execute(ctx, core.Call{SessionID: "sess_k", Input: json.RawMessage(`{"path":"memory://project/no-project.md"}`)})
+	if err != nil || !noProjRes.IsError || noProjRes.Metadata["error_code"] != "invalid_arguments" || noProjRes.Metadata["resource_kind"] != string(tools.ResourceKindMemory) {
+		t.Fatalf("backend invalid memory target = (%+v, %v), want invalid_arguments", noProjRes, err)
+	}
+
+	beforeCalls := len(capturedKnowledge)
+	for _, badMemURI := range []string{"memory://project/../global/n.md", "memory://global//abs.md", "memory://global/.x/../n.md"} {
+		in, _ := json.Marshal(map[string]string{"path": badMemURI})
+		badRes, err := rt.Execute(ctx, core.Call{SessionID: "sess_k", Input: in})
+		if err != nil || !badRes.IsError || badRes.Metadata["error_code"] != "invalid_arguments" {
+			t.Fatalf("Execute(%s) = (%+v, %v), want invalid_arguments", badMemURI, badRes, err)
+		}
+	}
+	if len(capturedKnowledge) != beforeCalls {
+		t.Fatalf("invalid memory read paths must never reach KnowledgeReader, got %d extra calls", len(capturedKnowledge)-beforeCalls)
 	}
 }
 

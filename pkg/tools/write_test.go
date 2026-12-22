@@ -22,18 +22,31 @@ func (s stubFileWriter) WriteFile(ctx context.Context, req tools.WriteFileReques
 	return s.fn(ctx, req)
 }
 
+type stubKnowledgeWriter struct {
+	fn func(ctx context.Context, req tools.WriteKnowledgeRequest) (tools.WriteKnowledgeResult, error)
+}
+
+func (s stubKnowledgeWriter) WriteKnowledge(ctx context.Context, req tools.WriteKnowledgeRequest) (tools.WriteKnowledgeResult, error) {
+	return s.fn(ctx, req)
+}
+
 func TestWriteTool_ClassifyCallAndNonWorkspaceRejection(t *testing.T) {
 	t.Parallel()
 	ctx := context.Background()
 
 	wt := tools.NewWriteTool(nil)
 	schema := wt.Schema()
+	if strings.Contains(string(schema), "skill://") || strings.Contains(wt.Description(), "skill://") {
+		t.Fatalf("write schema/description must not mention skill://")
+	}
+	if !strings.Contains(string(schema), "memory://") || !strings.Contains(wt.Description(), "memory://") {
+		t.Fatalf("write schema/description must mention memory://")
+	}
 	schema[0] = 'X'
 	if bytes.Equal(wt.Schema(), schema) {
 		t.Fatalf("Schema() did not return an independent clone")
 	}
 
-	// Valid workspace paths (including canonical workspace: echo) resolve to workspace:<rel-path> with SideEffectMutating.
 	for _, tc := range []struct {
 		input      string
 		wantTarget string
@@ -41,10 +54,12 @@ func TestWriteTool_ClassifyCallAndNonWorkspaceRejection(t *testing.T) {
 		{`{"path":"src/new.go","content":"package src"}`, "workspace:src/new.go"},
 		{`{"path":"file://./docs/readme.md","content":"hi"}`, "workspace:docs/readme.md"},
 		{`{"path":"workspace:src/new.go","content":"hi"}`, "workspace:src/new.go"},
-		// #148: pi-aligned unfenced local paths.
 		{`{"path":"../sibling/new.go","content":"hi"}`, "workspace:../sibling/new.go"},
 		{`{"path":"/tmp/eri/out.txt","content":"hi"}`, "file:/tmp/eri/out.txt"},
 		{`{"path":"~/notes.md","content":"hi"}`, "file:~/notes.md"},
+		{`{"path":"memory://global/MEMORY.md","content":"# Memory"}`, "memory:global/MEMORY.md"},
+		{`{"path":"memory://project/decisions.md","content":"# Decisions"}`, "memory:project/decisions.md"},
+		{`{"path":"memory:global/MEMORY.md","content":"# Memory"}`, "memory:global/MEMORY.md"},
 	} {
 		meta, err := core.ResolveCallMetadata(ctx, wt, core.Call{ToolName: tools.ToolNameWrite, Input: json.RawMessage(tc.input)})
 		if err != nil {
@@ -55,8 +70,7 @@ func TestWriteTool_ClassifyCallAndNonWorkspaceRejection(t *testing.T) {
 		}
 	}
 
-	// Non-workspace targets (both URI schemes and echoed canonical ResolvedTarget forms) must be rejected.
-	nonWorkspace := []struct {
+	unsupported := []struct {
 		target       string
 		wantResolved string
 	}{
@@ -65,12 +79,8 @@ func TestWriteTool_ClassifyCallAndNonWorkspaceRejection(t *testing.T) {
 		{"web:https://example.com/a", "web:https://example.com/a"},
 		{"blob://act_123", "blob:act_123"},
 		{"blob:act_123", "blob:act_123"},
-		{"memory://global/MEMORY.md", "memory:global/MEMORY.md"},
-		{"memory:global/MEMORY.md", "memory:global/MEMORY.md"},
-		{"skill://dream/SKILL.md", "skill:dream/SKILL.md"},
-		{"skill:dream/SKILL.md", "skill:dream/SKILL.md"},
 	}
-	for _, tc := range nonWorkspace {
+	for _, tc := range unsupported {
 		in, _ := json.Marshal(map[string]any{"path": tc.target, "content": "x"})
 		directMeta, directErr := wt.ClassifyCall(ctx, core.Call{ToolName: tools.ToolNameWrite, Input: in})
 		if !errors.Is(directErr, tools.ErrUnsupportedTargetKind) || directMeta.SideEffect != core.SideEffectUnknown || directMeta.ResolvedTarget != tc.wantResolved {
@@ -85,13 +95,18 @@ func TestWriteTool_ClassifyCallAndNonWorkspaceRejection(t *testing.T) {
 		}
 	}
 
-	// Invalid path/JSON/single-colon/nested/unknown-field rejected with SideEffectUnknown.
 	for _, raw := range []string{
 		``,
 		`{}`,
 		`{"path":"file:relative.go","content":"x"}`,
 		`{"path":"c:drive-relative.go","content":"x"}`,
 		`{"path":"data:text/plain,hi","content":"x"}`,
+		`{"path":"skill://dream/SKILL.md","content":"x"}`,
+		`{"path":"skill:dream/SKILL.md","content":"x"}`,
+		`{"path":"memory://../escape.md","content":"x"}`,
+		`{"path":"memory://project/../global/n.md","content":"x"}`,
+		`{"path":"memory://global//abs.md","content":"x"}`,
+		`{"path":"src/main.go","content":"x","expected_version":"   "}`,
 		`{"path":"workspace:workspace:src/main.go","content":"x"}`,
 		`{"path":"src/main.go","content":"x","expectedVersion":"v1"}`,
 		`{"path":"src/main.go","content":"x","createOnly":true}`,
@@ -223,6 +238,17 @@ func TestInvariant_WriteVersionConflictNeverSilentlyOverwrites(t *testing.T) {
 	if err != nil || !missRes.IsError || missRes.Metadata["error_code"] != "version_conflict" || missRes.Metadata["file_missing"] != "true" || !strings.Contains(missRes.Output, "no longer exists") {
 		t.Fatalf("missing version conflict result = (%+v, %v)", missRes, err)
 	}
+
+	wsVerRes, err := wt.Execute(ctx, core.Call{
+		ToolName: tools.ToolNameWrite,
+		Input:    json.RawMessage(`{"path":"src/main.go","content":"silent clobber","expected_version":"   "}`),
+	})
+	if err != nil || !wsVerRes.IsError || wsVerRes.Metadata["error_code"] != "invalid_arguments" {
+		t.Fatalf("whitespace expected_version = (%+v, %v), want invalid_arguments", wsVerRes, err)
+	}
+	if currentContent != "original v2 content" {
+		t.Fatalf("whitespace expected_version overwrote file: %q", currentContent)
+	}
 }
 
 func TestWriteTool_ValidationAndErrorMappings(t *testing.T) {
@@ -330,4 +356,187 @@ func TestWriteTool_ValidationAndErrorMappings(t *testing.T) {
 	if _, err := cancelWT.Execute(execCtx, core.Call{Input: json.RawMessage(`{"path":"a.go","content":"x"}`)}); !errors.Is(err, context.Canceled) {
 		t.Fatalf("canceled write err = %v, want context.Canceled", err)
 	}
+}
+
+func TestWriteTool_MemoryRoutingAndErrors(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+
+	t.Run("backward_compatible_constructor_degrades_memory", func(t *testing.T) {
+		t.Parallel()
+		fileCalls := 0
+		wt := tools.NewWriteTool(stubFileWriter{fn: func(_ context.Context, req tools.WriteFileRequest) (tools.WriteFileResult, error) {
+			fileCalls++
+			return tools.WriteFileResult{Path: req.Path, Version: "sha256:f1", Created: true, BytesWritten: len(req.Content)}, nil
+		}})
+		res, err := wt.Execute(ctx, core.Call{ToolName: tools.ToolNameWrite, Input: json.RawMessage(`{"path":"memory://global/MEMORY.md","content":"# hi"}`)})
+		if err != nil || !res.IsError || res.Metadata["error_code"] != "capability_unavailable" || res.Metadata["resource_kind"] != string(tools.ResourceKindMemory) {
+			t.Fatalf("unwired memory write = (%+v, %v), want capability_unavailable", res, err)
+		}
+		if fileCalls != 0 {
+			t.Fatalf("memory write must not invoke FileWriter, got %d calls", fileCalls)
+		}
+	})
+
+	t.Run("routes_global_and_project_memory_and_rejects_skill", func(t *testing.T) {
+		t.Parallel()
+		var captured tools.WriteKnowledgeRequest
+		backendCalls := 0
+		wt := tools.NewWriteToolWithDeps(tools.WriteDeps{
+			Knowledge: stubKnowledgeWriter{fn: func(_ context.Context, req tools.WriteKnowledgeRequest) (tools.WriteKnowledgeResult, error) {
+				backendCalls++
+				captured = req
+				return tools.WriteKnowledgeResult{
+					Path:         req.Path,
+					Version:      "sha256:m2",
+					Created:      req.CreateOnly,
+					BytesWritten: len(req.Content),
+					TotalLines:   1,
+					EditDiffRef:  "diff:mem:1",
+					DiffSummary:  "+1/-0 lines",
+				}, nil
+			}},
+		})
+
+		unwiredFile, err := wt.Execute(ctx, core.Call{Input: json.RawMessage(`{"path":"local.txt","content":"x"}`)})
+		if err != nil || !unwiredFile.IsError || unwiredFile.Metadata["error_code"] != "capability_unavailable" {
+			t.Fatalf("unwired file write = (%+v, %v), want capability_unavailable", unwiredFile, err)
+		}
+
+		for _, badInput := range []string{
+			`{"path":"skill://dream/SKILL.md","content":"x"}`,
+			`{"path":"memory://project/../global/n.md","content":"x"}`,
+			`{"path":"memory://global//abs.md","content":"x"}`,
+			`{"path":"memory://global/.x/../n.md","content":"x"}`,
+			`{"path":"memory://global/new.md","content":"# New\n","create_only":true,"expected_version":"   "}`,
+		} {
+			badRes, err := wt.Execute(ctx, core.Call{Input: json.RawMessage(badInput)})
+			if err != nil || !badRes.IsError || badRes.Metadata["error_code"] != "invalid_arguments" {
+				t.Fatalf("Execute(%s) = (%+v, %v), want invalid_arguments", badInput, badRes, err)
+			}
+		}
+		if backendCalls != 0 {
+			t.Fatalf("invalid memory write inputs must never invoke backend, got %d calls", backendCalls)
+		}
+
+		res, err := wt.Execute(ctx, core.Call{
+			ToolName:  tools.ToolNameWrite,
+			SessionID: "sess_m",
+			Input:     json.RawMessage(`{"path":"memory://project/decisions.md","content":"# Decisions\n","expected_version":"  sha256:m1  "}`),
+		})
+		if err != nil || res.IsError {
+			t.Fatalf("memory write failed: res=%+v err=%v", res, err)
+		}
+		if captured.SessionID != "sess_m" || captured.Path != "project/decisions.md" || captured.ExpectedVersion != "sha256:m1" || captured.CreateOnly {
+			t.Fatalf("unexpected WriteKnowledgeRequest: %+v", captured)
+		}
+		if res.EditDiffRef != "diff:mem:1" || res.Metadata["resource_kind"] != string(tools.ResourceKindMemory) || res.Metadata["target"] != "memory:project/decisions.md" || res.Metadata["version"] != "sha256:m2" {
+			t.Fatalf("unexpected memory write result: %+v", res)
+		}
+	})
+
+	t.Run("error_mappings_and_secret_redaction", func(t *testing.T) {
+		t.Parallel()
+		const leakedSecret = "sk-live-SUPERSECRET999"
+		wt := tools.NewWriteToolWithDeps(tools.WriteDeps{
+			Knowledge: stubKnowledgeWriter{fn: func(_ context.Context, req tools.WriteKnowledgeRequest) (tools.WriteKnowledgeResult, error) {
+				switch req.Path {
+				case "global/vc.md":
+					return tools.WriteKnowledgeResult{}, &tools.VersionConflictError{Path: req.Path, ExpectedVersion: req.ExpectedVersion, CurrentVersion: "sha256:latest"}
+				case "global/vc_no_ver.md":
+					return tools.WriteKnowledgeResult{}, &tools.VersionConflictError{Path: req.Path, CurrentVersion: "sha256:cur"}
+				case "global/vc_missing.md":
+					return tools.WriteKnowledgeResult{}, &tools.VersionConflictError{Path: req.Path, ExpectedVersion: req.ExpectedVersion, Missing: true}
+				case "global/exists.md":
+					return tools.WriteKnowledgeResult{}, tools.ErrAlreadyExists
+				case "global/missing.md":
+					return tools.WriteKnowledgeResult{}, tools.ErrNotFound
+				case "project/unbound.md":
+					return tools.WriteKnowledgeResult{}, fmt.Errorf("%w: session has no project; use memory://global", tools.ErrInvalidResourceTarget)
+				case "global/secret_rule.md":
+					return tools.WriteKnowledgeResult{}, &tools.SecretDetectedError{Path: req.Path, Rule: "openai_api_key"}
+				case "global/secret_raw.md", "global/" + leakedSecret + ".md":
+					return tools.WriteKnowledgeResult{}, fmt.Errorf("%w: matched %s", tools.ErrSecretDetected, leakedSecret)
+				case "global/secret_nil.md":
+					return tools.WriteKnowledgeResult{}, (*tools.SecretDetectedError)(nil)
+				case "global/vc_nil.md":
+					return tools.WriteKnowledgeResult{}, (*tools.VersionConflictError)(nil)
+				case "global/unavail.md":
+					return tools.WriteKnowledgeResult{}, fmt.Errorf("%w: store disabled", tools.ErrCapabilityUnavailable)
+				case "global/sub_timeout.md":
+					return tools.WriteKnowledgeResult{}, fmt.Errorf("lock wait: %w", context.DeadlineExceeded)
+				default:
+					return tools.WriteKnowledgeResult{}, errors.New("io error")
+				}
+			}},
+		})
+
+		cases := []struct {
+			name        string
+			input       string
+			wantCode    string
+			wantHint    string
+			wantMetaKey string
+			wantMetaVal string
+		}{
+			{"version_conflict", `{"path":"memory://global/vc.md","content":"x","expected_version":"sha256:old"}`, "version_conflict", `"memory://global/vc.md"`, "current_version", "sha256:latest"},
+			{"version_conflict_missing_expected", `{"path":"memory://global/vc_no_ver.md","content":"x"}`, "version_conflict", `requires expected_version`, "current_version", "sha256:cur"},
+			{"version_conflict_deleted", `{"path":"memory://global/vc_missing.md","content":"x","expected_version":"sha256:old"}`, "version_conflict", `"memory://global/vc_missing.md"`, "file_missing", "true"},
+			{"already_exists", `{"path":"memory://global/exists.md","content":"x","create_only":true}`, "already_exists", `"memory://global/exists.md"`, "", ""},
+			{"not_found", `{"path":"memory://global/missing.md","content":"x"}`, "not_found", "not found", "", ""},
+			{"invalid_target_from_backend", `{"path":"memory://project/unbound.md","content":"x"}`, "invalid_arguments", "memory://global", "", ""},
+			{"secret_with_rule", `{"path":"memory://global/secret_rule.md","content":"x"}`, "secret_detected", "openai_api_key", "rule", "openai_api_key"},
+			{"secret_never_leaks_plaintext", `{"path":"memory://global/secret_raw.md","content":"x"}`, "secret_detected", "redacted reference", "", ""},
+			{"secret_never_leaks_target_path", `{"path":"memory://global/` + leakedSecret + `.md","content":"` + leakedSecret + `"}`, "secret_detected", "redacted reference", "", ""},
+			{"secret_typed_nil", `{"path":"memory://global/secret_nil.md","content":"x"}`, "secret_detected", "redacted reference", "", ""},
+			{"version_conflict_typed_nil", `{"path":"memory://global/vc_nil.md","content":"x"}`, "version_conflict", "requires expected_version", "", ""},
+			{"capability_unavailable", `{"path":"memory://global/unavail.md","content":"x"}`, "capability_unavailable", "memory writer", "", ""},
+			{"backend_sub_timeout", `{"path":"memory://global/sub_timeout.md","content":"x"}`, "write_failed", "deadline exceeded", "", ""},
+			{"generic_error", `{"path":"memory://global/other.md","content":"x"}`, "write_failed", "io error", "", ""},
+		}
+
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				t.Parallel()
+				r, err := wt.Execute(ctx, core.Call{ToolName: tools.ToolNameWrite, Input: json.RawMessage(tc.input)})
+				if err != nil {
+					t.Fatalf("unexpected Go error: %v", err)
+				}
+				if !r.IsError || r.Metadata["error_code"] != tc.wantCode || r.Metadata["resource_kind"] != string(tools.ResourceKindMemory) {
+					t.Fatalf("got %+v, want error_code=%q resource_kind=memory", r, tc.wantCode)
+				}
+				if !strings.Contains(r.Output, tc.wantHint) {
+					t.Errorf("output missing %q:\n%s", tc.wantHint, r.Output)
+				}
+				if strings.Contains(r.Output, leakedSecret) {
+					t.Fatalf("output leaked plaintext secret: %s", r.Output)
+				}
+				for k, v := range r.Metadata {
+					if strings.Contains(v, leakedSecret) {
+						t.Fatalf("Metadata[%q] leaked plaintext secret: %q", k, v)
+					}
+				}
+				if tc.wantCode == "secret_detected" && r.Metadata["target"] != "" {
+					t.Fatalf("secret_detected must omit target metadata, got %q", r.Metadata["target"])
+				}
+				if tc.wantMetaKey != "" && r.Metadata[tc.wantMetaKey] != tc.wantMetaVal {
+					t.Errorf("Metadata[%q] = %q, want %q", tc.wantMetaKey, r.Metadata[tc.wantMetaKey], tc.wantMetaVal)
+				}
+			})
+		}
+	})
+
+	t.Run("caller_cancel_propagates", func(t *testing.T) {
+		t.Parallel()
+		execCtx, cancel := context.WithCancel(ctx)
+		wt := tools.NewWriteToolWithDeps(tools.WriteDeps{
+			Knowledge: stubKnowledgeWriter{fn: func(c context.Context, _ tools.WriteKnowledgeRequest) (tools.WriteKnowledgeResult, error) {
+				cancel()
+				return tools.WriteKnowledgeResult{}, c.Err()
+			}},
+		})
+		if _, err := wt.Execute(execCtx, core.Call{Input: json.RawMessage(`{"path":"memory://global/MEMORY.md","content":"x"}`)}); !errors.Is(err, context.Canceled) {
+			t.Fatalf("canceled memory write err = %v, want context.Canceled", err)
+		}
+	})
 }

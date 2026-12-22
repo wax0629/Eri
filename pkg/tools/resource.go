@@ -24,8 +24,6 @@ const (
 	ResourceKindWebURL ResourceKind = "web_url"
 	// ResourceKindMemory identifies a hierarchical Markdown memory asset (memory://...).
 	ResourceKindMemory ResourceKind = "memory"
-	// ResourceKindSkill identifies a skill document or bundled resource (skill://...).
-	ResourceKindSkill ResourceKind = "skill"
 )
 
 // Canonical prefixes used in core.CallMetadata.ResolvedTarget so PolicyHooks
@@ -36,13 +34,12 @@ const (
 	TargetPrefixBlob      = "blob:"
 	TargetPrefixWeb       = "web:"
 	TargetPrefixMemory    = "memory:"
-	TargetPrefixSkill     = "skill:"
 )
 
 // IsValid reports whether k is a supported ResourceKind.
 func (k ResourceKind) IsValid() bool {
 	switch k {
-	case ResourceKindWorkspaceFile, ResourceKindBlob, ResourceKindWebURL, ResourceKindMemory, ResourceKindSkill:
+	case ResourceKindWorkspaceFile, ResourceKindBlob, ResourceKindWebURL, ResourceKindMemory:
 		return true
 	default:
 		return false
@@ -69,6 +66,8 @@ var (
 	ErrEditAmbiguousMatch = errors.New("edit target text matched multiple locations")
 	// ErrBinaryFile indicates a binary file cannot be edited as UTF-8 text.
 	ErrBinaryFile = errors.New("binary file")
+	// ErrSecretDetected indicates a write or edit payload matched secret-detection rules and was blocked.
+	ErrSecretDetected = errors.New("secret detected in content")
 )
 
 // VersionConflictError wraps ErrVersionConflict with optional expected and current version fingerprints
@@ -82,6 +81,9 @@ type VersionConflictError struct {
 
 // Error implements the error interface.
 func (e *VersionConflictError) Error() string {
+	if e == nil {
+		return ErrVersionConflict.Error()
+	}
 	switch {
 	case e.Missing && e.ExpectedVersion != "":
 		return fmt.Sprintf("%s: %s no longer exists (expected %q)", ErrVersionConflict, e.Path, e.ExpectedVersion)
@@ -105,6 +107,9 @@ type AmbiguousMatchError struct {
 
 // Error implements the error interface.
 func (e *AmbiguousMatchError) Error() string {
+	if e == nil {
+		return ErrEditAmbiguousMatch.Error()
+	}
 	if e.MatchCount > 0 {
 		return fmt.Sprintf("%s: %s (%d matches)", ErrEditAmbiguousMatch, e.Path, e.MatchCount)
 	}
@@ -116,6 +121,32 @@ func (e *AmbiguousMatchError) Error() string {
 
 // Unwrap allows errors.Is(err, ErrEditAmbiguousMatch) to match AmbiguousMatchError.
 func (e *AmbiguousMatchError) Unwrap() error { return ErrEditAmbiguousMatch }
+
+// SecretDetectedError wraps ErrSecretDetected with the matched rule name (never plaintext secret values).
+type SecretDetectedError struct {
+	Path string
+	Rule string
+}
+
+// Error implements the error interface without exposing any secret material.
+func (e *SecretDetectedError) Error() string {
+	if e == nil {
+		return ErrSecretDetected.Error()
+	}
+	switch {
+	case e.Path != "" && e.Rule != "":
+		return fmt.Sprintf("%s: %s (rule %s)", ErrSecretDetected, e.Path, e.Rule)
+	case e.Rule != "":
+		return fmt.Sprintf("%s (rule %s)", ErrSecretDetected, e.Rule)
+	case e.Path != "":
+		return fmt.Sprintf("%s: %s", ErrSecretDetected, e.Path)
+	default:
+		return ErrSecretDetected.Error()
+	}
+}
+
+// Unwrap allows errors.Is(err, ErrSecretDetected) to match SecretDetectedError.
+func (e *SecretDetectedError) Unwrap() error { return ErrSecretDetected }
 
 // ResourceTarget holds the normalized resource classification and canonical policy target.
 type ResourceTarget struct {
@@ -131,7 +162,6 @@ type ResourceTarget struct {
 //   - http:// / https:// (or canonical web:http(s)://...) -> web_url (ResolvedTarget: web:<url>)
 //   - blob://<action_id> (or canonical blob:<action_id>) -> blob (ResolvedTarget: blob:<action_id>)
 //   - memory://<rel-path> (or canonical memory:<rel-path>) -> memory (ResolvedTarget: memory:<rel-path>)
-//   - skill://<rel-path> (or canonical skill:<rel-path>) -> skill (ResolvedTarget: skill:<rel-path>)
 //   - absolute local paths (/abs, C:\abs), file:///abs, or canonical file:<abs> -> workspace_file
 //     (ResolvedTarget: file:<abs-path>)
 //   - ~ or ~/... (or canonical file:~/...) -> workspace_file (ResolvedTarget: file:~/<rel>)
@@ -139,9 +169,10 @@ type ResourceTarget struct {
 //     workspace_file resolved against the session working directory (ResolvedTarget: workspace:<rel-path>)
 //
 // File paths are intentionally unfenced (#148, aligned with pi). Empty strings, invalid UTF-8,
-// control characters, unknown URI schemes, single-colon URIs other than the canonical prefixes
-// (such as data:..., mailto:...) per RFC 3986 §4.2, drive-relative paths (c:foo), nested canonical
-// prefixes, and escapes in memory/skill/blob locators are rejected with ErrInvalidResourceTarget.
+// control characters, unknown URI schemes (including skill://; skills use real local paths),
+// single-colon URIs other than the canonical prefixes (such as data:..., mailto:...) per
+// RFC 3986 §4.2, drive-relative paths (c:foo), nested canonical prefixes, and escapes in
+// memory/blob locators are rejected with ErrInvalidResourceTarget.
 func ParseResourceTarget(raw string) (ResourceTarget, error) {
 	if !utf8.ValidString(raw) {
 		return ResourceTarget{}, fmt.Errorf("%w: target must be valid UTF-8", ErrInvalidResourceTarget)
@@ -164,8 +195,6 @@ func ParseResourceTarget(raw string) (ResourceTarget, error) {
 			return parseBlobTarget(raw, rest)
 		case "memory":
 			return parseRelativeSchemeTarget(raw, ResourceKindMemory, TargetPrefixMemory, rest)
-		case "skill":
-			return parseRelativeSchemeTarget(raw, ResourceKindSkill, TargetPrefixSkill, rest)
 		case "file":
 			return parseFileURITarget(raw, rest)
 		default:
@@ -192,8 +221,6 @@ func ParseResourceTarget(raw string) (ResourceTarget, error) {
 			return parseCanonicalWebTarget(raw, rest)
 		case "memory":
 			return parseRelativeSchemeTarget(raw, ResourceKindMemory, TargetPrefixMemory, rest)
-		case "skill":
-			return parseRelativeSchemeTarget(raw, ResourceKindSkill, TargetPrefixSkill, rest)
 		default:
 			return ResourceTarget{}, fmt.Errorf("%w: unsupported colon-prefixed target %q", ErrInvalidResourceTarget, raw)
 		}
@@ -305,13 +332,22 @@ func parseCanonicalWebTarget(raw, rest string) (ResourceTarget, error) {
 	return parseWebTarget(raw, trimmed)
 }
 
+func isCanonicalTargetPrefix(prefix string) bool {
+	switch strings.ToLower(prefix) {
+	case "workspace", "file", "blob", "web", "memory":
+		return true
+	default:
+		return false
+	}
+}
+
 func parseCanonicalWorkspaceTarget(raw, rest string) (ResourceTarget, error) {
 	trimmed := strings.TrimSpace(rest)
 	if _, _, hasScheme := splitURIScheme(trimmed); hasScheme {
 		return ResourceTarget{}, fmt.Errorf("%w: workspace path must not contain a URI scheme", ErrInvalidResourceTarget)
 	}
-	if _, _, hasColon := splitFirstSegmentColon(trimmed); hasColon {
-		return ResourceTarget{}, fmt.Errorf("%w: workspace path must not contain a colon prefix in its first segment", ErrInvalidResourceTarget)
+	if prefix, _, hasColon := splitFirstSegmentColon(trimmed); hasColon && isCanonicalTargetPrefix(prefix) {
+		return ResourceTarget{}, fmt.Errorf("%w: workspace path must not contain a canonical target prefix %q", ErrInvalidResourceTarget, prefix)
 	}
 	return parseWorkspaceTarget(raw, rest)
 }
@@ -422,13 +458,17 @@ func parseRelativeSchemeTarget(raw string, kind ResourceKind, prefix, rel string
 	}, nil
 }
 
-// formatRetryPath formats a workspace locator so passing it back to ParseResourceTarget
-// round-trips to the exact same file even when the file name has leading whitespace.
-func formatRetryPath(locator string) string {
-	if strings.TrimSpace(locator) != locator {
-		return "./" + locator
+func formatRetryTarget(target ResourceTarget) string {
+	if target.Kind == ResourceKindMemory {
+		return "memory://" + target.Locator
 	}
-	return locator
+	if strings.TrimSpace(target.Locator) != target.Locator {
+		return "./" + target.Locator
+	}
+	if _, _, hasColon := splitFirstSegmentColon(target.Locator); hasColon {
+		return "./" + target.Locator
+	}
+	return target.Locator
 }
 
 func parseWorkspaceTarget(raw, rel string) (ResourceTarget, error) {
@@ -445,7 +485,7 @@ func parseWorkspaceTarget(raw, rel string) (ResourceTarget, error) {
 }
 
 // normalizeWorkingDirRelative cleans a path relative to the session working directory. Unlike
-// memory/skill locators, ".." segments are allowed (#148); absolute and drive-qualified forms are
+// memory locators, ".." segments are allowed (#148); absolute and drive-qualified forms are
 // handled by the caller and rejected here.
 func normalizeWorkingDirRelative(rawRel string) (string, error) {
 	const scope = "workspace"
@@ -464,6 +504,15 @@ func normalizeWorkingDirRelative(rawRel string) (string, error) {
 	if cleaned == "." {
 		return "", fmt.Errorf("%w: %s path %q refers to the working directory itself", ErrInvalidResourceTarget, scope, rawRel)
 	}
+	if hasDrivePrefix(cleaned) {
+		return "", fmt.Errorf("%w: %s path %q is drive-relative; use an absolute path such as C:\\dir\\file", ErrInvalidResourceTarget, scope, rawRel)
+	}
+	if _, _, hasScheme := splitURIScheme(cleaned); hasScheme {
+		return "", fmt.Errorf("%w: %s path %q must not contain a URI scheme", ErrInvalidResourceTarget, scope, rawRel)
+	}
+	if prefix, _, hasColon := splitFirstSegmentColon(cleaned); hasColon && isCanonicalTargetPrefix(prefix) {
+		return "", fmt.Errorf("%w: %s path %q must not contain a canonical target prefix %q", ErrInvalidResourceTarget, scope, rawRel, prefix)
+	}
 	return cleaned, nil
 }
 
@@ -478,6 +527,18 @@ func normalizeRelativeLocator(rawRel, scope string) (string, error) {
 	slashed := strings.ReplaceAll(trimmed, `\`, "/")
 	if strings.HasPrefix(slashed, "/") {
 		return "", fmt.Errorf("%w: %s path %q must be relative", ErrInvalidResourceTarget, scope, rawRel)
+	}
+	// Reject traversal/empty/dot segments before path.Clean so callers cannot silently rewrite scopes or hide segments.
+	for _, seg := range strings.Split(slashed, "/") {
+		if seg == "" {
+			return "", fmt.Errorf("%w: %s path %q must not contain empty path segments", ErrInvalidResourceTarget, scope, rawRel)
+		}
+		if seg == ".." || seg == "." {
+			return "", fmt.Errorf("%w: %s path %q must not contain %q segments", ErrInvalidResourceTarget, scope, rawRel, seg)
+		}
+	}
+	if strings.ContainsAny(slashed, ":?#") {
+		return "", fmt.Errorf("%w: %s path %q must not contain ':', '?', or '#'", ErrInvalidResourceTarget, scope, rawRel)
 	}
 	cleaned := path.Clean(slashed)
 	if cleaned == "" || cleaned == "." || cleaned == ".." || strings.HasPrefix(cleaned, "../") || strings.HasPrefix(cleaned, "/") {
@@ -629,29 +690,85 @@ type WebReader interface {
 	ReadWeb(ctx context.Context, req ReadWebRequest) (ReadWebResult, error)
 }
 
-// ReadKnowledgeRequest describes a bounded read of a memory:// or skill:// resource.
+// ReadKnowledgeRequest describes a bounded read of a memory:// resource.
+// Path is the scheme-less logical memory locator (e.g. "global/MEMORY.md" or "project/decisions.md").
 type ReadKnowledgeRequest struct {
 	SessionID string
-	Kind      ResourceKind
 	Path      string
 	Offset    int // 1-based starting line; <= 0 defaults to 1.
 	Limit     int // Maximum lines to return; <= 0 uses backend default.
 }
 
-// ReadKnowledgeResult returns content and optional version metadata for memory or skill assets.
+// ReadKnowledgeResult returns content and optional version metadata for a memory:// asset.
+// When populated, Path MUST use the scheme-less logical locator format (never a host filesystem path).
 type ReadKnowledgeResult struct {
-	Kind       ResourceKind
-	Path       string
-	Content    string
-	Version    string
-	StartLine  int
-	EndLine    int
-	TotalLines int
-	Truncated  bool
-	NextOffset int
+	Path             string
+	Content          string
+	Version          string
+	StartLine        int
+	EndLine          int
+	TotalLines       int
+	TotalBytes       int64
+	Truncated        bool
+	NextOffset       int
+	WrappedLongLines bool
 }
 
-// KnowledgeReader reads memory:// and skill:// assets (wired in Slice 2E).
+// KnowledgeReader reads memory:// assets (wired in Slice 2E).
 type KnowledgeReader interface {
 	ReadKnowledge(ctx context.Context, req ReadKnowledgeRequest) (ReadKnowledgeResult, error)
+}
+
+// WriteKnowledgeRequest describes an atomic create or overwrite of a memory:// resource.
+// Path is the scheme-less logical memory locator (e.g. "global/MEMORY.md" or "project/decisions.md").
+type WriteKnowledgeRequest struct {
+	SessionID       string
+	Path            string
+	Content         string
+	ExpectedVersion string
+	CreateOnly      bool
+}
+
+// WriteKnowledgeResult reports the outcome of an atomic memory:// resource write.
+// When populated, Path MUST use the scheme-less logical locator format (never a host filesystem path).
+type WriteKnowledgeResult struct {
+	Path         string
+	Version      string
+	Created      bool
+	BytesWritten int
+	TotalLines   int
+	EditDiffRef  string
+	DiffSummary  string
+}
+
+// KnowledgeWriter atomically creates or overwrites memory:// assets with optimistic version and secret checks.
+type KnowledgeWriter interface {
+	WriteKnowledge(ctx context.Context, req WriteKnowledgeRequest) (WriteKnowledgeResult, error)
+}
+
+// EditKnowledgeRequest describes an exact text replacement on an existing memory:// resource.
+// Path is the scheme-less logical memory locator (e.g. "global/MEMORY.md" or "project/decisions.md").
+type EditKnowledgeRequest struct {
+	SessionID       string
+	Path            string
+	OldText         string
+	NewText         string
+	ExpectedVersion string
+	ReplaceAll      bool
+}
+
+// EditKnowledgeResult reports the outcome and diff metadata of an exact memory:// resource edit.
+// When populated, Path MUST use the scheme-less logical locator format (never a host filesystem path).
+type EditKnowledgeResult struct {
+	Path         string
+	Version      string
+	Replacements int
+	EditDiffRef  string
+	Diff         string
+	DiffSummary  string
+}
+
+// KnowledgeEditor performs exact optimistic-locked edits on memory:// assets.
+type KnowledgeEditor interface {
+	EditKnowledge(ctx context.Context, req EditKnowledgeRequest) (EditKnowledgeResult, error)
 }
