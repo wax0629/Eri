@@ -280,10 +280,10 @@ func TestBuildContext_Tier1UnifiedTriggerAndTokenProtectedTail(t *testing.T) {
 	sess, run := createSessionAndRun(t, st)
 
 	run = commitMsgs(t, st, run, 1, store.StoredMessage{Role: model.RoleUser, Content: []model.ContentBlock{{Type: model.BlockTypeText, Text: "Honor CONSTRAINT_KEEP_ALPHA_01"}}})
-	earlyPayload := "EARLY_ALPHA_START\n" + strings.Repeat("alpha-evidence-line-0123456789abcdef\n", 140) + "EARLY_ALPHA_END\n"
+	earlyPayload := "EARLY_ALPHA_START\n" + strings.Repeat("alpha-evidence-line-0123456789abcdef\n", 800) + "EARLY_ALPHA_END\n"
 	run, act1 := appendToolStep(t, st, run, 1, "call_early_alpha", "bash", earlyPayload, store.ActionStateAccepted, false, spec, 18000)
 	run = appendTextTurn(t, st, run, 2, "turn 2", strings.Repeat("recent-context-block-0123456789abcdef\n", 1200), spec, 55000)
-	run = appendTextTurn(t, st, run, 3, "turn 3", strings.Repeat("latest-reasoning-block-0123456789abcdef\n", 1200), spec, 84000)
+	run = appendTextTurn(t, st, run, 3, "turn 3", strings.Repeat("latest-reasoning-block-0123456789abcdef\n", 1200), spec, 74000)
 	run = commitMsgs(t, st, run, 4, store.StoredMessage{Role: model.RoleUser, Content: []model.ContentBlock{{Type: model.BlockTypeText, Text: "Verify Tier 1 masking"}}})
 
 	beforeDB := snapshotRawMessages(t, st, sess.ID)

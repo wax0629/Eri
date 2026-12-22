@@ -37,6 +37,8 @@ const (
 	DefaultTier2ProtectedTailCap int64 = 20000
 	// DefaultMaskMinBytes is the default minimum tool_result payload size eligible for Tier 1 masking (> 2 KiB).
 	DefaultMaskMinBytes = 2048
+	// DefaultSummarySoftBudget caps the Tier 2 6-section anchored summary soft budget: min(0.10*T2, 4096).
+	DefaultSummarySoftBudget int64 = 4096
 
 	messageFramingTokens = 4
 	blockFramingTokens   = 4
@@ -50,11 +52,12 @@ type WindowOverride struct {
 	DisableSoftCap  bool
 }
 
-// Config configures thresholds, input estimation, Tier 1 observation masking, and persistence for Engine.
+// Config configures thresholds, input estimation, Tier 1 masking, Tier 2 compaction, and persistence for Engine.
 type Config struct {
 	Store                                              *store.Store
 	SoftWindowCap, SafetyBuffer, MinReclaimTokens      int64
 	Tier1ProtectedTailTokens, Tier2ProtectedTailTokens int64
+	SummarySoftBudgetTokens, MaxCompactionChunkTokens  int64
 	DisableSoftCap                                     bool
 	ModelWindowOverrides                               map[string]WindowOverride
 	Tier1TriggerRatio                                  float64
@@ -64,7 +67,8 @@ type Config struct {
 
 func (c Config) validate() error {
 	if c.SoftWindowCap < 0 || c.SafetyBuffer < 0 || c.MinReclaimTokens < 0 ||
-		c.Tier1ProtectedTailTokens < 0 || c.Tier2ProtectedTailTokens < 0 || c.MaskMinBytes < 0 ||
+		c.Tier1ProtectedTailTokens < 0 || c.Tier2ProtectedTailTokens < 0 ||
+		c.SummarySoftBudgetTokens < 0 || c.MaxCompactionChunkTokens < 0 || c.MaskMinBytes < 0 ||
 		math.IsNaN(c.Tier1TriggerRatio) || math.IsInf(c.Tier1TriggerRatio, 0) ||
 		c.Tier1TriggerRatio < 0 || c.Tier1TriggerRatio > 1 {
 		return fmt.Errorf("%w: negative threshold/mask setting or tier1 trigger ratio outside [0, 1]", ErrInvalidConfig)
@@ -91,11 +95,12 @@ func (c Config) normalized() Config {
 	return out
 }
 
-// Thresholds holds the computed physical compaction, Tier 1 masking, and protected tail budgets.
+// Thresholds holds the computed physical compaction, Tier 1 masking, summary budget, and protected tail budgets.
 type Thresholds struct {
 	RawWindow, EffectiveWindow, OutputReserve, SafetyBuffer int64
 	HardInputLimit, T1Mask, T2Compact, MinReclaimTokens     int64
 	Tier1ProtectedTailTokens, Tier2ProtectedTailTokens      int64
+	SummarySoftBudgetTokens                                 int64
 }
 
 // ComputeThresholds calculates W_eff, R_out, B_safe = min(20000, W_eff/8),
@@ -136,11 +141,16 @@ func ComputeThresholds(spec model.ModelSpec, cfg Config) Thresholds {
 	}
 	tier1Tail := cmp.Or(ncfg.Tier1ProtectedTailTokens, min(DefaultTier1ProtectedTailCap, t2/4))
 	tier2Tail := cmp.Or(ncfg.Tier2ProtectedTailTokens, min(DefaultTier2ProtectedTailCap, t2/5))
+	summaryBudget := ncfg.SummarySoftBudgetTokens
+	if summaryBudget == 0 {
+		summaryBudget = max(int64(1), min(DefaultSummarySoftBudget, t2/10))
+	}
 
 	return Thresholds{
 		RawWindow: rawW, EffectiveWindow: effW, OutputReserve: rOut, SafetyBuffer: bSafe,
 		HardInputLimit: max(int64(1), rawW-rOut), T1Mask: t1, T2Compact: t2, MinReclaimTokens: minReclaim,
 		Tier1ProtectedTailTokens: tier1Tail, Tier2ProtectedTailTokens: tier2Tail,
+		SummarySoftBudgetTokens: summaryBudget,
 	}
 }
 
@@ -183,16 +193,16 @@ const (
 
 // EstimateInput supplies the current prompt layers, active messages, and metadata for input estimation.
 type EstimateInput struct {
-	ModelSpec                                   model.ModelSpec
-	Layer1System, Layer2Summary                 string
-	Tools                                       []model.ToolDefinition
-	StoredMessages                              []store.StoredMessage
-	Messages                                    []model.Message
-	Layer4Prompts                               []string
-	CompactedUpTo, MaskedUpTo, AnchorMaskedUpTo int64
-	Layer1Delta                                 int64
-	CompactedAt                                 time.Time
-	AnchorMaskedKnown, ForceColdStart           bool
+	ModelSpec                                                   model.ModelSpec
+	Layer1System, Layer2Summary                                 string
+	Tools                                                       []model.ToolDefinition
+	StoredMessages                                              []store.StoredMessage
+	Messages                                                    []model.Message
+	Layer4Prompts                                               []string
+	CompactedUpTo, CompactedAtSeq, MaskedUpTo, AnchorMaskedUpTo int64
+	Layer1Delta                                                 int64
+	CompactedAt                                                 time.Time
+	AnchorMaskedKnown, ForceColdStart                           bool
 }
 
 // InputEstimate reports estimated input tokens and whether a same-model upstream anchor was used.
@@ -214,7 +224,7 @@ func EstimateInputTokens(in EstimateInput) InputEstimate {
 	}
 
 	if aligned && !in.ForceColdStart {
-		if anchorIdx, ok := findSameModelAnchor(in.StoredMessages, in.ModelSpec, in.CompactedUpTo, in.CompactedAt); ok {
+		if anchorIdx, ok := findSameModelAnchor(in.StoredMessages, in.ModelSpec, in.CompactedUpTo, in.CompactedAtSeq, in.CompactedAt); ok {
 			anchor := in.StoredMessages[anchorIdx]
 			base := anchor.Usage.TotalInput()
 			var delta, preAnchorSavings int64
@@ -269,17 +279,18 @@ func EstimateLayer3Tokens(msgs []model.Message) int64 {
 	return total
 }
 
-func findSameModelAnchor(stored []store.StoredMessage, spec model.ModelSpec, compactedUpTo int64, compactedAt time.Time) (int, bool) {
+func findSameModelAnchor(stored []store.StoredMessage, spec model.ModelSpec, compactedUpTo, compactedAtSeq int64, compactedAt time.Time) (int, bool) {
 	if strings.TrimSpace(spec.Model) == "" {
 		return -1, false
 	}
+	cutoffSeq := max(compactedUpTo, compactedAtSeq)
 	for i := len(stored) - 1; i >= 0; i-- {
 		m := stored[i]
 		if m.Role != model.RoleAssistant || m.Provider != spec.Provider || m.WireAPI != spec.WireAPI || m.Model != spec.Model ||
 			!m.Usage.IsValid() || m.Usage.TotalInput() <= 0 {
 			continue
 		}
-		if (compactedUpTo > 0 && m.Seq <= compactedUpTo) ||
+		if (cutoffSeq > 0 && m.Seq <= cutoffSeq) ||
 			(!compactedAt.IsZero() && !m.CreatedAt.IsZero() && compactedAt.After(m.CreatedAt)) {
 			return -1, false
 		}

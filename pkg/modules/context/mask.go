@@ -22,10 +22,10 @@ type actionLookupKey struct {
 }
 
 type actionMeta struct {
-	id, toolName     string
-	state            store.ActionState
-	resultIsError    bool
-	manualResolution bool
+	id, toolName, resolvedTarget string
+	state                        store.ActionState
+	resultIsError                bool
+	manualResolution             bool
 }
 
 type resultBlockCoord struct{ msgIdx, blockIdx int }
@@ -338,7 +338,7 @@ func verifiedForkPrefixSeqTx(ctx context.Context, tx *sql.Tx, childID, parentID 
 
 func querySessionActionsTx(ctx context.Context, tx *sql.Tx, sessionID string, maxSeq int64, dst map[actionLookupKey]actionMeta) error {
 	rows, err := tx.QueryContext(ctx,
-		`SELECT a.id, m.seq, a.tool_use_id, a.tool_name, a.state, a.result_is_error, a.result_metadata_json
+		`SELECT a.id, m.seq, a.tool_use_id, a.tool_name, a.resolved_target, a.state, a.result_is_error, a.result_metadata_json
 		 FROM actions a JOIN messages m ON m.id = a.message_id
 		 WHERE a.session_id = ? AND m.seq <= ?
 		 ORDER BY m.seq ASC, a.action_index ASC`,
@@ -350,17 +350,17 @@ func querySessionActionsTx(ctx context.Context, tx *sql.Tx, sessionID string, ma
 	defer func() { _ = rows.Close() }()
 	for rows.Next() {
 		var (
-			actID, toolUseID, toolName, stateStr, metaRaw string
-			asstSeq                                       int64
-			resIsErr                                      int
+			actID, toolUseID, toolName, resolvedTarget, stateStr, metaRaw string
+			asstSeq                                                       int64
+			resIsErr                                                      int
 		)
-		if err := rows.Scan(&actID, &asstSeq, &toolUseID, &toolName, &stateStr, &resIsErr, &metaRaw); err != nil {
+		if err := rows.Scan(&actID, &asstSeq, &toolUseID, &toolName, &resolvedTarget, &stateStr, &resIsErr, &metaRaw); err != nil {
 			return err
 		}
 		k := actionLookupKey{assistantSeq: asstSeq, toolUseID: toolUseID}
 		if _, exists := dst[k]; !exists {
 			dst[k] = actionMeta{
-				id: actID, toolName: toolName, state: store.ActionState(stateStr),
+				id: actID, toolName: toolName, resolvedTarget: resolvedTarget, state: store.ActionState(stateStr),
 				resultIsError: resIsErr != 0, manualResolution: hasManualResolution(metaRaw),
 			}
 		}
