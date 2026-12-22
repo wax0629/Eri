@@ -87,6 +87,10 @@ func (e *Engine) MaskState(ctx context.Context, sessionID string) (MaskState, er
 
 // AdvanceMaskWatermark monotonically advances and persists masked_up_to_seq for sessionID.
 func (e *Engine) AdvanceMaskWatermark(ctx context.Context, sessionID string, upToSeq int64) (MaskState, error) {
+	return e.advanceMaskWatermarkAt(ctx, sessionID, upToSeq, -1)
+}
+
+func (e *Engine) advanceMaskWatermarkAt(ctx context.Context, sessionID string, upToSeq, atSessionSeq int64) (MaskState, error) {
 	sid, err := e.requireSession(sessionID)
 	if err != nil {
 		return MaskState{}, err
@@ -98,7 +102,7 @@ func (e *Engine) AdvanceMaskWatermark(ctx context.Context, sessionID string, upT
 	var out MaskState
 	err = e.store.WithTx(c, func(tx *sql.Tx) error {
 		var wErr error
-		out, wErr = advanceMaskWatermarkTx(c, tx, sid, upToSeq, e.cfg.Clock())
+		out, wErr = advanceMaskWatermarkTx(c, tx, sid, upToSeq, atSessionSeq, e.cfg.Clock())
 		return wErr
 	})
 	return out, err
@@ -210,6 +214,12 @@ func (e *Engine) BuildContext(ctx context.Context, in core.ContextHookInput) (co
 	if err := c.Err(); err != nil {
 		return core.ContextContribution{}, err
 	}
+	if in.Messages != nil && len(in.Messages) != len(in.StoredMessages) {
+		return core.ContextContribution{}, fmt.Errorf(
+			"%w: upstream messages count (%d) does not match stored messages count (%d); register context.Engine before length-changing hooks",
+			ErrInvalidInput, len(in.Messages), len(in.StoredMessages),
+		)
+	}
 	if len(in.StoredMessages) == 0 {
 		return core.ContextContribution{}, nil
 	}
@@ -224,7 +234,7 @@ func (e *Engine) BuildContext(ctx context.Context, in core.ContextHookInput) (co
 	}
 
 	baseMsgs := in.Messages
-	if len(baseMsgs) != len(in.StoredMessages) {
+	if baseMsgs == nil {
 		baseMsgs = storedToModelMessages(in.StoredMessages)
 	}
 	activeStored, activeMsgs, layer2Summary, compactedUpTo, compactedAt := sliceActiveHistory(in.StoredMessages, baseMsgs, latestComp)
@@ -275,11 +285,30 @@ func (e *Engine) applyTier1(
 		projected, modified = applyMaskWatermark(activeStored, activeMsgs, maskState.MaskedUpToSeq, e.cfg.MaskMinBytes, pairSeqs, actions)
 	}
 
+	curL1Hash, curL1Tokens := hashLayer1(in.Layer1System, in.Tools), estimateLayer1Tokens(in.Layer1System, in.Tools)
+	if maskState.LastLayer1Hash != curL1Hash && !e.store.ReadOnly() && !e.unmigratedReadOnly {
+		if err := e.store.WithTx(ctx, func(tx *sql.Tx) error {
+			return recordLayer1EventTx(ctx, tx, sessionID, curL1Hash, curL1Tokens, maxActiveSeq, e.cfg.Clock())
+		}); err != nil {
+			return nil, false, fmt.Errorf("sync layer1 fingerprint: %w", err)
+		}
+	}
+
+	var anc anchorBaseline
+	if anchorIdx, ok := findSameModelAnchor(activeStored, in.ModelSpec, compactedUpTo, compactedAt); ok {
+		var err error
+		if anc, err = e.loadAnchorBaseline(ctx, sessionID, activeStored[anchorIdx], in.Run, curL1Hash, curL1Tokens, maskState.MaskedUpToSeq); err != nil {
+			return nil, false, err
+		}
+	}
+
 	thresholds := ComputeThresholds(in.ModelSpec, e.cfg)
 	est := EstimateInputTokens(EstimateInput{
 		ModelSpec: in.ModelSpec, Layer1System: in.Layer1System, Tools: in.Tools, Layer2Summary: layer2Summary,
 		StoredMessages: activeStored, Messages: projected, Layer4Prompts: in.Layer4Prompts,
-		CompactedUpTo: compactedUpTo, CompactedAt: compactedAt, MaskedUpTo: maskState.MaskedUpToSeq, MaskedAt: maskState.UpdatedAt,
+		CompactedUpTo: compactedUpTo, CompactedAt: compactedAt, MaskedUpTo: maskState.MaskedUpToSeq,
+		AnchorMaskedUpTo: anc.maskedUpTo, AnchorMaskedKnown: anc.maskedKnown,
+		Layer1Delta: anc.layer1Delta, ForceColdStart: anc.forceColdStart,
 	})
 	if est.Tokens < thresholds.T1Mask {
 		return projected, modified, nil
@@ -300,16 +329,82 @@ func (e *Engine) applyTier1(
 		return projected, modified, nil
 	}
 	if thresholds.MinReclaimTokens > 0 {
-		requiredReclaim := min(thresholds.MinReclaimTokens, max(int64(0), thresholds.T2Compact-est.Tokens))
-		if reclaimable < requiredReclaim {
+		if reclaimable < min(thresholds.MinReclaimTokens, max(int64(0), thresholds.T2Compact-est.Tokens)) {
 			return projected, modified, nil
 		}
 	}
-	if _, err := e.AdvanceMaskWatermark(ctx, sessionID, maxSafeSeq); err != nil {
+	updatedState, err := e.advanceMaskWatermarkAt(ctx, sessionID, maxSafeSeq, maxActiveSeq)
+	if err != nil {
 		return nil, false, fmt.Errorf("persist context mask watermark: %w", err)
 	}
-	nextProjected, _ := applyMaskWatermark(activeStored, activeMsgs, maxSafeSeq, e.cfg.MaskMinBytes, pairSeqs, actions)
-	return nextProjected, true, nil
+	nextProjected, nextModified := applyMaskWatermark(activeStored, activeMsgs, updatedState.MaskedUpToSeq, e.cfg.MaskMinBytes, pairSeqs, actions)
+	return nextProjected, modified || nextModified, nil
+}
+
+type anchorBaseline struct {
+	maskedUpTo, layer1Delta     int64
+	maskedKnown, forceColdStart bool
+}
+
+func (e *Engine) loadAnchorBaseline(
+	ctx context.Context, sessionID string, anchor store.StoredMessage, currentRun store.Run,
+	curL1Hash string, curL1Tokens, currentWatermark int64,
+) (anchorBaseline, error) {
+	var out anchorBaseline
+	err := e.store.WithReadTx(ctx, func(tx *sql.Tx) error {
+		hasAnchorL1 := false
+		if !e.unmigratedReadOnly {
+			var (
+				aHash   string
+				aTokens int64
+			)
+			qErr := tx.QueryRowContext(ctx,
+				`SELECT layer1_hash, layer1_tokens FROM context_layer1_events
+				 WHERE session_id = ? AND at_session_seq < ? ORDER BY at_session_seq DESC, id DESC LIMIT 1`,
+				sessionID, anchor.Seq,
+			).Scan(&aHash, &aTokens)
+			if qErr != nil && !errors.Is(qErr, sql.ErrNoRows) {
+				return fmt.Errorf("load anchor layer1 baseline: %w", qErr)
+			}
+			if qErr == nil {
+				hasAnchorL1 = true
+				if aHash != curL1Hash {
+					out.layer1Delta = curL1Tokens - aTokens
+				}
+			}
+		}
+		if !hasAnchorL1 && anchor.RunID != "" && (currentRun.ID == "" || anchor.RunID != currentRun.ID) {
+			var aProf, cProf string
+			cProf = strings.TrimSpace(currentRun.ToolProfile)
+			if qErr := tx.QueryRowContext(ctx, `SELECT tool_profile FROM runs WHERE id = ?`, anchor.RunID).Scan(&aProf); qErr != nil && !errors.Is(qErr, sql.ErrNoRows) {
+				return fmt.Errorf("check anchor run tool profile: %w", qErr)
+			}
+			if cProf == "" && currentRun.ID != "" {
+				if qErr := tx.QueryRowContext(ctx, `SELECT tool_profile FROM runs WHERE id = ?`, currentRun.ID).Scan(&cProf); qErr != nil && !errors.Is(qErr, sql.ErrNoRows) {
+					return fmt.Errorf("check current run tool profile: %w", qErr)
+				}
+			}
+			if aProf = strings.TrimSpace(aProf); aProf != "" && cProf != "" && aProf != cProf {
+				out.forceColdStart = true
+			}
+		}
+		if !out.forceColdStart && currentWatermark > 0 && !e.unmigratedReadOnly {
+			var maxRec, atAnc int64
+			if qErr := tx.QueryRowContext(ctx,
+				`SELECT COALESCE(MAX(masked_up_to_seq), 0),
+				        COALESCE(MAX(CASE WHEN at_session_seq < ? THEN masked_up_to_seq ELSE 0 END), 0)
+				 FROM context_mask_events WHERE session_id = ?`,
+				anchor.Seq, sessionID,
+			).Scan(&maxRec, &atAnc); qErr != nil {
+				return fmt.Errorf("load anchor mask baseline: %w", qErr)
+			}
+			if maxRec == currentWatermark {
+				out.maskedUpTo, out.maskedKnown = atAnc, true
+			}
+		}
+		return nil
+	})
+	return out, err
 }
 
 func sliceActiveHistory(stored []store.StoredMessage, msgs []model.Message, latestComp *CompactionRecord) ([]store.StoredMessage, []model.Message, string, int64, time.Time) {

@@ -2,6 +2,9 @@ package context
 
 import (
 	"cmp"
+	"crypto/sha256"
+	"encoding/binary"
+	"encoding/hex"
 	"fmt"
 	"maps"
 	"math"
@@ -49,17 +52,14 @@ type WindowOverride struct {
 
 // Config configures thresholds, input estimation, Tier 1 observation masking, and persistence for Engine.
 type Config struct {
-	Store                    *store.Store
-	SoftWindowCap            int64
-	DisableSoftCap           bool
-	ModelWindowOverrides     map[string]WindowOverride
-	SafetyBuffer             int64
-	Tier1TriggerRatio        float64
-	MinReclaimTokens         int64
-	Tier1ProtectedTailTokens int64
-	Tier2ProtectedTailTokens int64
-	MaskMinBytes             int
-	Clock                    func() time.Time
+	Store                                              *store.Store
+	SoftWindowCap, SafetyBuffer, MinReclaimTokens      int64
+	Tier1ProtectedTailTokens, Tier2ProtectedTailTokens int64
+	DisableSoftCap                                     bool
+	ModelWindowOverrides                               map[string]WindowOverride
+	Tier1TriggerRatio                                  float64
+	MaskMinBytes                                       int
+	Clock                                              func() time.Time
 }
 
 func (c Config) validate() error {
@@ -108,7 +108,6 @@ func ComputeThresholds(spec model.ModelSpec, cfg Config) Thresholds {
 		rawW = model.DefaultContextWindow
 	}
 	effW := resolveEffectiveWindow(spec, rawW, ncfg)
-
 	rOut := int64(spec.MaxOutput)
 	if rOut <= 0 {
 		rOut = DefaultOutputReserve
@@ -119,7 +118,6 @@ func ComputeThresholds(spec model.ModelSpec, cfg Config) Thresholds {
 	if bSafe == 0 {
 		bSafe = min(DefaultSafetyBufferCap, effW/8)
 	}
-	// Prevent an oversized explicit SafetyBuffer from collapsing headroom on tiny windows.
 	if bSafe >= effW-rOut && effW > rOut {
 		bSafe = (effW - rOut) / 2
 	}
@@ -129,7 +127,6 @@ func ComputeThresholds(spec model.ModelSpec, cfg Config) Thresholds {
 	if ncfg.Tier1TriggerRatio < 1.0 {
 		t1 = max(int64(1), min(int64(float64(t2)*ncfg.Tier1TriggerRatio), t2))
 	}
-
 	var minReclaim int64
 	if t1 < t2 {
 		minReclaim = ncfg.MinReclaimTokens
@@ -137,15 +134,8 @@ func ComputeThresholds(spec model.ModelSpec, cfg Config) Thresholds {
 			minReclaim = min(DefaultMinReclaimCap, max(DefaultMinReclaimFloor, int64(float64(t1)*0.08)))
 		}
 	}
-
-	tier1Tail := ncfg.Tier1ProtectedTailTokens
-	if tier1Tail == 0 {
-		tier1Tail = min(DefaultTier1ProtectedTailCap, t2/4)
-	}
-	tier2Tail := ncfg.Tier2ProtectedTailTokens
-	if tier2Tail == 0 {
-		tier2Tail = min(DefaultTier2ProtectedTailCap, t2/5)
-	}
+	tier1Tail := cmp.Or(ncfg.Tier1ProtectedTailTokens, min(DefaultTier1ProtectedTailCap, t2/4))
+	tier2Tail := cmp.Or(ncfg.Tier2ProtectedTailTokens, min(DefaultTier2ProtectedTailCap, t2/5))
 
 	return Thresholds{
 		RawWindow: rawW, EffectiveWindow: effW, OutputReserve: rOut, SafetyBuffer: bSafe,
@@ -193,17 +183,16 @@ const (
 
 // EstimateInput supplies the current prompt layers, active messages, and metadata for input estimation.
 type EstimateInput struct {
-	ModelSpec      model.ModelSpec
-	Layer1System   string
-	Tools          []model.ToolDefinition
-	Layer2Summary  string
-	StoredMessages []store.StoredMessage
-	Messages       []model.Message
-	Layer4Prompts  []string
-	CompactedUpTo  int64
-	CompactedAt    time.Time
-	MaskedUpTo     int64
-	MaskedAt       time.Time
+	ModelSpec                                   model.ModelSpec
+	Layer1System, Layer2Summary                 string
+	Tools                                       []model.ToolDefinition
+	StoredMessages                              []store.StoredMessage
+	Messages                                    []model.Message
+	Layer4Prompts                               []string
+	CompactedUpTo, MaskedUpTo, AnchorMaskedUpTo int64
+	Layer1Delta                                 int64
+	CompactedAt                                 time.Time
+	AnchorMaskedKnown, ForceColdStart           bool
 }
 
 // InputEstimate reports estimated input tokens and whether a same-model upstream anchor was used.
@@ -217,45 +206,57 @@ type InputEstimate struct {
 // falling back to conservative full Layer 1-4 estimation otherwise.
 func EstimateInputTokens(in EstimateInput) InputEstimate {
 	msgs := in.Messages
-	if len(msgs) != len(in.StoredMessages) {
+	aligned := true
+	if msgs == nil {
 		msgs = storedToModelMessages(in.StoredMessages)
+	} else if len(msgs) != len(in.StoredMessages) {
+		aligned = false
 	}
 
-	if anchorIdx, ok := findSameModelAnchor(in.StoredMessages, in.ModelSpec, in.CompactedUpTo, in.CompactedAt); ok {
-		anchor := in.StoredMessages[anchorIdx]
-		base := anchor.Usage.TotalInput()
-		// Anchor Usage.TotalInput() measured the prompt before anchor's own assistant output.
-		var delta, preAnchorSavings int64
-		for i := anchorIdx; i < len(msgs); i++ {
-			delta += estimateBlocksTokens(msgs[i].Content)
-		}
-		delta += estimateLayer4Tokens(in.Layer4Prompts)
-		if in.MaskedUpTo > 0 && !in.MaskedAt.IsZero() && !anchor.CreatedAt.IsZero() && in.MaskedAt.After(anchor.CreatedAt) {
-			for i := 0; i < anchorIdx; i++ {
-				if in.StoredMessages[i].Seq <= in.MaskedUpTo {
-					if saved := estimateBlocksTokens(in.StoredMessages[i].Content) - estimateBlocksTokens(msgs[i].Content); saved > 0 {
-						preAnchorSavings += saved
+	if aligned && !in.ForceColdStart {
+		if anchorIdx, ok := findSameModelAnchor(in.StoredMessages, in.ModelSpec, in.CompactedUpTo, in.CompactedAt); ok {
+			anchor := in.StoredMessages[anchorIdx]
+			base := anchor.Usage.TotalInput()
+			var delta, preAnchorSavings int64
+			for i := anchorIdx; i < len(msgs); i++ {
+				delta = addSatNonNeg(delta, estimateBlocksTokens(msgs[i].Content))
+			}
+			delta = addSatNonNeg(delta, estimateLayer4Tokens(in.Layer4Prompts))
+			// Only subtract savings strictly newer than the watermark already reflected in anchor.Usage.
+			if in.AnchorMaskedKnown && in.MaskedUpTo > in.AnchorMaskedUpTo {
+				for i := 0; i < anchorIdx; i++ {
+					if seq := in.StoredMessages[i].Seq; seq > in.AnchorMaskedUpTo && seq <= in.MaskedUpTo {
+						if saved := estimateBlocksTokens(in.StoredMessages[i].Content) - estimateBlocksTokens(msgs[i].Content); saved > 0 {
+							preAnchorSavings = addSatNonNeg(preAnchorSavings, saved)
+						}
 					}
 				}
 			}
-		}
-		netDelta := delta - preAnchorSavings
-		return InputEstimate{
-			Tokens: max(int64(0), base+netDelta), Source: EstimateSourceAnchored,
-			AnchorSeq: anchor.Seq, AnchorBase: base, Delta: netDelta,
+			netDelta := addSatDelta(delta-preAnchorSavings, in.Layer1Delta)
+			return InputEstimate{
+				Tokens: addSatSigned(base, netDelta), Source: EstimateSourceAnchored,
+				AnchorSeq: anchor.Seq, AnchorBase: base, Delta: netDelta,
+			}
 		}
 	}
 
-	total := estimateStringTokens(in.Layer1System) + estimateLayer4Tokens(in.Layer4Prompts)
-	for i := range in.Tools {
-		total += toolFramingTokens + estimateStringTokens(in.Tools[i].Name) +
-			estimateStringTokens(in.Tools[i].Description) + estimateStringTokens(string(in.Tools[i].Parameters))
-	}
+	total := addSatNonNeg(estimateLayer1Tokens(in.Layer1System, in.Tools), estimateLayer4Tokens(in.Layer4Prompts))
 	if trimmed := strings.TrimSpace(in.Layer2Summary); trimmed != "" {
-		total += messageFramingTokens + estimateStringTokens(trimmed)
+		total = addSatNonNeg(total, addSatNonNeg(messageFramingTokens, estimateStringTokens(trimmed)))
 	}
-	total += EstimateLayer3Tokens(msgs)
+	total = addSatNonNeg(total, EstimateLayer3Tokens(msgs))
 	return InputEstimate{Tokens: total, Source: EstimateSourceColdStart}
+}
+
+func estimateLayer1Tokens(system string, tools []model.ToolDefinition) int64 {
+	total := estimateStringTokens(system)
+	for i := range tools {
+		t := addSatNonNeg(toolFramingTokens, estimateStringTokens(tools[i].Name))
+		t = addSatNonNeg(t, estimateStringTokens(tools[i].Description))
+		t = addSatNonNeg(t, estimateStringTokens(string(tools[i].Parameters)))
+		total = addSatNonNeg(total, t)
+	}
+	return total
 }
 
 // EstimateLayer3Tokens estimates total conversation tokens across Layer 3 messages
@@ -263,7 +264,7 @@ func EstimateInputTokens(in EstimateInput) InputEstimate {
 func EstimateLayer3Tokens(msgs []model.Message) int64 {
 	var total int64
 	for i := range msgs {
-		total += estimateBlocksTokens(msgs[i].Content)
+		total = addSatNonNeg(total, estimateBlocksTokens(msgs[i].Content))
 	}
 	return total
 }
@@ -287,6 +288,59 @@ func findSameModelAnchor(stored []store.StoredMessage, spec model.ModelSpec, com
 	return -1, false
 }
 
+func hashLayer1(system string, tools []model.ToolDefinition) string {
+	h := sha256.New()
+	writeLP := func(b []byte) {
+		var buf [8]byte
+		binary.BigEndian.PutUint64(buf[:], uint64(len(b)))
+		_, _ = h.Write(buf[:])
+		_, _ = h.Write(b)
+	}
+	writeLP([]byte(system))
+	var cnt [8]byte
+	binary.BigEndian.PutUint64(cnt[:], uint64(len(tools)))
+	_, _ = h.Write(cnt[:])
+	for i := range tools {
+		writeLP([]byte(tools[i].Name))
+		writeLP([]byte(tools[i].Description))
+		writeLP(tools[i].Parameters)
+	}
+	return hex.EncodeToString(h.Sum(nil))
+}
+
+func addSatNonNeg(a, b int64) int64 {
+	if a <= 0 {
+		return max(int64(0), b)
+	}
+	if b <= 0 {
+		return a
+	}
+	if a > math.MaxInt64-b {
+		return math.MaxInt64
+	}
+	return a + b
+}
+
+func addSatSigned(base, delta int64) int64 {
+	if delta >= 0 {
+		return addSatNonNeg(base, delta)
+	}
+	if base <= 0 || delta == math.MinInt64 || base <= -delta {
+		return 0
+	}
+	return base + delta
+}
+
+func addSatDelta(a, b int64) int64 {
+	if b > 0 && a > math.MaxInt64-b {
+		return math.MaxInt64
+	}
+	if b < 0 && a < math.MinInt64-b {
+		return math.MinInt64
+	}
+	return a + b
+}
+
 func storedToModelMessages(stored []store.StoredMessage) []model.Message {
 	out := make([]model.Message, len(stored))
 	for i := range stored {
@@ -299,11 +353,11 @@ func estimateLayer4Tokens(prompts []string) int64 {
 	var total int64
 	for _, p := range prompts {
 		if trimmed := strings.TrimSpace(p); trimmed != "" {
-			total += estimateStringTokens(trimmed)
+			total = addSatNonNeg(total, estimateStringTokens(trimmed))
 		}
 	}
 	if total > 0 {
-		total += messageFramingTokens
+		total = addSatNonNeg(total, messageFramingTokens)
 	}
 	return total
 }
@@ -312,13 +366,13 @@ func estimateBlocksTokens(blocks []model.ContentBlock) int64 {
 	total := int64(messageFramingTokens)
 	for i := range blocks {
 		b := blocks[i]
-		total += blockFramingTokens +
-			estimateStringTokens(b.Text) + estimateStringTokens(b.Signature) +
-			estimateStringTokens(b.RedactedData) + estimateStringTokens(b.ToolUseID) +
-			estimateStringTokens(b.ToolName) + estimateStringTokens(string(b.ToolInput)) +
-			estimateStringTokens(b.ThoughtSignature) + estimateStringTokens(b.ToolOutput)
+		total = addSatNonNeg(total, blockFramingTokens+
+			estimateStringTokens(b.Text)+estimateStringTokens(b.Signature)+
+			estimateStringTokens(b.RedactedData)+estimateStringTokens(b.ToolUseID)+
+			estimateStringTokens(b.ToolName)+estimateStringTokens(string(b.ToolInput))+
+			estimateStringTokens(b.ThoughtSignature)+estimateStringTokens(b.ToolOutput))
 		if b.Media != nil {
-			total += max(int64(mediaTokenFloor), estimateStringTokens(b.Media.URL)+int64(len(b.Media.Data)+749)/750)
+			total = addSatNonNeg(total, max(int64(mediaTokenFloor), addSatNonNeg(estimateStringTokens(b.Media.URL), int64(len(b.Media.Data)+749)/750)))
 		}
 	}
 	return total

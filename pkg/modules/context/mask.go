@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"time"
 
 	"github.com/wax0629/eri/pkg/core/model"
 	"github.com/wax0629/eri/pkg/core/store"
@@ -63,14 +64,14 @@ func FindProtectedTailBoundary(
 	for i := n - 1; i >= 0; i-- {
 		msgTokens := estimateBlocksTokens(msgs[i].Content)
 		if i >= minTailStart {
-			tailTokens += msgTokens
+			tailTokens = addSatNonNeg(tailTokens, msgTokens)
 			tailStart = i
 			continue
 		}
-		if tailTokens+msgTokens > tailTokenBudget {
+		if addSatNonNeg(tailTokens, msgTokens) > tailTokenBudget {
 			break
 		}
-		tailTokens += msgTokens
+		tailTokens = addSatNonNeg(tailTokens, msgTokens)
 		tailStart = i
 	}
 	if tailStart <= 0 {
@@ -91,50 +92,80 @@ func latestInteractionStartIdx(activeStored []store.StoredMessage) int {
 	i := n - 1
 	switch activeStored[i].Role {
 	case model.RoleToolResult:
-		for i > 0 && activeStored[i-1].Role == model.RoleToolResult {
-			i--
-		}
-		if i > 0 && activeStored[i-1].Role == model.RoleAssistant {
-			i--
-		}
+		return rewindToolStepStart(activeStored, i)
 	case model.RoleAssistant:
 		if i > 0 && activeStored[i-1].Role == model.RoleUser {
 			i--
 		}
+		return i
 	case model.RoleUser:
 		for i > 0 && activeStored[i-1].Role == model.RoleUser {
 			i--
 		}
+		// Protect unconsumed tool_result steps immediately preceding trailing steer user messages
+		// (including across aborted/errored assistant retries that never consumed the result).
+		j := i - 1
+		for j >= 0 && activeStored[j].Role == model.RoleAssistant &&
+			(activeStored[j].StopReason == model.StopReasonAborted || activeStored[j].StopReason == model.StopReasonError) {
+			j--
+		}
+		if j >= 0 && activeStored[j].Role == model.RoleToolResult {
+			return rewindToolStepStart(activeStored, j)
+		}
+		return i
 	}
 	return i
 }
 
+func rewindToolStepStart(activeStored []store.StoredMessage, i int) int {
+	for i > 0 && activeStored[i-1].Role == model.RoleToolResult {
+		i--
+	}
+	if i > 0 && activeStored[i-1].Role == model.RoleAssistant {
+		i--
+	}
+	return i
+}
+
+func storedBlockFor(storedMsg store.StoredMessage, blockIdx int, curBlk model.ContentBlock) model.ContentBlock {
+	if blockIdx >= 0 && blockIdx < len(storedMsg.Content) {
+		sb := storedMsg.Content[blockIdx]
+		if sb.Type == model.BlockTypeToolResult && sb.ToolUseID == curBlk.ToolUseID {
+			return sb
+		}
+	}
+	return curBlk
+}
+
 func maskBlockPlaceholder(
-	blk model.ContentBlock,
+	storedBlk, curBlk model.ContentBlock,
+	minBytes int,
 	coord resultBlockCoord,
 	pairSeqs map[resultBlockCoord]int64,
 	actions map[actionLookupKey]actionMeta,
 ) (string, int64, bool) {
-	act, hasAct := actions[actionLookupKey{assistantSeq: pairSeqs[coord], toolUseID: blk.ToolUseID}]
+	act, hasAct := actions[actionLookupKey{assistantSeq: pairSeqs[coord], toolUseID: curBlk.ToolUseID}]
 	// Non-readable items (missing, non-ACCEPTED, or manually resolved UNKNOWN) are never masked.
 	if !hasAct || act.id == "" || act.state != store.ActionStateAccepted || act.manualResolution {
 		return "", 0, false
 	}
-	name := cmp.Or(strings.TrimSpace(blk.ToolName), strings.TrimSpace(act.toolName), "unknown")
+	name := cmp.Or(strings.TrimSpace(storedBlk.ToolName), strings.TrimSpace(curBlk.ToolName), strings.TrimSpace(act.toolName), "unknown")
 	status := "ok"
-	if blk.IsError || act.resultIsError {
+	if storedBlk.IsError || curBlk.IsError || act.resultIsError {
 		status = "error"
 	}
 	placeholder := fmt.Sprintf(
 		"[tool_result masked: tool=%s, status=%s, original_bytes=%d, ref=blob://%s; use read(path=\"blob://%s\", offset=1, limit=200) to inspect full output]",
-		name, status, len(blk.ToolOutput), act.id, act.id,
+		name, status, len(storedBlk.ToolOutput), act.id, act.id,
 	)
-	return placeholder, max(int64(0), estimateStringTokens(blk.ToolOutput)-estimateStringTokens(placeholder)), true
+	if curBlk.ToolOutput == placeholder || len(curBlk.ToolOutput) <= minBytes || len(storedBlk.ToolOutput) <= minBytes {
+		return "", 0, false
+	}
+	return placeholder, max(int64(0), estimateStringTokens(curBlk.ToolOutput)-estimateStringTokens(placeholder)), true
 }
 
 func buildToolResultAssistantSeqs(msgs []store.StoredMessage) map[resultBlockCoord]int64 {
 	pending := make(map[toolUsePairingKey][]int64)
-	lastByID := make(map[string]int64)
 	out := make(map[resultBlockCoord]int64)
 	for i := range msgs {
 		m := msgs[i]
@@ -151,7 +182,6 @@ func buildToolResultAssistantSeqs(msgs []store.StoredMessage) map[resultBlockCoo
 			case model.BlockTypeToolUse:
 				if m.Role == model.RoleAssistant {
 					pending[k] = append(pending[k], m.Seq)
-					lastByID[blk.ToolUseID] = m.Seq
 				}
 			case model.BlockTypeToolResult:
 				if seqs := pending[k]; len(seqs) > 0 {
@@ -161,8 +191,6 @@ func buildToolResultAssistantSeqs(msgs []store.StoredMessage) map[resultBlockCoo
 					} else {
 						pending[k] = seqs[1:]
 					}
-				} else if seq, ok := lastByID[blk.ToolUseID]; ok {
-					out[resultBlockCoord{i, j}] = seq
 				}
 			}
 		}
@@ -179,15 +207,18 @@ func loadSessionActionMap(ctx context.Context, st *store.Store, sessionID string
 		if err := querySessionActionsTx(ctx, tx, sessionID, maxSeq, result); err != nil {
 			return err
 		}
-		// Forked child sessions preserve parent seq coordinates without duplicating actions rows.
+		// Forked child sessions copy an inherited prefix with run_id=NULL; verify each hop's
+		// actual inherited prefix so inflated forked_up_to_seq can never claim post-fork parent actions.
 		curID, effectiveBound := sessionID, maxSeq
 		visited := map[string]struct{}{sessionID: {}}
 		for range maxForkLineageDepth {
 			var (
 				parentNS      sql.NullString
 				forkedUpToSeq int64
+				curCreatedRaw string
 			)
-			err := tx.QueryRowContext(ctx, `SELECT parent_session_id, forked_up_to_seq FROM sessions WHERE id = ?`, curID).Scan(&parentNS, &forkedUpToSeq)
+			err := tx.QueryRowContext(ctx, `SELECT parent_session_id, forked_up_to_seq, created_at FROM sessions WHERE id = ?`, curID).
+				Scan(&parentNS, &forkedUpToSeq, &curCreatedRaw)
 			if errors.Is(err, sql.ErrNoRows) {
 				return nil
 			}
@@ -202,7 +233,19 @@ func loadSessionActionMap(ctx context.Context, st *store.Store, sessionID string
 				return nil
 			}
 			visited[parentID] = struct{}{}
+			curCreated, err := time.Parse(time.RFC3339Nano, curCreatedRaw)
+			if err != nil {
+				return fmt.Errorf("parse session created_at %q: %w", curCreatedRaw, err)
+			}
 			effectiveBound = min(effectiveBound, forkedUpToSeq)
+			inheritedMaxSeq, err := verifiedForkPrefixSeqTx(ctx, tx, curID, parentID, curCreated.UTC(), effectiveBound)
+			if err != nil {
+				return err
+			}
+			if inheritedMaxSeq <= 0 {
+				return nil
+			}
+			effectiveBound = inheritedMaxSeq
 			if err := querySessionActionsTx(ctx, tx, parentID, effectiveBound, result); err != nil {
 				return err
 			}
@@ -211,6 +254,49 @@ func loadSessionActionMap(ctx context.Context, st *store.Store, sessionID string
 		return nil
 	})
 	return result, err
+}
+
+func verifiedForkPrefixSeqTx(ctx context.Context, tx *sql.Tx, childID, parentID string, childCreatedAt time.Time, maxSeq int64) (int64, error) {
+	rows, err := tx.QueryContext(ctx,
+		`SELECT cm.seq, cm.run_id, cm.role, cm.step_no, cm.content_json, cm.stop_reason,
+		        pm.role, pm.step_no, pm.content_json, pm.stop_reason, pm.created_at
+		 FROM messages cm
+		 LEFT JOIN messages pm ON pm.session_id = ? AND pm.seq = cm.seq
+		 WHERE cm.session_id = ? AND cm.seq <= ?
+		 ORDER BY cm.seq ASC`,
+		parentID, childID, maxSeq,
+	)
+	if err != nil {
+		return 0, err
+	}
+	defer func() { _ = rows.Close() }()
+
+	var inheritedMaxSeq int64
+	for rows.Next() {
+		var (
+			seq                                 int64
+			cRunID                              sql.NullString
+			cRole, cContent, cStop              string
+			cStep                               int
+			pRole, pContent, pStop, pCreatedRaw sql.NullString
+			pStep                               sql.NullInt64
+		)
+		if err := rows.Scan(&seq, &cRunID, &cRole, &cStep, &cContent, &cStop, &pRole, &pStep, &pContent, &pStop, &pCreatedRaw); err != nil {
+			return 0, err
+		}
+		if cRunID.Valid || !pRole.Valid || !pStep.Valid || !pContent.Valid || !pStop.Valid || !pCreatedRaw.Valid {
+			break
+		}
+		if cRole != pRole.String || int64(cStep) != pStep.Int64 || cContent != pContent.String || cStop != pStop.String {
+			break
+		}
+		pCreated, err := time.Parse(time.RFC3339Nano, pCreatedRaw.String)
+		if err != nil || pCreated.UTC().After(childCreatedAt) {
+			break
+		}
+		inheritedMaxSeq = seq
+	}
+	return inheritedMaxSeq, rows.Err()
 }
 
 func querySessionActionsTx(ctx context.Context, tx *sql.Tx, sessionID string, maxSeq int64, dst map[actionLookupKey]actionMeta) error {
@@ -288,9 +374,10 @@ func measureMaskableInRange(
 			if blk.Type != model.BlockTypeToolResult || len(blk.ToolOutput) <= minBytes {
 				continue
 			}
-			if _, saved, ok := maskBlockPlaceholder(blk, resultBlockCoord{i, j}, pairSeqs, actions); ok {
+			storedBlk := storedBlockFor(stored[i], j, blk)
+			if _, saved, ok := maskBlockPlaceholder(storedBlk, blk, minBytes, resultBlockCoord{i, j}, pairSeqs, actions); ok {
 				count++
-				reclaimableTokens += saved
+				reclaimableTokens = addSatNonNeg(reclaimableTokens, saved)
 			}
 		}
 	}
@@ -313,7 +400,8 @@ func applyMaskWatermark(
 			if blk.Type != model.BlockTypeToolResult || len(blk.ToolOutput) <= minBytes {
 				continue
 			}
-			placeholder, _, ok := maskBlockPlaceholder(blk, resultBlockCoord{i, j}, pairSeqs, actions)
+			storedBlk := storedBlockFor(stored[i], j, blk)
+			placeholder, _, ok := maskBlockPlaceholder(storedBlk, blk, minBytes, resultBlockCoord{i, j}, pairSeqs, actions)
 			if !ok {
 				continue
 			}

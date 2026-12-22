@@ -30,12 +30,34 @@ var contextMigrations = []string{
 	`CREATE TABLE IF NOT EXISTS context_mask_state (
 		session_id       TEXT PRIMARY KEY REFERENCES sessions(id) ON DELETE CASCADE,
 		masked_up_to_seq INTEGER NOT NULL DEFAULT 0 CHECK (masked_up_to_seq >= 0),
+		last_layer1_hash TEXT NOT NULL DEFAULT '',
 		updated_at       TEXT NOT NULL
 	);
 	CREATE TRIGGER IF NOT EXISTS trg_context_mask_state_monotonic
 	BEFORE UPDATE ON context_mask_state
 	WHEN NEW.masked_up_to_seq < OLD.masked_up_to_seq
 	BEGIN SELECT RAISE(ABORT, 'context masked_up_to_seq must be monotonic'); END;
+
+	CREATE TABLE IF NOT EXISTS context_mask_events (
+		id               INTEGER PRIMARY KEY AUTOINCREMENT,
+		session_id       TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+		masked_up_to_seq INTEGER NOT NULL CHECK (masked_up_to_seq > 0),
+		at_session_seq   INTEGER NOT NULL DEFAULT 0 CHECK (at_session_seq >= 0),
+		created_at       TEXT NOT NULL
+	);
+	CREATE INDEX IF NOT EXISTS idx_context_mask_events_session_seq
+		ON context_mask_events(session_id, at_session_seq, id);
+
+	CREATE TABLE IF NOT EXISTS context_layer1_events (
+		id             INTEGER PRIMARY KEY AUTOINCREMENT,
+		session_id     TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+		layer1_hash    TEXT NOT NULL,
+		layer1_tokens  INTEGER NOT NULL DEFAULT 0 CHECK (layer1_tokens >= 0),
+		at_session_seq INTEGER NOT NULL DEFAULT 0 CHECK (at_session_seq >= 0),
+		created_at     TEXT NOT NULL
+	);
+	CREATE INDEX IF NOT EXISTS idx_context_layer1_events_session_seq
+		ON context_layer1_events(session_id, at_session_seq, id);
 
 	CREATE TABLE IF NOT EXISTS context_compactions (
 		id                      TEXT PRIMARY KEY,
@@ -59,11 +81,11 @@ var contextMigrations = []string{
 	BEGIN SELECT RAISE(ABORT, 'context compactions are immutable'); END;`,
 }
 
-// MaskState records the persisted monotonic Tier 1 observation masking watermark for a session.
+// MaskState records the persisted monotonic Tier 1 observation masking watermark and Layer 1 fingerprint for a session.
 type MaskState struct {
-	SessionID     string
-	MaskedUpToSeq int64
-	UpdatedAt     time.Time
+	SessionID, LastLayer1Hash string
+	MaskedUpToSeq             int64
+	UpdatedAt                 time.Time
 }
 
 // CompactionRecord stores an immutable Tier 2 anchored compaction summary anchored at UpToSeq.
@@ -90,10 +112,10 @@ func hasContextTables(ctx context.Context, st *store.Store) (bool, error) {
 	var count int
 	err := st.WithReadTx(ctx, func(tx *sql.Tx) error {
 		return tx.QueryRowContext(ctx,
-			`SELECT COUNT(1) FROM sqlite_master WHERE type = 'table' AND name IN ('context_mask_state', 'context_compactions')`,
+			`SELECT COUNT(1) FROM sqlite_master WHERE type = 'table' AND name IN ('context_mask_state', 'context_mask_events', 'context_layer1_events', 'context_compactions')`,
 		).Scan(&count)
 	})
-	return count == 2, err
+	return count == 4, err
 }
 
 func loadMaskStateTx(ctx context.Context, tx *sql.Tx, sessionID string) (MaskState, error) {
@@ -102,8 +124,8 @@ func loadMaskStateTx(ctx context.Context, tx *sql.Tx, sessionID string) (MaskSta
 		updatedRaw string
 	)
 	err := tx.QueryRowContext(ctx,
-		`SELECT session_id, masked_up_to_seq, updated_at FROM context_mask_state WHERE session_id = ?`, sessionID,
-	).Scan(&st.SessionID, &st.MaskedUpToSeq, &updatedRaw)
+		`SELECT session_id, masked_up_to_seq, last_layer1_hash, updated_at FROM context_mask_state WHERE session_id = ?`, sessionID,
+	).Scan(&st.SessionID, &st.MaskedUpToSeq, &st.LastLayer1Hash, &updatedRaw)
 	if errors.Is(err, sql.ErrNoRows) {
 		return MaskState{SessionID: sessionID}, nil
 	}
@@ -118,18 +140,53 @@ func loadMaskStateTx(ctx context.Context, tx *sql.Tx, sessionID string) (MaskSta
 	return st, nil
 }
 
-func advanceMaskWatermarkTx(ctx context.Context, tx *sql.Tx, sessionID string, upToSeq int64, now time.Time) (MaskState, error) {
+func advanceMaskWatermarkTx(ctx context.Context, tx *sql.Tx, sessionID string, upToSeq, atSessionSeq int64, now time.Time) (MaskState, error) {
+	prev, err := loadMaskStateTx(ctx, tx, sessionID)
+	if err != nil {
+		return MaskState{}, err
+	}
+	nowStr := now.UTC().Format(fixedRFC3339NanoUTC)
 	if _, err := tx.ExecContext(ctx,
 		`INSERT INTO context_mask_state (session_id, masked_up_to_seq, updated_at) VALUES (?, ?, ?)
-		 ON CONFLICT(session_id) DO UPDATE SET
-		   masked_up_to_seq = excluded.masked_up_to_seq,
-		   updated_at = excluded.updated_at
+		 ON CONFLICT(session_id) DO UPDATE SET masked_up_to_seq = excluded.masked_up_to_seq, updated_at = excluded.updated_at
 		 WHERE excluded.masked_up_to_seq > context_mask_state.masked_up_to_seq`,
-		sessionID, upToSeq, now.UTC().Format(fixedRFC3339NanoUTC),
+		sessionID, upToSeq, nowStr,
 	); err != nil {
 		return MaskState{}, err
 	}
+	if upToSeq > prev.MaskedUpToSeq {
+		var dbMaxSeq int64
+		if err := tx.QueryRowContext(ctx, `SELECT COALESCE(MAX(seq), 0) FROM messages WHERE session_id = ?`, sessionID).Scan(&dbMaxSeq); err != nil {
+			return MaskState{}, err
+		}
+		if _, err := tx.ExecContext(ctx,
+			`INSERT INTO context_mask_events (session_id, masked_up_to_seq, at_session_seq, created_at) VALUES (?, ?, ?, ?)`,
+			sessionID, upToSeq, max(atSessionSeq, dbMaxSeq), nowStr,
+		); err != nil {
+			return MaskState{}, err
+		}
+	}
 	return loadMaskStateTx(ctx, tx, sessionID)
+}
+
+func recordLayer1EventTx(ctx context.Context, tx *sql.Tx, sessionID, hash string, tokens, atSessionSeq int64, now time.Time) error {
+	var dbMaxSeq int64
+	if err := tx.QueryRowContext(ctx, `SELECT COALESCE(MAX(seq), 0) FROM messages WHERE session_id = ?`, sessionID).Scan(&dbMaxSeq); err != nil {
+		return err
+	}
+	nowStr := now.UTC().Format(fixedRFC3339NanoUTC)
+	if _, err := tx.ExecContext(ctx,
+		`INSERT INTO context_mask_state (session_id, masked_up_to_seq, last_layer1_hash, updated_at) VALUES (?, 0, ?, ?)
+		 ON CONFLICT(session_id) DO UPDATE SET last_layer1_hash = excluded.last_layer1_hash`,
+		sessionID, hash, nowStr,
+	); err != nil {
+		return err
+	}
+	_, err := tx.ExecContext(ctx,
+		`INSERT INTO context_layer1_events (session_id, layer1_hash, layer1_tokens, at_session_seq, created_at) VALUES (?, ?, ?, ?, ?)`,
+		sessionID, hash, max(int64(0), tokens), max(atSessionSeq, dbMaxSeq), nowStr,
+	)
+	return err
 }
 
 func scanCompaction(scan func(dest ...any) error) (CompactionRecord, error) {

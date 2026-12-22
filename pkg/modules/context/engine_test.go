@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"reflect"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -25,6 +26,25 @@ func (p *spyProvider) Name() string { return "spy" }
 func (p *spyProvider) Stream(context.Context, *model.GenerateRequest) (<-chan model.StreamEvent, error) {
 	p.calls.Add(1)
 	return nil, errors.New("unexpected model call during Tier 1 masking")
+}
+
+type filterHook struct{ dropSubstr string }
+
+func (h filterHook) BuildContext(_ context.Context, in core.ContextHookInput) (core.ContextContribution, error) {
+	out := make([]model.Message, 0, len(in.Messages))
+	for _, m := range in.Messages {
+		drop := false
+		for _, blk := range m.Content {
+			if strings.Contains(blk.Text, h.dropSubstr) {
+				drop = true
+				break
+			}
+		}
+		if !drop {
+			out = append(out, m)
+		}
+	}
+	return core.ContextContribution{Layer3Messages: out}, nil
 }
 
 func noErr(t *testing.T, err error) {
@@ -50,6 +70,12 @@ func createSessionAndRun(t *testing.T, st *store.Store) (store.Session, store.Ru
 	run, err := st.CreateRun(t.Context(), store.Run{SessionID: sess.ID, Status: store.RunStatusRunning})
 	noErr(t, err)
 	return sess, run
+}
+
+func finishRun(t *testing.T, st *store.Store, run store.Run) {
+	t.Helper()
+	_, err := st.CommitRunStep(t.Context(), store.CommitRunStepParams{RunID: run.ID, ExpectedEpoch: run.Epoch, ToStatus: store.RunStatusCompleted})
+	noErr(t, err)
 }
 
 func commitMsgs(t *testing.T, st *store.Store, run store.Run, stepNo int, msgs ...store.StoredMessage) store.Run {
@@ -216,10 +242,8 @@ func TestMigrationsAndStatePersistence(t *testing.T) {
 	t.Cleanup(func() { _ = roStore.Close() })
 	roEng, err := ctxmod.NewEngine(ctxmod.Config{Store: roStore})
 	noErr(t, err)
-	gotMask, err := roEng.MaskState(ctx, sess.ID)
-	noErr(t, err)
-	if gotMask.MaskedUpToSeq != 12 {
-		t.Fatalf("read-only MaskState = %+v", gotMask)
+	if gotMask, err := roEng.MaskState(ctx, sess.ID); err != nil || gotMask.MaskedUpToSeq != 12 {
+		t.Fatalf("read-only MaskState = (%+v, %v)", gotMask, err)
 	}
 	if _, err := roEng.AdvanceMaskWatermark(ctx, sess.ID, 15); !errors.Is(err, store.ErrReadOnly) {
 		t.Fatalf("read-only write err = %v", err)
@@ -271,7 +295,6 @@ func TestBuildContext_Tier1UnifiedTriggerAndTokenProtectedTail(t *testing.T) {
 	if spy.calls.Load() != 0 || len(built.ExtraUsageRecords) != 0 {
 		t.Fatalf("Tier 1 triggered model/usage calls: calls=%d extra=%d", spy.calls.Load(), len(built.ExtraUsageRecords))
 	}
-
 	toolOut := findToolResult(built.Request.Messages, "call_early_alpha")
 	if !strings.Contains(toolOut, "blob://"+act1.ID) || !strings.Contains(toolOut, "tool=bash") ||
 		!strings.Contains(toolOut, "status=ok") || !strings.Contains(toolOut, fmt.Sprintf("original_bytes=%d", len(earlyPayload))) ||
@@ -283,12 +306,11 @@ func TestBuildContext_Tier1UnifiedTriggerAndTokenProtectedTail(t *testing.T) {
 	}
 }
 
-func TestBuildContext_FullClearRestartAndLatestTurnFloor(t *testing.T) {
+func TestBuildContext_FullClearRestartAndSteerFloor(t *testing.T) {
 	ctx := t.Context()
 	st, dbPath := openTestStore(t)
 	eng, err := ctxmod.NewEngine(ctxmod.Config{Store: st})
 	noErr(t, err)
-	// 32K window: R_out=8000, B_safe=4000, T2=T1=20000, Tier1ProtectedTailTokens=5000.
 	spec := model.ModelSpec{Provider: "openai", WireAPI: model.WireAPIOpenAIResponses, Model: "gpt-32k", ContextWindow: 32000, MaxOutput: 8192}
 	sess, run := createSessionAndRun(t, st)
 
@@ -297,9 +319,10 @@ func TestBuildContext_FullClearRestartAndLatestTurnFloor(t *testing.T) {
 		payload := fmt.Sprintf("SECRET_%d\n", i) + strings.Repeat("payload-chunk-0123456789abcdef\n", 400)
 		run, acts[i] = appendToolStep(t, st, run, i+1, fmt.Sprintf("call_%d", i), "bash", payload, store.ActionStateAccepted, false, spec, 6000+int64(i)*4000)
 	}
-	// Latest unconsumed tool result alone exceeds the 5000-token protected tail (~7750 tokens).
 	freshPayload := "FRESH_UNCONSUMED\n" + strings.Repeat("fresh-chunk-0123456789abcdef\n", 1000)
 	run, acts[3] = appendToolStep(t, st, run, 4, "call_3", "bash", freshPayload, store.ActionStateAccepted, false, spec, 21000)
+	// Inject trailing steer message right after unconsumed tool_result (P1-1 regression).
+	run = commitMsgs(t, st, run, 4, store.StoredMessage{Role: model.RoleUser, Content: []model.ContentBlock{{Type: model.BlockTypeText, Text: "steer: focus on errors"}}})
 
 	stored, err := st.ListMessages(ctx, sess.ID)
 	noErr(t, err)
@@ -307,13 +330,12 @@ func TestBuildContext_FullClearRestartAndLatestTurnFloor(t *testing.T) {
 	noErr(t, err)
 	ms1, err := eng.MaskState(ctx, sess.ID)
 	noErr(t, err)
-	// One-shot full clear masks ALL 3 earlier tool outputs up to seq 6, while keeping latest [seq 7, seq 8] untouched.
 	if ms1.MaskedUpToSeq != 6 ||
 		!strings.Contains(findToolResult(contrib1.Layer3Messages, "call_0"), "blob://"+acts[0].ID) ||
 		!strings.Contains(findToolResult(contrib1.Layer3Messages, "call_1"), "blob://"+acts[1].ID) ||
 		!strings.Contains(findToolResult(contrib1.Layer3Messages, "call_2"), "blob://"+acts[2].ID) ||
-		!strings.Contains(findToolResult(contrib1.Layer3Messages, "call_3"), "FRESH_UNCONSUMED") {
-		t.Fatalf("unexpected full-clear / floor state: watermark=%d call3=%q", ms1.MaskedUpToSeq, findToolResult(contrib1.Layer3Messages, "call_3")[:min(80, len(findToolResult(contrib1.Layer3Messages, "call_3")))])
+		findToolResult(contrib1.Layer3Messages, "call_3") != freshPayload {
+		t.Fatalf("unexpected full-clear / steer-floor state: watermark=%d call3Len=%d", ms1.MaskedUpToSeq, len(findToolResult(contrib1.Layer3Messages, "call_3")))
 	}
 
 	run = appendTextTurn(t, st, run, 5, "follow-up", "still below T1", spec, 12000)
@@ -331,14 +353,13 @@ func TestBuildContext_FullClearRestartAndLatestTurnFloor(t *testing.T) {
 		t.Fatalf("watermark drifted below T1 after restart: got %d want %d (err=%v)", ms2.MaskedUpToSeq, ms1.MaskedUpToSeq, err)
 	}
 	for i := range 3 {
-		id := fmt.Sprintf("call_%d", i)
-		if findToolResult(contrib2.Layer3Messages, id) != findToolResult(contrib1.Layer3Messages, id) {
+		if id := fmt.Sprintf("call_%d", i); findToolResult(contrib2.Layer3Messages, id) != findToolResult(contrib1.Layer3Messages, id) {
 			t.Fatalf("placeholder bytes for %s changed across restart", id)
 		}
 	}
 }
 
-func TestBuildContext_MaskMinBytesErrorStatusAndUnreadableSkip(t *testing.T) {
+func TestBuildContext_MaskMinBytesErrorStatusUnreadableAndOrphanReuse(t *testing.T) {
 	ctx := t.Context()
 	st, _ := openTestStore(t)
 	spec := model.ModelSpec{Provider: "openai", WireAPI: model.WireAPIOpenAICompletions, Model: "gpt-32k", ContextWindow: 32000, MaxOutput: 8192}
@@ -349,7 +370,7 @@ func TestBuildContext_MaskMinBytesErrorStatusAndUnreadableSkip(t *testing.T) {
 	exact2KiBErr := strings.Repeat("s", ctxmod.DefaultMaskMinBytes)
 	blockedBody := "BLOCKED_SECRET\n" + strings.Repeat("b", 3000)
 	manualBody := "MANUAL_NOTE\n" + strings.Repeat("m", 3000)
-	orphanBody := "ORPHAN_OUTPUT\n" + strings.Repeat("o", 3000)
+	orphanReuseBody := "ORPHAN_REUSE\n" + strings.Repeat("o", 3000)
 
 	run, okAct := appendToolStep(t, st, run, 1, "tu_ok", "bash", longOK, store.ActionStateAccepted, false, spec, 4000)
 	run, errAct := appendToolStep(t, st, run, 2, "tu_err_long", "bash", longErr, store.ActionStateAccepted, true, spec, 6000)
@@ -358,20 +379,24 @@ func TestBuildContext_MaskMinBytesErrorStatusAndUnreadableSkip(t *testing.T) {
 	run, manualAct := appendToolStep(t, st, run, 5, "tu_manual", "bash", manualBody, store.ActionStateAccepted, false, spec, 12000)
 	_, err := st.DB().Exec(`UPDATE actions SET result_metadata_json = '{"resolution_decision":"manual_accept"}' WHERE id = ?`, manualAct.ID)
 	noErr(t, err)
-	run = commitMsgs(t, st, run, 6,
-		store.StoredMessage{Role: model.RoleToolResult, Content: []model.ContentBlock{{Type: model.BlockTypeToolResult, ToolUseID: "tu_orphan", ToolName: "bash", ToolOutput: orphanBody}}},
+
+	// New Run orphan tool_result reusing historical ToolUseID "tu_ok" (P2-2 regression).
+	finishRun(t, st, run)
+	run2, err := st.CreateRun(ctx, store.Run{SessionID: sess.ID, Status: store.RunStatusRunning})
+	noErr(t, err)
+	run2 = commitMsgs(t, st, run2, 1,
+		store.StoredMessage{Role: model.RoleToolResult, Content: []model.ContentBlock{{Type: model.BlockTypeToolResult, ToolUseID: "tu_ok", ToolName: "bash", ToolOutput: orphanReuseBody}}},
 	)
-	// Exceed 5000-token protected tail so all earlier steps fall before maxSafeSeq.
-	run = appendTextTurn(t, st, run, 7, "tail-user", strings.Repeat("tail-content-0123456789\n", 1000), spec, 22000)
+	run2 = appendTextTurn(t, st, run2, 2, "tail-user", strings.Repeat("tail-content-0123456789\n", 1000), spec, 22000)
 	stored, err := st.ListMessages(ctx, sess.ID)
 	noErr(t, err)
 
 	eng, err := ctxmod.NewEngine(ctxmod.Config{Store: st})
 	noErr(t, err)
-	contrib, err := eng.BuildContext(ctx, core.ContextHookInput{Session: sess, Run: run, ModelSpec: spec, StoredMessages: stored})
+	contrib, err := eng.BuildContext(ctx, core.ContextHookInput{Session: sess, Run: run2, ModelSpec: spec, StoredMessages: stored})
 	noErr(t, err)
 
-	if got := findToolResult(contrib.Layer3Messages, "tu_ok"); !strings.Contains(got, "status=ok") || !strings.Contains(got, "blob://"+okAct.ID) || strings.Contains(got, "OK_SECRET") {
+	if got := contrib.Layer3Messages[1].Content[0].ToolOutput; !strings.Contains(got, "status=ok") || !strings.Contains(got, "blob://"+okAct.ID) || strings.Contains(got, "OK_SECRET") {
 		t.Fatalf("long ACCEPTED ok should be masked with status=ok: %q", got)
 	}
 	if got := findToolResult(contrib.Layer3Messages, "tu_err_long"); !strings.Contains(got, "status=error") || !strings.Contains(got, "blob://"+errAct.ID) || strings.Contains(got, "ERR_TRACE") {
@@ -381,26 +406,25 @@ func TestBuildContext_MaskMinBytesErrorStatusAndUnreadableSkip(t *testing.T) {
 		t.Fatalf("short error (<=2 KiB) must stay verbatim, got len=%d", len(got))
 	}
 	if got := findToolResult(contrib.Layer3Messages, "tu_blocked"); got != blockedBody {
-		t.Fatalf("BLOCKED action must be skipped verbatim (no masking), got: %q", got)
+		t.Fatalf("BLOCKED action must be skipped verbatim, got: %q", got)
 	}
 	if got := findToolResult(contrib.Layer3Messages, "tu_manual"); got != manualBody {
 		t.Fatalf("manually resolved action must be skipped verbatim, got: %q", got)
 	}
-	if got := findToolResult(contrib.Layer3Messages, "tu_orphan"); got != orphanBody {
-		t.Fatalf("orphan tool_result without action must be skipped verbatim, got: %q", got)
+	if got := contrib.Layer3Messages[10].Content[0].ToolOutput; got != orphanReuseBody {
+		t.Fatalf("orphan tool_result reusing old ToolUseID must not match old action: %q", got)
 	}
 }
 
 func TestBuildContext_EarlyTriggerRatioDebounceAndRelaxationNearT2(t *testing.T) {
 	ctx := t.Context()
 	st, _ := openTestStore(t)
-	// 100K, MaxOutput=4096 -> T2=83404; ratio=0.80 -> T1=66723, MinReclaimTokens=5337.
 	spec := model.ModelSpec{Provider: "openai", WireAPI: model.WireAPIOpenAIResponses, Model: "gpt-100k", ContextWindow: 100000, MaxOutput: 4096}
 	eng, err := ctxmod.NewEngine(ctxmod.Config{Store: st, Tier1TriggerRatio: 0.80, Tier1ProtectedTailTokens: 2000})
 	noErr(t, err)
+	th := eng.Thresholds(spec)
 	sess, run := createSessionAndRun(t, st)
 
-	// ~1500 reclaimable tokens (< MinReclaimTokens 5337).
 	run, act := appendToolStep(t, st, run, 1, "tu_modest", "bash", strings.Repeat("m", 6000), store.ActionStateAccepted, false, spec, 20000)
 	run = appendTextTurn(t, st, run, 2, "mid", strings.Repeat("t", 10000), spec, 68000)
 
@@ -412,10 +436,14 @@ func TestBuildContext_EarlyTriggerRatioDebounceAndRelaxationNearT2(t *testing.T)
 		t.Fatalf("debounce should skip small reclaim far from T2: watermark=%d err=%v", ms.MaskedUpToSeq, err)
 	}
 
-	// Now approach T2 (gap < 1500 reclaimable): debounce relaxes and triggers full clear-out.
-	run = appendTextTurn(t, st, run, 3, "near-t2", strings.Repeat("z", 10000), spec, 82500)
+	// Strictly below T2 (80000 + ~2508 = ~82508 < 83404) so near-T2 relaxation is genuinely exercised (P3-2).
+	run = appendTextTurn(t, st, run, 3, "near-t2", strings.Repeat("z", 10000), spec, 80000)
 	stored2, err := st.ListMessages(ctx, sess.ID)
 	noErr(t, err)
+	estCheck := ctxmod.EstimateInputTokens(ctxmod.EstimateInput{ModelSpec: spec, StoredMessages: stored2})
+	if estCheck.Tokens < th.T1Mask || estCheck.Tokens >= th.T2Compact {
+		t.Fatalf("fixture must sit strictly in [T1, T2): est=%d T1=%d T2=%d", estCheck.Tokens, th.T1Mask, th.T2Compact)
+	}
 	contrib2, err := eng.BuildContext(ctx, core.ContextHookInput{Session: sess, Run: run, ModelSpec: spec, StoredMessages: stored2})
 	noErr(t, err)
 	if ms, err := eng.MaskState(ctx, sess.ID); err != nil || ms.MaskedUpToSeq == 0 ||
@@ -424,29 +452,59 @@ func TestBuildContext_EarlyTriggerRatioDebounceAndRelaxationNearT2(t *testing.T)
 	}
 }
 
-func TestBuildContext_ForkedSessionAndPersistedCompactionProjection(t *testing.T) {
+func TestBuildContext_ForkLineageOwnershipAndCompactionProjection(t *testing.T) {
 	ctx := t.Context()
 	st, _ := openTestStore(t)
-	eng, err := ctxmod.NewEngine(ctxmod.Config{Store: st, Tier1ProtectedTailTokens: 1000})
+	eng, err := ctxmod.NewEngine(ctxmod.Config{Store: st, Tier1ProtectedTailTokens: 1000, MaskMinBytes: 32})
 	noErr(t, err)
 	spec := model.ModelSpec{Provider: "openai", WireAPI: model.WireAPIOpenAIResponses, Model: "gpt-32k", ContextWindow: 32000, MaxOutput: 8192}
 	parentSess, parentRun := createSessionAndRun(t, st)
 	parentRun, parentAct := appendToolStep(t, st, parentRun, 1, "call_p1", "read", strings.Repeat("parent-secret\n", 250), store.ActionStateAccepted, false, spec, 10000)
-	_ = appendTextTurn(t, st, parentRun, 2, "u2", "a2", spec, 14000)
 
+	// Fork with inflated UpToSeq=4 while parent only has seq 1..2 (P1-2 regression).
 	childSess, err := st.ForkSession(ctx, store.ForkSessionParams{SourceSessionID: parentSess.ID, UpToSeq: 4})
 	noErr(t, err)
+	// Parent later produces seq 3..4 with an ACCEPTED action under "call_post".
+	_, parentPostAct := appendToolStep(t, st, parentRun, 2, "call_post", "bash", strings.Repeat("PARENT_POST_SECRET\n", 40), store.ActionStateAccepted, false, spec, 12000)
+
+	// Child independently produces seq 3..4 with same ToolUseID "call_post" but truncated/no action.
 	childRun, err := st.CreateRun(ctx, store.Run{SessionID: childSess.ID, Status: store.RunStatusRunning})
 	noErr(t, err)
-	childRun = appendTextTurn(t, st, childRun, 1, "child turn", strings.Repeat("child-tail\n", 600), spec, 21000)
+	childTruncOut := strings.Repeat("CHILD_TRUNCATED_ERR\n", 10)
+	childRun = commitMsgs(t, st, childRun, 2,
+		store.StoredMessage{Role: model.RoleAssistant, Content: []model.ContentBlock{{Type: model.BlockTypeToolUse, ToolUseID: "call_post", ToolName: "bash", ToolInput: json.RawMessage(`{"cmd":"ls"}`)}}},
+		store.StoredMessage{Role: model.RoleToolResult, Content: []model.ContentBlock{{Type: model.BlockTypeToolResult, ToolUseID: "call_post", ToolName: "bash", ToolOutput: childTruncOut, IsError: true}}},
+	)
+	childRun = appendTextTurn(t, st, childRun, 3, "child tail", strings.Repeat("tail\n", 600), spec, 21000)
 	childMsgs, err := st.ListMessages(ctx, childSess.ID)
 	noErr(t, err)
 
 	contrib, err := eng.BuildContext(ctx, core.ContextHookInput{Session: childSess, Run: childRun, ModelSpec: spec, StoredMessages: childMsgs})
 	noErr(t, err)
 	if !strings.Contains(findToolResult(contrib.Layer3Messages, "call_p1"), "blob://"+parentAct.ID) {
-		t.Fatalf("forked child failed to resolve ancestor blob://%s, got %q", parentAct.ID, findToolResult(contrib.Layer3Messages, "call_p1"))
+		t.Fatalf("child failed to resolve legitimate inherited blob://%s", parentAct.ID)
 	}
+	if got := findToolResult(contrib.Layer3Messages, "call_post"); got != childTruncOut || strings.Contains(got, parentPostAct.ID) {
+		t.Fatalf("child leaked post-fork parent action pointer %s: %q", parentPostAct.ID, got)
+	}
+
+	// Grandchild forked from child must likewise never claim parentPostAct.
+	grandSess, err := st.ForkSession(ctx, store.ForkSessionParams{SourceSessionID: childSess.ID, UpToSeq: 4})
+	noErr(t, err)
+	grandRun, err := st.CreateRun(ctx, store.Run{SessionID: grandSess.ID, Status: store.RunStatusRunning})
+	noErr(t, err)
+	grandRun = appendTextTurn(t, st, grandRun, 1, "grand tail", strings.Repeat("grand\n", 600), spec, 21000)
+	grandMsgs, err := st.ListMessages(ctx, grandSess.ID)
+	noErr(t, err)
+	grandContrib, err := eng.BuildContext(ctx, core.ContextHookInput{Session: grandSess, Run: grandRun, ModelSpec: spec, StoredMessages: grandMsgs})
+	noErr(t, err)
+	if !strings.Contains(findToolResult(grandContrib.Layer3Messages, "call_p1"), "blob://"+parentAct.ID) {
+		t.Fatalf("grandchild failed to resolve legitimate inherited blob://%s", parentAct.ID)
+	}
+	if got := findToolResult(grandContrib.Layer3Messages, "call_post"); got != childTruncOut || strings.Contains(got, parentPostAct.ID) {
+		t.Fatalf("grandchild leaked post-fork parent action pointer %s: %q", parentPostAct.ID, got)
+	}
+
 	_, err = eng.RecordCompaction(ctx, ctxmod.CompactionRecord{SessionID: childSess.ID, UpToSeq: 4, SummaryText: "## Goal\nAnchored summary up to seq 4"})
 	noErr(t, err)
 	compContrib, err := eng.BuildContext(ctx, core.ContextHookInput{Session: childSess, Run: childRun, ModelSpec: spec, StoredMessages: childMsgs})
@@ -454,4 +512,133 @@ func TestBuildContext_ForkedSessionAndPersistedCompactionProjection(t *testing.T
 	if compContrib.Layer2Summary != "## Goal\nAnchored summary up to seq 4" || len(compContrib.Layer3Messages) != 2 {
 		t.Fatalf("unexpected compaction projection: summary=%q layer3Len=%d", compContrib.Layer2Summary, len(compContrib.Layer3Messages))
 	}
+}
+
+func TestBuildContext_UpstreamHookMultiAdvanceLayer1ConcurrencyAndIdempotency(t *testing.T) {
+	ctx := t.Context()
+	spec32 := model.ModelSpec{Provider: "openai", WireAPI: model.WireAPIOpenAIResponses, Model: "gpt-32k", ContextWindow: 32000, MaxOutput: 8192}
+
+	t.Run("upstream_filtered_messages_returns_error", func(t *testing.T) {
+		st, _ := openTestStore(t)
+		eng, err := ctxmod.NewEngine(ctxmod.Config{Store: st})
+		noErr(t, err)
+		sess, run := createSessionAndRun(t, st)
+		run = commitMsgs(t, st, run, 1, store.StoredMessage{Role: model.RoleUser, Content: []model.ContentBlock{{Type: model.BlockTypeText, Text: "MUST_BE_FILTERED"}}})
+		run = appendTextTurn(t, st, run, 2, "keep", "ok", spec32, 21000)
+		builder, err := core.NewContextBuilder(core.ContextBuilderConfig{Store: st, Hooks: []core.ContextHook{filterHook{dropSubstr: "MUST_BE_FILTERED"}, eng}})
+		noErr(t, err)
+		if _, err := builder.BuildWithResult(ctx, core.BuildRequestInput{Session: sess, Run: run, StepNo: 3, ModelSpec: spec32}); !errors.Is(err, ctxmod.ErrInvalidInput) {
+			t.Fatalf("expected ErrInvalidInput on length-changing upstream hook, got %v", err)
+		}
+	})
+
+	t.Run("multi_advance_watermark_does_not_double_subtract_after_reopen", func(t *testing.T) {
+		st, dbPath := openTestStore(t)
+		eng, err := ctxmod.NewEngine(ctxmod.Config{Store: st, Tier1ProtectedTailTokens: 200})
+		noErr(t, err)
+		sess, run := createSessionAndRun(t, st)
+		run, _ = appendToolStep(t, st, run, 1, "c1", "bash", strings.Repeat("1", 12000), store.ActionStateAccepted, false, spec32, 20500)
+		run = appendTextTurn(t, st, run, 2, "u1", strings.Repeat("a", 1200), spec32, 20500)
+		stored, err := st.ListMessages(ctx, sess.ID)
+		noErr(t, err)
+		_, err = eng.BuildContext(ctx, core.ContextHookInput{Session: sess, Run: run, ModelSpec: spec32, StoredMessages: stored})
+		noErr(t, err)
+		// Anchor at seq 10 already reflects c1 (3000 tok) masked; advancing watermark to 6 masks c2 (~980 tok).
+		// With 1500 tok post-anchor delta, true est is ~20728 >= 20000 (old bug double-subtracted c1 -> ~17748).
+		run, _ = appendToolStep(t, st, run, 3, "c2", "bash", strings.Repeat("2", 4096), store.ActionStateAccepted, false, spec32, 20200)
+		run, act3 := appendToolStep(t, st, run, 4, "c3", "bash", strings.Repeat("3", 4096), store.ActionStateAccepted, false, spec32, 20200)
+		run = appendTextTurn(t, st, run, 5, "u2", strings.Repeat("b", 6000), spec32, 20200)
+		_, err = eng.AdvanceMaskWatermark(ctx, sess.ID, 6)
+		noErr(t, err)
+		noErr(t, st.Close())
+
+		st2, err := store.Open(dbPath)
+		noErr(t, err)
+		t.Cleanup(func() { _ = st2.Close() })
+		eng2, err := ctxmod.NewEngine(ctxmod.Config{Store: st2, Tier1ProtectedTailTokens: 200})
+		noErr(t, err)
+		stored2, err := st2.ListMessages(ctx, sess.ID)
+		noErr(t, err)
+		contrib, err := eng2.BuildContext(ctx, core.ContextHookInput{Session: sess, Run: run, ModelSpec: spec32, StoredMessages: stored2})
+		noErr(t, err)
+		if !strings.Contains(findToolResult(contrib.Layer3Messages, "c3"), "blob://"+act3.ID) {
+			t.Fatalf("third tool result missed due to double subtraction: %q", findToolResult(contrib.Layer3Messages, "c3"))
+		}
+	})
+
+	t.Run("same_model_tool_profile_switch_accounts_layer1_delta", func(t *testing.T) {
+		st, _ := openTestStore(t)
+		spec100 := model.ModelSpec{Provider: "openai", WireAPI: model.WireAPIOpenAIResponses, Model: "gpt-100k", ContextWindow: 100000, MaxOutput: 4096}
+		eng, err := ctxmod.NewEngine(ctxmod.Config{Store: st, Tier1ProtectedTailTokens: 500})
+		noErr(t, err)
+		sess, err := st.CreateSession(ctx, store.Session{Title: "prof", ActiveModel: "openai/gpt-100k"})
+		noErr(t, err)
+		runRO, err := st.CreateRun(ctx, store.Run{SessionID: sess.ID, ToolProfile: "readonly", Status: store.RunStatusRunning})
+		noErr(t, err)
+		roTools := []model.ToolDefinition{{Name: "read", Description: "read file", Parameters: json.RawMessage(`{}`)}}
+		runRO = commitMsgs(t, st, runRO, 1, store.StoredMessage{Role: model.RoleUser, Content: []model.ContentBlock{{Type: model.BlockTypeText, Text: "inspect"}}})
+		stored1, err := st.ListMessages(ctx, sess.ID)
+		noErr(t, err)
+		_, err = eng.BuildContext(ctx, core.ContextHookInput{Session: sess, Run: runRO, ModelSpec: spec100, Tools: roTools, StoredMessages: stored1})
+		noErr(t, err)
+		runRO, act1 := appendToolStep(t, st, runRO, 1, "c_ro", "read", strings.Repeat("r", 4000), store.ActionStateAccepted, false, spec100, 79500)
+		runRO = appendTextTurn(t, st, runRO, 2, "u", strings.Repeat("t", 2400), spec100, 80000)
+		finishRun(t, st, runRO)
+
+		runFull, err := st.CreateRun(ctx, store.Run{SessionID: sess.ID, ToolProfile: "full", Status: store.RunStatusRunning})
+		noErr(t, err)
+		fullTools := []model.ToolDefinition{roTools[0], {Name: "bash", Description: strings.Repeat("tool-schema-doc ", 1200), Parameters: json.RawMessage(`{"type":"object"}`)}}
+		stored2, err := st.ListMessages(ctx, sess.ID)
+		noErr(t, err)
+		contrib, err := eng.BuildContext(ctx, core.ContextHookInput{Session: sess, Run: runFull, ModelSpec: spec100, Tools: fullTools, StoredMessages: stored2})
+		noErr(t, err)
+		if !strings.Contains(findToolResult(contrib.Layer3Messages, "c_ro"), "blob://"+act1.ID) {
+			t.Fatalf("Layer 1 tool growth (+19KB) should cross T1=83404 and mask c_ro")
+		}
+	})
+
+	t.Run("concurrent_snapshots_honor_persisted_watermark_and_idempotency", func(t *testing.T) {
+		st, _ := openTestStore(t)
+		eng, err := ctxmod.NewEngine(ctxmod.Config{Store: st, Tier1ProtectedTailTokens: 200, MaskMinBytes: 32})
+		noErr(t, err)
+		sess, run := createSessionAndRun(t, st)
+		var acts [2]store.Action
+		run, acts[0] = appendToolStep(t, st, run, 1, "cc1", "bash", strings.Repeat("x", 4096), store.ActionStateAccepted, false, spec32, 12000)
+		run, acts[1] = appendToolStep(t, st, run, 2, "cc2", "bash", strings.Repeat("y", 4096), store.ActionStateAccepted, false, spec32, 21000)
+		snapOld, err := st.ListMessages(ctx, sess.ID)
+		noErr(t, err)
+		run = appendTextTurn(t, st, run, 3, "next", strings.Repeat("z", 1200), spec32, 21000)
+		snapNew, err := st.ListMessages(ctx, sess.ID)
+		noErr(t, err)
+
+		var wg sync.WaitGroup
+		wg.Add(2)
+		go func() {
+			defer wg.Done()
+			_, _ = eng.BuildContext(ctx, core.ContextHookInput{Session: sess, Run: run, ModelSpec: spec32, StoredMessages: snapNew})
+		}()
+		go func() {
+			defer wg.Done()
+			_, _ = eng.BuildContext(ctx, core.ContextHookInput{Session: sess, Run: run, ModelSpec: spec32, StoredMessages: snapOld})
+		}()
+		wg.Wait()
+		if ms, err := eng.MaskState(ctx, sess.ID); err != nil || ms.MaskedUpToSeq != 4 {
+			t.Fatalf("expected persisted watermark 4, got (%d, %v)", ms.MaskedUpToSeq, err)
+		}
+
+		// Stale snapshot run after watermark=4 must project cc2 masked, and repeating projection stays idempotent (P2-3, P2-4).
+		first, err := eng.BuildContext(ctx, core.ContextHookInput{Session: sess, Run: run, ModelSpec: spec32, StoredMessages: snapOld})
+		noErr(t, err)
+		wantPlaceholder := findToolResult(first.Layer3Messages, "cc1")
+		if !strings.Contains(wantPlaceholder, "original_bytes=4096") || !strings.Contains(findToolResult(first.Layer3Messages, "cc2"), "blob://"+acts[1].ID) {
+			t.Fatalf("unexpected projection after persisted watermark=4: cc1=%q cc2=%q", wantPlaceholder, findToolResult(first.Layer3Messages, "cc2"))
+		}
+		second, err := eng.BuildContext(ctx, core.ContextHookInput{Session: sess, Run: run, ModelSpec: spec32, StoredMessages: snapOld, Messages: first.Layer3Messages})
+		noErr(t, err)
+		if second.Layer3Messages != nil {
+			if got := findToolResult(second.Layer3Messages, "cc1"); got != wantPlaceholder {
+				t.Fatalf("repeated projection mutated placeholder: got %q want %q", got, wantPlaceholder)
+			}
+		}
+	})
 }

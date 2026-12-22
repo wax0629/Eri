@@ -36,7 +36,6 @@ func TestComputeThresholds(t *testing.T) {
 		{"early_ratio_080_16k_reclaim_floored_1k", model.ModelSpec{Provider: "local", Model: "small-16k", ContextWindow: 16000, MaxOutput: 4096}, ctxmod.Config{Tier1TriggerRatio: 0.80}, 16000, 4000, 2000, 10000, 8000, 1000, 2500, 2000, 12000},
 		{"explicit_safety_buffer_clamped_tiny_window", model.ModelSpec{Provider: "local", Model: "tiny", ContextWindow: 8000, MaxOutput: 4096}, ctxmod.Config{SafetyBuffer: 10000}, 8000, 2000, 3000, 3000, 3000, 0, 750, 600, 6000},
 	}
-
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			got := ctxmod.ComputeThresholds(tc.spec, tc.cfg)
@@ -58,14 +57,10 @@ func TestComputeThresholds(t *testing.T) {
 func TestConfigValidationRejectsBadValues(t *testing.T) {
 	st, _ := openTestStore(t)
 	badCfgs := []ctxmod.Config{
-		{Store: st, Tier1TriggerRatio: -0.1},
-		{Store: st, Tier1TriggerRatio: 1.1},
-		{Store: st, Tier1TriggerRatio: math.NaN()},
-		{Store: st, Tier1TriggerRatio: math.Inf(1)},
-		{Store: st, MinReclaimTokens: -1},
-		{Store: st, Tier1ProtectedTailTokens: -1},
-		{Store: st, Tier2ProtectedTailTokens: -1},
-		{Store: st, MaskMinBytes: -1},
+		{Store: st, Tier1TriggerRatio: -0.1}, {Store: st, Tier1TriggerRatio: 1.1},
+		{Store: st, Tier1TriggerRatio: math.NaN()}, {Store: st, Tier1TriggerRatio: math.Inf(1)},
+		{Store: st, MinReclaimTokens: -1}, {Store: st, Tier1ProtectedTailTokens: -1},
+		{Store: st, Tier2ProtectedTailTokens: -1}, {Store: st, MaskMinBytes: -1},
 	}
 	for i, cfg := range badCfgs {
 		if _, err := ctxmod.NewEngine(cfg); err == nil {
@@ -88,6 +83,7 @@ func TestFindProtectedTailBoundary(t *testing.T) {
 	tres := func(seq int64, id string, n int) store.StoredMessage {
 		return store.StoredMessage{Seq: seq, Role: model.RoleToolResult, Content: []model.ContentBlock{{Type: model.BlockTypeToolResult, ToolUseID: id, ToolName: "bash", ToolOutput: strings.Repeat("y", n)}}}
 	}
+	aborted := store.StoredMessage{Seq: 4, Role: model.RoleAssistant, StopReason: model.StopReasonAborted, Content: []model.ContentBlock{{Type: model.BlockTypeText, Text: "partial"}}}
 
 	cases := []struct {
 		name    string
@@ -98,7 +94,8 @@ func TestFindProtectedTailBoundary(t *testing.T) {
 	}{
 		{"reverse_layer3_budget_excludes_older_tool_result", []store.StoredMessage{txt(1, model.RoleUser, 40), tuse(2, "c1"), tres(3, "c1", 8000), txt(4, model.RoleAssistant, 4000), txt(5, model.RoleUser, 40)}, 1500, 3, true},
 		{"hard_floor_protects_oversized_unconsumed_latest_tool_step", []store.StoredMessage{txt(1, model.RoleUser, 40), tuse(2, "c1"), tres(3, "c1", 20000), tuse(4, "c2"), tres(5, "c2", 80000)}, 5000, 3, true},
-		{"single_oversized_tool_step_after_user_keeps_tool_step", []store.StoredMessage{txt(1, model.RoleUser, 40), tuse(2, "c1"), tres(3, "c1", 80000)}, 5000, 1, true},
+		{"steer_after_unconsumed_tool_result_protects_tool_step", []store.StoredMessage{txt(1, model.RoleUser, 40), tuse(2, "c1"), tres(3, "c1", 24000), txt(4, model.RoleUser, 40), txt(5, model.RoleUser, 40)}, 5000, 1, true},
+		{"aborted_assistant_and_steer_still_protect_unconsumed_tool_step", []store.StoredMessage{txt(1, model.RoleUser, 40), tuse(2, "c1"), tres(3, "c1", 24000), aborted, txt(5, model.RoleUser, 40)}, 5000, 1, true},
 		{"hard_floor_protects_latest_user_assistant_turn", []store.StoredMessage{txt(1, model.RoleUser, 40), txt(2, model.RoleAssistant, 40), txt(3, model.RoleUser, 40000), txt(4, model.RoleAssistant, 400)}, 1000, 2, true},
 		{"never_splits_multi_tool_use_result_pair", []store.StoredMessage{txt(1, model.RoleUser, 40), tuse(2, "c1", "c2"), tres(3, "c1", 12000), tres(4, "c2", 4000), txt(5, model.RoleAssistant, 400), txt(6, model.RoleUser, 40)}, 2000, 1, true},
 		{"all_messages_fit_within_tail_budget", []store.StoredMessage{txt(1, model.RoleUser, 100), txt(2, model.RoleAssistant, 100)}, 40000, 0, false},
@@ -122,9 +119,8 @@ func TestEstimateInputTokens(t *testing.T) {
 			{Seq: 1, Role: model.RoleUser, Content: []model.ContentBlock{{Type: model.BlockTypeText, Text: "hello"}}, CreatedAt: baseTime},
 			{
 				Seq: 2, Role: model.RoleAssistant, Provider: spec.Provider, WireAPI: spec.WireAPI, Model: spec.Model,
-				Content:   []model.ContentBlock{{Type: model.BlockTypeText, Text: strings.Repeat("a", 400)}},
-				Usage:     &model.Usage{UncachedInputTokens: 1000, CacheReadTokens: 50000, CacheWriteTokens: 10000, HasCacheBreakdown: true},
-				CreatedAt: baseTime.Add(time.Second),
+				Content: []model.ContentBlock{{Type: model.BlockTypeText, Text: strings.Repeat("a", 400)}},
+				Usage:   &model.Usage{UncachedInputTokens: 1000, CacheReadTokens: 50000, CacheWriteTokens: 10000, HasCacheBreakdown: true}, CreatedAt: baseTime.Add(time.Second),
 			},
 			{Seq: 3, Role: model.RoleUser, Content: []model.ContentBlock{{Type: model.BlockTypeText, Text: strings.Repeat("b", 800)}}, CreatedAt: baseTime.Add(2 * time.Second)},
 		}
@@ -139,8 +135,7 @@ func TestEstimateInputTokens(t *testing.T) {
 			{Seq: 2, Role: model.RoleAssistant, Provider: spec.Provider, WireAPI: spec.WireAPI, Model: spec.Model, Content: []model.ContentBlock{{Type: model.BlockTypeText, Text: "ok"}}, Usage: &model.Usage{UncachedInputTokens: 20000}, CreatedAt: baseTime},
 			{Seq: 4, Role: model.RoleAssistant, Provider: spec.Provider, WireAPI: spec.WireAPI, Model: spec.Model, StopReason: model.StopReasonAborted, Content: []model.ContentBlock{{Type: model.BlockTypeText, Text: "partial"}}, CreatedAt: baseTime.Add(time.Second)},
 		}
-		est := ctxmod.EstimateInputTokens(ctxmod.EstimateInput{ModelSpec: spec, StoredMessages: stored})
-		if est.Source != ctxmod.EstimateSourceAnchored || est.AnchorSeq != 2 || est.AnchorBase != 20000 {
+		if est := ctxmod.EstimateInputTokens(ctxmod.EstimateInput{ModelSpec: spec, StoredMessages: stored}); est.Source != ctxmod.EstimateSourceAnchored || est.AnchorSeq != 2 || est.AnchorBase != 20000 {
 			t.Fatalf("expected anchor seq=2 base=20000, got %+v", est)
 		}
 	})
@@ -173,19 +168,53 @@ func TestEstimateInputTokens(t *testing.T) {
 		}
 	})
 
-	t.Run("post_anchor_masking_subtracts_pre_anchor_savings", func(t *testing.T) {
+	t.Run("post_anchor_masking_subtracts_only_incremental_range", func(t *testing.T) {
 		stored := []store.StoredMessage{
-			{Seq: 1, Role: model.RoleToolResult, Content: []model.ContentBlock{{Type: model.BlockTypeToolResult, ToolUseID: "c1", ToolOutput: strings.Repeat("x", 4000)}}, CreatedAt: baseTime},
-			{Seq: 2, Role: model.RoleAssistant, Provider: spec.Provider, WireAPI: spec.WireAPI, Model: spec.Model, Content: []model.ContentBlock{{Type: model.BlockTypeText, Text: "ok"}}, Usage: &model.Usage{UncachedInputTokens: 65000}, CreatedAt: baseTime.Add(time.Second)},
+			{Seq: 1, Role: model.RoleToolResult, Content: []model.ContentBlock{{Type: model.BlockTypeToolResult, ToolUseID: "c1", ToolOutput: strings.Repeat("x", 4000)}}},
+			{Seq: 2, Role: model.RoleToolResult, Content: []model.ContentBlock{{Type: model.BlockTypeToolResult, ToolUseID: "c2", ToolOutput: strings.Repeat("y", 4000)}}},
+			{Seq: 3, Role: model.RoleAssistant, Provider: spec.Provider, WireAPI: spec.WireAPI, Model: spec.Model, Content: []model.ContentBlock{{Type: model.BlockTypeText, Text: "ok"}}, Usage: &model.Usage{UncachedInputTokens: 65000}},
 		}
 		projected := []model.Message{
 			{Role: model.RoleToolResult, Content: []model.ContentBlock{{Type: model.BlockTypeToolResult, ToolUseID: "c1", ToolOutput: "[masked]"}}},
-			stored[1].ToModelMessage(),
+			{Role: model.RoleToolResult, Content: []model.ContentBlock{{Type: model.BlockTypeToolResult, ToolUseID: "c2", ToolOutput: "[masked]"}}},
+			stored[2].ToModelMessage(),
 		}
-		if est := ctxmod.EstimateInputTokens(ctxmod.EstimateInput{
-			ModelSpec: spec, StoredMessages: stored, Messages: projected, MaskedUpTo: 1, MaskedAt: baseTime.Add(2 * time.Second),
-		}); est.Source != ctxmod.EstimateSourceAnchored || est.Tokens >= 64500 {
-			t.Fatalf("expected pre-anchor savings subtracted from 65000, got %+v", est)
+		// Anchor already reflected seq 1 masked; only seq 2 (~998 tokens) may be subtracted.
+		est := ctxmod.EstimateInputTokens(ctxmod.EstimateInput{
+			ModelSpec: spec, StoredMessages: stored, Messages: projected,
+			MaskedUpTo: 2, AnchorMaskedUpTo: 1, AnchorMaskedKnown: true,
+		})
+		if est.Source != ctxmod.EstimateSourceAnchored || est.Tokens < 63900 || est.Tokens > 64200 {
+			t.Fatalf("expected ~1000 tokens subtracted (not 2000), got %+v", est)
+		}
+		// Without a known anchor baseline, stay conservative (subtract 0).
+		cons := ctxmod.EstimateInputTokens(ctxmod.EstimateInput{
+			ModelSpec: spec, StoredMessages: stored, Messages: projected, MaskedUpTo: 2,
+		})
+		if cons.Source != ctxmod.EstimateSourceAnchored || cons.Tokens < 65000 {
+			t.Fatalf("unknown anchor baseline must not subtract savings, got %+v", cons)
+		}
+	})
+
+	t.Run("saturated_max_int64_usage_does_not_overflow_to_zero", func(t *testing.T) {
+		stored := []store.StoredMessage{{
+			Seq: 2, Role: model.RoleAssistant, Provider: spec.Provider, WireAPI: spec.WireAPI, Model: spec.Model,
+			Content: []model.ContentBlock{{Type: model.BlockTypeText, Text: "ok"}},
+			Usage:   &model.Usage{UncachedInputTokens: math.MaxInt64},
+		}}
+		if est := ctxmod.EstimateInputTokens(ctxmod.EstimateInput{ModelSpec: spec, StoredMessages: stored, Layer1Delta: 100}); est.Tokens != math.MaxInt64 {
+			t.Fatalf("saturated usage overflowed: got %+v, want MaxInt64", est)
+		}
+	})
+
+	t.Run("mismatched_messages_falls_back_to_cold_start_over_caller_view", func(t *testing.T) {
+		stored := []store.StoredMessage{
+			{Seq: 1, Role: model.RoleUser, Content: []model.ContentBlock{{Type: model.BlockTypeText, Text: strings.Repeat("filtered", 1000)}}},
+			{Seq: 2, Role: model.RoleAssistant, Provider: spec.Provider, WireAPI: spec.WireAPI, Model: spec.Model, Content: []model.ContentBlock{{Type: model.BlockTypeText, Text: "ok"}}, Usage: &model.Usage{UncachedInputTokens: 50000}},
+		}
+		filtered := []model.Message{stored[1].ToModelMessage()}
+		if est := ctxmod.EstimateInputTokens(ctxmod.EstimateInput{ModelSpec: spec, StoredMessages: stored, Messages: filtered}); est.Source != ctxmod.EstimateSourceColdStart || est.Tokens > 100 {
+			t.Fatalf("mismatched Messages should cold-start over filtered view, got %+v", est)
 		}
 	})
 }
