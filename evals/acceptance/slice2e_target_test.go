@@ -109,7 +109,7 @@ func TestAcceptance_A5_Slice2EKnowledge(t *testing.T) {
 			t.Errorf("read(real skill path) failed: %+v", skillActs[0])
 		}
 		lowSkillErr := strings.ToLower(skillActs[1].ResultContent + " " + skillActs[1].ErrorMessage)
-		blockedForScheme := skillActs[1].State == "blocked" && strings.Contains(lowSkillErr, "skill") && hasAnySubstr(lowSkillErr, "unsupported", "invalid", "scheme", "uri")
+		blockedForScheme := skillActs[1].State == "BLOCKED" && strings.Contains(lowSkillErr, "skill") && hasAnySubstr(lowSkillErr, "unsupported", "invalid", "scheme", "uri")
 		if !skillActs[1].ResultIsError || (!blockedForScheme && skillActs[1].ResultMetadata["error_code"] != "invalid_arguments") {
 			t.Errorf("read(skill://...) must be rejected as unsupported URI/invalid_arguments: %+v", skillActs[1])
 		}
