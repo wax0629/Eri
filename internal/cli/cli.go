@@ -143,6 +143,7 @@ func runServe(ctx context.Context, args []string, stdout, stderr io.Writer) (cod
 		server.WithGit(host.Git),
 		server.WithContext(host.Context),
 		server.WithTelemetry(host.Telemetry),
+		server.WithKnowledge(host.Knowledge),
 	)
 	if err != nil {
 		_, _ = fmt.Fprintf(stderr, "init server failed: %v\n", err)

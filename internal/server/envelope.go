@@ -16,6 +16,7 @@ import (
 	"github.com/wax0629/eri/pkg/core/model"
 	"github.com/wax0629/eri/pkg/core/store"
 	ctxmod "github.com/wax0629/eri/pkg/modules/context"
+	"github.com/wax0629/eri/pkg/modules/knowledge"
 	"github.com/wax0629/eri/pkg/modules/telemetry"
 	"github.com/wax0629/eri/pkg/modules/workspace"
 )
@@ -59,6 +60,7 @@ const (
 	ErrCodeWorktreeNotManaged        = "worktree_not_managed"
 	ErrCodeTaskNotRunning            = "task_not_running"
 	ErrCodeContextExhausted          = "context_exhausted"
+	ErrCodeSecretDetected            = "secret_detected"
 	ErrCodeRateLimited               = "rate_limited"
 	ErrCodeUpstreamError             = "upstream_error"
 	ErrCodeRuntimeClosed             = "runtime_closed"
@@ -134,6 +136,7 @@ var domainErrorRules = []domainErrorRule{
 	{workspace.ErrGitUnavailable, http.StatusServiceUnavailable, ErrCodeGitUnavailable, "git executable is unavailable on this host"},
 
 	{core.ErrContextExhausted, http.StatusUnprocessableEntity, ErrCodeContextExhausted, "context window exhausted; start a handoff, fork, or switch to a larger model"},
+	{knowledge.ErrSecretDetected, http.StatusUnprocessableEntity, ErrCodeSecretDetected, "plaintext secret detected in memory content"},
 	{core.ErrAuthStoreRequired, http.StatusUnprocessableEntity, ErrCodeAuthNotConfigured, "authentication store is not configured"},
 	{model.ErrAuthNotConfigured, http.StatusUnprocessableEntity, ErrCodeAuthNotConfigured, "authentication credential is not configured"},
 	{model.ErrMissingEnvVar, http.StatusUnprocessableEntity, ErrCodeAuthNotConfigured, "required environment variable is not set"},
@@ -157,6 +160,7 @@ var domainErrorRules = []domainErrorRule{
 	{model.ErrAuthNotFound, http.StatusNotFound, ErrCodeNotFound, "authentication credential not found"},
 	{model.ErrDiscoveryNotFound, http.StatusNotFound, ErrCodeNotFound, "upstream models endpoint not found"},
 	{telemetry.ErrNotFound, http.StatusNotFound, ErrCodeNotFound, "telemetry record not found"},
+	{knowledge.ErrNotFound, http.StatusNotFound, ErrCodeNotFound, "memory file not found"},
 
 	{model.ErrDiscoveryRateLimited, http.StatusTooManyRequests, ErrCodeRateLimited, "upstream provider rate limited"},
 	{model.ErrProviderRateLimited, http.StatusTooManyRequests, ErrCodeRateLimited, "upstream provider rate limited"},
@@ -187,6 +191,10 @@ var domainErrorRules = []domainErrorRule{
 	{workspace.ErrVersionConflict, http.StatusConflict, ErrCodeConflict, "workspace file version conflict"},
 	{workspace.ErrEditTargetNotFound, http.StatusConflict, ErrCodeConflict, "edit target text not found"},
 	{workspace.ErrEditTargetAmbiguous, http.StatusConflict, ErrCodeConflict, "edit target text matched multiple locations"},
+	{knowledge.ErrAlreadyExists, http.StatusConflict, ErrCodeConflict, "memory file already exists"},
+	{knowledge.ErrVersionConflict, http.StatusConflict, ErrCodeConflict, "memory file version conflict"},
+	{knowledge.ErrEditTargetNotFound, http.StatusConflict, ErrCodeConflict, "edit target text not found"},
+	{knowledge.ErrEditTargetAmbiguous, http.StatusConflict, ErrCodeConflict, "edit target text matched multiple locations"},
 
 	{store.ErrInvalidInput, http.StatusBadRequest, ErrCodeInvalidInput, "invalid input"},
 	{model.ErrInvalidModelConfig, http.StatusBadRequest, ErrCodeInvalidInput, "invalid model configuration"},
@@ -205,6 +213,10 @@ var domainErrorRules = []domainErrorRule{
 	{ctxmod.ErrInvalidConfig, http.StatusBadRequest, ErrCodeInvalidInput, "invalid context configuration"},
 	{telemetry.ErrInvalidInput, http.StatusBadRequest, ErrCodeInvalidInput, "invalid telemetry input"},
 	{telemetry.ErrInvalidConfig, http.StatusBadRequest, ErrCodeInvalidInput, "invalid telemetry configuration"},
+	{knowledge.ErrInvalidPath, http.StatusBadRequest, ErrCodeInvalidInput, "invalid memory path"},
+	{knowledge.ErrNoProject, http.StatusBadRequest, ErrCodeInvalidInput, "project_id is required for project memory scope"},
+	{knowledge.ErrInvalidInput, http.StatusBadRequest, ErrCodeInvalidInput, "invalid knowledge input"},
+	{knowledge.ErrInvalidConfig, http.StatusBadRequest, ErrCodeInvalidInput, "invalid knowledge configuration"},
 }
 
 func mapDomainError(err error) APIError {
@@ -243,6 +255,35 @@ func mapDomainError(err error) APIError {
 			Code:    ErrCodeForbidden,
 			Message: "path escapes workspace root",
 			Details: map[string]any{"reason": workspace.ReasonPathEscape},
+		}
+	}
+	var secErr *knowledge.SecretDetectedError
+	if errors.As(err, &secErr) && secErr != nil {
+		var details map[string]any
+		if rule := strings.TrimSpace(secErr.Rule); rule != "" {
+			details = map[string]any{"rule": rule}
+		}
+		return APIError{
+			Status:  http.StatusUnprocessableEntity,
+			Code:    ErrCodeSecretDetected,
+			Message: "plaintext secret detected in memory content",
+			Details: details,
+		}
+	}
+	var kvcErr *knowledge.VersionConflictError
+	if errors.As(err, &kvcErr) && kvcErr != nil {
+		details := map[string]any{
+			"current_version": kvcErr.CurrentVersion,
+			"current_content": kvcErr.CurrentContent,
+		}
+		if kvcErr.ConflictDraftPath != "" {
+			details["conflict_draft_path"] = kvcErr.ConflictDraftPath
+		}
+		return APIError{
+			Status:  http.StatusConflict,
+			Code:    ErrCodeConflict,
+			Message: "memory file version conflict",
+			Details: details,
 		}
 	}
 	for _, r := range domainErrorRules {

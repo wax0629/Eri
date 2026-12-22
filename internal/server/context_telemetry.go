@@ -177,6 +177,9 @@ func (s *Server) compactSession(w http.ResponseWriter, r *http.Request) (any, er
 	if err != nil {
 		return nil, err
 	}
+	if res.Compacted && s.knowledge != nil {
+		s.knowledge.InvalidateSession(sess.ID)
+	}
 	if !res.Compacted && res.Reason == ctxmod.ReasonNothingToCompact && res.Usage == nil && res.Cost == nil {
 		return compactNoopResponse{Compacted: false, Reason: res.Reason}, nil
 	}

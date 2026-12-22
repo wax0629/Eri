@@ -18,10 +18,12 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/wax0629/eri/internal/server"
 	"github.com/wax0629/eri/pkg/core"
 	"github.com/wax0629/eri/pkg/core/model"
 	"github.com/wax0629/eri/pkg/core/store"
 	ctxmod "github.com/wax0629/eri/pkg/modules/context"
+	"github.com/wax0629/eri/pkg/modules/knowledge"
 	"github.com/wax0629/eri/pkg/modules/reliability"
 	"github.com/wax0629/eri/pkg/modules/telemetry"
 	"github.com/wax0629/eri/pkg/modules/web"
@@ -74,6 +76,7 @@ type HostOptions struct {
 	CompletionConfig reliability.CompletionConfig
 	WatchdogConfig   reliability.WatchdogConfig
 	ContextConfig    ctxmod.Config
+	KnowledgeConfig  knowledge.ModuleConfig
 	TelemetryOptions []telemetry.RecorderOption
 }
 
@@ -93,6 +96,7 @@ type HostRuntime struct {
 	Completion *reliability.CompletionChecker
 	Watchdog   *reliability.Watchdog
 	Context    *ctxmod.Engine
+	Knowledge  *knowledge.Module
 	Telemetry  *telemetry.Recorder
 
 	closeStoreOnce sync.Once
@@ -162,7 +166,11 @@ func NewHostRuntimeWithOptions(homeDir string, hostOpts HostOptions, extraOpts .
 		_ = st.Close()
 	}()
 
-	wsMgr, err := workspace.NewManager(st, workspace.WithScratchRoot(filepath.Join(absHome, "scratch")))
+	scratchBase := absHome
+	if resolved, rErr := filepath.EvalSymlinks(absHome); rErr == nil && resolved != "" {
+		scratchBase = resolved
+	}
+	wsMgr, err := workspace.NewManager(st, workspace.WithScratchRoot(filepath.Join(scratchBase, "scratch")))
 	if err != nil {
 		return nil, fmt.Errorf("init workspace manager: %w", err)
 	}
@@ -226,6 +234,39 @@ func NewHostRuntimeWithOptions(homeDir string, hostOpts HostOptions, extraOpts .
 		return nil, fmt.Errorf("init context engine: %w", err)
 	}
 
+	builtinSkillsFS, err := server.BuiltinSkillsFS()
+	if err != nil {
+		return nil, fmt.Errorf("load builtin skills assets: %w", err)
+	}
+	if err := knowledge.SyncBuiltinSkills(context.Background(), builtinSkillsFS, filepath.Join(absHome, "builtin", "skills")); err != nil {
+		return nil, fmt.Errorf("sync builtin skills: %w", err)
+	}
+
+	var knowledgeAuth atomic.Pointer[model.AuthStore]
+	knowCfg := hostOpts.KnowledgeConfig
+	if strings.TrimSpace(knowCfg.HomeDir) == "" {
+		knowCfg.HomeDir = absHome
+	}
+	if knowCfg.WorkspaceDir == nil {
+		knowCfg.WorkspaceDir = newWorkspaceKnowledgeResolver(wsMgr)
+	}
+	if knowCfg.SessionProject == nil {
+		knowCfg.SessionProject = newStoreSessionProjectResolver(st)
+	}
+	if knowCfg.KnownSecretsFunc == nil {
+		knowCfg.KnownSecretsFunc = func() []string {
+			if auth := knowledgeAuth.Load(); auth != nil {
+				return collectAuthSecrets(auth)
+			}
+			return loadInitialAuthSecrets(absHome)
+		}
+	}
+	knowledgeMod, err := knowledge.NewModule(knowCfg)
+	if err != nil {
+		return nil, fmt.Errorf("init knowledge module: %w", err)
+	}
+	compactInvalidator := newCompactionInvalidator(ctxEngine, knowledgeMod)
+
 	telOpts := make([]telemetry.RecorderOption, 0, 1+len(hostOpts.TelemetryOptions))
 	if startupSecrets := loadInitialAuthSecrets(absHome); len(startupSecrets) > 0 {
 		telOpts = append(telOpts, telemetry.WithRedactedSecrets(startupSecrets...))
@@ -240,6 +281,7 @@ func NewHostRuntimeWithOptions(homeDir string, hostOpts HostOptions, extraOpts .
 	wsAdapter := newWorkspaceToolsAdapter(wsMgr)
 	procAdapter := newProcessToolsAdapter(procMgr, st)
 	webAdapter := newWebToolsAdapter(webClient)
+	knowledgeAdapter := newKnowledgeToolsAdapter(knowledgeMod.Memory())
 	blobsReader := tools.NewUnifiedBlobReader(st, filepath.Join(absHome, "blobs"))
 	abortReaper := newRunAbortReaper(procMgr)
 
@@ -255,9 +297,12 @@ func NewHostRuntimeWithOptions(homeDir string, hostOpts HostOptions, extraOpts .
 			Completion: completionChecker,
 			Watchdog:   watchdog,
 		}),
-		// Context must register after workspace/web/reliability so its ContextHook observes
-		// their Layer 1/4 contributions before estimating context budget.
+		// Knowledge must register before context so two-tier compaction budgets include
+		// full Layer 1 segments (Skill L0, root AGENTS.md, global/project MEMORY.md).
+		knowledge.ModuleOption(knowledgeMod),
+		core.WithContextHooks(compactInvalidator.beforeHook()),
 		ctxmod.ModuleOption(ctxEngine),
+		core.WithContextHooks(compactInvalidator.afterHook()),
 		telemetry.ModuleOption(telRec),
 		core.WithWireObservers(wireObs),
 		core.WithCapability(core.CapabilityRegistration{
@@ -269,12 +314,19 @@ func NewHostRuntimeWithOptions(homeDir string, hostOpts HostOptions, extraOpts .
 		core.WithToolFilterOptions(core.WithAllowReadOnlyUnknown(tools.ToolNameTask)),
 		core.WithTools(
 			tools.NewReadTool(tools.ReadDeps{
-				Files: wsAdapter,
-				Blobs: blobsReader,
-				Web:   webAdapter,
+				Files:     wsAdapter,
+				Blobs:     blobsReader,
+				Web:       webAdapter,
+				Knowledge: knowledgeAdapter,
 			}),
-			tools.NewWriteTool(wsAdapter),
-			tools.NewEditTool(wsAdapter),
+			tools.NewWriteToolWithDeps(tools.WriteDeps{
+				Files:     wsAdapter,
+				Knowledge: knowledgeAdapter,
+			}),
+			tools.NewEditToolWithDeps(tools.EditDeps{
+				Files:     wsAdapter,
+				Knowledge: knowledgeAdapter,
+			}),
 			tools.NewBashTool(procAdapter),
 			tools.NewTaskTool(procAdapter),
 			tools.NewSearchTool(webAdapter),
@@ -289,6 +341,7 @@ func NewHostRuntimeWithOptions(homeDir string, hostOpts HostOptions, extraOpts .
 		return nil, err
 	}
 	wireObs.auth.Store(rt.Auth())
+	knowledgeAuth.Store(rt.Auth())
 	wakeupBridge.Attach(rt)
 	if err := abortReaper.Start(rt); err != nil {
 		_ = rt.Close()
@@ -306,6 +359,7 @@ func NewHostRuntimeWithOptions(homeDir string, hostOpts HostOptions, extraOpts .
 		Completion: completionChecker,
 		Watchdog:   watchdog,
 		Context:    ctxEngine,
+		Knowledge:  knowledgeMod,
 		Telemetry:  telRec,
 	}, nil
 }

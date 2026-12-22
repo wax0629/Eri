@@ -227,6 +227,9 @@ func (s *Server) handlePutSessionWorkspace(w http.ResponseWriter, r *http.Reques
 		writeAPIError(w, err)
 		return
 	}
+	if s.knowledge != nil {
+		s.knowledge.InvalidateSession(sessionID)
+	}
 	status, err := mgr.InspectSessionWorkspace(r.Context(), sessionID)
 	if err != nil {
 		writeAPIError(w, err)
@@ -249,6 +252,9 @@ func (s *Server) handleDeleteSessionWorkspace(w http.ResponseWriter, r *http.Req
 	if err := mgr.UnbindSessionDir(r.Context(), sessionID); err != nil {
 		writeAPIError(w, err)
 		return
+	}
+	if s.knowledge != nil {
+		s.knowledge.InvalidateSession(sessionID)
 	}
 	w.WriteHeader(http.StatusNoContent)
 }
