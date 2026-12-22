@@ -2250,20 +2250,35 @@ func TestHostContextTelemetryAndUnifiedBlobWiring(t *testing.T) {
 		spans, _ := json.Marshal([]model.MessageLayerSpan{
 			{Index: 0, Layer: 2, Role: model.RoleUser, BlockCount: 1},
 			{Index: 1, Layer: 3, Role: model.RoleUser, BlockCount: 1},
-			{Index: 2, Layer: 3, Role: model.RoleAssistant, BlockCount: 1},
+			{Index: 2, Layer: 3, Role: model.RoleAssistant, BlockCount: 2},
 			{Index: 3, Layer: 3, Role: model.RoleToolResult, BlockCount: 2},
 			{Index: 4, Layer: 4, Role: model.RoleUser, BlockCount: 1},
 		})
 		meta := map[string]string{model.MetadataKeyLayerMap: string(spans)}
 
-		ant := layerHintsFromWireEvent(model.WireRequestEvent{WireAPI: model.WireAPIAnthropicMessages, Metadata: meta})
-		if ant == nil || !slices.Equal(ant.SummarySubBlocks, []telemetry.SubBlockRef{{MessageIndex: 0, PartIndex: 0}}) || !slices.Equal(ant.DynamicTailSubBlocks, []telemetry.SubBlockRef{{MessageIndex: 2, PartIndex: 2}}) {
-			t.Fatalf("anthropic hints = %+v", ant)
+		antFallback := layerHintsFromWireEvent(model.WireRequestEvent{WireAPI: model.WireAPIAnthropicMessages, Metadata: meta})
+		if antFallback == nil || !slices.Equal(antFallback.SummarySubBlocks, []telemetry.SubBlockRef{{MessageIndex: 0, PartIndex: 0}}) || !slices.Equal(antFallback.DynamicTailSubBlocks, []telemetry.SubBlockRef{{MessageIndex: 2, PartIndex: 2}}) {
+			t.Fatalf("anthropic fallback hints = %+v", antFallback)
+		}
+		antBody := layerHintsFromWireEvent(model.WireRequestEvent{
+			WireAPI: model.WireAPIAnthropicMessages, Metadata: meta,
+			Body: []byte(`{"messages":[{"role":"user","content":[{"type":"text","text":"sum"},{"type":"text","text":"u1"},{"type":"text","text":"tail"}]}]}`),
+		})
+		if antBody == nil || !slices.Equal(antBody.SummarySubBlocks, []telemetry.SubBlockRef{{MessageIndex: 0, PartIndex: 0}}) || !slices.Equal(antBody.DynamicTailSubBlocks, []telemetry.SubBlockRef{{MessageIndex: 0, PartIndex: 2}}) {
+			t.Fatalf("anthropic wire-body hints = %+v", antBody)
+		}
+		gemBody := layerHintsFromWireEvent(model.WireRequestEvent{
+			WireAPI: model.WireAPIGoogleGemini, Metadata: meta,
+			Body: []byte(`{"contents":[{"role":"user","parts":[{"text":"sum"},{"text":"u1"}]},{"role":"model","parts":[{"text":"a1"}]},{"role":"user","parts":[{"text":"tail"}]}]}`),
+		})
+		if gemBody == nil || !slices.Equal(gemBody.SummarySubBlocks, []telemetry.SubBlockRef{{MessageIndex: 0, PartIndex: 0}}) || !slices.Equal(gemBody.DynamicTailSubBlocks, []telemetry.SubBlockRef{{MessageIndex: 2, PartIndex: 0}}) {
+			t.Fatalf("gemini wire-body hints = %+v", gemBody)
 		}
 		oai := layerHintsFromWireEvent(model.WireRequestEvent{
-			WireAPI: model.WireAPIOpenAICompletions, Metadata: meta, Body: []byte(`{"messages":[{"role":"system"}]}`),
+			WireAPI: model.WireAPIOpenAICompletions, Metadata: meta,
+			Body: []byte(`{"messages":[{"role":"system","content":"s"},{"role":"user","content":"sum"},{"role":"user","content":"u1"},{"role":"user","content":"tail"}]}`),
 		})
-		if oai == nil || !slices.Equal(oai.SummaryIndexes, []int{1}) || !slices.Equal(oai.DynamicTailIndexes, []int{6}) {
+		if oai == nil || !slices.Equal(oai.SummaryIndexes, []int{1}) || !slices.Equal(oai.DynamicTailIndexes, []int{3}) {
 			t.Fatalf("openai completions hints = %+v", oai)
 		}
 		resp := layerHintsFromWireEvent(model.WireRequestEvent{

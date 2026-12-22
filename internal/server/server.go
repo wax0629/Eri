@@ -99,6 +99,9 @@ type Server struct {
 
 	closeOnce sync.Once
 	closedCh  chan struct{}
+
+	maintMu       sync.Mutex
+	maintSessions map[string]*sessionMaintState
 }
 
 // New constructs the HTTP server around a core Runtime and optional module options.

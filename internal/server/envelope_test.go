@@ -142,7 +142,10 @@ func TestWriteAPIErrorDomainMapping(t *testing.T) {
 		{"model.ErrProviderBadRequest", wrap(model.ErrProviderBadRequest), http.StatusBadGateway, ErrCodeUpstreamError},
 		{"model.ErrProviderTimeout", wrap(model.ErrProviderTimeout), http.StatusBadGateway, ErrCodeUpstreamError},
 		{"model.ErrProviderNetwork", wrap(model.ErrProviderNetwork), http.StatusBadGateway, ErrCodeUpstreamError},
+		{"model.ErrStreamIdleTimeout", wrap(model.ErrStreamIdleTimeout), http.StatusBadGateway, ErrCodeUpstreamError},
 		{"model.ErrProviderStream", wrap(model.ErrProviderStream), http.StatusBadGateway, ErrCodeUpstreamError},
+		{"core.ErrStreamClosedBeforeDone", wrap(core.ErrStreamClosedBeforeDone), http.StatusBadGateway, ErrCodeUpstreamError},
+		{"core.ErrStreamError", wrap(core.ErrStreamError), http.StatusBadGateway, ErrCodeUpstreamError},
 		{"model.ErrProviderCanceled", wrap(model.ErrProviderCanceled), http.StatusBadGateway, ErrCodeUpstreamError},
 
 		{"unknown error", errors.New("sqlite internal stack trace"), http.StatusInternalServerError, ErrCodeInternalError},

@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"net/http"
 	"strings"
+	"sync"
 
 	"github.com/wax0629/eri/pkg/core"
 	"github.com/wax0629/eri/pkg/core/model"
@@ -18,18 +19,33 @@ import (
 	"github.com/wax0629/eri/pkg/tools"
 )
 
+var reservedSessionMetadataKeys = [2]string{
+	tools.SessionMetadataKeyHandoffParentSessionID,
+	tools.SessionMetadataKeyHandoffUpToSeq,
+}
+
+type sessionMaintState struct {
+	maintActive bool
+	inFlightOps int
+}
+
 type compactSessionRequest struct {
 	Instructions patchField[string] `json:"instructions"`
+}
+
+type compactNoopResponse struct {
+	Compacted bool   `json:"compacted"`
+	Reason    string `json:"reason"`
 }
 
 type compactSessionResponse struct {
 	Compacted    bool                     `json:"compacted"`
 	Reason       string                   `json:"reason,omitempty"`
 	Compaction   *ctxmod.CompactionRecord `json:"compaction,omitempty"`
-	BeforeTokens int64                    `json:"before_tokens,omitempty"`
-	AfterTokens  int64                    `json:"after_tokens,omitempty"`
-	Usage        *model.Usage             `json:"usage,omitempty"`
-	Cost         *model.Cost              `json:"cost,omitempty"`
+	BeforeTokens int64                    `json:"before_tokens"`
+	AfterTokens  int64                    `json:"after_tokens"`
+	Usage        *model.Usage             `json:"usage"`
+	Cost         *model.Cost              `json:"cost"`
 }
 
 type handoffSessionRequest struct {
@@ -64,6 +80,54 @@ func (s *Server) registerTelemetryRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("PATCH /api/telemetry/settings", s.handlePatchTelemetrySettings)
 }
 
+func (s *Server) tryBeginSessionMaintenance(sessionID string) (func(), bool) {
+	return s.tryAcquireSessionMaint(sessionID, true)
+}
+
+func (s *Server) tryBeginSessionRunOp(sessionID string) (func(), bool) {
+	return s.tryAcquireSessionMaint(sessionID, false)
+}
+
+func (s *Server) tryAcquireSessionMaint(sessionID string, exclusive bool) (func(), bool) {
+	s.maintMu.Lock()
+	defer s.maintMu.Unlock()
+	st := s.maintSessions[sessionID]
+	if st != nil && (st.maintActive || (exclusive && st.inFlightOps > 0)) {
+		return nil, false
+	}
+	if s.maintSessions == nil {
+		s.maintSessions = make(map[string]*sessionMaintState)
+	}
+	if st == nil {
+		st = &sessionMaintState{}
+		s.maintSessions[sessionID] = st
+	}
+	if exclusive {
+		st.maintActive = true
+	} else {
+		st.inFlightOps++
+	}
+	var once sync.Once
+	return func() {
+		once.Do(func() {
+			s.maintMu.Lock()
+			if exclusive {
+				st.maintActive = false
+			} else {
+				st.inFlightOps--
+			}
+			if !st.maintActive && st.inFlightOps == 0 {
+				delete(s.maintSessions, sessionID)
+			}
+			s.maintMu.Unlock()
+		})
+	}, true
+}
+
+func sessionMaintenanceConflictError(action string) error {
+	return newAPIError(http.StatusConflict, ErrCodeConflict, fmt.Sprintf("cannot %s session while compaction or handoff is in progress", action), nil)
+}
+
 func (s *Server) handleCompactSession(w http.ResponseWriter, r *http.Request) {
 	resp, err := s.compactSession(w, r)
 	if err != nil {
@@ -73,25 +137,30 @@ func (s *Server) handleCompactSession(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, resp)
 }
 
-func (s *Server) compactSession(w http.ResponseWriter, r *http.Request) (compactSessionResponse, error) {
+func (s *Server) compactSession(w http.ResponseWriter, r *http.Request) (any, error) {
 	sessionID, err := pathSessionID(r)
 	if err != nil {
-		return compactSessionResponse{}, err
+		return nil, err
 	}
 	var req compactSessionRequest
 	if err := decodeJSONObjectBody(w, r, &req, true); err != nil {
-		return compactSessionResponse{}, err
+		return nil, err
 	}
 	if req.Instructions.set && req.Instructions.null {
-		return compactSessionResponse{}, invalidFieldError("instructions", "instructions must not be null")
+		return nil, invalidFieldError("instructions", "instructions must not be null")
 	}
+	unlock, ok := s.tryBeginSessionMaintenance(sessionID)
+	if !ok {
+		return nil, sessionMaintenanceConflictError("compact")
+	}
+	defer unlock()
 	_, sess, err := s.loadIdleSession(r.Context(), sessionID, "compact")
 	if err != nil {
-		return compactSessionResponse{}, err
+		return nil, err
 	}
 	spec, prov, err := s.runtime.ResolveProvider(cmp.Or(strings.TrimSpace(sess.ActiveModel), strings.TrimSpace(s.runtime.DefaultModel())))
 	if err != nil {
-		return compactSessionResponse{}, err
+		return nil, err
 	}
 	var toolDefs []model.ToolDefinition
 	if reg := s.runtime.Tools(); reg != nil {
@@ -106,10 +175,10 @@ func (s *Server) compactSession(w http.ResponseWriter, r *http.Request) (compact
 		Tools:        toolDefs,
 	})
 	if err != nil {
-		return compactSessionResponse{}, err
+		return nil, err
 	}
 	if !res.Compacted && res.Reason == ctxmod.ReasonNothingToCompact && res.Usage == nil && res.Cost == nil {
-		return compactSessionResponse{Compacted: false, Reason: res.Reason}, nil
+		return compactNoopResponse{Compacted: false, Reason: res.Reason}, nil
 	}
 	return compactSessionResponse{
 		Compacted:    res.Compacted,
@@ -118,7 +187,7 @@ func (s *Server) compactSession(w http.ResponseWriter, r *http.Request) (compact
 		BeforeTokens: res.BeforeTokens,
 		AfterTokens:  res.AfterTokens,
 		Usage:        res.Usage,
-		Cost:         normalizeOptionalCost(res.Cost, res.Compacted),
+		Cost:         normalizeOptionalCost(res.Cost, true),
 	}, nil
 }
 
@@ -144,6 +213,11 @@ func (s *Server) handoffSession(w http.ResponseWriter, r *http.Request) (handoff
 	if err != nil {
 		return handoffSessionResponse{}, err
 	}
+	unlock, ok := s.tryBeginSessionMaintenance(sessionID)
+	if !ok {
+		return handoffSessionResponse{}, sessionMaintenanceConflictError("handoff")
+	}
+	defer unlock()
 	st, src, err := s.loadIdleSession(r.Context(), sessionID, "handoff")
 	if err != nil {
 		return handoffSessionResponse{}, err
@@ -167,6 +241,10 @@ func (s *Server) handoffSession(w http.ResponseWriter, r *http.Request) (handoff
 		Provider:     prov,
 	})
 	if err != nil {
+		return handoffSessionResponse{}, mapHandoffBuildError(err)
+	}
+	_, src, err = s.loadIdleSession(r.Context(), sessionID, "handoff")
+	if err != nil {
 		return handoffSessionResponse{}, err
 	}
 	created, firstMsg, err := s.persistHandoffChild(r.Context(), st, src, dedicatedRoot, title, activeModel, thinkingLevel, res)
@@ -181,6 +259,13 @@ func (s *Server) handoffSession(w http.ResponseWriter, r *http.Request) (handoff
 		Usage:          res.Usage,
 		Cost:           normalizeOptionalCost(res.Cost, true),
 	}, nil
+}
+
+func mapHandoffBuildError(err error) error {
+	if err != nil && strings.HasPrefix(err.Error(), "handoff summary failed:") {
+		return newAPIError(http.StatusBadGateway, ErrCodeUpstreamError, "upstream provider returned an unusable handoff summary", nil)
+	}
+	return err
 }
 
 func (s *Server) persistHandoffChild(
@@ -274,6 +359,15 @@ func (s *Server) loadIdleSession(ctx context.Context, sessionID, action string) 
 	if len(activeRuns) > 0 {
 		return nil, store.Session{}, newAPIError(http.StatusConflict, ErrCodeConflict, fmt.Sprintf("cannot %s session while a run is active", action), nil)
 	}
+	if !sess.Paused {
+		pending, err := st.ListPendingEvents(ctx, sessionID)
+		if err != nil {
+			return nil, store.Session{}, err
+		}
+		if len(pending) > 0 {
+			return nil, store.Session{}, newAPIError(http.StatusConflict, ErrCodeConflict, fmt.Sprintf("cannot %s session while messages are queued to run", action), nil)
+		}
+	}
 	return st, sess, nil
 }
 
@@ -315,16 +409,80 @@ func validateHandoffRequest(rt *core.Runtime, req handoffSessionRequest) (string
 	return activeModel, thinkingLevel, err
 }
 
+func rejectReservedSessionMetadataKeys(raw json.RawMessage) error {
+	obj, err := parseMetadataObjectRaw(raw)
+	if err != nil {
+		return invalidFieldError("metadata", "metadata must be a JSON object")
+	}
+	for _, k := range reservedSessionMetadataKeys {
+		if _, exists := obj[k]; exists {
+			return invalidFieldError("metadata", fmt.Sprintf("metadata key %q is server-managed", k))
+		}
+	}
+	return nil
+}
+
+func mergeProtectedSessionMetadata(curRaw, patchRaw json.RawMessage) (json.RawMessage, error) {
+	curObj, _ := parseMetadataObjectRaw(curRaw)
+	patchObj, err := parseMetadataObjectRaw(patchRaw)
+	if err != nil {
+		return nil, invalidFieldError("metadata", "metadata must be a JSON object")
+	}
+	for _, k := range reservedSessionMetadataKeys {
+		curVal, hadCur := curObj[k]
+		patchVal, hasPatch := patchObj[k]
+		switch {
+		case !hasPatch:
+			if hadCur {
+				patchObj[k] = curVal
+			}
+		case !hadCur:
+			return nil, invalidFieldError("metadata", fmt.Sprintf("metadata key %q is server-managed", k))
+		case !compactJSONEqual(curVal, patchVal):
+			return nil, invalidFieldError("metadata", fmt.Sprintf("metadata key %q is read-only", k))
+		default:
+			patchObj[k] = curVal
+		}
+	}
+	return json.Marshal(patchObj)
+}
+
+func parseMetadataObjectRaw(raw json.RawMessage) (map[string]json.RawMessage, error) {
+	obj := make(map[string]json.RawMessage)
+	if trimmed := bytes.TrimSpace(raw); len(trimmed) > 0 {
+		if err := json.Unmarshal(trimmed, &obj); err != nil {
+			return nil, err
+		}
+	}
+	return obj, nil
+}
+
+func compactJSONEqual(a, b json.RawMessage) bool {
+	var ca, cb bytes.Buffer
+	if json.Compact(&ca, a) != nil || json.Compact(&cb, b) != nil {
+		return false
+	}
+	return bytes.Equal(ca.Bytes(), cb.Bytes())
+}
+
 func buildHandoffSessionMetadata(srcMeta json.RawMessage, parentSessionID string, sourceUpToSeq int64) (json.RawMessage, error) {
-	obj := make(map[string]any)
-	if trimmed := bytes.TrimSpace(srcMeta); len(trimmed) > 0 && trimmed[0] == '{' {
-		_ = json.Unmarshal(trimmed, &obj)
+	obj, _ := parseMetadataObjectRaw(srcMeta)
+	if obj == nil {
+		obj = make(map[string]json.RawMessage)
 	}
 	delete(obj, tools.SessionMetadataKeyHandoffParentSessionID)
 	delete(obj, tools.SessionMetadataKeyHandoffUpToSeq)
 	if sourceUpToSeq > 0 {
-		obj[tools.SessionMetadataKeyHandoffParentSessionID] = parentSessionID
-		obj[tools.SessionMetadataKeyHandoffUpToSeq] = sourceUpToSeq
+		rawParent, err := json.Marshal(parentSessionID)
+		if err != nil {
+			return nil, err
+		}
+		rawSeq, err := json.Marshal(sourceUpToSeq)
+		if err != nil {
+			return nil, err
+		}
+		obj[tools.SessionMetadataKeyHandoffParentSessionID] = rawParent
+		obj[tools.SessionMetadataKeyHandoffUpToSeq] = rawSeq
 	}
 	return json.Marshal(obj)
 }

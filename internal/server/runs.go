@@ -163,6 +163,12 @@ func (s *Server) handleSendSessionMessage(w http.ResponseWriter, r *http.Request
 		writeAPIError(w, err)
 		return
 	}
+	unlock, ok := s.tryBeginSessionRunOp(sessionID)
+	if !ok {
+		writeAPIError(w, sessionMaintenanceConflictError("send message to"))
+		return
+	}
+	defer unlock()
 	st, err := s.sessionStore()
 	if err != nil {
 		writeAPIError(w, err)
@@ -275,6 +281,14 @@ func (s *Server) handleSessionPauseTransition(w http.ResponseWriter, r *http.Req
 		writeAPIError(w, core.ErrRuntimeClosed)
 		return
 	}
+	if !pause {
+		unlock, ok := s.tryBeginSessionRunOp(sessionID)
+		if !ok {
+			writeAPIError(w, sessionMaintenanceConflictError("resume"))
+			return
+		}
+		defer unlock()
+	}
 	var sess store.Session
 	if pause {
 		sess, err = s.runtime.PauseSession(r.Context(), sessionID)
@@ -299,6 +313,12 @@ func (s *Server) handleSteerSession(w http.ResponseWriter, r *http.Request) {
 		writeAPIError(w, err)
 		return
 	}
+	unlock, ok := s.tryBeginSessionRunOp(sessionID)
+	if !ok {
+		writeAPIError(w, sessionMaintenanceConflictError("steer"))
+		return
+	}
+	defer unlock()
 	st, err := s.sessionStore()
 	if err != nil {
 		writeAPIError(w, err)

@@ -1498,6 +1498,113 @@ func layerHintsFromWireEvent(ev model.WireRequestEvent) *telemetry.LayerHints {
 	if err := json.Unmarshal([]byte(ev.Metadata[model.MetadataKeyLayerMap]), &spans); err != nil || len(spans) == 0 {
 		return nil
 	}
+	var hasL2, hasL4 bool
+	for _, sp := range spans {
+		hasL2, hasL4 = hasL2 || sp.Layer == 2, hasL4 || sp.Layer == 4
+	}
+	if !hasL2 && !hasL4 {
+		return nil
+	}
+	if hints, ok := layerHintsFromWireBody(ev.WireAPI, ev.Body, hasL2, hasL4); ok {
+		return hints
+	}
+	return layerHintsFromSpansFallback(ev.WireAPI, ev.Body, spans)
+}
+
+func layerHintsFromWireBody(wireAPI model.WireAPI, raw []byte, hasL2, hasL4 bool) (*telemetry.LayerHints, bool) {
+	if len(raw) == 0 {
+		return nil, false
+	}
+	var hints telemetry.LayerHints
+	markSub := func(isL2 bool, msgIdx int, rawParts json.RawMessage) {
+		var parts []json.RawMessage
+		if json.Unmarshal(rawParts, &parts) == nil && len(parts) > 0 {
+			ref := telemetry.SubBlockRef{MessageIndex: msgIdx, PartIndex: len(parts) - 1}
+			if isL2 {
+				ref.PartIndex = 0
+				hints.SummarySubBlocks = []telemetry.SubBlockRef{ref}
+			} else {
+				hints.DynamicTailSubBlocks = []telemetry.SubBlockRef{ref}
+			}
+			return
+		}
+		if isL2 {
+			hints.SummaryIndexes = []int{msgIdx}
+		} else {
+			hints.DynamicTailIndexes = []int{msgIdx}
+		}
+	}
+	switch wireAPI {
+	case model.WireAPIAnthropicMessages, model.WireAPIGoogleGemini:
+		var body struct {
+			Messages []struct {
+				Content json.RawMessage `json:"content"`
+			} `json:"messages"`
+			Contents []struct {
+				Parts json.RawMessage `json:"parts"`
+			} `json:"contents"`
+		}
+		if json.Unmarshal(raw, &body) != nil {
+			return nil, false
+		}
+		var firstParts, lastParts json.RawMessage
+		var lastIdx int
+		switch {
+		case wireAPI == model.WireAPIAnthropicMessages && len(body.Messages) > 0:
+			firstParts, lastIdx, lastParts = body.Messages[0].Content, len(body.Messages)-1, body.Messages[len(body.Messages)-1].Content
+		case wireAPI == model.WireAPIGoogleGemini && len(body.Contents) > 0:
+			firstParts, lastIdx, lastParts = body.Contents[0].Parts, len(body.Contents)-1, body.Contents[len(body.Contents)-1].Parts
+		default:
+			return nil, false
+		}
+		if hasL2 {
+			markSub(true, 0, firstParts)
+		}
+		if hasL4 {
+			markSub(false, lastIdx, lastParts)
+		}
+		return &hints, true
+	case model.WireAPIOpenAICompletions:
+		var body struct {
+			Messages []struct{ Role string } `json:"messages"`
+		}
+		first := 0
+		if json.Unmarshal(raw, &body) != nil || len(body.Messages) == 0 {
+			return nil, false
+		}
+		if body.Messages[0].Role == "system" || body.Messages[0].Role == "developer" {
+			first = 1
+		}
+		if first >= len(body.Messages) {
+			return nil, false
+		}
+		if hasL2 {
+			hints.SummaryIndexes = []int{first}
+		}
+		if hasL4 {
+			hints.DynamicTailIndexes = []int{len(body.Messages) - 1}
+		}
+		return &hints, true
+	case model.WireAPIOpenAIResponses:
+		var body struct {
+			Input []json.RawMessage `json:"input"`
+		}
+		if json.Unmarshal(raw, &body) != nil || len(body.Input) == 0 {
+			return nil, false
+		}
+		if hasL2 {
+			hints.SummaryIndexes = []int{0}
+		}
+		if hasL4 {
+			hints.DynamicTailIndexes = []int{len(body.Input) - 1}
+		}
+		return &hints, true
+	default:
+		return nil, false
+	}
+}
+
+func layerHintsFromSpansFallback(wireAPI model.WireAPI, raw []byte, spans []model.MessageLayerSpan) *telemetry.LayerHints {
 	var hints telemetry.LayerHints
 	addIdx := func(layer, idx int) {
 		switch layer {
@@ -1507,7 +1614,7 @@ func layerHintsFromWireEvent(ev model.WireRequestEvent) *telemetry.LayerHints {
 			hints.DynamicTailIndexes = append(hints.DynamicTailIndexes, idx)
 		}
 	}
-	switch ev.WireAPI {
+	switch wireAPI {
 	case model.WireAPIAnthropicMessages, model.WireAPIGoogleGemini:
 		wireIdx, partIdx, prevRole := -1, 0, ""
 		for _, sp := range spans {
@@ -1534,30 +1641,19 @@ func layerHintsFromWireEvent(ev model.WireRequestEvent) *telemetry.LayerHints {
 		var body struct {
 			Messages []struct{ Role string } `json:"messages"`
 		}
-		if json.Unmarshal(ev.Body, &body) == nil && len(body.Messages) > 0 && (body.Messages[0].Role == "system" || body.Messages[0].Role == "developer") {
+		if json.Unmarshal(raw, &body) == nil && len(body.Messages) > 0 && (body.Messages[0].Role == "system" || body.Messages[0].Role == "developer") {
 			wireIdx = 1
 		}
 		for _, sp := range spans {
 			addIdx(sp.Layer, wireIdx)
-			wireIdx++
-			if sp.Role == model.RoleToolResult && sp.BlockCount > 1 {
-				wireIdx += sp.BlockCount - 1
+			wireIdx += max(1, sp.BlockCount)
+			if sp.Role != model.RoleToolResult {
+				wireIdx -= max(1, sp.BlockCount) - 1
 			}
 		}
 	default:
-		var inputBody struct {
-			Input []json.RawMessage `json:"input"`
-		}
-		inputLen := 0
-		if ev.WireAPI == model.WireAPIOpenAIResponses && json.Unmarshal(ev.Body, &inputBody) == nil {
-			inputLen = len(inputBody.Input)
-		}
 		for _, sp := range spans {
-			idx := sp.Index
-			if sp.Layer == 4 && inputLen > 0 {
-				idx = inputLen - 1
-			}
-			addIdx(sp.Layer, idx)
+			addIdx(sp.Layer, sp.Index)
 		}
 	}
 	if len(hints.SummaryIndexes) == 0 && len(hints.DynamicTailIndexes) == 0 && len(hints.SummarySubBlocks) == 0 && len(hints.DynamicTailSubBlocks) == 0 {

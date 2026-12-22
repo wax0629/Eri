@@ -145,7 +145,7 @@
 | `title` | 否 | `string` | 会话标题，默认 `""`（不可传 `null`） |
 | `active_model` | 否 | `string` | 目标模型引用（`<provider>/<model>` 或唯一 `<model>`，不可传 `null`）；详见下方校验策略 |
 | `thinking_level` | 否 | `string` | 会话级默认思考强度（`""` \| `"off"` \| `"low"` \| `"medium"` \| `"high"` \| `"xhigh"` \| `"max"` \| `"ultra"`）；不可传 `null` 或未知枚举值（否则 `400 invalid_input`）。执行时按目标模型能力自动钳位（非推理模型降级为 `"off"`，未映射或超出档位向下钳位到最近可用档位） |
-| `metadata` | 否 | `object` | 必须为 JSON 对象（传 `null`、数组或标量返回 `400 invalid_input`），省略默认 `{}` |
+| `metadata` | 否 | `object` | 必须为 JSON 对象（传 `null`、数组或标量返回 `400 invalid_input`），省略默认 `{}`；禁止传入服务端只读保留键 `handoff_parent_session_id`、`handoff_up_to_seq`（否则返回 `400 invalid_input`） |
 
 #### `active_model` 解析与校验策略
 1. **省略或空串 `""`**：自动采用运行时 `DefaultModel`（若未配置默认模型则保持 `""`；若已配置且能在 `models.json` 解析，则归一化为规范 `<provider>/<model>`）。
@@ -258,7 +258,7 @@ X-Eri-Snapshot-Seq: 1
 | `active_model` | 否 | `string` | 切换活跃模型（沿用创建时的模型校验与 `<provider>/<model>` 归一化规则；传 `""` 清空绑定；传 `null` 返回 `400 invalid_input`） |
 | `thinking_level` | 否 | `string` | 更新会话级默认思考强度（支持 `""` 或标准 7 档枚举；传 `""` 重置为跟随模型 `default_thinking`；传 `null` 或非法值返回 `400 invalid_input`） |
 | `archived` | 否 | `boolean` | `true` 归档（首次归档写入当前 UTC 时间到 `archived_at`）；`false` 取消归档（将 `archived_at` 置为 `null`）；传 `null` 返回 `400 invalid_input` |
-| `metadata` | 否 | `object` | 全量替换 `metadata` JSON 对象（传 `null` 或非对象返回 `400 invalid_input`） |
+| `metadata` | 否 | `object` | 替换客户端自定义 `metadata` JSON 对象（传 `null` 或非对象返回 `400 invalid_input`）；`handoff_parent_session_id` 与 `handoff_up_to_seq` 为服务端只读保留键，未传时自动保留库内原值，试图新增或修改返回 `400 invalid_input` |
 
 > 至少须提供一个除 `version` 外的可更新字段，否则返回 `400 invalid_input`。
 
@@ -363,7 +363,7 @@ X-Eri-Snapshot-Seq: 1
 
 #### 请求体（可选空体或 JSON 对象）
 * `instructions`（可选 `string`）：附加摘要指导说明；传 `null` 或未知字段返回 `400 invalid_input`。
-* 会话存在 `queued`/`running` 状态 Run 时返回 **`409 conflict`**；会话不存在返回 `404 not_found`。
+* 会话存在 `queued`/`running` 状态 Run、未暂停会话存在待领入站消息，或同会话已有压缩/交接进行中时返回 **`409 conflict`**（维护期间对同会话的新发消息/`steer`/`resume` 同样返回 `409 conflict`）；会话不存在返回 `404 not_found`。
 
 #### 响应（`200 OK`）
 * **无可压历史**（空会话或保护尾内无可压段，零模型调用）：
@@ -387,8 +387,8 @@ X-Eri-Snapshot-Seq: 1
 | `instructions` | 否 | `string` | 附加交接重点指示（不可传 `null`） |
 
 #### 继承与落库语义
-* 会话存在活跃 Run 返回 **`409 conflict`**；原会话无任何历史消息或压缩摘要可交接返回 **`400 invalid_input`**。
-* 新会话继承原会话 `project_id`、`active_model`（可覆写）、`thinking_level`（可覆写）与本地工作区目录绑定（原会话有专用目录绑定时显式复制到新会话；项目级默认已由 `project_id` 继承；专用目录在磁盘缺失时提前返回 `422 dedicated_workspace_missing`），并设置 `parent_session_id = 原会话 ID`、`forked_up_to_seq = 0`，同时在 `metadata` 中记录受控的 `handoff_parent_session_id` 与 `handoff_up_to_seq` 以支持新会话通过 `read(blob://...)` 跨交接安全回读原会话既有 Action 原文。
+* 会话存在活跃 Run、未暂停会话存在待领入站消息或同会话已有压缩/交接进行中返回 **`409 conflict`**；原会话无任何历史消息或压缩摘要可交接返回 **`400 invalid_input`**；摘要生成期间原会话被删返回 `404 not_found`；上游摘要被截断或返回空内容返回 **`502 upstream_error`**。
+* 新会话继承原会话 `project_id`、`active_model`（可覆写）、`thinking_level`（可覆写）与本地工作区目录绑定（原会话有专用目录绑定时显式复制到新会话；项目级默认已由 `project_id` 继承；专用目录在磁盘缺失时提前返回 `422 dedicated_workspace_missing`），并设置 `parent_session_id = 原会话 ID`、`forked_up_to_seq = 0`，同时在 `metadata` 中写入服务端只读保留键 `handoff_parent_session_id` 与 `handoff_up_to_seq`（`POST /api/sessions` 禁止传入，`PATCH /api/sessions/{session_id}` 省略时自动保留、试图新增或篡改返回 `400 invalid_input`），支持新会话通过 `read(blob://...)` 跨交接安全回读原会话既有 Action 原文。
 * 交接摘要作为新会话首条消息落库：`role = "user"`、`metadata = {"synthetic": true, "source": "handoff", "parent_session_id": "<原会话ID>"}`，并广播 `session.updated`（`action: "created"`）与 `message.appended`。
 
 #### 成功响应示例（`201 Created`）

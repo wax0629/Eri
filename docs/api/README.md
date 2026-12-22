@@ -58,7 +58,7 @@
 | `not_git_repo` | `422` | 工作区目录不是可用的 Git 仓库（或尚无有效提交无法创建 Worktree）：`workspace.ErrNotGitRepo` |
 | `worktree_not_managed` | `422` | 会话无专用目录或当前目录不是位于 `<ERI_HOME>/worktrees/<session_id>/` 下的托管 Git Worktree：`workspace.ErrWorktreeNotManaged` |
 | `rate_limited` | `429` | 上游模型供应商限流（HTTP 429）：`model.ErrDiscoveryRateLimited`、`model.ErrProviderRateLimited` |
-| `upstream_error` | `502` | 上游供应商鉴权失败、非 2xx 错误、网络/超时/流中断或响应畸形：`model.ErrDiscoveryAuth`、`model.ErrProviderAuth`（不与本地 `401` 混淆）、`model.ErrDiscoveryUpstream`、`model.ErrProviderUpstream`、`model.ErrProviderBadRequest`、`model.ErrProviderTimeout`、`model.ErrDiscoveryNetwork`、`model.ErrProviderNetwork`、`model.ErrDiscoveryInvalidResponse`、`model.ErrProviderStream`、`model.ErrProviderCanceled` |
+| `upstream_error` | `502` | 上游供应商鉴权失败、非 2xx 错误、网络/超时/流中断、响应畸形或交接摘要被截断/空返回：`model.ErrDiscoveryAuth`、`model.ErrProviderAuth`（不与本地 `401` 混淆）、`model.ErrDiscoveryUpstream`、`model.ErrProviderUpstream`、`model.ErrProviderBadRequest`、`model.ErrProviderTimeout`、`model.ErrDiscoveryNetwork`、`model.ErrProviderNetwork`、`model.ErrDiscoveryInvalidResponse`、`model.ErrStreamIdleTimeout`、`model.ErrProviderStream`、`core.ErrStreamClosedBeforeDone`、`core.ErrStreamError`、`model.ErrProviderCanceled` |
 | `git_unavailable` | `503` | 宿主机缺少或无法启动 `git` 可执行程序：`workspace.ErrGitUnavailable` |
 | `runtime_closed` | `503` | Runtime、EventBus、ProcessManager、Telemetry Recorder 或 SQLite Store 已关闭/正在停机：`core.ErrRuntimeClosed`、`core.ErrEventBusClosed`、`store.ErrClosed`、`workspace.ErrProcessManagerClosed`、`telemetry.ErrRecorderClosed` |
 | `internal_error` | `500` | 未分类内部错误，固定返回安全消息 `"internal server error"` |

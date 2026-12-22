@@ -171,7 +171,10 @@ var domainErrorRules = []domainErrorRule{
 	{model.ErrDiscoveryNetwork, http.StatusBadGateway, ErrCodeUpstreamError, "upstream provider network error"},
 	{model.ErrProviderNetwork, http.StatusBadGateway, ErrCodeUpstreamError, "upstream provider network error"},
 	{model.ErrDiscoveryInvalidResponse, http.StatusBadGateway, ErrCodeUpstreamError, "upstream provider returned an invalid response"},
+	{model.ErrStreamIdleTimeout, http.StatusBadGateway, ErrCodeUpstreamError, "upstream provider stream timed out"},
 	{model.ErrProviderStream, http.StatusBadGateway, ErrCodeUpstreamError, "upstream provider stream error"},
+	{core.ErrStreamClosedBeforeDone, http.StatusBadGateway, ErrCodeUpstreamError, "upstream provider stream closed prematurely"},
+	{core.ErrStreamError, http.StatusBadGateway, ErrCodeUpstreamError, "upstream provider stream error"},
 	{model.ErrProviderCanceled, http.StatusBadGateway, ErrCodeUpstreamError, "upstream provider request canceled"},
 
 	{workspace.ErrWorktreeDirty, http.StatusConflict, ErrCodeWorktreeDirty, "git worktree has uncommitted or untracked changes"},
