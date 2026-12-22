@@ -21,7 +21,7 @@ func TestResourceKindIsValid(t *testing.T) {
 		{tools.ResourceKindBlob, true},
 		{tools.ResourceKindWebURL, true},
 		{tools.ResourceKindMemory, true},
-		{tools.ResourceKindSkill, true},
+		{tools.ResourceKind("skill"), false},
 		{"", false},
 		{"unknown", false},
 	}
@@ -226,24 +226,17 @@ func TestParseResourceTarget_Valid(t *testing.T) {
 		},
 		{
 			name:           "memory_project_clean",
-			raw:            "MEMORY://projects/p1/./decisions.md",
+			raw:            "MEMORY://project/./decisions.md",
 			wantKind:       tools.ResourceKindMemory,
-			wantLocator:    "projects/p1/decisions.md",
-			wantResolvedTo: "memory:projects/p1/decisions.md",
+			wantLocator:    "project/decisions.md",
+			wantResolvedTo: "memory:project/decisions.md",
 		},
 		{
-			name:           "skill_builtin",
-			raw:            "skill://dream/SKILL.md",
-			wantKind:       tools.ResourceKindSkill,
-			wantLocator:    "dream/SKILL.md",
-			wantResolvedTo: "skill:dream/SKILL.md",
-		},
-		{
-			name:           "skill_nested_resource",
-			raw:            "SKILL://custom/references/checklist.md",
-			wantKind:       tools.ResourceKindSkill,
-			wantLocator:    "custom/references/checklist.md",
-			wantResolvedTo: "skill:custom/references/checklist.md",
+			name:           "memory_project_nested",
+			raw:            "memory://project/topics/architecture.md",
+			wantKind:       tools.ResourceKindMemory,
+			wantLocator:    "project/topics/architecture.md",
+			wantResolvedTo: "memory:project/topics/architecture.md",
 		},
 		{
 			name:           "workspace_nested_colon_in_second_segment",
@@ -281,11 +274,11 @@ func TestParseResourceTarget_Valid(t *testing.T) {
 			wantResolvedTo: "memory:global/MEMORY.md",
 		},
 		{
-			name:           "canonical_echo_skill",
-			raw:            "skill:dream/SKILL.md",
-			wantKind:       tools.ResourceKindSkill,
-			wantLocator:    "dream/SKILL.md",
-			wantResolvedTo: "skill:dream/SKILL.md",
+			name:           "canonical_echo_memory_project",
+			raw:            "memory:project/decisions.md",
+			wantKind:       tools.ResourceKindMemory,
+			wantLocator:    "project/decisions.md",
+			wantResolvedTo: "memory:project/decisions.md",
 		},
 	}
 
@@ -369,11 +362,16 @@ func TestParseResourceTarget_Invalid(t *testing.T) {
 		{"memory_empty", "memory://"},
 		{"memory_dot", "memory://."},
 		{"memory_escape", "memory://../outside.md"},
+		{"memory_nested_escape", "memory://project/../../outside.md"},
+		{"memory_collapse_to_root", "memory://global/.."},
 		{"memory_absolute", "memory:///etc/passwd"},
+		{"memory_backslash_absolute", `memory://\etc\passwd`},
+		{"memory_drive_prefix", "memory://C:/outside.md"},
+		{"memory_control_char", "memory://global/a\nb.md"},
+		{"skill_scheme_removed", "skill://dream/SKILL.md"},
+		{"skill_scheme_uppercase_removed", "SKILL://custom/references/checklist.md"},
+		{"skill_canonical_removed", "skill:dream/SKILL.md"},
 		{"skill_empty", "skill://"},
-		{"skill_dot", "skill://."},
-		{"skill_escape", "skill://a/../../outside.md"},
-		{"skill_absolute", "skill:///etc/passwd"},
 		{"unsupported_ftp_scheme", "ftp://example.com/file.txt"},
 		{"unsupported_ssh_scheme", "ssh://host/file.txt"},
 		{"empty_scheme", "://missing"},
@@ -390,7 +388,6 @@ func TestParseResourceTarget_Invalid(t *testing.T) {
 		{"web_prefix_non_http", "web:ftp://example.com/a"},
 		{"nested_web_prefix", "web:web:https://example.com/a"},
 		{"nested_memory_prefix", "memory:memory:global/MEMORY.md"},
-		{"nested_skill_prefix", "skill:skill:dream/SKILL.md"},
 	}
 
 	for _, tc := range cases {
@@ -401,6 +398,10 @@ func TestParseResourceTarget_Invalid(t *testing.T) {
 				t.Fatalf("ParseResourceTarget(%q) = (%+v, %v), want ErrInvalidResourceTarget", tc.raw, got, err)
 			}
 		})
+	}
+
+	if _, err := tools.ParseResourceTarget("skill://dream/SKILL.md"); !errors.Is(err, tools.ErrInvalidResourceTarget) || !strings.Contains(err.Error(), `unsupported URI scheme "skill"`) {
+		t.Fatalf("ParseResourceTarget(skill://) err = %v, want unsupported URI scheme", err)
 	}
 }
 
@@ -437,5 +438,22 @@ func TestStructuredErrorWrappers(t *testing.T) {
 	}
 	if msg := (&tools.AmbiguousMatchError{}).Error(); msg != tools.ErrEditAmbiguousMatch.Error() {
 		t.Fatalf("AmbiguousMatchError(empty) = %q", msg)
+	}
+
+	sec := &tools.SecretDetectedError{Path: "global/MEMORY.md", Rule: "openai_api_key"}
+	if !errors.Is(sec, tools.ErrSecretDetected) {
+		t.Fatalf("SecretDetectedError should match ErrSecretDetected")
+	}
+	if !strings.Contains(sec.Error(), "global/MEMORY.md") || !strings.Contains(sec.Error(), "openai_api_key") {
+		t.Fatalf("SecretDetectedError.Error() = %q", sec.Error())
+	}
+	if msg := (&tools.SecretDetectedError{Rule: "private_key"}).Error(); !strings.Contains(msg, "private_key") {
+		t.Fatalf("SecretDetectedError(rule only) = %q", msg)
+	}
+	if msg := (&tools.SecretDetectedError{Path: "global/MEMORY.md"}).Error(); !strings.Contains(msg, "global/MEMORY.md") {
+		t.Fatalf("SecretDetectedError(path only) = %q", msg)
+	}
+	if msg := (&tools.SecretDetectedError{}).Error(); msg != tools.ErrSecretDetected.Error() {
+		t.Fatalf("SecretDetectedError(empty) = %q", msg)
 	}
 }

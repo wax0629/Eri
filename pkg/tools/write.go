@@ -19,17 +19,28 @@ const (
 	ToolNameWrite = "write"
 )
 
-var writeToolSchema = []byte(`{"type":"object","properties":{"path":{"type":"string","description":"File path to create or overwrite: relative to the session working directory, absolute, or ~/ path."},"content":{"type":"string","description":"Full text content to write to the file."},"expected_version":{"type":"string","description":"Optional version fingerprint from a prior read; fails with a conflict error instead of overwriting if the file changed."},"create_only":{"type":"boolean","description":"When true, fail if the file already exists instead of overwriting it."}},"required":["path","content"],"additionalProperties":false}`)
+var writeToolSchema = []byte(`{"type":"object","properties":{"path":{"type":"string","description":"Resource path or URI to create or overwrite: local file path (relative to the session working directory, absolute, or ~/ path) or memory://global/<rel> / memory://project/<rel>."},"content":{"type":"string","description":"Full text content to write to the resource."},"expected_version":{"type":"string","description":"Optional version fingerprint from a prior read (required when overwriting an existing memory:// resource); fails with a conflict error instead of overwriting if the resource changed."},"create_only":{"type":"boolean","description":"When true, fail if the resource already exists instead of overwriting it."}},"required":["path","content"],"additionalProperties":false}`)
 
-// WriteTool implements the model-visible standard "write" tool (core.Tool + core.CallClassifier).
-// It is stateless and safe for concurrent calls; path-level serialization is enforced by the backend FileWriter.
-type WriteTool struct {
-	files FileWriter
+// WriteDeps wires optional narrow resource writers into WriteTool.
+type WriteDeps struct {
+	Files     FileWriter
+	Knowledge KnowledgeWriter
 }
 
-// NewWriteTool constructs a standard write tool backed by files.
+// WriteTool implements the model-visible standard "write" tool (core.Tool + core.CallClassifier).
+// It is stateless and safe for concurrent calls; path-level serialization is enforced by the backend writer.
+type WriteTool struct {
+	deps WriteDeps
+}
+
+// NewWriteTool constructs a standard write tool backed by a workspace FileWriter.
 func NewWriteTool(files FileWriter) *WriteTool {
-	return &WriteTool{files: files}
+	return NewWriteToolWithDeps(WriteDeps{Files: files})
+}
+
+// NewWriteToolWithDeps constructs a standard write tool backed by deps.
+func NewWriteToolWithDeps(deps WriteDeps) *WriteTool {
+	return &WriteTool{deps: deps}
 }
 
 // Name returns "write".
@@ -37,7 +48,7 @@ func (t *WriteTool) Name() string { return ToolNameWrite }
 
 // Description returns the model-facing description of the write tool.
 func (t *WriteTool) Description() string {
-	return "Create or atomically overwrite a local file (relative to the session working directory, absolute, or ~ path; missing parent directories are created). Pass expected_version from a prior read to prevent clobbering concurrent changes, or create_only=true to require creating a new file."
+	return "Create or atomically overwrite a local file (relative to the session working directory, absolute, or ~ path; missing parent directories are created) or a Markdown memory resource (memory://global/<rel> or memory://project/<rel>). Pass expected_version from a prior read to prevent clobbering concurrent changes (required when overwriting an existing memory:// resource), or create_only=true to require creating a new resource."
 }
 
 // Schema returns a cloned copy of the write tool's JSON Schema.
@@ -65,13 +76,13 @@ func parseWriteTarget(raw json.RawMessage) (writeInput, ResourceTarget, error) {
 	if err != nil {
 		return writeInput{}, ResourceTarget{}, err
 	}
-	if target.Kind != ResourceKindWorkspaceFile {
-		return writeInput{}, target, fmt.Errorf("%w: write only supports workspace files, got %s (%s)", ErrUnsupportedTargetKind, target.Kind, target.ResolvedTarget)
+	if target.Kind != ResourceKindWorkspaceFile && target.Kind != ResourceKindMemory {
+		return writeInput{}, target, fmt.Errorf("%w: write only supports workspace files and memory:// resources, got %s (%s)", ErrUnsupportedTargetKind, target.Kind, target.ResolvedTarget)
 	}
 	return in, target, nil
 }
 
-// ClassifyCall validates the workspace target and rejects non-workspace URIs (http(s)://, blob://, memory://, skill://).
+// ClassifyCall validates local file or memory:// targets and rejects unsupported URIs (http(s)://, blob://).
 func (t *WriteTool) ClassifyCall(ctx context.Context, call core.Call) (core.CallMetadata, error) {
 	ctx = normalizeContext(ctx)
 	if err := ctx.Err(); err != nil {
@@ -90,8 +101,8 @@ func (t *WriteTool) ClassifyCall(ctx context.Context, call core.Call) (core.Call
 	}, nil
 }
 
-// Execute writes the workspace file via FileWriter, translating optimistic version conflicts
-// and create-only collisions into clear, self-correctable tool error results.
+// Execute writes a workspace file or memory:// resource via the injected writer, translating
+// version conflicts, create-only collisions, and secret-detection blocks into self-correctable errors.
 func (t *WriteTool) Execute(ctx context.Context, call core.Call) (core.Result, error) {
 	ctx = normalizeContext(ctx)
 	if err := ctx.Err(); err != nil {
@@ -111,7 +122,19 @@ func (t *WriteTool) Execute(ctx context.Context, call core.Call) (core.Result, e
 	if in.CreateOnly && strings.TrimSpace(in.ExpectedVersion) != "" {
 		return errorResult("invalid_arguments", target.ResolvedTarget, "invalid write arguments: create_only and expected_version cannot both be set"), nil
 	}
-	if t.files == nil {
+
+	switch target.Kind {
+	case ResourceKindWorkspaceFile:
+		return t.execWorkspaceWrite(ctx, call, in, target)
+	case ResourceKindMemory:
+		return t.execKnowledgeWrite(ctx, call, in, target)
+	default:
+		return errorResult("unsupported_target", target.ResolvedTarget, fmt.Sprintf("unsupported write resource kind %q", target.Kind)), nil
+	}
+}
+
+func (t *WriteTool) execWorkspaceWrite(ctx context.Context, call core.Call, in writeInput, target ResourceTarget) (core.Result, error) {
+	if t.deps.Files == nil {
 		return errorResult(
 			"capability_unavailable",
 			target.ResolvedTarget,
@@ -119,8 +142,7 @@ func (t *WriteTool) Execute(ctx context.Context, call core.Call) (core.Result, e
 			"resource_kind", string(target.Kind),
 		), nil
 	}
-
-	res, err := t.files.WriteFile(ctx, WriteFileRequest{
+	res, err := t.deps.Files.WriteFile(ctx, WriteFileRequest{
 		SessionID:       call.SessionID,
 		Path:            target.Locator,
 		Content:         *in.Content,
@@ -130,7 +152,32 @@ func (t *WriteTool) Execute(ctx context.Context, call core.Call) (core.Result, e
 	if err != nil {
 		return handleWriteError(ctx, target, in.ExpectedVersion, err)
 	}
+	return formatWriteResult(target, res), nil
+}
 
+func (t *WriteTool) execKnowledgeWrite(ctx context.Context, call core.Call, in writeInput, target ResourceTarget) (core.Result, error) {
+	if t.deps.Knowledge == nil {
+		return errorResult(
+			"capability_unavailable",
+			target.ResolvedTarget,
+			fmt.Sprintf("memory writer is not configured in this runtime; cannot write %s", target.ResolvedTarget),
+			"resource_kind", string(target.Kind),
+		), nil
+	}
+	res, err := t.deps.Knowledge.WriteKnowledge(ctx, WriteKnowledgeRequest{
+		SessionID:       call.SessionID,
+		Path:            target.Locator,
+		Content:         *in.Content,
+		ExpectedVersion: in.ExpectedVersion,
+		CreateOnly:      in.CreateOnly,
+	})
+	if err != nil {
+		return handleWriteError(ctx, target, in.ExpectedVersion, err)
+	}
+	return formatWriteResult(target, WriteFileResult(res)), nil
+}
+
+func formatWriteResult(target ResourceTarget, res WriteFileResult) core.Result {
 	displayPath := cmp.Or(res.Path, target.Locator)
 	status := "updated"
 	if res.Created {
@@ -177,7 +224,7 @@ func (t *WriteTool) Execute(ctx context.Context, call core.Call) (core.Result, e
 		Output:      b.String(),
 		EditDiffRef: res.EditDiffRef,
 		Metadata:    meta,
-	}, nil
+	}
 }
 
 func handleWriteError(ctx context.Context, target ResourceTarget, reqExpectedVersion string, err error) (core.Result, error) {
@@ -185,16 +232,48 @@ func handleWriteError(ctx context.Context, target ResourceTarget, reqExpectedVer
 		return core.Result{}, ctxErr
 	}
 	switch {
+	case errors.Is(err, ErrSecretDetected):
+		return secretDetectedResult("write", target, err), nil
 	case errors.Is(err, ErrVersionConflict):
 		return versionConflictResult("write", target, reqExpectedVersion, err), nil
 	case errors.Is(err, ErrAlreadyExists), errors.Is(err, fs.ErrExist):
-		msg := fmt.Sprintf("cannot create %s because it already exists (create_only=true); call read on %q first and retry write with expected_version or use edit", target.ResolvedTarget, formatRetryPath(target.Locator))
+		msg := fmt.Sprintf("cannot create %s because it already exists (create_only=true); call read on %q first and retry write with expected_version or use edit", target.ResolvedTarget, formatRetryTarget(target))
 		return errorResult("already_exists", target.ResolvedTarget, msg, "resource_kind", string(target.Kind)), nil
+	case errors.Is(err, ErrNotFound), errors.Is(err, fs.ErrNotExist):
+		return errorResult("not_found", target.ResolvedTarget, fmt.Sprintf("cannot write %s because target resource was not found: %v", target.ResolvedTarget, err), "resource_kind", string(target.Kind)), nil
+	case errors.Is(err, ErrInvalidResourceTarget):
+		return errorResult("invalid_arguments", target.ResolvedTarget, fmt.Sprintf("invalid write target %s: %v", target.ResolvedTarget, err), "resource_kind", string(target.Kind)), nil
 	case errors.Is(err, ErrCapabilityUnavailable):
-		return errorResult("capability_unavailable", target.ResolvedTarget, fmt.Sprintf("workspace file writer is unavailable for %s: %v", target.ResolvedTarget, err), "resource_kind", string(target.Kind)), nil
+		writerLabel := "workspace file writer"
+		if target.Kind == ResourceKindMemory {
+			writerLabel = "memory writer"
+		}
+		return errorResult("capability_unavailable", target.ResolvedTarget, fmt.Sprintf("%s is unavailable for %s: %v", writerLabel, target.ResolvedTarget, err), "resource_kind", string(target.Kind)), nil
 	default:
 		return errorResult("write_failed", target.ResolvedTarget, fmt.Sprintf("failed to write %s: %v", target.ResolvedTarget, err), "resource_kind", string(target.Kind)), nil
 	}
+}
+
+// secretDetectedResult never formats err.Error() so plaintext credentials cannot leak even if a backend wrapped raw values.
+func secretDetectedResult(op string, target ResourceTarget, err error) core.Result {
+	rule := ""
+	var secErr *SecretDetectedError
+	if errors.As(err, &secErr) {
+		rule = strings.TrimSpace(secErr.Rule)
+	}
+	var msg string
+	if rule != "" {
+		msg = fmt.Sprintf("%s on %s was blocked because secret detection rule %q matched; remove plaintext credentials or tokens and retry with a redacted reference instead", op, target.ResolvedTarget, rule)
+	} else {
+		msg = fmt.Sprintf("%s on %s was blocked because potential secret or credential material was detected; remove plaintext credentials or tokens and retry with a redacted reference instead", op, target.ResolvedTarget)
+	}
+	return errorResult(
+		"secret_detected",
+		target.ResolvedTarget,
+		msg,
+		"resource_kind", string(target.Kind),
+		"rule", rule,
+	)
 }
 
 func versionConflictResult(op string, target ResourceTarget, reqExpectedVersion string, err error) core.Result {
@@ -208,13 +287,18 @@ func versionConflictResult(op string, target ResourceTarget, reqExpectedVersion 
 		missing = vcErr.Missing
 	}
 
+	retryTarget := formatRetryTarget(target)
 	if missing {
+		noun := "the file no longer exists on disk"
+		if target.Kind == ResourceKindMemory {
+			noun = "the memory resource no longer exists"
+		}
 		var b strings.Builder
-		fmt.Fprintf(&b, "version conflict during %s on %s: the file no longer exists on disk and was not overwritten", op, target.ResolvedTarget)
+		fmt.Fprintf(&b, "version conflict during %s on %s: %s and was not overwritten", op, target.ResolvedTarget, noun)
 		if expected != "" {
 			fmt.Fprintf(&b, " (expected_version=%q)", expected)
 		}
-		fmt.Fprintf(&b, ". Verify whether %q was deleted or moved; omit expected_version (or set create_only=true) to recreate it.", formatRetryPath(target.Locator))
+		fmt.Fprintf(&b, ". Verify whether %q was deleted or moved; omit expected_version (or set create_only=true) to recreate it.", retryTarget)
 		return errorResult(
 			"version_conflict",
 			target.ResolvedTarget,
@@ -226,15 +310,27 @@ func versionConflictResult(op string, target ResourceTarget, reqExpectedVersion 
 	}
 
 	var b strings.Builder
-	fmt.Fprintf(&b, "version conflict during %s on %s: the file was modified since your last read and was not overwritten", op, target.ResolvedTarget)
-	if expected != "" || current != "" {
-		fmt.Fprintf(&b, " (expected_version=%q", expected)
+	if target.Kind == ResourceKindMemory && expected == "" {
+		fmt.Fprintf(&b, "version conflict during %s on %s: overwriting an existing memory resource requires expected_version", op, target.ResolvedTarget)
 		if current != "" {
-			fmt.Fprintf(&b, ", current_version=%q", current)
+			fmt.Fprintf(&b, " (current_version=%q)", current)
 		}
-		b.WriteByte(')')
+		fmt.Fprintf(&b, ". Call read on %q to inspect the latest content and version fingerprint, then retry %s with expected_version.", retryTarget, op)
+	} else {
+		noun := "the file"
+		if target.Kind == ResourceKindMemory {
+			noun = "the memory resource"
+		}
+		fmt.Fprintf(&b, "version conflict during %s on %s: %s was modified since your last read and was not overwritten", op, target.ResolvedTarget, noun)
+		if expected != "" || current != "" {
+			fmt.Fprintf(&b, " (expected_version=%q", expected)
+			if current != "" {
+				fmt.Fprintf(&b, ", current_version=%q", current)
+			}
+			b.WriteByte(')')
+		}
+		fmt.Fprintf(&b, ". Call read on %q to inspect the latest content and version fingerprint, then retry %s with the updated expected_version.", retryTarget, op)
 	}
-	fmt.Fprintf(&b, ". Call read on %q to inspect the latest content and version fingerprint, then retry %s with the updated expected_version.", formatRetryPath(target.Locator), op)
 
 	return errorResult(
 		"version_conflict",

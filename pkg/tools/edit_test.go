@@ -22,26 +22,48 @@ func (s stubFileEditor) EditFile(ctx context.Context, req tools.EditFileRequest)
 	return s.fn(ctx, req)
 }
 
+type stubKnowledgeEditor struct {
+	fn func(ctx context.Context, req tools.EditKnowledgeRequest) (tools.EditKnowledgeResult, error)
+}
+
+func (s stubKnowledgeEditor) EditKnowledge(ctx context.Context, req tools.EditKnowledgeRequest) (tools.EditKnowledgeResult, error) {
+	return s.fn(ctx, req)
+}
+
 func TestEditTool_ClassifyCallAndNonWorkspaceRejection(t *testing.T) {
 	t.Parallel()
 	ctx := context.Background()
 
 	et := tools.NewEditTool(nil)
 	schema := et.Schema()
+	if strings.Contains(string(schema), "skill://") || strings.Contains(et.Description(), "skill://") {
+		t.Fatalf("edit schema/description must not mention skill://")
+	}
+	if !strings.Contains(string(schema), "memory://") || !strings.Contains(et.Description(), "memory://") {
+		t.Fatalf("edit schema/description must mention memory://")
+	}
 	schema[0] = 'X'
 	if bytes.Equal(et.Schema(), schema) {
 		t.Fatalf("Schema() did not return an independent clone")
 	}
 
-	meta, err := core.ResolveCallMetadata(ctx, et, core.Call{
-		ToolName: tools.ToolNameEdit,
-		Input:    json.RawMessage(`{"path":"./pkg/app.go","old_text":"a","new_text":"b"}`),
-	})
-	if err != nil {
-		t.Fatalf("ResolveCallMetadata error = %v", err)
-	}
-	if meta.ResolvedTarget != "workspace:pkg/app.go" || meta.SideEffect != core.SideEffectMutating {
-		t.Fatalf("meta = %+v, want workspace:pkg/app.go mutating", meta)
+	for _, tc := range []struct {
+		input      string
+		wantTarget string
+	}{
+		{`{"path":"./pkg/app.go","old_text":"a","new_text":"b"}`, "workspace:pkg/app.go"},
+		{`{"path":"workspace:pkg/app.go","old_text":"a","new_text":"b"}`, "workspace:pkg/app.go"},
+		{`{"path":"memory://global/MEMORY.md","old_text":"a","new_text":"b"}`, "memory:global/MEMORY.md"},
+		{`{"path":"memory://project/./decisions.md","old_text":"a","new_text":"b"}`, "memory:project/decisions.md"},
+		{`{"path":"memory:global/MEMORY.md","old_text":"a","new_text":"b"}`, "memory:global/MEMORY.md"},
+	} {
+		meta, err := core.ResolveCallMetadata(ctx, et, core.Call{ToolName: tools.ToolNameEdit, Input: json.RawMessage(tc.input)})
+		if err != nil {
+			t.Fatalf("ResolveCallMetadata(%s) error = %v", tc.input, err)
+		}
+		if meta.ResolvedTarget != tc.wantTarget || meta.SideEffect != core.SideEffectMutating {
+			t.Fatalf("meta = %+v, want %q mutating", meta, tc.wantTarget)
+		}
 	}
 
 	for _, uri := range []string{
@@ -49,10 +71,6 @@ func TestEditTool_ClassifyCallAndNonWorkspaceRejection(t *testing.T) {
 		"web:https://example.com/a",
 		"blob://act_1",
 		"blob:act_1",
-		"memory://global/MEMORY.md",
-		"memory:global/MEMORY.md",
-		"skill://dream/SKILL.md",
-		"skill:dream/SKILL.md",
 	} {
 		in, _ := json.Marshal(map[string]any{"path": uri, "old_text": "a", "new_text": "b"})
 		dm, derr := et.ClassifyCall(ctx, core.Call{ToolName: tools.ToolNameEdit, Input: in})
@@ -65,20 +83,14 @@ func TestEditTool_ClassifyCallAndNonWorkspaceRejection(t *testing.T) {
 		}
 	}
 
-	// Canonical workspace: echo is accepted idempotently.
-	echoMeta, err := core.ResolveCallMetadata(ctx, et, core.Call{
-		ToolName: tools.ToolNameEdit,
-		Input:    json.RawMessage(`{"path":"workspace:pkg/app.go","old_text":"a","new_text":"b"}`),
-	})
-	if err != nil || echoMeta.ResolvedTarget != "workspace:pkg/app.go" || echoMeta.SideEffect != core.SideEffectMutating {
-		t.Fatalf("canonical workspace echo = (%+v, %v)", echoMeta, err)
-	}
-
 	for _, raw := range []string{
 		``,
 		`{}`,
 		`{"path":"file:relative.go","old_text":"a","new_text":"b"}`,
 		`{"path":"c:drive-relative.go","old_text":"a","new_text":"b"}`,
+		`{"path":"skill://dream/SKILL.md","old_text":"a","new_text":"b"}`,
+		`{"path":"skill:dream/SKILL.md","old_text":"a","new_text":"b"}`,
+		`{"path":"memory://../escape.md","old_text":"a","new_text":"b"}`,
 		`{"path":"workspace:workspace:a.go","old_text":"a","new_text":"b"}`,
 		`{"path":"a.go","old_text":"a","new_text":"b","replaceAll":true}`,
 		`{"path":"a.go","old_text":"a","new_text":"b","expectedVersion":"v1"}`,
@@ -293,4 +305,161 @@ func TestEditTool_SelfCorrectingErrorsAndValidation(t *testing.T) {
 	if _, err := cancelET.Execute(execCtx, core.Call{Input: json.RawMessage(`{"path":"a.go","old_text":"a","new_text":"b"}`)}); !errors.Is(err, context.Canceled) {
 		t.Fatalf("canceled edit err = %v, want context.Canceled", err)
 	}
+}
+
+func TestEditTool_MemoryRoutingAndErrors(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+
+	t.Run("backward_compatible_constructor_degrades_memory", func(t *testing.T) {
+		t.Parallel()
+		fileCalls := 0
+		et := tools.NewEditTool(stubFileEditor{fn: func(_ context.Context, req tools.EditFileRequest) (tools.EditFileResult, error) {
+			fileCalls++
+			return tools.EditFileResult{Path: req.Path, Version: "sha256:f2", Replacements: 1}, nil
+		}})
+		res, err := et.Execute(ctx, core.Call{ToolName: tools.ToolNameEdit, Input: json.RawMessage(`{"path":"memory://global/MEMORY.md","old_text":"a","new_text":"b"}`)})
+		if err != nil || !res.IsError || res.Metadata["error_code"] != "capability_unavailable" || res.Metadata["resource_kind"] != string(tools.ResourceKindMemory) {
+			t.Fatalf("unwired memory edit = (%+v, %v), want capability_unavailable", res, err)
+		}
+		if fileCalls != 0 {
+			t.Fatalf("memory edit must not invoke FileEditor, got %d calls", fileCalls)
+		}
+	})
+
+	t.Run("routes_memory_and_rejects_skill", func(t *testing.T) {
+		t.Parallel()
+		var captured tools.EditKnowledgeRequest
+		et := tools.NewEditToolWithDeps(tools.EditDeps{
+			Knowledge: stubKnowledgeEditor{fn: func(_ context.Context, req tools.EditKnowledgeRequest) (tools.EditKnowledgeResult, error) {
+				captured = req
+				return tools.EditKnowledgeResult{
+					Path:         req.Path,
+					Version:      "sha256:m3",
+					Replacements: 1,
+					EditDiffRef:  "diff:mem:2",
+					DiffSummary:  "+1/-1 lines",
+					Diff:         "-old\n+new",
+				}, nil
+			}},
+		})
+
+		unwiredFile, err := et.Execute(ctx, core.Call{Input: json.RawMessage(`{"path":"local.txt","old_text":"a","new_text":"b"}`)})
+		if err != nil || !unwiredFile.IsError || unwiredFile.Metadata["error_code"] != "capability_unavailable" {
+			t.Fatalf("unwired file edit = (%+v, %v), want capability_unavailable", unwiredFile, err)
+		}
+
+		skillRes, err := et.Execute(ctx, core.Call{Input: json.RawMessage(`{"path":"skill://dream/SKILL.md","old_text":"a","new_text":"b"}`)})
+		if err != nil || !skillRes.IsError || skillRes.Metadata["error_code"] != "invalid_arguments" {
+			t.Fatalf("skill edit = (%+v, %v), want invalid_arguments", skillRes, err)
+		}
+
+		res, err := et.Execute(ctx, core.Call{
+			ToolName:  tools.ToolNameEdit,
+			SessionID: "sess_me",
+			Input:     json.RawMessage(`{"path":"memory://global/MEMORY.md","old_text":"old","new_text":"new","expected_version":"sha256:m2","replace_all":true}`),
+		})
+		if err != nil || res.IsError {
+			t.Fatalf("memory edit failed: res=%+v err=%v", res, err)
+		}
+		if captured.SessionID != "sess_me" || captured.Path != "global/MEMORY.md" || captured.OldText != "old" || captured.NewText != "new" || captured.ExpectedVersion != "sha256:m2" || !captured.ReplaceAll {
+			t.Fatalf("unexpected EditKnowledgeRequest: %+v", captured)
+		}
+		if res.EditDiffRef != "diff:mem:2" || res.Metadata["resource_kind"] != string(tools.ResourceKindMemory) || res.Metadata["target"] != "memory:global/MEMORY.md" || res.Metadata["version"] != "sha256:m3" {
+			t.Fatalf("unexpected memory edit result: %+v", res)
+		}
+	})
+
+	t.Run("error_mappings_and_secret_redaction", func(t *testing.T) {
+		t.Parallel()
+		const leakedSecret = "ghp_SUPERSECRETTOKEN12345"
+		et := tools.NewEditToolWithDeps(tools.EditDeps{
+			Knowledge: stubKnowledgeEditor{fn: func(_ context.Context, req tools.EditKnowledgeRequest) (tools.EditKnowledgeResult, error) {
+				switch req.Path {
+				case "global/miss.md":
+					return tools.EditKnowledgeResult{}, tools.ErrEditMatchNotFound
+				case "global/ambig.md":
+					return tools.EditKnowledgeResult{}, &tools.AmbiguousMatchError{Path: req.Path, MatchCount: 2}
+				case "global/vc.md":
+					return tools.EditKnowledgeResult{}, &tools.VersionConflictError{Path: req.Path, ExpectedVersion: req.ExpectedVersion, CurrentVersion: "sha256:latest"}
+				case "global/notfound.md":
+					return tools.EditKnowledgeResult{}, tools.ErrNotFound
+				case "project/unbound.md":
+					return tools.EditKnowledgeResult{}, fmt.Errorf("%w: session has no project", tools.ErrInvalidResourceTarget)
+				case "global/secret_rule.md":
+					return tools.EditKnowledgeResult{}, &tools.SecretDetectedError{Path: req.Path, Rule: "private_key"}
+				case "global/secret_raw.md":
+					return tools.EditKnowledgeResult{}, fmt.Errorf("%w: token %s", tools.ErrSecretDetected, leakedSecret)
+				case "global/unavail.md":
+					return tools.EditKnowledgeResult{}, fmt.Errorf("%w: store disabled", tools.ErrCapabilityUnavailable)
+				case "global/sub_timeout.md":
+					return tools.EditKnowledgeResult{}, fmt.Errorf("lock wait: %w", context.DeadlineExceeded)
+				default:
+					return tools.EditKnowledgeResult{}, errors.New("io error")
+				}
+			}},
+		})
+
+		cases := []struct {
+			name        string
+			path        string
+			wantCode    string
+			wantHint    string
+			wantMetaKey string
+			wantMetaVal string
+		}{
+			{"match_not_found", "memory://global/miss.md", "match_not_found", `"memory://global/miss.md"`, "", ""},
+			{"ambiguous_match", "memory://global/ambig.md", "ambiguous_match", "replace_all=true", "match_count", "2"},
+			{"version_conflict", "memory://global/vc.md", "version_conflict", `"memory://global/vc.md"`, "current_version", "sha256:latest"},
+			{"not_found", "memory://global/notfound.md", "not_found", "memory resource does not exist", "", ""},
+			{"invalid_target_from_backend", "memory://project/unbound.md", "invalid_arguments", "no project", "", ""},
+			{"secret_with_rule", "memory://global/secret_rule.md", "secret_detected", "private_key", "rule", "private_key"},
+			{"secret_never_leaks_plaintext", "memory://global/secret_raw.md", "secret_detected", "redacted reference", "", ""},
+			{"capability_unavailable", "memory://global/unavail.md", "capability_unavailable", "memory editor", "", ""},
+			{"backend_sub_timeout", "memory://global/sub_timeout.md", "edit_failed", "deadline exceeded", "", ""},
+			{"generic_error", "memory://global/other.md", "edit_failed", "io error", "", ""},
+		}
+
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				t.Parallel()
+				in, _ := json.Marshal(map[string]any{
+					"path":             tc.path,
+					"old_text":         "a",
+					"new_text":         "b",
+					"expected_version": "sha256:stale",
+				})
+				r, err := et.Execute(ctx, core.Call{ToolName: tools.ToolNameEdit, Input: in})
+				if err != nil {
+					t.Fatalf("unexpected Go error: %v", err)
+				}
+				if !r.IsError || r.Metadata["error_code"] != tc.wantCode || r.Metadata["resource_kind"] != string(tools.ResourceKindMemory) {
+					t.Fatalf("got %+v, want error_code=%q resource_kind=memory", r, tc.wantCode)
+				}
+				if !strings.Contains(r.Output, tc.wantHint) {
+					t.Errorf("output missing %q:\n%s", tc.wantHint, r.Output)
+				}
+				if strings.Contains(r.Output, leakedSecret) {
+					t.Fatalf("output leaked plaintext secret: %s", r.Output)
+				}
+				if tc.wantMetaKey != "" && r.Metadata[tc.wantMetaKey] != tc.wantMetaVal {
+					t.Errorf("Metadata[%q] = %q, want %q", tc.wantMetaKey, r.Metadata[tc.wantMetaKey], tc.wantMetaVal)
+				}
+			})
+		}
+	})
+
+	t.Run("caller_cancel_propagates", func(t *testing.T) {
+		t.Parallel()
+		execCtx, cancel := context.WithCancel(ctx)
+		et := tools.NewEditToolWithDeps(tools.EditDeps{
+			Knowledge: stubKnowledgeEditor{fn: func(c context.Context, _ tools.EditKnowledgeRequest) (tools.EditKnowledgeResult, error) {
+				cancel()
+				return tools.EditKnowledgeResult{}, c.Err()
+			}},
+		})
+		if _, err := et.Execute(execCtx, core.Call{Input: json.RawMessage(`{"path":"memory://global/MEMORY.md","old_text":"a","new_text":"b"}`)}); !errors.Is(err, context.Canceled) {
+			t.Fatalf("canceled memory edit err = %v, want context.Canceled", err)
+		}
+	})
 }
