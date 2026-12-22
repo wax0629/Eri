@@ -90,7 +90,7 @@ type ListSkillsResult struct {
 }
 
 // SyncBuiltinSkills idempotently synchronizes embedded builtin skill assets to targetDir
-// by SHA-256 content fingerprint, skipping unchanged files, ignoring .gitkeep, and pruning removed files.
+// by content fingerprint, skipping unchanged files, ignoring .gitkeep, and pruning removed files.
 func SyncBuiltinSkills(ctx context.Context, builtinFS fs.FS, targetDir string) error {
 	c := ctxOrBG(ctx)
 	if err := c.Err(); err != nil {
@@ -103,33 +103,42 @@ func SyncBuiltinSkills(ctx context.Context, builtinFS fs.FS, targetDir string) e
 	if err != nil {
 		return fmt.Errorf("%w: resolve target directory: %w", ErrInvalidConfig, err)
 	}
-	if err := os.MkdirAll(absTarget, memoryDirPerm); err != nil {
-		return fmt.Errorf("create builtin skill target directory: %w", err)
+	absTarget = filepath.Clean(absTarget)
+	anchor, subSegs := absTarget, []string(nil)
+	if parent := filepath.Dir(absTarget); parent != absTarget {
+		anchor, subSegs = parent, []string{filepath.Base(absTarget)}
+		if grand := filepath.Dir(parent); grand != parent {
+			if _, gErr := os.Lstat(grand); gErr == nil {
+				anchor, subSegs = grand, []string{filepath.Base(parent), filepath.Base(absTarget)}
+			}
+		}
 	}
-	targetRoot, err := os.OpenRoot(absTarget)
+	targetRoot, targetDirPath, err := openNoSymlinkSubRoot(anchor, subSegs, true)
 	if err != nil {
 		return fmt.Errorf("open builtin skill target directory: %w", err)
 	}
 	defer func() { _ = targetRoot.Close() }()
 	expected := make(map[string]struct{})
 	if err := fs.WalkDir(builtinFS, ".", func(rel string, d fs.DirEntry, walkErr error) error {
-		if walkErr != nil {
+		if walkErr != nil || rel == "." || d.IsDir() || d.Name() == ".gitkeep" {
 			return walkErr
 		}
-		if err := c.Err(); err != nil || rel == "." || d.IsDir() || d.Name() == ".gitkeep" {
+		if err := c.Err(); err != nil {
 			return err
 		}
 		srcBytes, err := fs.ReadFile(builtinFS, rel)
 		if err != nil {
-			return fmt.Errorf("read builtin asset %s: %w", rel, err)
+			return err
 		}
 		expected[rel] = struct{}{}
 		parts, cur := strings.Split(rel, "/"), ""
 		for _, seg := range parts[:len(parts)-1] {
 			cur = path.Join(cur, seg)
-			if info, sErr := targetRoot.Lstat(cur); sErr == nil && info.Mode()&os.ModeSymlink == 0 && info.IsDir() {
+			info, sErr := targetRoot.Lstat(cur)
+			if sErr == nil && info.Mode()&os.ModeSymlink == 0 && info.IsDir() {
 				continue
-			} else if sErr == nil {
+			}
+			if sErr == nil {
 				if rErr := targetRoot.Remove(cur); rErr != nil {
 					return rErr
 				}
@@ -140,15 +149,14 @@ func SyncBuiltinSkills(ctx context.Context, builtinFS fs.FS, targetDir string) e
 				return mErr
 			}
 		}
-		dstPath := filepath.Join(absTarget, filepath.FromSlash(rel))
-		if info, statErr := targetRoot.Lstat(rel); statErr == nil {
+		if info, sErr := targetRoot.Lstat(rel); sErr == nil {
 			switch {
 			case info.Mode().IsRegular():
 				if existing, _, rErr := readBoundedStat(targetRoot.Stat, targetRoot.Open, rel, int64(len(srcBytes))+1); rErr == nil && bytes.Equal(existing, srcBytes) {
 					return nil
 				}
 			case info.IsDir():
-				if err := os.RemoveAll(dstPath); err != nil {
+				if err := pruneRoot(c, targetRoot, rel, nil); err != nil {
 					return err
 				}
 			default:
@@ -156,27 +164,42 @@ func SyncBuiltinSkills(ctx context.Context, builtinFS fs.FS, targetDir string) e
 					return err
 				}
 			}
-		} else if !errors.Is(statErr, os.ErrNotExist) {
-			return statErr
+		} else if !errors.Is(sErr, os.ErrNotExist) {
+			return sErr
 		}
-		return atomicWriteFile(dstPath, srcBytes)
+		dirRoot, dirPath := targetRoot, targetDirPath
+		if parentRel := path.Dir(rel); parentRel != "." {
+			subRoot, oErr := targetRoot.OpenRoot(parentRel)
+			if oErr != nil {
+				return oErr
+			}
+			defer func() { _ = subRoot.Close() }()
+			dirRoot, dirPath = subRoot, filepath.Join(targetDirPath, filepath.FromSlash(parentRel))
+		}
+		return atomicWriteInDirRoot(dirRoot, dirPath, path.Base(rel), srcBytes)
 	}); err != nil {
 		return err
 	}
+	return pruneRoot(c, targetRoot, ".", expected)
+}
+
+func pruneRoot(ctx context.Context, root *os.Root, start string, keep map[string]struct{}) error {
 	var dirs []string
-	if err := fs.WalkDir(targetRoot.FS(), ".", func(rel string, d fs.DirEntry, walkErr error) error {
-		if walkErr != nil || rel == "." {
+	if err := fs.WalkDir(root.FS(), start, func(rel string, d fs.DirEntry, walkErr error) error {
+		if walkErr != nil {
 			return walkErr
 		}
-		if err := c.Err(); err != nil {
+		if err := ctx.Err(); err != nil {
 			return err
 		}
 		if d.IsDir() {
-			dirs = append(dirs, rel)
+			if rel != "." {
+				dirs = append(dirs, rel)
+			}
 			return nil
 		}
-		if _, keep := expected[rel]; !keep {
-			if err := targetRoot.Remove(rel); err != nil && !errors.Is(err, os.ErrNotExist) {
+		if _, ok := keep[rel]; !ok {
+			if err := root.Remove(rel); err != nil && !errors.Is(err, os.ErrNotExist) {
 				return err
 			}
 		}
@@ -185,8 +208,8 @@ func SyncBuiltinSkills(ctx context.Context, builtinFS fs.FS, targetDir string) e
 		return err
 	}
 	for i := len(dirs) - 1; i >= 0; i-- {
-		if entries, err := fs.ReadDir(targetRoot.FS(), dirs[i]); err == nil && len(entries) == 0 {
-			_ = targetRoot.Remove(dirs[i])
+		if entries, err := fs.ReadDir(root.FS(), dirs[i]); err == nil && len(entries) == 0 {
+			_ = root.Remove(dirs[i])
 		}
 	}
 	return nil
@@ -196,82 +219,72 @@ func scanFourSourceSkills(ctx context.Context, homeDir, boundDir string, packs [
 	if err := ctxOrBG(ctx).Err(); err != nil {
 		return nil, err
 	}
-	type sourceSpec struct {
+	type spec struct {
 		source             SkillSource
 		label, packID, dir string
 	}
-	var specs []sourceSpec
+	var specs []spec
 	if boundDir != "" {
-		specs = append(specs, sourceSpec{SkillSourceWorkspace, "workspace", "", filepath.Join(boundDir, ".agents", "skills")})
+		specs = append(specs, spec{SkillSourceWorkspace, "workspace", "", filepath.Join(boundDir, ".agents", "skills")})
 	}
 	if homeDir != "" {
-		specs = append(specs, sourceSpec{SkillSourcePersonal, "personal", "", filepath.Join(homeDir, "skills")})
+		specs = append(specs, spec{SkillSourcePersonal, "personal", "", filepath.Join(homeDir, "skills")})
 	}
 	sortedPacks := slices.Clone(packs)
 	slices.SortFunc(sortedPacks, func(a, b PackSkillSource) int { return cmp.Compare(a.PackID, b.PackID) })
 	for _, p := range sortedPacks {
 		if pid, dir := strings.TrimSpace(p.PackID), strings.TrimSpace(p.Dir); pid != "" && dir != "" {
-			specs = append(specs, sourceSpec{SkillSourcePack, "pack:" + pid, pid, dir})
+			specs = append(specs, spec{SkillSourcePack, "pack:" + pid, pid, dir})
 		}
 	}
 	if homeDir != "" {
-		specs = append(specs, sourceSpec{SkillSourceBuiltin, "builtin", "", filepath.Join(homeDir, "builtin", "skills")})
+		specs = append(specs, spec{SkillSourceBuiltin, "builtin", "", filepath.Join(homeDir, "builtin", "skills")})
 	}
 	seen, out := make(map[string]struct{}), []SkillEntry{}
-	for _, spec := range specs {
+	for _, sp := range specs {
 		if err := ctxOrBG(ctx).Err(); err != nil {
 			return nil, err
 		}
-		out = append(out, scanOneSkillSource(spec.source, spec.label, spec.packID, spec.dir, boundDir, seen)...)
+		var wsRoot *os.Root
+		entries, err := ([]fs.DirEntry)(nil), error(nil)
+		if sp.source == SkillSourceWorkspace {
+			if wsRoot, err = os.OpenRoot(boundDir); err == nil {
+				entries, err = fs.ReadDir(wsRoot.FS(), ".agents/skills")
+			}
+		} else {
+			entries, err = os.ReadDir(sp.dir)
+		}
+		var found []SkillEntry
+		for _, de := range entries {
+			if err != nil || strings.HasPrefix(de.Name(), ".") || (!de.IsDir() && de.Type()&os.ModeSymlink == 0) {
+				continue
+			}
+			skillPath, data, rErr := filepath.Join(sp.dir, de.Name(), "SKILL.md"), []byte(nil), error(nil)
+			if wsRoot != nil {
+				data, _, rErr = readBoundedStat(wsRoot.Stat, wsRoot.Open, path.Join(".agents/skills", de.Name(), "SKILL.md"), maxSkillFileBytes)
+			} else {
+				data, _, rErr = readBoundedStat(os.Stat, os.Open, skillPath, maxSkillFileBytes)
+			}
+			name, desc, archived, ok := parseSkillFrontmatter(string(data))
+			if rErr != nil || !ok {
+				continue
+			}
+			if _, dup := seen[name]; dup {
+				continue
+			}
+			seen[name] = struct{}{}
+			if absPath, aErr := filepath.Abs(skillPath); aErr == nil {
+				skillPath = absPath
+			}
+			found = append(found, SkillEntry{Name: name, Description: desc, Source: sp.source, SourceLabel: sp.label, PackID: sp.packID, Path: filepath.Clean(skillPath), Archived: archived})
+		}
+		if wsRoot != nil {
+			_ = wsRoot.Close()
+		}
+		slices.SortFunc(found, func(a, b SkillEntry) int { return cmp.Compare(a.Name, b.Name) })
+		out = append(out, found...)
 	}
 	return out, nil
-}
-
-func scanOneSkillSource(source SkillSource, label, packID, dir, boundDir string, seen map[string]struct{}) []SkillEntry {
-	var wsRoot *os.Root
-	entries, err := ([]fs.DirEntry)(nil), error(nil)
-	if source == SkillSourceWorkspace {
-		if wsRoot, err = os.OpenRoot(boundDir); err != nil {
-			return nil
-		}
-		defer func() { _ = wsRoot.Close() }()
-		entries, err = fs.ReadDir(wsRoot.FS(), ".agents/skills")
-	} else {
-		entries, err = os.ReadDir(dir)
-	}
-	if err != nil {
-		return nil
-	}
-	var found []SkillEntry
-	for _, de := range entries {
-		if strings.HasPrefix(de.Name(), ".") || (!de.IsDir() && de.Type()&os.ModeSymlink == 0) {
-			continue
-		}
-		skillPath := filepath.Join(dir, de.Name(), "SKILL.md")
-		var data []byte
-		if wsRoot != nil {
-			data, _, err = readBoundedStat(wsRoot.Stat, wsRoot.Open, path.Join(".agents/skills", de.Name(), "SKILL.md"), maxSkillFileBytes)
-		} else {
-			data, _, err = readBoundedStat(os.Stat, os.Open, skillPath, maxSkillFileBytes)
-		}
-		if err != nil {
-			continue
-		}
-		name, desc, archived, ok := parseSkillFrontmatter(string(data))
-		if !ok {
-			continue
-		}
-		if _, exists := seen[name]; exists {
-			continue
-		}
-		seen[name] = struct{}{}
-		if absPath, aErr := filepath.Abs(skillPath); aErr == nil {
-			skillPath = absPath
-		}
-		found = append(found, SkillEntry{Name: name, Description: desc, Source: source, SourceLabel: label, PackID: packID, Path: filepath.Clean(skillPath), Archived: archived})
-	}
-	slices.SortFunc(found, func(a, b SkillEntry) int { return cmp.Compare(a.Name, b.Name) })
-	return found
 }
 
 func parseSkillFrontmatter(raw string) (name, desc string, archived, ok bool) {
@@ -283,25 +296,20 @@ func parseSkillFrontmatter(raw string) (name, desc string, archived, ok bool) {
 	if endIdx < 0 {
 		return "", "", false, false
 	}
-	endIdx++
-	for i := 1; i < endIdx; i++ {
+	for i := 1; i <= endIdx; i++ {
 		line := lines[i]
-		if len(line) == 0 || line[0] == ' ' || line[0] == '\t' || strings.HasPrefix(strings.TrimSpace(line), "#") {
-			continue
-		}
 		key, val, cut := strings.Cut(line, ":")
-		if !cut {
+		if !cut || len(line) == 0 || line[0] == ' ' || line[0] == '\t' || strings.HasPrefix(strings.TrimSpace(line), "#") {
 			continue
 		}
 		key, val = strings.TrimSpace(key), strings.TrimSpace(val)
 		switch {
 		case val == "|" || val == "|-" || val == ">" || val == ">-":
-			var block []string
-			indent, j, sep := -1, i+1, "\n"
+			block, indent, sep, j := []string(nil), -1, "\n", i+1
 			if val[0] == '>' {
 				sep = " "
 			}
-			for ; j < endIdx; j++ {
+			for ; j <= endIdx; j++ {
 				if strings.TrimSpace(lines[j]) == "" {
 					block = append(block, "")
 					continue
@@ -395,8 +403,8 @@ func loadRootAgentsMD(boundDir string) (string, AgentsMDStatus) {
 	if strings.TrimSpace(content) == "" {
 		return "", AgentsMDStatus{Loaded: false, Path: agentsPath, SizeBytes: info.Size()}
 	}
-	body, truncated := truncateLinesAndBytes(content, MaxAgentsMDLines, MaxAgentsMDBytes, func(nextLine int) string {
-		return fmt.Sprintf("\n\n[Truncated AGENTS.md at limit (%d lines / 32 KiB). Use read(\"AGENTS.md\", offset=%d) to continue reading.]", MaxAgentsMDLines, nextLine)
+	body, truncated := truncateLinesAndBytes(content, MaxAgentsMDLines, MaxAgentsMDBytes, func(n int) string {
+		return fmt.Sprintf("\n\n[Truncated AGENTS.md at limit (%d lines / 32 KiB). Use read(\"AGENTS.md\", offset=%d) to continue reading.]", MaxAgentsMDLines, n)
 	})
 	return "# Workspace Rules (AGENTS.md)\n" + strings.TrimRight(body, "\r\n"), AgentsMDStatus{Loaded: true, Path: agentsPath, SizeBytes: info.Size(), Truncated: truncated}
 }
@@ -414,31 +422,21 @@ func truncateLinesAndBytes(content string, maxLines, maxBytes int, hintFn func(n
 		effectiveMaxBytes = max(0, maxBytes-len(hintFn(len(rawLines)+1)))
 	}
 	var b strings.Builder
-	kept, nextLine := 0, 1
+	kept := 0
 	for _, line := range rawLines {
-		if kept >= maxLines {
-			break
-		}
-		if b.Len()+len(line) > effectiveMaxBytes {
-			if kept == 0 && effectiveMaxBytes > 0 {
-				n := min(len(line), effectiveMaxBytes)
-				for n > 0 && !utf8.RuneStart(line[n]) {
-					n--
-				}
-				if n == 0 {
-					_, n = utf8.DecodeRuneInString(line)
-				}
-				b.WriteString(line[:n])
-			}
+		if kept >= maxLines || b.Len()+len(line) > effectiveMaxBytes {
 			break
 		}
 		b.WriteString(line)
 		kept++
-		nextLine = kept + 1
 	}
 	out := strings.TrimRight(b.String(), "\r\n")
 	if hintFn != nil {
-		out += hintFn(nextLine)
+		if hint := hintFn(kept + 1); out == "" {
+			out = strings.TrimLeft(hint, "\n")
+		} else {
+			out += hint
+		}
 	}
 	return out, true
 }

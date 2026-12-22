@@ -2,15 +2,158 @@ package knowledge
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"fmt"
+	"os"
 	"path/filepath"
+	"regexp"
 	"slices"
 	"strings"
 	"sync"
 
 	"github.com/wax0629/eri/pkg/core"
 )
+
+// CapabilityModule is the runtime capability identifier declared by pkg/modules/knowledge.
+const CapabilityModule = "pkg/modules/knowledge"
+
+var (
+	// ErrInvalidConfig indicates an invalid Module, FileMemoryStore, or ModuleOption configuration.
+	ErrInvalidConfig = errors.New("knowledge: invalid configuration")
+	// ErrInvalidInput indicates a missing, malformed, or out-of-range request argument.
+	ErrInvalidInput = errors.New("knowledge: invalid input")
+	// ErrInvalidPath indicates a memory path violates .md, relative, hidden, or traversal rules.
+	ErrInvalidPath = errors.New("knowledge: invalid memory path")
+	// ErrNoProject indicates project-scoped memory was requested without an associated project_id.
+	ErrNoProject = errors.New("knowledge: session has no associated project; use memory://global/... instead")
+	// ErrNotFound indicates the requested memory file does not exist.
+	ErrNotFound = errors.New("knowledge: memory file not found")
+	// ErrAlreadyExists indicates a create-only write targeted an existing memory file.
+	ErrAlreadyExists = errors.New("knowledge: memory file already exists")
+	// ErrVersionConflict indicates an optimistic-lock expected_version mismatch (#5 §3.2 #8).
+	ErrVersionConflict = errors.New("knowledge: memory version conflict")
+	// ErrEditTargetNotFound indicates Edit could not locate OldText in the target memory file.
+	ErrEditTargetNotFound = errors.New("knowledge: edit target text not found")
+	// ErrEditTargetAmbiguous indicates Edit matched OldText multiple times without ReplaceAll.
+	ErrEditTargetAmbiguous = errors.New("knowledge: edit target text matched multiple locations")
+	// ErrSecretDetected indicates memory content matched a plaintext secret pattern or known key.
+	ErrSecretDetected = errors.New("knowledge: plaintext secret detected in memory content")
+
+	builtinSecretRules = []struct {
+		name    string
+		pattern *regexp.Regexp
+	}{
+		{"private_key", regexp.MustCompile(`-----BEGIN [A-Z ]*PRIVATE KEY-----`)},
+		{"provider_sk_key", regexp.MustCompile(`sk-(?:ant|proj|live|test)-[A-Za-z0-9_-]{16,}`)},
+		{"github_token", regexp.MustCompile(`ghp_[A-Za-z0-9]{20,}`)},
+		{"github_pat", regexp.MustCompile(`github_pat_[A-Za-z0-9_]{20,}`)},
+		{"google_api_key", regexp.MustCompile(`AIza[0-9A-Za-z_-]{30,}`)},
+		{"aws_access_key", regexp.MustCompile(`AKIA[0-9A-Z]{16}`)},
+		{"slack_token", regexp.MustCompile(`xox[baprs]-[A-Za-z0-9-]{10,}`)},
+		{"bearer_token", regexp.MustCompile(`(?i)authorization\s*:\s*bearer\s+[A-Za-z0-9._-]{20,}`)},
+		{"url_credentials", regexp.MustCompile(`https?://[^/\s:@]+:[^/\s@]+@`)},
+	}
+)
+
+// VersionConflictError wraps ErrVersionConflict with current on-disk state and optional conflict draft path.
+type VersionConflictError struct {
+	Scope                                                                       MemoryScope
+	RelPath, ExpectedVersion, CurrentVersion, CurrentContent, ConflictDraftPath string
+	Missing                                                                     bool
+}
+
+// Error formats a human-readable version conflict message without echoing file content.
+func (e *VersionConflictError) Error() string {
+	if e == nil {
+		return ErrVersionConflict.Error()
+	}
+	target := e.RelPath
+	if e.Scope != "" && target != "" {
+		target = FormatMemoryURI(e.Scope, target)
+	}
+	if e.Missing && e.ExpectedVersion != "" {
+		return fmt.Sprintf("%s: %s does not exist (expected %s)", ErrVersionConflict, target, e.ExpectedVersion)
+	}
+	return fmt.Sprintf("%s: %s (expected %q, current %q)", ErrVersionConflict, target, e.ExpectedVersion, e.CurrentVersion)
+}
+
+// Unwrap allows errors.Is(err, ErrVersionConflict) to match VersionConflictError.
+func (e *VersionConflictError) Unwrap() error { return ErrVersionConflict }
+
+// SecretDetectedError wraps ErrSecretDetected with the matched rule name and never echoes plaintext secrets.
+type SecretDetectedError struct{ Rule string }
+
+// Error formats a redacted error message naming only the matched rule.
+func (e *SecretDetectedError) Error() string {
+	if e == nil || strings.TrimSpace(e.Rule) == "" {
+		return ErrSecretDetected.Error()
+	}
+	return fmt.Sprintf("%s (rule=%s): store environment variable names instead of plaintext credentials", ErrSecretDetected, e.Rule)
+}
+
+// Unwrap allows errors.Is(err, ErrSecretDetected) to match SecretDetectedError.
+func (e *SecretDetectedError) Unwrap() error { return ErrSecretDetected }
+
+// ContentVersion returns the canonical "sha256:<hex>" version fingerprint for data.
+func ContentVersion(data []byte) string {
+	sum := sha256.Sum256(data)
+	return "sha256:" + hex.EncodeToString(sum[:])
+}
+
+// KnownSecretsFunc returns known real provider secrets for exact literal matching.
+type KnownSecretsFunc func() []string
+
+type secretDetector struct {
+	staticSecrets []string
+	dynamicFn     KnownSecretsFunc
+}
+
+func normalizeKnownSecret(raw string) (string, bool) {
+	s := strings.TrimSpace(raw)
+	if s == "" || (strings.HasPrefix(s, "${") && strings.HasSuffix(s, "}") && !strings.Contains(s[2:len(s)-1], "}")) {
+		return "", false
+	}
+	return s, true
+}
+
+func newSecretDetector(staticSecrets []string, dynamicFn KnownSecretsFunc) *secretDetector {
+	var cleaned []string
+	for _, s := range staticSecrets {
+		if norm, ok := normalizeKnownSecret(s); ok {
+			cleaned = append(cleaned, norm)
+		}
+	}
+	return &secretDetector{staticSecrets: cleaned, dynamicFn: dynamicFn}
+}
+
+func (d *secretDetector) check(content string) error {
+	if content == "" {
+		return nil
+	}
+	for _, r := range builtinSecretRules {
+		if r.pattern.MatchString(content) {
+			return &SecretDetectedError{Rule: r.name}
+		}
+	}
+	if d == nil {
+		return nil
+	}
+	for _, s := range d.staticSecrets {
+		if strings.Contains(content, s) {
+			return &SecretDetectedError{Rule: "known_secret"}
+		}
+	}
+	if d.dynamicFn != nil {
+		for _, s := range d.dynamicFn() {
+			if norm, ok := normalizeKnownSecret(s); ok && strings.Contains(content, norm) {
+				return &SecretDetectedError{Rule: "known_secret"}
+			}
+		}
+	}
+	return nil
+}
 
 // ModuleConfig configures the headless knowledge Module.
 type ModuleConfig struct {
@@ -29,6 +172,11 @@ type sessionL1Snapshot struct {
 	segments            []string
 }
 
+type sessionBuildLock struct {
+	sem  chan struct{}
+	refs int
+}
+
 // Module owns the white-box MemoryStore, four-source skill scanner, root AGENTS.md loader,
 // and session-locked Layer 1 ContextHook.
 type Module struct {
@@ -40,6 +188,7 @@ type Module struct {
 	mu             sync.RWMutex
 	cache          map[string]sessionL1Snapshot
 	gen            map[string]uint64
+	buildLocks     map[string]*sessionBuildLock
 }
 
 var _ core.ContextHook = (*Module)(nil)
@@ -64,7 +213,7 @@ func NewModule(cfg ModuleConfig) (*Module, error) {
 			return nil, err
 		}
 	}
-	return &Module{homeDir: home, memory: mem, workspaceDir: cfg.WorkspaceDir, sessionProject: cfg.SessionProject, packSkills: slices.Clone(cfg.PackSkills), cache: make(map[string]sessionL1Snapshot), gen: make(map[string]uint64)}, nil
+	return &Module{homeDir: home, memory: mem, workspaceDir: cfg.WorkspaceDir, sessionProject: cfg.SessionProject, packSkills: slices.Clone(cfg.PackSkills), cache: make(map[string]sessionL1Snapshot), gen: make(map[string]uint64), buildLocks: make(map[string]*sessionBuildLock)}, nil
 }
 
 // Memory returns the module's MemoryStore instance.
@@ -95,14 +244,36 @@ func (m *Module) ListSkills(ctx context.Context, req ListSkillsRequest) (ListSki
 
 // InvalidateSession drops the cached Layer 1 snapshot for sessionID so the next BuildContext reloads from disk.
 func (m *Module) InvalidateSession(sessionID string) {
-	if m == nil {
-		return
-	}
-	if sid := strings.TrimSpace(sessionID); sid != "" {
+	if sid := strings.TrimSpace(sessionID); m != nil && sid != "" {
 		m.mu.Lock()
 		m.gen[sid]++
 		delete(m.cache, sid)
 		m.mu.Unlock()
+	}
+}
+
+func (m *Module) lockSessionBuild(ctx context.Context, sid string) (func(), error) {
+	m.mu.Lock()
+	entry := m.buildLocks[sid]
+	if entry == nil {
+		entry = &sessionBuildLock{sem: make(chan struct{}, 1)}
+		m.buildLocks[sid] = entry
+	}
+	entry.refs++
+	m.mu.Unlock()
+	drop := func() {
+		m.mu.Lock()
+		if entry.refs--; entry.refs == 0 && m.buildLocks[sid] == entry {
+			delete(m.buildLocks, sid)
+		}
+		m.mu.Unlock()
+	}
+	select {
+	case entry.sem <- struct{}{}:
+		return func() { <-entry.sem; drop() }, nil
+	case <-ctx.Done():
+		drop()
+		return nil, ctx.Err()
 	}
 }
 
@@ -115,7 +286,17 @@ func (m *Module) BuildContext(ctx context.Context, in core.ContextHookInput) (co
 	if err := c.Err(); err != nil {
 		return core.ContextContribution{}, err
 	}
-	sid, pid := strings.TrimSpace(in.Session.ID), strings.TrimSpace(in.Session.ProjectID)
+	sid, pid, startGen := strings.TrimSpace(in.Session.ID), strings.TrimSpace(in.Session.ProjectID), uint64(0)
+	if sid != "" {
+		unlock, err := m.lockSessionBuild(c, sid)
+		if err != nil {
+			return core.ContextContribution{}, err
+		}
+		defer unlock()
+		m.mu.RLock()
+		startGen = m.gen[sid]
+		m.mu.RUnlock()
+	}
 	if pid == "" && sid != "" && m.sessionProject != nil {
 		resolvedPID, err := m.sessionProject(c, sid)
 		if err != nil {
@@ -127,22 +308,20 @@ func (m *Module) BuildContext(ctx context.Context, in core.ContextHookInput) (co
 	if err != nil {
 		return core.ContextContribution{}, err
 	}
-
-	var startGen uint64
 	if sid != "" {
 		m.mu.RLock()
 		snap, ok := m.cache[sid]
-		startGen = m.gen[sid]
+		genNow := m.gen[sid]
 		m.mu.RUnlock()
-		if ok && snap.boundDir == boundDir && snap.projectID == pid {
+		if ok && genNow == startGen && snap.boundDir == boundDir && snap.projectID == pid {
 			return core.ContextContribution{Layer1Segments: slices.Clone(snap.segments)}, nil
 		}
 	}
-	var segments []string
 	skills, err := scanFourSourceSkills(c, m.homeDir, boundDir, m.packSkills)
 	if err != nil {
 		return core.ContextContribution{}, err
 	}
+	var segments []string
 	if l0 := formatSkillL0Index(skills); l0 != "" {
 		segments = append(segments, l0)
 	}
@@ -179,6 +358,9 @@ func (m *Module) loadMemoryIndexSegment(ctx context.Context, scope MemoryScope, 
 	if m.memory == nil {
 		return "", nil
 	}
+	if err := ctx.Err(); err != nil {
+		return "", err
+	}
 	content, err := "", error(nil)
 	if fsStore, ok := m.memory.(*FileMemoryStore); ok {
 		content, err = fsStore.readBoundedPrefix(ctx, scope, projectID, "MEMORY.md", MaxMemoryIndexBytes+4096)
@@ -188,7 +370,10 @@ func (m *Module) loadMemoryIndexSegment(ctx context.Context, scope MemoryScope, 
 		err = rErr
 	}
 	if err != nil {
-		if errors.Is(err, ErrNotFound) || errors.Is(err, ErrNoProject) || errors.Is(err, ErrInvalidPath) || errors.Is(err, ErrInvalidInput) {
+		if ctx.Err() != nil {
+			return "", ctx.Err()
+		}
+		if errors.Is(err, ErrNotFound) || errors.Is(err, ErrNoProject) || errors.Is(err, ErrInvalidPath) || errors.Is(err, ErrInvalidInput) || errors.Is(err, os.ErrPermission) {
 			return "", nil
 		}
 		return "", err
@@ -197,8 +382,8 @@ func (m *Module) loadMemoryIndexSegment(ctx context.Context, scope MemoryScope, 
 		return "", nil
 	}
 	uri := FormatMemoryURI(scope, "MEMORY.md")
-	body, _ := truncateLinesAndBytes(content, MaxMemoryIndexLines, MaxMemoryIndexBytes, func(nextLine int) string {
-		return fmt.Sprintf("\n\n[Truncated %s at limit (%d lines / 25 KiB). Use read(%q, offset=%d) to continue reading.]", uri, MaxMemoryIndexLines, uri, nextLine)
+	body, _ := truncateLinesAndBytes(content, MaxMemoryIndexLines, MaxMemoryIndexBytes, func(n int) string {
+		return fmt.Sprintf("\n\n[Truncated %s at limit (%d lines / 25 KiB). Use read(%q, offset=%d) to continue reading.]", uri, MaxMemoryIndexLines, uri, n)
 	})
 	return fmt.Sprintf("# %s (%s)\n%s", title, uri, strings.TrimRight(body, "\r\n")), nil
 }
@@ -214,11 +399,10 @@ func (m *Module) resolveBoundDir(ctx context.Context, sessionID, projectID strin
 	if !ws.Bound || !ws.DirReady || strings.TrimSpace(ws.Dir) == "" {
 		return "", nil
 	}
-	absDir, err := filepath.Abs(strings.TrimSpace(ws.Dir))
-	if err != nil {
-		return "", fmt.Errorf("resolve workspace dir: %w", err)
+	if !filepath.IsAbs(ws.Dir) {
+		return "", fmt.Errorf("%w: workspace dir must be an absolute path", ErrInvalidConfig)
 	}
-	return filepath.Clean(absDir), nil
+	return filepath.Clean(ws.Dir), nil
 }
 
 // ModuleOption returns a core.Option registering m as a Layer 1 ContextHook and declaring CapabilityModule.
