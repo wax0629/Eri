@@ -150,7 +150,7 @@
 | `current_step` | `integer` | 当前推进步骤序号（`>= 0`）。 |
 | `epoch` | `integer` | 单调递增租约代际（`>= 0`）。 |
 | `stop_reason` | `string` | 终止原因（`""` \| `"stop"` \| `"toolUse"` \| `"length"` \| `"aborted"` \| `"error"`）。 |
-| `error_message` | `string` | 失败或中止原因摘要，无错误时为 `""`。 |
+| `error_message` | `string` | 失败或中止原因摘要，无错误时为 `""`；当两级压缩无净收益或仍超模型硬上限触发熔断时，固定以 `context_exhausted:` 为前缀（终止本次 Run 且不锁死会话，引导 `/handoff`、`/fork` 或切大窗模型）。 |
 | `usage_total` | `object` | 5 桶汇总用量与三态计费：<br>• 遵循 Issue `#5 §3.2 #6`：任一调用缺少用量或单价时，`cost.status = "unknown"` 且 `cost.cost_usd = null`（绝不按 `0` 混算），`known_cost_usd` 保留已知小计；<br>• 已有用量但费用状态缺失时，保留 token、调用次数与已知小计，费用按未知处理。全零初始汇总返回精确零费用。<br>• 无主循环缓存拆分上报时，`main_cache_hit_rate` 固定为 `null`。 |
 | `metadata` | `object` | 扩展 JSON 对象，默认 `{}`，永不为 `null`。 |
 | `started_at` | `string \| null` | 开始运行时间（RFC 3339 UTC），未启动时为 `null`。 |

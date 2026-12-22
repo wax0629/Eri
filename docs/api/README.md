@@ -1,6 +1,6 @@
 # Eri HTTP / SSE API 通用契约
 
-本目录维护随代码版本同步演进的 Eri 对外 HTTP / SSE 接口契约（架构基线见 Issue `#5 §2.3 M5 / §3.2`，工程规范见 Issue `#6 §2.1`）。本文定义全站通用 HTTP 约定、错误信封、游标分页、快照水位线头、单连接 SSE 总纲以及基础探针与能力接口；各资源路由细则按模块展开于 [projects.md](./projects.md)、[workspace.md](./workspace.md)、[git.md](./git.md)、[tasks.md](./tasks.md)、[sessions.md](./sessions.md)、[runs.md](./runs.md)、[models.md](./models.md) 与 [events.md](./events.md)。
+本目录维护随代码版本同步演进的 Eri 对外 HTTP / SSE 接口契约（架构基线见 Issue `#5 §2.3 M5 / §3.2`，工程规范见 Issue `#6 §2.1`）。本文定义全站通用 HTTP 约定、错误信封、游标分页、快照水位线头、单连接 SSE 总纲以及基础探针与能力接口；各资源路由细则按模块展开于 [projects.md](./projects.md)、[workspace.md](./workspace.md)、[git.md](./git.md)、[tasks.md](./tasks.md)、[sessions.md](./sessions.md)、[runs.md](./runs.md)、[models.md](./models.md)、[telemetry.md](./telemetry.md) 与 [events.md](./events.md)。
 
 ---
 
@@ -37,9 +37,9 @@
 
 | 错误码 (`error.code`) | HTTP 状态 | 典型触发场景与域错误映射 |
 | :--- | :---: | :--- |
-| `invalid_input` | `400` | 查询/路径参数非法、空/畸形 JSON、未知字段、尾随 token、非法或过期分页 `marker`/`limit`；`store.ErrInvalidMarker`（`details.field = "marker"`）、`store.ErrInvalidInput`、`model.ErrInvalidModelConfig`、`model.ErrInvalidCredential`、`model.ErrInvalidEnvPlaceholder`、`model.ErrDiscoveryInvalidInput`、`core.ErrInvalidConfig`、`core.ErrModelRequired`、`core.ErrUnsupportedWireAPI`、`core.ErrInvalidEventType`、`core.ErrInvalidEventPayload`、`workspace.ErrIsDirectory`、`workspace.ErrNotDirectory`、`workspace.ErrBinaryFile`、`workspace.ErrCommandInvalid`（**优先于 `workspace.ErrInvalidInput` 匹配**）、`workspace.ErrInvalidInput`、`workspace.ErrInvalidConfig` |
+| `invalid_input` | `400` | 查询/路径参数非法、空/畸形 JSON、未知字段、尾随 token、非法或过期分页 `marker`/`limit`；`store.ErrInvalidMarker`（`details.field = "marker"`）、`store.ErrInvalidInput`、`model.ErrInvalidModelConfig`、`model.ErrInvalidCredential`、`model.ErrInvalidEnvPlaceholder`、`model.ErrDiscoveryInvalidInput`、`model.ErrProviderInvalidInput`、`core.ErrInvalidConfig`、`core.ErrModelRequired`、`core.ErrUnsupportedWireAPI`、`core.ErrInvalidEventType`、`core.ErrInvalidEventPayload`、`workspace.ErrIsDirectory`、`workspace.ErrNotDirectory`、`workspace.ErrBinaryFile`、`workspace.ErrCommandInvalid`（**优先于 `workspace.ErrInvalidInput` 匹配**）、`workspace.ErrInvalidInput`、`workspace.ErrInvalidConfig`、`context.ErrInvalidInput`、`context.ErrInvalidConfig`、`telemetry.ErrInvalidInput`、`telemetry.ErrInvalidConfig` |
 | `forbidden` | `403` | 非安全请求未通过跨站来源校验（`Sec-Fetch-Site` 非 `same-origin`/`none`，或缺少 `Sec-Fetch-Site` 时 `Origin` 非法/与请求 `Host` 不一致）；或工作区/Git Diff 路径逃逸：`workspace.ErrPathEscape`（`details.reason = "path_escape"`） |
-| `not_found` | `404` | `/api/*` 路径不存在（含未注入 `WithWorkspace` / `WithGit` / `WithProcesses` 时对应模块端点），或实体不存在：`workspace.ErrBindingNotFound`、`workspace.ErrTaskNotFound`（**均优先于 `store.ErrNotFound` 匹配**）、`workspace.ErrFileNotFound`、`store.ErrNotFound`、`model.ErrProviderNotFound`、`model.ErrModelNotFound`、`model.ErrAuthNotFound`、`model.ErrDiscoveryNotFound` |
+| `not_found` | `404` | `/api/*` 路径不存在（含未注入 `WithWorkspace` / `WithGit` / `WithProcesses` / `WithContext` / `WithTelemetry` 时对应模块端点），或实体不存在：`workspace.ErrBindingNotFound`、`workspace.ErrTaskNotFound`（**均优先于 `store.ErrNotFound` 匹配**）、`workspace.ErrFileNotFound`、`store.ErrNotFound`、`model.ErrProviderNotFound`、`model.ErrModelNotFound`、`model.ErrAuthNotFound`、`model.ErrDiscoveryNotFound`、`telemetry.ErrNotFound` |
 | `method_not_allowed` | `405` | 路径存在但 HTTP Method 不受支持（同时返回 `Allow` 响应头） |
 | `conflict` | `409` | 唯一约束/乐观锁版本冲突、未收齐步骤 Fork、歧义模型名、发现期间配置变更、会话已有专用工作区或工作区文件并发/编辑冲突：`store.ErrConflict`、`store.ErrIncompleteStep`、`model.ErrAmbiguousModel`、`model.ErrProviderModified`、`workspace.ErrSessionHasDedicatedWorkspace`、`workspace.ErrVersionConflict`、`workspace.ErrEditTargetNotFound`、`workspace.ErrEditTargetAmbiguous` |
 | `stale_epoch` | `409` | Run/Step 写入被单调租约 `epoch` 围栏拒绝：`store.ErrStaleEpoch`（**优先于 `store.ErrConflict` 匹配**） |
@@ -49,17 +49,18 @@
 | `task_not_running` | `409` | 对已结束的后台任务执行仅限运行中的操作（如写入 stdin）：`workspace.ErrTaskNotRunning` |
 | `request_too_large` | `413` | 请求体超过 `1 MiB` 限制（`details.max_bytes` 标明上限字节数） |
 | `unsupported_media_type` | `415` | 非安全请求携带非空 `Content-Type` 且媒体类型不是 `application/json`（如 `text/plain`、`application/x-www-form-urlencoded`、`multipart/form-data`） |
-| `auth_not_configured` | `422` | 本地 Provider 凭据为空或引用的 `${ENV_VAR}` 未设置：`model.ErrAuthNotConfigured`、`model.ErrMissingEnvVar` |
+| `auth_not_configured` | `422` | 本地 Provider 凭据为空、未配置 AuthStore 或引用的 `${ENV_VAR}` 未设置：`core.ErrAuthStoreRequired`、`model.ErrAuthNotConfigured`、`model.ErrMissingEnvVar` |
+| `context_exhausted` | `422` | 两级压缩无净收益或压缩后仍超过模型硬输入上限，触发熔断（引导 `/handoff`、`/fork` 或切换大窗模型）：`core.ErrContextExhausted` |
 | `workspace_unbound` | `422` | 项目或会话尚未绑定本机工作区目录：`workspace.ErrWorkspaceUnbound` |
 | `dedicated_workspace_missing` | `422` | 会话专用目录/Worktree 在本机磁盘缺失或不可访问（严禁回退至项目目录、草稿目录或 CWD，`#5 §3.2 #3` / `#148`）：`workspace.ErrDedicatedWorkspaceMissing`（**优先于 `workspace.ErrWorkspaceMissing` 匹配**） |
 | `workspace_missing` | `422` | 已绑定的本机工作区目录在磁盘缺失或不可访问：`workspace.ErrWorkspaceMissing` |
 | `file_too_large` | `422` | 工作区目标文件超过读写字节上限：`workspace.ErrFileTooLarge`（**优先于 `workspace.ErrInvalidInput` 匹配**） |
 | `not_git_repo` | `422` | 工作区目录不是可用的 Git 仓库（或尚无有效提交无法创建 Worktree）：`workspace.ErrNotGitRepo` |
 | `worktree_not_managed` | `422` | 会话无专用目录或当前目录不是位于 `<ERI_HOME>/worktrees/<session_id>/` 下的托管 Git Worktree：`workspace.ErrWorktreeNotManaged` |
-| `rate_limited` | `429` | 上游模型供应商限流（HTTP 429）：`model.ErrDiscoveryRateLimited` |
-| `upstream_error` | `502` | 上游供应商鉴权失败、非 2xx 错误、网络故障或响应畸形：`model.ErrDiscoveryAuth`（不与本地 `401` 混淆）、`model.ErrDiscoveryUpstream`、`model.ErrDiscoveryNetwork`、`model.ErrDiscoveryInvalidResponse` |
+| `rate_limited` | `429` | 上游模型供应商限流（HTTP 429）：`model.ErrDiscoveryRateLimited`、`model.ErrProviderRateLimited` |
+| `upstream_error` | `502` | 上游供应商鉴权失败、非 2xx 错误、网络/超时/流中断、响应畸形或交接摘要被截断/空返回：`model.ErrDiscoveryAuth`、`model.ErrProviderAuth`（不与本地 `401` 混淆）、`model.ErrDiscoveryUpstream`、`model.ErrProviderUpstream`、`model.ErrProviderBadRequest`、`model.ErrProviderTimeout`、`model.ErrDiscoveryNetwork`、`model.ErrProviderNetwork`、`model.ErrDiscoveryInvalidResponse`、`model.ErrStreamIdleTimeout`、`model.ErrProviderStream`、`core.ErrStreamClosedBeforeDone`、`core.ErrStreamError`、`model.ErrProviderCanceled` |
 | `git_unavailable` | `503` | 宿主机缺少或无法启动 `git` 可执行程序：`workspace.ErrGitUnavailable` |
-| `runtime_closed` | `503` | Runtime、EventBus、ProcessManager 或 SQLite Store 已关闭/正在停机：`core.ErrRuntimeClosed`、`core.ErrEventBusClosed`、`store.ErrClosed`、`workspace.ErrProcessManagerClosed` |
+| `runtime_closed` | `503` | Runtime、EventBus、ProcessManager、Telemetry Recorder 或 SQLite Store 已关闭/正在停机：`core.ErrRuntimeClosed`、`core.ErrEventBusClosed`、`store.ErrClosed`、`workspace.ErrProcessManagerClosed`、`telemetry.ErrRecorderClosed` |
 | `internal_error` | `500` | 未分类内部错误，固定返回安全消息 `"internal server error"` |
 
 ### 2.2 映射优先级与安全脱敏底线
@@ -186,11 +187,11 @@ Web 工作台每个页面仅维护 **1 条**全局 SSE 长连接（端点细节�
   {
     "version": "0.0.0-dev",
     "webui_embedded": false,
-    "modules": ["core", "pkg/modules/reliability", "pkg/modules/web", "pkg/modules/workspace"],
+    "modules": ["core", "pkg/modules/context", "pkg/modules/reliability", "pkg/modules/telemetry", "pkg/modules/web", "pkg/modules/workspace"],
     "packs": []
   }
   ```
   * `version` (`string`)：运行时版本号。
   * `webui_embedded` (`boolean`)：是否以 `-tags embedweb` 打包内置 Web 工作台。
-  * `modules` (`string[]`)：当前已装配的后端模块名列表（按字典序排列，至少包含 `"core"`；标准 `eri serve` 默认包含 `"core"`、`"pkg/modules/reliability"`、`"pkg/modules/web"` 与 `"pkg/modules/workspace"`）。
+  * `modules` (`string[]`)：当前已装配的后端模块名列表（按字典序排列，至少包含 `"core"`；标准 `eri serve` 默认包含 `"core"`、`"pkg/modules/context"`、`"pkg/modules/reliability"`、`"pkg/modules/telemetry"`、`"pkg/modules/web"` 与 `"pkg/modules/workspace"`）。
   * `packs` (`string[]`)：当前已装配的扩展 Pack 列表（无扩展时为 `[]`，永不为 `null`）。

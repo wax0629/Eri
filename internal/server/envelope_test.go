@@ -13,6 +13,8 @@ import (
 	"github.com/wax0629/eri/pkg/core"
 	"github.com/wax0629/eri/pkg/core/model"
 	"github.com/wax0629/eri/pkg/core/store"
+	ctxmod "github.com/wax0629/eri/pkg/modules/context"
+	"github.com/wax0629/eri/pkg/modules/telemetry"
 	"github.com/wax0629/eri/pkg/modules/workspace"
 )
 
@@ -125,6 +127,26 @@ func TestWriteAPIErrorDomainMapping(t *testing.T) {
 		{"workspace.ErrTaskNotFound precedes store.ErrNotFound", wrap(workspace.ErrTaskNotFound), http.StatusNotFound, ErrCodeNotFound},
 		{"workspace.ErrTaskNotRunning", wrap(workspace.ErrTaskNotRunning), http.StatusConflict, ErrCodeTaskNotRunning},
 		{"workspace.ErrProcessManagerClosed", wrap(workspace.ErrProcessManagerClosed), http.StatusServiceUnavailable, ErrCodeRuntimeClosed},
+		{"core.ErrContextExhausted", wrap(core.ErrContextExhausted), http.StatusUnprocessableEntity, ErrCodeContextExhausted},
+		{"core.ErrAuthStoreRequired", wrap(core.ErrAuthStoreRequired), http.StatusUnprocessableEntity, ErrCodeAuthNotConfigured},
+		{"context.ErrInvalidInput", wrap(ctxmod.ErrInvalidInput), http.StatusBadRequest, ErrCodeInvalidInput},
+		{"context.ErrInvalidConfig", wrap(ctxmod.ErrInvalidConfig), http.StatusBadRequest, ErrCodeInvalidInput},
+		{"telemetry.ErrInvalidInput", wrap(telemetry.ErrInvalidInput), http.StatusBadRequest, ErrCodeInvalidInput},
+		{"telemetry.ErrInvalidConfig", wrap(telemetry.ErrInvalidConfig), http.StatusBadRequest, ErrCodeInvalidInput},
+		{"telemetry.ErrNotFound", wrap(telemetry.ErrNotFound), http.StatusNotFound, ErrCodeNotFound},
+		{"telemetry.ErrRecorderClosed", wrap(telemetry.ErrRecorderClosed), http.StatusServiceUnavailable, ErrCodeRuntimeClosed},
+		{"model.ErrProviderRateLimited", wrap(model.ErrProviderRateLimited), http.StatusTooManyRequests, ErrCodeRateLimited},
+		{"model.ErrProviderInvalidInput", wrap(model.ErrProviderInvalidInput), http.StatusBadRequest, ErrCodeInvalidInput},
+		{"model.ErrProviderAuth", wrap(model.ErrProviderAuth), http.StatusBadGateway, ErrCodeUpstreamError},
+		{"model.ErrProviderUpstream", wrap(model.ErrProviderUpstream), http.StatusBadGateway, ErrCodeUpstreamError},
+		{"model.ErrProviderBadRequest", wrap(model.ErrProviderBadRequest), http.StatusBadGateway, ErrCodeUpstreamError},
+		{"model.ErrProviderTimeout", wrap(model.ErrProviderTimeout), http.StatusBadGateway, ErrCodeUpstreamError},
+		{"model.ErrProviderNetwork", wrap(model.ErrProviderNetwork), http.StatusBadGateway, ErrCodeUpstreamError},
+		{"model.ErrStreamIdleTimeout", wrap(model.ErrStreamIdleTimeout), http.StatusBadGateway, ErrCodeUpstreamError},
+		{"model.ErrProviderStream", wrap(model.ErrProviderStream), http.StatusBadGateway, ErrCodeUpstreamError},
+		{"core.ErrStreamClosedBeforeDone", wrap(core.ErrStreamClosedBeforeDone), http.StatusBadGateway, ErrCodeUpstreamError},
+		{"core.ErrStreamError", wrap(core.ErrStreamError), http.StatusBadGateway, ErrCodeUpstreamError},
+		{"model.ErrProviderCanceled", wrap(model.ErrProviderCanceled), http.StatusBadGateway, ErrCodeUpstreamError},
 
 		{"unknown error", errors.New("sqlite internal stack trace"), http.StatusInternalServerError, ErrCodeInternalError},
 		{"nil error", nil, http.StatusInternalServerError, ErrCodeInternalError},

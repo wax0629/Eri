@@ -444,6 +444,9 @@ func validateCreateSessionRequest(req createSessionRequest) error {
 		if err := validateMetadataObject(req.Metadata.value); err != nil {
 			return err
 		}
+		if err := rejectReservedSessionMetadataKeys(req.Metadata.value); err != nil {
+			return err
+		}
 	}
 	if req.ActiveModel.value != "" {
 		return validateModelRefSyntax(req.ActiveModel.value)
@@ -557,7 +560,11 @@ func applySessionPatch(rt *core.Runtime, cur store.Session, req patchSessionRequ
 		}
 	}
 	if req.Metadata.set {
-		next.Metadata = req.Metadata.value
+		merged, err := mergeProtectedSessionMetadata(cur.Metadata, req.Metadata.value)
+		if err != nil {
+			return store.Session{}, err
+		}
+		next.Metadata = merged
 	}
 	return next, nil
 }

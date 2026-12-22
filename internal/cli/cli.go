@@ -141,6 +141,8 @@ func runServe(ctx context.Context, args []string, stdout, stderr io.Writer) (cod
 		server.WithWorkspace(host.Workspace),
 		server.WithProcesses(host.Processes),
 		server.WithGit(host.Git),
+		server.WithContext(host.Context),
+		server.WithTelemetry(host.Telemetry),
 	)
 	if err != nil {
 		_, _ = fmt.Fprintf(stderr, "init server failed: %v\n", err)
