@@ -15,6 +15,8 @@ import (
 	"github.com/wax0629/eri/pkg/core"
 	"github.com/wax0629/eri/pkg/core/model"
 	"github.com/wax0629/eri/pkg/core/store"
+	ctxmod "github.com/wax0629/eri/pkg/modules/context"
+	"github.com/wax0629/eri/pkg/modules/telemetry"
 	"github.com/wax0629/eri/pkg/modules/workspace"
 )
 
@@ -56,6 +58,7 @@ const (
 	ErrCodeWorktreeExists            = "worktree_exists"
 	ErrCodeWorktreeNotManaged        = "worktree_not_managed"
 	ErrCodeTaskNotRunning            = "task_not_running"
+	ErrCodeContextExhausted          = "context_exhausted"
 	ErrCodeRateLimited               = "rate_limited"
 	ErrCodeUpstreamError             = "upstream_error"
 	ErrCodeRuntimeClosed             = "runtime_closed"
@@ -127,8 +130,11 @@ var domainErrorRules = []domainErrorRule{
 	{core.ErrEventBusClosed, http.StatusServiceUnavailable, ErrCodeRuntimeClosed, "runtime is closed"},
 	{store.ErrClosed, http.StatusServiceUnavailable, ErrCodeRuntimeClosed, "runtime is closed"},
 	{workspace.ErrProcessManagerClosed, http.StatusServiceUnavailable, ErrCodeRuntimeClosed, "runtime is closed"},
+	{telemetry.ErrRecorderClosed, http.StatusServiceUnavailable, ErrCodeRuntimeClosed, "runtime is closed"},
 	{workspace.ErrGitUnavailable, http.StatusServiceUnavailable, ErrCodeGitUnavailable, "git executable is unavailable on this host"},
 
+	{core.ErrContextExhausted, http.StatusUnprocessableEntity, ErrCodeContextExhausted, "context window exhausted; start a handoff, fork, or switch to a larger model"},
+	{core.ErrAuthStoreRequired, http.StatusUnprocessableEntity, ErrCodeAuthNotConfigured, "authentication store is not configured"},
 	{model.ErrAuthNotConfigured, http.StatusUnprocessableEntity, ErrCodeAuthNotConfigured, "authentication credential is not configured"},
 	{model.ErrMissingEnvVar, http.StatusUnprocessableEntity, ErrCodeAuthNotConfigured, "required environment variable is not set"},
 
@@ -150,13 +156,23 @@ var domainErrorRules = []domainErrorRule{
 	{model.ErrModelNotFound, http.StatusNotFound, ErrCodeNotFound, "model not found"},
 	{model.ErrAuthNotFound, http.StatusNotFound, ErrCodeNotFound, "authentication credential not found"},
 	{model.ErrDiscoveryNotFound, http.StatusNotFound, ErrCodeNotFound, "upstream models endpoint not found"},
+	{telemetry.ErrNotFound, http.StatusNotFound, ErrCodeNotFound, "telemetry record not found"},
 
 	{model.ErrDiscoveryRateLimited, http.StatusTooManyRequests, ErrCodeRateLimited, "upstream provider rate limited"},
+	{model.ErrProviderRateLimited, http.StatusTooManyRequests, ErrCodeRateLimited, "upstream provider rate limited"},
 	{model.ErrDiscoveryInvalidInput, http.StatusBadRequest, ErrCodeInvalidInput, "invalid model discovery input"},
+	{model.ErrProviderInvalidInput, http.StatusBadRequest, ErrCodeInvalidInput, "invalid provider request"},
 	{model.ErrDiscoveryAuth, http.StatusBadGateway, ErrCodeUpstreamError, "upstream provider authentication failed"},
+	{model.ErrProviderAuth, http.StatusBadGateway, ErrCodeUpstreamError, "upstream provider authentication failed"},
 	{model.ErrDiscoveryUpstream, http.StatusBadGateway, ErrCodeUpstreamError, "upstream provider returned an error"},
+	{model.ErrProviderUpstream, http.StatusBadGateway, ErrCodeUpstreamError, "upstream provider returned an error"},
+	{model.ErrProviderBadRequest, http.StatusBadGateway, ErrCodeUpstreamError, "upstream provider rejected request"},
+	{model.ErrProviderTimeout, http.StatusBadGateway, ErrCodeUpstreamError, "upstream provider request timed out"},
 	{model.ErrDiscoveryNetwork, http.StatusBadGateway, ErrCodeUpstreamError, "upstream provider network error"},
+	{model.ErrProviderNetwork, http.StatusBadGateway, ErrCodeUpstreamError, "upstream provider network error"},
 	{model.ErrDiscoveryInvalidResponse, http.StatusBadGateway, ErrCodeUpstreamError, "upstream provider returned an invalid response"},
+	{model.ErrProviderStream, http.StatusBadGateway, ErrCodeUpstreamError, "upstream provider stream error"},
+	{model.ErrProviderCanceled, http.StatusBadGateway, ErrCodeUpstreamError, "upstream provider request canceled"},
 
 	{workspace.ErrWorktreeDirty, http.StatusConflict, ErrCodeWorktreeDirty, "git worktree has uncommitted or untracked changes"},
 	{workspace.ErrWorktreeExists, http.StatusConflict, ErrCodeWorktreeExists, "git worktree or branch already exists"},
@@ -182,6 +198,10 @@ var domainErrorRules = []domainErrorRule{
 	{workspace.ErrCommandInvalid, http.StatusBadRequest, ErrCodeInvalidInput, "invalid command request"},
 	{workspace.ErrInvalidInput, http.StatusBadRequest, ErrCodeInvalidInput, "invalid workspace input"},
 	{workspace.ErrInvalidConfig, http.StatusBadRequest, ErrCodeInvalidInput, "invalid workspace configuration"},
+	{ctxmod.ErrInvalidInput, http.StatusBadRequest, ErrCodeInvalidInput, "invalid context input"},
+	{ctxmod.ErrInvalidConfig, http.StatusBadRequest, ErrCodeInvalidInput, "invalid context configuration"},
+	{telemetry.ErrInvalidInput, http.StatusBadRequest, ErrCodeInvalidInput, "invalid telemetry input"},
+	{telemetry.ErrInvalidConfig, http.StatusBadRequest, ErrCodeInvalidInput, "invalid telemetry configuration"},
 }
 
 func mapDomainError(err error) APIError {

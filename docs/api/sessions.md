@@ -17,6 +17,8 @@
 | `DELETE /api/sessions/{session_id}` | 永久删除会话（级联清理运行/消息，保留已分叉子会话） | `204 No Content` | `session.updated` (`action: "deleted"`) |
 | `GET /api/sessions/{session_id}/messages` | 按 `seq ASC` 游标分页读取历史消息 | `200 OK` | — |
 | `POST /api/sessions/{session_id}/fork` | 按 `(run_id, step_no)` 或 `up_to_seq` 精确分叉子会话 | `201 Created` | `session.updated` (`action: "forked"`) |
+| `POST /api/sessions/{session_id}/compact` | 手动触发二级 6 段锚定上下文压缩（需注入 `WithContext`） | `200 OK` | — |
+| `POST /api/sessions/{session_id}/handoff` | 生成交接摘要并创建独立续接子会话（需注入 `WithContext`） | `201 Created` | `session.updated` (`action: "created"`)、`message.appended` |
 
 ---
 
@@ -100,7 +102,8 @@
   * 系统为兼容 LLM 协议而自动合成落库的 `role = "user"` 消息固定携带 `"synthetic": true`（布尔值）与 `"source"` 枚举字符串：
     * `"completion_check"`：`CompletionChecker` 在 `BeforeRunEnd` 注入的同 Run 完成性复核提示；
     * `"loop_hook"`：未声明特定 `source` 的通用 `BeforeRunEnd` 钩子续跑提示；
-    * `"length_continue"`：`StopReasonLength` 文本截断后的自动续写提示。
+    * `"length_continue"`：`StopReasonLength` 文本截断后的自动续写提示；
+    * `"handoff"`：`POST /api/sessions/{session_id}/handoff` 写入新会话首条消息的跨会话交接摘要（同时携带 `"parent_session_id": "<原会话ID>"`）。
   * 真人用户输入与 `Steer` 插话绝不设置 `"synthetic": true`，也绝不使用上述内部 `source` 枚举值，供工作台前端区分气泡渲染/Fork 边界及上下文压缩摘要识别真实用户指令。
   * **历史兼容边界**：上述标记仅对升级到本契约后新落库的消息保证；受不可变消息历史约束（Issue `#5`），旧版本已落库的既有合成消息仍保持 `{}`（含经由 `Fork` 复制的历史行），因此历史消息缺少 `synthetic` 字段不能作为真人输入的绝对证明。
 
@@ -324,6 +327,9 @@ X-Eri-Snapshot-Seq: 1
 
 > 请求体 `{}`（既未指定 `(run_id, step_no)` 也未指定 `up_to_seq`）或同时传入 `run_id` 与 `up_to_seq`（含 `up_to_seq: 0`）均返回 `400 invalid_input`。
 
+#### 跨压缩精确分叉（`context.ForkHook`）
+装配 `pkg/modules/context` 后，`ForkSession` 在同一 SQLite 事务内触发 `context.ForkHook`：将子会话的一级遮蔽水位线钳位为 `min(parent.masked_up_to_seq, up_to_seq)`，并仅复制 `up_to_seq <= fork_up_to_seq` 的有效锚定压缩记录，保证压缩前、两次压缩之间与压缩后三类位置分叉均零泄露后续摘要或过界遮蔽水位线。
+
 #### 半残步骤 Fork 拒绝契约（`#89` 决议）
 为保证分叉后的子会话历史永远处于可继续推理的自洽边界，底层 `store.ResolveForkSeq` / `store.ForkSession` 会校验截断边界 `<= up_to_seq` 内不存在未终结的 `actions`（`state NOT IN ('ACCEPTED', 'BLOCKED')`）且不存在未配对 `tool_result` 的 `tool_use` 块：
 * 若按 `(run_id, step_no)` 分叉的 Step 仍处于 `tool_use` 未收齐 `tool_result` 的中间态，或显式 `up_to_seq` 恰好切开了一条 `assistant(tool_use)` 与其配对 `tool_result` 消息，服务端统一将 `store.ErrIncompleteStep` 映射为 **`409 conflict`** 并拒绝创建子会话（同时不广播 `session.updated`）。
@@ -351,13 +357,76 @@ X-Eri-Snapshot-Seq: 1
 
 ---
 
+### 3.8 `POST /api/sessions/{session_id}/compact` — 手动触发二级上下文压缩
+
+需通过 `server.WithContext(eng)` 装配 `pkg/modules/context`（标准 `eri serve` 默认装配；未装配时返回 `404 not_found`）。在会话无活跃 Run 时，调用会话当前生效模型（`purpose = "compaction"`、`thinking = off`）执行手动二级 6 段锚定摘要压缩，只读投影历史消息而不改写不可变 `messages` 表。
+
+#### 请求体（可选空体或 JSON 对象）
+* `instructions`（可选 `string`）：附加摘要指导说明；传 `null` 或未知字段返回 `400 invalid_input`。
+* 会话存在 `queued`/`running` 状态 Run 时返回 **`409 conflict`**；会话不存在返回 `404 not_found`。
+
+#### 响应（`200 OK`）
+* **无可压历史**（空会话或保护尾内无可压段，零模型调用）：
+  ```json
+  {"compacted": false, "reason": "nothing_to_compact"}
+  ```
+* **压缩成功**：返回 `compacted: true`、`compaction`（落盘锚定摘要记录，含 `id`/`up_to_seq`/`summary_text`/`metadata` 等）、`before_tokens`、`after_tokens`、`usage` 与 `cost`（遵守 `cost_usd == null` 不变量）。若摘要模型输出无净收益（`reason: "no_net_gain"`），返回 `compacted: false` 且不推进压缩锚点。
+
+---
+
+### 3.9 `POST /api/sessions/{session_id}/handoff` — 生成交接摘要并创建独立新会话
+
+需通过 `server.WithContext(eng)` 装配 `pkg/modules/context`（未装配时返回 `404 not_found`）。在不修改原会话消息与磁盘文件的前提下，以 `purpose = "handoff"`、`thinking = off` 生成自包含交接摘要并创建新会话。
+
+#### 请求体（可选空体或 JSON 对象）
+| 字段 | 必填 | 类型 | 说明 |
+| :--- | :---: | :--- | :--- |
+| `title` | 否 | `string` | 覆盖新会话标题；省略或 `""` 继承原会话标题（不可传 `null`） |
+| `active_model` | 否 | `string` | 覆盖新会话模型（按 §3.1 规则校验归一化）；省略或 `""` 继承原会话模型 |
+| `thinking_level` | 否 | `string` | 覆盖新会话思考强度；省略继承原会话，传 `""` 重置为跟随模型默认 |
+| `instructions` | 否 | `string` | 附加交接重点指示（不可传 `null`） |
+
+#### 继承与落库语义
+* 会话存在活跃 Run 返回 **`409 conflict`**；原会话无任何历史消息或压缩摘要可交接返回 **`400 invalid_input`**。
+* 新会话继承原会话 `project_id`、`active_model`（可覆写）、`thinking_level`（可覆写）与本地工作区目录绑定（原会话有专用目录绑定时显式复制到新会话；项目级默认已由 `project_id` 继承；专用目录在磁盘缺失时提前返回 `422 dedicated_workspace_missing`），并设置 `parent_session_id = 原会话 ID`、`forked_up_to_seq = 0`，同时在 `metadata` 中记录受控的 `handoff_parent_session_id` 与 `handoff_up_to_seq` 以支持新会话通过 `read(blob://...)` 跨交接安全回读原会话既有 Action 原文。
+* 交接摘要作为新会话首条消息落库：`role = "user"`、`metadata = {"synthetic": true, "source": "handoff", "parent_session_id": "<原会话ID>"}`，并广播 `session.updated`（`action: "created"`）与 `message.appended`。
+
+#### 成功响应示例（`201 Created`）
+```json
+{
+  "session": {
+    "id": "ses_019b1234567890abcdef8888",
+    "project_id": "prj_019b1234567890abcdef1234",
+    "parent_session_id": "ses_019b1234567890abcdef1234",
+    "forked_up_to_seq": 0,
+    "title": "交接续跑",
+    "active_model": "openai/gpt-5",
+    "thinking_level": "",
+    "paused": false,
+    "archived_at": null,
+    "version": 1,
+    "metadata": {"handoff_parent_session_id": "ses_019b1234567890abcdef1234", "handoff_up_to_seq": 12},
+    "created_at": "2026-12-11T04:10:00.000000000Z",
+    "updated_at": "2026-12-11T04:10:00.000000000Z"
+  },
+  "handoff_summary": "## 1. Current Goal & Active User Statements\n...",
+  "usage": {"uncached_input_tokens": 1200, "cache_read_tokens": 0, "cache_write_tokens": 0, "output_tokens": 300, "reasoning_tokens": 0, "has_cache_breakdown": false},
+  "cost": {"cost_usd": null, "status": "unknown"}
+}
+```
+
+---
+
 ## 4. 错误码映射汇总
 
 | HTTP 状态 | `error.code` | 典型触发原因 |
 | :---: | :--- | :--- |
-| `400` | `invalid_input` | 畸形 JSON、未知字段、非法路径/分页参数、缺失或非法 `version`、空更新体、非法 `metadata`、不存在的 `project_id`、`active_model` 语法非法、非法 `thinking_level`、非法 `fork` 参数组合 |
-| `404` | `not_found` | `session_id` 不存在、跨会话或不存在的 `run_id` / 该 Run 截至目标 `step_no` 没有消息、显式指定的 `active_model` 未在 `models.json` 配置 |
+| `400` | `invalid_input` | 畸形 JSON、未知字段、非法路径/分页参数、缺失或非法 `version`、空更新体、非法 `metadata`、不存在的 `project_id`、`active_model` 语法非法、非法 `thinking_level`、非法 `fork`/`compact`/`handoff` 参数、空会话执行 `handoff` |
+| `404` | `not_found` | `session_id` 不存在、未装配 `WithContext` 时访问 `/compact` 或 `/handoff`、跨会话或不存在的 `run_id` / 目标 `step_no` 无消息、显式 `active_model` 未配置 |
 | `405` | `method_not_allowed` | 路径匹配但 HTTP 方法不支持 |
-| `409` | `conflict` | `PATCH` 乐观锁 `version` 过期或并发写冲突；`POST /fork` 命中未收齐 `tool_result` 或切分 `tool_use`/`tool_result` 的半残步骤（`store.ErrIncompleteStep`）；裸模型名在多个 Provider 下歧义 |
+| `409` | `conflict` | `PATCH` 乐观锁 `version` 过期；`POST /fork` 命中半残步骤（`store.ErrIncompleteStep`）；`POST /compact` 或 `POST /handoff` 时目标会话存在活跃 Run；裸模型名在多个 Provider 下歧义 |
 | `413` | `request_too_large` | 请求体超过 `1 MiB` |
+| `422` | `auth_not_configured` / `dedicated_workspace_missing` / `context_exhausted` | 摘要模型本地凭据未配置；`handoff` 源会话专用工作区在磁盘缺失；上下文超限熔断（`core.ErrContextExhausted`） |
+| `429` | `rate_limited` | 摘要模型上游供应商限流 |
+| `502` | `upstream_error` | 摘要模型上游鉴权失败、非 2xx 错误、网络或流错误 |
 | `503` | `runtime_closed` | Runtime 或 SQLite Store 已关闭 |

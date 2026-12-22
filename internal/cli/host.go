@@ -7,15 +7,22 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"maps"
 	"net/http"
+	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/wax0629/eri/pkg/core"
+	"github.com/wax0629/eri/pkg/core/model"
 	"github.com/wax0629/eri/pkg/core/store"
+	ctxmod "github.com/wax0629/eri/pkg/modules/context"
 	"github.com/wax0629/eri/pkg/modules/reliability"
+	"github.com/wax0629/eri/pkg/modules/telemetry"
 	"github.com/wax0629/eri/pkg/modules/web"
 	"github.com/wax0629/eri/pkg/modules/workspace"
 	"github.com/wax0629/eri/pkg/tools"
@@ -65,11 +72,12 @@ type HostOptions struct {
 	GitOptions       []workspace.GitOption
 	CompletionConfig reliability.CompletionConfig
 	WatchdogConfig   reliability.WatchdogConfig
+	ContextConfig    ctxmod.Config
+	TelemetryOptions []telemetry.RecorderOption
 }
 
 // HostRuntime bundles the assembled Eri microkernel Runtime, the host-owned SQLite Store
-// shared between pkg/core, pkg/modules/workspace, and pkg/modules/reliability, and the native
-// workspace/process/git/web/reliability modules.
+// shared across core and native modules, and the wired native modules.
 //
 // Because core.Runtime.Shutdown/Close never closes a caller-injected store (core.WithStore),
 // callers MUST close HostRuntime via Shutdown or Close so the host-owned store closes strictly
@@ -83,6 +91,8 @@ type HostRuntime struct {
 	Web        *web.Client
 	Completion *reliability.CompletionChecker
 	Watchdog   *reliability.Watchdog
+	Context    *ctxmod.Engine
+	Telemetry  *telemetry.Recorder
 
 	closeStoreOnce sync.Once
 	closeStoreErr  error
@@ -123,6 +133,8 @@ func NewHostRuntimeWithOptions(homeDir string, hostOpts HostOptions, extraOpts .
 		procMgr   *workspace.ProcessManager
 		webClient *web.Client
 		watchdog  *reliability.Watchdog
+		ctxEngine *ctxmod.Engine
+		telRec    *telemetry.Recorder
 		ownedWeb  bool
 		success   bool
 	)
@@ -131,6 +143,12 @@ func NewHostRuntimeWithOptions(homeDir string, hostOpts HostOptions, extraOpts .
 			return
 		}
 		_ = wakeupBridge.Stop(context.Background())
+		if telRec != nil {
+			_ = telRec.Close(context.Background())
+		}
+		if ctxEngine != nil {
+			_ = ctxEngine.Close(context.Background())
+		}
 		if watchdog != nil {
 			_ = watchdog.Close(context.Background())
 		}
@@ -198,10 +216,30 @@ func NewHostRuntimeWithOptions(homeDir string, hostOpts HostOptions, extraOpts .
 		return nil, fmt.Errorf("init watchdog: %w", err)
 	}
 
+	ctxCfg := hostOpts.ContextConfig
+	if ctxCfg.Store == nil {
+		ctxCfg.Store = st
+	}
+	ctxEngine, err = ctxmod.NewEngine(ctxCfg)
+	if err != nil {
+		return nil, fmt.Errorf("init context engine: %w", err)
+	}
+
+	telOpts := make([]telemetry.RecorderOption, 0, 1+len(hostOpts.TelemetryOptions))
+	if startupSecrets := loadInitialAuthSecrets(absHome); len(startupSecrets) > 0 {
+		telOpts = append(telOpts, telemetry.WithRedactedSecrets(startupSecrets...))
+	}
+	telOpts = append(telOpts, hostOpts.TelemetryOptions...)
+	telRec, err = telemetry.NewRecorder(st, telOpts...)
+	if err != nil {
+		return nil, fmt.Errorf("init telemetry recorder: %w", err)
+	}
+	wireObs := &telemetryWireObserver{recorder: telRec}
+
 	wsAdapter := newWorkspaceToolsAdapter(wsMgr)
 	procAdapter := newProcessToolsAdapter(procMgr, st)
 	webAdapter := newWebToolsAdapter(webClient)
-	blobsReader := tools.NewFSBlobReader(filepath.Join(absHome, "blobs"))
+	blobsReader := tools.NewUnifiedBlobReader(st, filepath.Join(absHome, "blobs"))
 	abortReaper := newRunAbortReaper(procMgr)
 
 	baseOpts := []core.Option{
@@ -216,6 +254,11 @@ func NewHostRuntimeWithOptions(homeDir string, hostOpts HostOptions, extraOpts .
 			Completion: completionChecker,
 			Watchdog:   watchdog,
 		}),
+		// Context must register after workspace/web/reliability so its ContextHook observes
+		// their Layer 1/4 contributions before estimating context budget.
+		ctxmod.ModuleOption(ctxEngine),
+		telemetry.ModuleOption(telRec),
+		core.WithWireObservers(wireObs),
 		core.WithCapability(core.CapabilityRegistration{
 			Close: abortReaper.Stop,
 		}),
@@ -244,6 +287,7 @@ func NewHostRuntimeWithOptions(homeDir string, hostOpts HostOptions, extraOpts .
 	if err != nil {
 		return nil, err
 	}
+	wireObs.auth.Store(rt.Auth())
 	wakeupBridge.Attach(rt)
 	if err := abortReaper.Start(rt); err != nil {
 		_ = rt.Close()
@@ -260,6 +304,8 @@ func NewHostRuntimeWithOptions(homeDir string, hostOpts HostOptions, extraOpts .
 		Web:        webClient,
 		Completion: completionChecker,
 		Watchdog:   watchdog,
+		Context:    ctxEngine,
+		Telemetry:  telRec,
 	}, nil
 }
 
@@ -284,6 +330,12 @@ func (h *HostRuntime) Shutdown(ctx context.Context) error {
 		}
 		if h.Watchdog != nil {
 			errs = append(errs, h.Watchdog.Close(ctx))
+		}
+		if h.Context != nil {
+			errs = append(errs, h.Context.Close(ctx))
+		}
+		if h.Telemetry != nil {
+			errs = append(errs, h.Telemetry.Close(ctx))
 		}
 		errs = append(errs, h.closeStore())
 		return errors.Join(errs...)
@@ -1366,4 +1418,150 @@ func toTaskCompletionEvent(snap workspace.TaskSnapshot) core.TaskCompletionEvent
 		Error:       snap.Error,
 		FinishedAt:  cloneTimePtr(snap.FinishedAt),
 	}
+}
+
+const telemetryRecordTimeout = 5 * time.Second
+
+type telemetryWireObserver struct {
+	recorder *telemetry.Recorder
+	auth     atomic.Pointer[model.AuthStore]
+}
+
+func (o *telemetryWireObserver) ObserveWireRequest(ctx context.Context, ev model.WireRequestEvent) {
+	if o == nil || o.recorder == nil {
+		return
+	}
+	meta := maps.Clone(ev.Metadata)
+	sessionID, runID := strings.TrimSpace(meta[model.MetadataKeySessionID]), strings.TrimSpace(meta[model.MetadataKeyRunID])
+	stepNo := 0
+	if n, err := strconv.Atoi(strings.TrimSpace(meta[model.MetadataKeyStepNo])); err == nil && n >= 0 {
+		stepNo = n
+	}
+	hints := layerHintsFromWireEvent(ev)
+	delete(meta, model.MetadataKeyLayerMap)
+
+	baseCtx := context.Background()
+	if ctx != nil {
+		baseCtx = context.WithoutCancel(ctx)
+	}
+	obsCtx, cancel := context.WithTimeout(baseCtx, telemetryRecordTimeout)
+	defer cancel()
+
+	if _, err := o.recorder.RecordWireCall(obsCtx, telemetry.WireCallInput{
+		SessionID: sessionID, RunID: runID, StepNo: stepNo,
+		Purpose:        cmp.Or(strings.TrimSpace(string(ev.Purpose)), strings.TrimSpace(meta[model.MetadataKeyPurpose])),
+		Attempt:        ev.Attempt,
+		Provider:       ev.Provider,
+		WireAPI:        ev.WireAPI,
+		Model:          ev.Model,
+		Method:         ev.Method,
+		URL:            ev.URL,
+		Headers:        telemetry.HeadersFromMap(ev.Headers),
+		Body:           ev.Body,
+		Metadata:       meta,
+		RedactedFields: ev.Redactions,
+		LayerHints:     hints,
+		Secrets:        collectAuthSecrets(o.auth.Load()),
+		CreatedAt:      ev.Timestamp,
+	}); err != nil && !errors.Is(err, telemetry.ErrRecorderClosed) {
+		slog.Warn("telemetry record wire call failed", "session_id", sessionID, "run_id", runID, "error", err)
+	}
+}
+
+func loadInitialAuthSecrets(homeDir string) []string {
+	authPath := filepath.Join(homeDir, "auth.json")
+	if info, err := os.Lstat(authPath); err != nil || info.IsDir() {
+		return nil
+	}
+	authStore, err := model.OpenAuthStore(authPath)
+	if err != nil {
+		return nil
+	}
+	return collectAuthSecrets(authStore)
+}
+
+func collectAuthSecrets(auth *model.AuthStore) []string {
+	if auth == nil {
+		return nil
+	}
+	var secrets []string
+	for _, v := range auth.Views() {
+		if res, err := auth.Resolve(v.Provider); err == nil && res.Secret != "" {
+			secrets = append(secrets, res.Secret)
+		}
+	}
+	return secrets
+}
+
+func layerHintsFromWireEvent(ev model.WireRequestEvent) *telemetry.LayerHints {
+	var spans []model.MessageLayerSpan
+	if err := json.Unmarshal([]byte(ev.Metadata[model.MetadataKeyLayerMap]), &spans); err != nil || len(spans) == 0 {
+		return nil
+	}
+	var hints telemetry.LayerHints
+	addIdx := func(layer, idx int) {
+		switch layer {
+		case 2:
+			hints.SummaryIndexes = append(hints.SummaryIndexes, idx)
+		case 4:
+			hints.DynamicTailIndexes = append(hints.DynamicTailIndexes, idx)
+		}
+	}
+	switch ev.WireAPI {
+	case model.WireAPIAnthropicMessages, model.WireAPIGoogleGemini:
+		wireIdx, partIdx, prevRole := -1, 0, ""
+		for _, sp := range spans {
+			role := "user"
+			if sp.Role == model.RoleAssistant {
+				role = "assistant"
+			}
+			if role != prevRole {
+				wireIdx, partIdx, prevRole = wireIdx+1, 0, role
+			}
+			for range max(1, sp.BlockCount) {
+				ref := telemetry.SubBlockRef{MessageIndex: wireIdx, PartIndex: partIdx}
+				switch sp.Layer {
+				case 2:
+					hints.SummarySubBlocks = append(hints.SummarySubBlocks, ref)
+				case 4:
+					hints.DynamicTailSubBlocks = append(hints.DynamicTailSubBlocks, ref)
+				}
+				partIdx++
+			}
+		}
+	case model.WireAPIOpenAICompletions:
+		wireIdx := 0
+		var body struct {
+			Messages []struct{ Role string } `json:"messages"`
+		}
+		if json.Unmarshal(ev.Body, &body) == nil && len(body.Messages) > 0 && (body.Messages[0].Role == "system" || body.Messages[0].Role == "developer") {
+			wireIdx = 1
+		}
+		for _, sp := range spans {
+			addIdx(sp.Layer, wireIdx)
+			wireIdx++
+			if sp.Role == model.RoleToolResult && sp.BlockCount > 1 {
+				wireIdx += sp.BlockCount - 1
+			}
+		}
+	default:
+		var inputBody struct {
+			Input []json.RawMessage `json:"input"`
+		}
+		inputLen := 0
+		if ev.WireAPI == model.WireAPIOpenAIResponses && json.Unmarshal(ev.Body, &inputBody) == nil {
+			inputLen = len(inputBody.Input)
+		}
+		for _, sp := range spans {
+			idx := sp.Index
+			if sp.Layer == 4 && inputLen > 0 {
+				idx = inputLen - 1
+			}
+			addIdx(sp.Layer, idx)
+		}
+	}
+	if len(hints.SummaryIndexes) == 0 && len(hints.DynamicTailIndexes) == 0 && len(hints.SummarySubBlocks) == 0 && len(hints.DynamicTailSubBlocks) == 0 {
+		return nil
+	}
+	return &hints
 }

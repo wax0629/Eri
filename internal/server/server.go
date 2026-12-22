@@ -11,6 +11,8 @@ import (
 
 	"github.com/wax0629/eri/internal/webui"
 	"github.com/wax0629/eri/pkg/core"
+	ctxmod "github.com/wax0629/eri/pkg/modules/context"
+	"github.com/wax0629/eri/pkg/modules/telemetry"
 	"github.com/wax0629/eri/pkg/modules/workspace"
 )
 
@@ -61,12 +63,36 @@ func WithGit(gs *workspace.GitService) Option {
 	}
 }
 
+// WithContext injects a *context.Engine to mount manual /compact and /handoff endpoints under /api/*.
+func WithContext(eng *ctxmod.Engine) Option {
+	return func(s *Server) error {
+		if eng == nil {
+			return fmt.Errorf("%w: context engine is nil", core.ErrInvalidConfig)
+		}
+		s.context = eng
+		return nil
+	}
+}
+
+// WithTelemetry injects a *telemetry.Recorder to mount telemetry settings endpoints under /api/*.
+func WithTelemetry(rec *telemetry.Recorder) Option {
+	return func(s *Server) error {
+		if rec == nil {
+			return fmt.Errorf("%w: telemetry recorder is nil", core.ErrInvalidConfig)
+		}
+		s.telemetry = rec
+		return nil
+	}
+}
+
 // Server wraps the assembled HTTP handler for an Eri Runtime.
 type Server struct {
 	runtime      *core.Runtime
 	workspace    *workspace.Manager
 	processes    *workspace.ProcessManager
 	git          *workspace.GitService
+	context      *ctxmod.Engine
+	telemetry    *telemetry.Recorder
 	webFS        fs.FS
 	webUIEmbed   bool
 	capabilities Capabilities
@@ -184,6 +210,12 @@ func (s *Server) registerCoreRoutes(mux *http.ServeMux) {
 	}
 	if s.processes != nil {
 		s.registerTaskRoutes(mux)
+	}
+	if s.context != nil {
+		s.registerContextRoutes(mux)
+	}
+	if s.telemetry != nil {
+		s.registerTelemetryRoutes(mux)
 	}
 }
 

@@ -23,7 +23,9 @@ import (
 	"github.com/wax0629/eri/pkg/core"
 	"github.com/wax0629/eri/pkg/core/model"
 	"github.com/wax0629/eri/pkg/core/store"
+	ctxmod "github.com/wax0629/eri/pkg/modules/context"
 	"github.com/wax0629/eri/pkg/modules/reliability"
+	"github.com/wax0629/eri/pkg/modules/telemetry"
 	"github.com/wax0629/eri/pkg/modules/web"
 	"github.com/wax0629/eri/pkg/modules/workspace"
 	"github.com/wax0629/eri/pkg/tools"
@@ -48,19 +50,17 @@ func TestNewHostRuntimeWiringAndInvariant5Layer1Stability(t *testing.T) {
 	if host.Store == nil || host.Runtime.Store() != host.Store {
 		t.Fatalf("host.Runtime.Store() must be the exact same *store.Store instance as host.Store")
 	}
-	if host.Workspace == nil || host.Processes == nil || host.Git == nil || host.Web == nil || host.Completion == nil || host.Watchdog == nil {
-		t.Fatalf("host modules must all be non-nil: ws=%v proc=%v git=%v web=%v comp=%v wd=%v",
-			host.Workspace != nil, host.Processes != nil, host.Git != nil, host.Web != nil, host.Completion != nil, host.Watchdog != nil)
+	if host.Workspace == nil || host.Processes == nil || host.Git == nil || host.Web == nil || host.Completion == nil || host.Watchdog == nil || host.Context == nil || host.Telemetry == nil {
+		t.Fatalf("host modules must all be non-nil: ws=%v proc=%v git=%v web=%v comp=%v wd=%v ctx=%v tel=%v",
+			host.Workspace != nil, host.Processes != nil, host.Git != nil, host.Web != nil, host.Completion != nil, host.Watchdog != nil, host.Context != nil, host.Telemetry != nil)
 	}
 
-	// HostRuntime removes the transitional 32-step cap via core.WithUnlimitedSteps().
 	if got := host.Runtime.MaxSteps(); got != 0 {
 		t.Fatalf("host.Runtime.MaxSteps() = %d, want 0 (unlimited)", got)
 	}
 
-	// Capabilities must include core, pkg/modules/reliability, pkg/modules/web, and pkg/modules/workspace.
 	caps := host.Runtime.Capabilities()
-	wantMods := []string{"core", reliability.CapabilityModule, web.CapabilityModule, workspace.CapabilityModule}
+	wantMods := []string{"core", ctxmod.CapabilityModule, reliability.CapabilityModule, telemetry.CapabilityModule, web.CapabilityModule, workspace.CapabilityModule}
 	if !slices.Equal(caps.Modules, wantMods) {
 		t.Fatalf("Runtime.Capabilities().Modules = %v, want %v", caps.Modules, wantMods)
 	}
@@ -119,12 +119,26 @@ func TestNewHostRuntimeWiringAndInvariant5Layer1Stability(t *testing.T) {
 		t.Fatalf("Layer 1 tool definitions drifted across steps")
 	}
 
-	// Verify blob://<action_id> read via standard read tool hits <home>/blobs/<action_id>.txt.
+	_, acts, err := host.Store.CommitAssistantStepActions(ctx, store.CommitStepActionsParams{
+		RunID: run.ID, ExpectedEpoch: run.Epoch, StepNo: 1,
+		Message: store.StoredMessage{Role: model.RoleAssistant, Content: []model.ContentBlock{{Type: model.BlockTypeToolUse, ToolUseID: "call_blob", ToolName: "bash"}}},
+		Actions: []store.Action{{ToolUseID: "call_blob", ToolName: "bash"}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
 	blobsDir := filepath.Join(home, "blobs")
 	if err := os.MkdirAll(blobsDir, 0o700); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(filepath.Join(blobsDir, "act_host_blob.txt"), []byte("blob-line-1\nblob-line-2\n"), 0o600); err != nil {
+	blobFile := acts[0].ID + ".txt"
+	if err := os.WriteFile(filepath.Join(blobsDir, blobFile), []byte("blob-line-1\nblob-line-2\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := host.Store.TransitionActionState(ctx, store.TransitionActionParams{ActionID: acts[0].ID, ExpectedEpoch: run.Epoch, ToState: store.ActionStateRunning}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := host.Store.TransitionActionState(ctx, store.TransitionActionParams{ActionID: acts[0].ID, ExpectedEpoch: run.Epoch, ToState: store.ActionStateAccepted, BlobPath: blobFile}); err != nil {
 		t.Fatal(err)
 	}
 	readTool, ok := host.Runtime.Tools().Get(tools.ToolNameRead)
@@ -134,7 +148,7 @@ func TestNewHostRuntimeWiringAndInvariant5Layer1Stability(t *testing.T) {
 	res, err := readTool.Execute(ctx, core.Call{
 		ToolName:  tools.ToolNameRead,
 		SessionID: sess.ID,
-		Input:     json.RawMessage(`{"path":"blob://act_host_blob","offset":1,"limit":1}`),
+		Input:     json.RawMessage(fmt.Sprintf(`{"path":"blob://%s","offset":1,"limit":1}`, acts[0].ID)),
 	})
 	if err != nil || res.IsError || !strings.Contains(res.Output, "blob-line-1") || res.Metadata["next_offset"] != "2" {
 		t.Fatalf("blob read result = (%+v, %v)", res, err)
@@ -2102,6 +2116,161 @@ func TestTaskCompletionBridgeRetryAndDiagnostics(t *testing.T) {
 		}
 		if warnings != 0 {
 			t.Fatalf("warnings after Stop = %d, want 0", warnings)
+		}
+	})
+}
+
+func TestHostContextTelemetryAndUnifiedBlobWiring(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+
+	t.Run("invalid context or telemetry options clean up resources", func(t *testing.T) {
+		t.Parallel()
+		if _, err := NewHostRuntimeWithOptions(filepath.Join(t.TempDir(), "bad-ctx"), HostOptions{
+			ContextConfig: ctxmod.Config{SoftWindowCap: -1},
+		}); err == nil {
+			t.Fatal("expected error for invalid ContextConfig")
+		}
+		if _, err := NewHostRuntimeWithOptions(filepath.Join(t.TempDir(), "bad-tel"), HostOptions{
+			TelemetryOptions: []telemetry.RecorderOption{telemetry.WithClock(nil)},
+		}); err == nil {
+			t.Fatal("expected error for invalid TelemetryOptions")
+		}
+	})
+
+	t.Run("unified blob reader, fork hook, and wire observer with auth redaction", func(t *testing.T) {
+		t.Parallel()
+		home := filepath.Join(t.TempDir(), "host-2d")
+		const secret = "sk-host-secret-9876543210abcdef"
+		auth, err := model.OpenAuthStore(filepath.Join(home, "auth.json"))
+		if err != nil {
+			t.Fatalf("OpenAuthStore: %v", err)
+		}
+		if err := auth.SetCredential("mock", model.AuthCredential{Type: model.AuthTypeBearer, Token: secret}); err != nil {
+			t.Fatalf("SetCredential: %v", err)
+		}
+		replay := model.NewReplayProvider([]model.ReplayTurn{{
+			Events: []model.StreamEvent{
+				{Type: model.StreamEventTextDelta, Delta: "ok"},
+				{Type: model.StreamEventDone, StopReason: model.StopReasonStop, Usage: &model.Usage{UncachedInputTokens: 100, OutputTokens: 10}},
+			},
+		}})
+		host, err := NewHostRuntime(home,
+			core.WithProvider("mock", replay),
+			core.WithModelSpec("mock/m1", model.ModelSpec{Provider: "mock", Model: "m1", WireAPI: model.WireAPIOpenAICompletions, ContextWindow: 32000, MaxOutput: 4096}),
+		)
+		if err != nil {
+			t.Fatalf("NewHostRuntime: %v", err)
+		}
+		t.Cleanup(func() { _ = host.Close() })
+
+		sess, err := host.Store.CreateSession(ctx, store.Session{Title: "s1", ActiveModel: "mock/m1"})
+		if err != nil {
+			t.Fatalf("CreateSession: %v", err)
+		}
+		run, err := host.Store.CreateRun(ctx, store.Run{SessionID: sess.ID, ToolProfile: string(core.ToolProfileFull), Status: store.RunStatusRunning})
+		if err != nil {
+			t.Fatalf("CreateRun: %v", err)
+		}
+		msg, err := host.Store.AppendMessage(ctx, store.StoredMessage{
+			SessionID: sess.ID, Role: model.RoleUser,
+			Content: []model.ContentBlock{{Type: model.BlockTypeText, Text: "contains " + secret}},
+		})
+		if err != nil {
+			t.Fatalf("AppendMessage: %v", err)
+		}
+		_, acts, err := host.Store.CommitAssistantStepActions(ctx, store.CommitStepActionsParams{
+			RunID: run.ID, ExpectedEpoch: run.Epoch, StepNo: 1,
+			Message: store.StoredMessage{Role: model.RoleAssistant, Content: []model.ContentBlock{{Type: model.BlockTypeToolUse, ToolUseID: "call_1", ToolName: "bash"}}},
+			Actions: []store.Action{{ToolUseID: "call_1", ToolName: "bash"}},
+		})
+		if err != nil {
+			t.Fatalf("CommitAssistantStepActions: %v", err)
+		}
+		if _, err := host.Store.TransitionActionState(ctx, store.TransitionActionParams{ActionID: acts[0].ID, ExpectedEpoch: run.Epoch, ToState: store.ActionStateRunning}); err != nil {
+			t.Fatalf("TransitionActionState(running): %v", err)
+		}
+		act, err := host.Store.TransitionActionState(ctx, store.TransitionActionParams{ActionID: acts[0].ID, ExpectedEpoch: run.Epoch, ToState: store.ActionStateAccepted, ResultContent: "INLINE_BLOB_OK\n"})
+		if err != nil {
+			t.Fatalf("TransitionActionState(accepted): %v", err)
+		}
+
+		readTool, ok := host.Runtime.Tools().Get(tools.ToolNameRead)
+		if !ok {
+			t.Fatal("read tool missing")
+		}
+		res, err := readTool.Execute(ctx, core.Call{
+			SessionID: sess.ID, RunID: run.ID, ToolUseID: "call_read_blob", ToolName: tools.ToolNameRead,
+			Input: json.RawMessage(fmt.Sprintf(`{"path":"blob://%s"}`, act.ID)),
+		})
+		if err != nil || res.IsError || !strings.Contains(res.Output, "INLINE_BLOB_OK") {
+			t.Fatalf("read(blob://%s) = (%+v, %v), want inline content", act.ID, res, err)
+		}
+
+		if _, err := host.Context.RecordCompaction(ctx, ctxmod.CompactionRecord{
+			SessionID: sess.ID, UpToSeq: msg.Seq, SummaryText: "summary-1", SummaryTokens: 10, BudgetTokens: 100, SourceEstimatedTokens: 500,
+		}); err != nil {
+			t.Fatalf("RecordCompaction: %v", err)
+		}
+		forked, err := host.Runtime.ForkSession(ctx, core.ForkRequest{SourceSessionID: sess.ID, UpToSeq: msg.Seq})
+		if err != nil {
+			t.Fatalf("ForkSession: %v", err)
+		}
+		childComp, err := host.Context.LatestCompaction(ctx, forked.ID)
+		if err != nil || childComp == nil || childComp.SummaryText != "summary-1" {
+			t.Fatalf("forked child compaction = (%+v, %v), want copied summary-1", childComp, err)
+		}
+
+		spec, prov, err := host.Runtime.ResolveProvider("mock/m1")
+		if err != nil {
+			t.Fatalf("ResolveProvider: %v", err)
+		}
+		ch, err := prov.Stream(ctx, &model.GenerateRequest{
+			Model: spec, System: "sys",
+			Messages: []model.Message{{Role: model.RoleUser, Content: []model.ContentBlock{{Type: model.BlockTypeText, Text: "probe " + secret}}}},
+			Metadata: map[string]string{model.MetadataKeySessionID: sess.ID, model.MetadataKeyPurpose: string(model.UsagePurposeMain), model.MetadataKeyStepNo: "1"},
+		})
+		if err != nil {
+			t.Fatalf("Stream: %v", err)
+		}
+		for range ch {
+		}
+		calls, err := host.Telemetry.ListWireCalls(ctx, telemetry.ListWireCallsFilter{SessionID: sess.ID})
+		if err != nil || len(calls) != 1 {
+			t.Fatalf("ListWireCalls = (%d, %v), want 1", len(calls), err)
+		}
+		rec, err := host.Telemetry.ReconstructWireCall(ctx, calls[0].ID)
+		if err != nil || bytes.Contains(rec.Body, []byte(secret)) || !bytes.Contains(rec.Body, []byte(telemetry.RedactedValue)) {
+			t.Fatalf("reconstructed body leaked secret or missed redaction: err=%v body=%s", err, string(rec.Body))
+		}
+	})
+
+	t.Run("layerHintsFromWireEvent maps layer 2 and 4 across wire APIs", func(t *testing.T) {
+		t.Parallel()
+		spans, _ := json.Marshal([]model.MessageLayerSpan{
+			{Index: 0, Layer: 2, Role: model.RoleUser, BlockCount: 1},
+			{Index: 1, Layer: 3, Role: model.RoleUser, BlockCount: 1},
+			{Index: 2, Layer: 3, Role: model.RoleAssistant, BlockCount: 1},
+			{Index: 3, Layer: 3, Role: model.RoleToolResult, BlockCount: 2},
+			{Index: 4, Layer: 4, Role: model.RoleUser, BlockCount: 1},
+		})
+		meta := map[string]string{model.MetadataKeyLayerMap: string(spans)}
+
+		ant := layerHintsFromWireEvent(model.WireRequestEvent{WireAPI: model.WireAPIAnthropicMessages, Metadata: meta})
+		if ant == nil || !slices.Equal(ant.SummarySubBlocks, []telemetry.SubBlockRef{{MessageIndex: 0, PartIndex: 0}}) || !slices.Equal(ant.DynamicTailSubBlocks, []telemetry.SubBlockRef{{MessageIndex: 2, PartIndex: 2}}) {
+			t.Fatalf("anthropic hints = %+v", ant)
+		}
+		oai := layerHintsFromWireEvent(model.WireRequestEvent{
+			WireAPI: model.WireAPIOpenAICompletions, Metadata: meta, Body: []byte(`{"messages":[{"role":"system"}]}`),
+		})
+		if oai == nil || !slices.Equal(oai.SummaryIndexes, []int{1}) || !slices.Equal(oai.DynamicTailIndexes, []int{6}) {
+			t.Fatalf("openai completions hints = %+v", oai)
+		}
+		resp := layerHintsFromWireEvent(model.WireRequestEvent{
+			WireAPI: model.WireAPIOpenAIResponses, Metadata: meta, Body: []byte(`{"input":[{},{},{},{},{},{}]}`),
+		})
+		if resp == nil || !slices.Equal(resp.SummaryIndexes, []int{0}) || !slices.Equal(resp.DynamicTailIndexes, []int{5}) {
+			t.Fatalf("openai responses hints = %+v", resp)
 		}
 	})
 }
