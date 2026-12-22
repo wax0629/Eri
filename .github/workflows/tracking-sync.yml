@@ -4,7 +4,7 @@ on:
   issues:
     types: [opened, closed, reopened]
   pull_request:
-    types: [opened, reopened, ready_for_review, closed]
+    types: [opened, reopened, converted_to_draft, ready_for_review, closed]
   workflow_dispatch:
 
 permissions:
@@ -17,10 +17,10 @@ concurrency:
 
 jobs:
   sync:
-    name: Sync Parent Issue Progress, Alerts & Project Status
+    name: Sync Parent Issue Progress, Alerts, Native Status & Project Status
     runs-on: ubuntu-latest
     steps:
-      - name: Sync auto-progress blocks and ready-for-acceptance alerts
+      - name: Sync auto-progress blocks, acceptance alerts, and Native Issue Status
         if: github.event_name != 'pull_request' || github.event.action != 'closed' || github.event.pull_request.merged == true
         uses: actions/github-script@v7
         with:
@@ -35,11 +35,26 @@ jobs:
             const query = `
               query($owner: String!, $repo: String!) {
                 repository(owner: $owner, name: $repo) {
+                  planningStatuses(first: 20) {
+                    nodes { id name }
+                  }
+                  pullRequests(states: OPEN, first: 100) {
+                    nodes {
+                      number
+                      isDraft
+                      body
+                      closingIssuesReferences(first: 20) {
+                        nodes { number }
+                      }
+                    }
+                  }
                   issues(states: OPEN, first: 100, orderBy: {field: CREATED_AT, direction: ASC}) {
                     nodes {
+                      id
                       number
                       title
                       body
+                      status { id name }
                       labels(first: 20) {
                         nodes { name }
                       }
@@ -69,6 +84,55 @@ jobs:
 
             const data = await github.graphql(query, { owner, repo });
             const openIssues = data.repository.issues.nodes || [];
+            const planningStatuses = data.repository.planningStatuses && data.repository.planningStatuses.nodes || [];
+            const statusIdByName = new Map(planningStatuses.map((s) => [s.name.toLowerCase(), s.id]));
+
+            // Build open PR map: issueNumber -> { hasOpenPR, hasReadyPR }
+            const openPRByIssue = new Map();
+            function recordPR(issueNum, isDraft) {
+              const cur = openPRByIssue.get(issueNum) || { hasOpenPR: false, hasReadyPR: false };
+              cur.hasOpenPR = true;
+              if (!isDraft) cur.hasReadyPR = true;
+              openPRByIssue.set(issueNum, cur);
+            }
+            for (const pr of (data.repository.pullRequests && data.repository.pullRequests.nodes) || []) {
+              const seen = new Set();
+              for (const ref of (pr.closingIssuesReferences && pr.closingIssuesReferences.nodes) || []) {
+                seen.add(ref.number);
+              }
+              const body = pr.body || '';
+              const regex = /(?:closes|fixes|resolves)\s+#(\d+)\b/gi;
+              let m;
+              while ((m = regex.exec(body)) !== null) {
+                seen.add(Number(m[1]));
+              }
+              for (const num of seen) {
+                recordPR(num, Boolean(pr.isDraft));
+              }
+            }
+
+            // Determine which open issues are active (at least one PR started/closed under them).
+            const activeIssueNums = new Set();
+            for (const num of openPRByIssue.keys()) {
+              activeIssueNums.add(num);
+            }
+            for (const issue of openIssues) {
+              if (issue.subIssuesSummary && issue.subIssuesSummary.completed > 0) {
+                activeIssueNums.add(issue.number);
+              }
+            }
+            let propagated = true;
+            while (propagated) {
+              propagated = false;
+              for (const issue of openIssues) {
+                if (activeIssueNums.has(issue.number)) continue;
+                const subs = (issue.subIssues && issue.subIssues.nodes) || [];
+                if (subs.some((s) => s.state === 'CLOSED' || activeIssueNums.has(s.number))) {
+                  activeIssueNums.add(issue.number);
+                  propagated = true;
+                }
+              }
+            }
 
             async function ensureAcceptLabel() {
               try {
@@ -113,84 +177,148 @@ jobs:
               return lines.join('\n');
             }
 
+            const setStatusMutation = `
+              mutation($issueId: ID!, $statusId: ID!) {
+                setIssueStatus(input: { issueId: $issueId, statusId: $statusId }) {
+                  issue { number status { name } }
+                }
+              }
+            `;
+
+            const inProgressNativeId = statusIdByName.get('in progress');
+            const inReviewNativeId = statusIdByName.get('in review');
+
             let ensuredLabel = false;
-            let updatedCount = 0;
+            let updatedBodyCount = 0;
+            let updatedNativeStatusCount = 0;
 
             for (const issue of openIssues) {
               const summary = issue.subIssuesSummary;
-              if (!summary || summary.total === 0) continue;
+              const labels = (issue.labels.nodes || []).map((l) => l.name);
+              const isResolution = labels.includes('Resolution');
 
-              const body = issue.body || '';
-              const startIdx = body.indexOf(START_MARKER);
-              const endIdx = body.indexOf(END_MARKER);
-              if (startIdx !== -1 && endIdx !== -1 && endIdx > startIdx) {
-                const newBlock = renderProgressBlock(issue);
-                const oldBlock = body.slice(startIdx, endIdx + END_MARKER.length);
-                if (newBlock !== oldBlock) {
-                  const nextBody = body.slice(0, startIdx) + newBlock + body.slice(endIdx + END_MARKER.length);
-                  await github.rest.issues.update({
-                    owner,
-                    repo,
-                    issue_number: issue.number,
-                    body: nextBody,
-                  });
-                  updatedCount++;
-                  core.info(`Updated auto-progress block on #${issue.number}`);
+              // 1) Auto-progress block & ready-for-acceptance label on parent Slice issues.
+              if (summary && summary.total > 0) {
+                const body = issue.body || '';
+                const startIdx = body.indexOf(START_MARKER);
+                const endIdx = body.indexOf(END_MARKER);
+                if (startIdx !== -1 && endIdx !== -1 && endIdx > startIdx) {
+                  const newBlock = renderProgressBlock(issue);
+                  const oldBlock = body.slice(startIdx, endIdx + END_MARKER.length);
+                  if (newBlock !== oldBlock) {
+                    const nextBody = body.slice(0, startIdx) + newBlock + body.slice(endIdx + END_MARKER.length);
+                    await github.rest.issues.update({
+                      owner,
+                      repo,
+                      issue_number: issue.number,
+                      body: nextBody,
+                    });
+                    updatedBodyCount++;
+                    core.info(`Updated auto-progress block on #${issue.number}`);
+                  }
+                }
+
+                if (!isResolution) {
+                  const hasAcceptLabel = labels.includes(ACCEPT_LABEL);
+                  const isAllDone = summary.completed === summary.total;
+
+                  if (isAllDone && !hasAcceptLabel) {
+                    if (!ensuredLabel) {
+                      await ensureAcceptLabel();
+                      ensuredLabel = true;
+                    }
+                    await github.rest.issues.addLabels({
+                      owner,
+                      repo,
+                      issue_number: issue.number,
+                      labels: [ACCEPT_LABEL],
+                    });
+
+                    const comments = await github.paginate(github.rest.issues.listComments, {
+                      owner,
+                      repo,
+                      issue_number: issue.number,
+                      per_page: 100,
+                    });
+                    const alreadyCommented = comments.some((c) => (c.body || '').includes(ACCEPT_COMMENT_MARKER));
+                    if (!alreadyCommented) {
+                      await github.rest.issues.createComment({
+                        owner,
+                        repo,
+                        issue_number: issue.number,
+                        body: [
+                          ACCEPT_COMMENT_MARKER,
+                          `🎉 **本切片下全部 ${summary.total} 个关联 Sub-Issues 已合入关闭（100%）。**`,
+                          '',
+                          '请主理人对照正文整体验收判据完成终审并手动关闭本 Issue（如需同步顶层说明，可在关单收口时统一更新 `README.md`）。',
+                        ].join('\n'),
+                      });
+                    }
+                    core.info(`Marked #${issue.number} as ${ACCEPT_LABEL}`);
+                  } else if (!isAllDone && hasAcceptLabel) {
+                    await github.rest.issues.removeLabel({
+                      owner,
+                      repo,
+                      issue_number: issue.number,
+                      name: ACCEPT_LABEL,
+                    });
+                    core.info(`Removed stale ${ACCEPT_LABEL} from #${issue.number}`);
+                  }
                 }
               }
 
-              const labels = (issue.labels.nodes || []).map((l) => l.name);
-              // Permanent baseline proposals (e.g. #5/#6/#7 with Resolution label) stay open forever.
-              if (labels.includes('Resolution')) continue;
+              // 2) Native Issue Status sync (skip permanent Resolution baselines).
+              if (isResolution || !inProgressNativeId || !inReviewNativeId) continue;
 
-              const hasAcceptLabel = labels.includes(ACCEPT_LABEL);
-              const isAllDone = summary.completed === summary.total;
+              const curStatus = ((issue.status && issue.status.name) || '').toLowerCase();
+              const isPreWork = curStatus === '' || curStatus === 'draft' || curStatus === 'backlog' || curStatus === 'todo';
+              let targetNativeName = null;
+              let targetNativeId = null;
 
-              if (isAllDone && !hasAcceptLabel) {
-                if (!ensuredLabel) {
-                  await ensureAcceptLabel();
-                  ensuredLabel = true;
+              if (summary && summary.total > 0) {
+                // Parent Slice: 100% done -> In review; >=1 PR/sub-issue started -> In progress.
+                if (summary.completed === summary.total) {
+                  if (curStatus !== 'in review') {
+                    targetNativeName = 'In review';
+                    targetNativeId = inReviewNativeId;
+                  }
+                } else if (activeIssueNums.has(issue.number)) {
+                  if (isPreWork) {
+                    targetNativeName = 'In progress';
+                    targetNativeId = inProgressNativeId;
+                  }
                 }
-                await github.rest.issues.addLabels({
-                  owner,
-                  repo,
-                  issue_number: issue.number,
-                  labels: [ACCEPT_LABEL],
-                });
+              } else {
+                // Leaf/standalone issue: Ready PR -> In review; Draft PR -> In progress.
+                const prInfo = openPRByIssue.get(issue.number);
+                if (prInfo && prInfo.hasReadyPR) {
+                  if (curStatus !== 'in review') {
+                    targetNativeName = 'In review';
+                    targetNativeId = inReviewNativeId;
+                  }
+                } else if (prInfo && prInfo.hasOpenPR) {
+                  if (isPreWork || curStatus === 'in review') {
+                    targetNativeName = 'In progress';
+                    targetNativeId = inProgressNativeId;
+                  }
+                }
+              }
 
-                const comments = await github.paginate(github.rest.issues.listComments, {
-                  owner,
-                  repo,
-                  issue_number: issue.number,
-                  per_page: 100,
-                });
-                const alreadyCommented = comments.some((c) => (c.body || '').includes(ACCEPT_COMMENT_MARKER));
-                if (!alreadyCommented) {
-                  await github.rest.issues.createComment({
-                    owner,
-                    repo,
-                    issue_number: issue.number,
-                    body: [
-                      ACCEPT_COMMENT_MARKER,
-                      `🎉 **本切片下全部 ${summary.total} 个关联 Sub-Issues 已合入关闭（100%）。**`,
-                      '',
-                      '请主理人对照正文整体验收判据完成终审并手动关闭本 Issue（如需同步顶层说明，可在关单收口时统一更新 `README.md`）。',
-                    ].join('\n'),
+              if (targetNativeId) {
+                try {
+                  await github.graphql(setStatusMutation, {
+                    issueId: issue.id,
+                    statusId: targetNativeId,
                   });
+                  updatedNativeStatusCount++;
+                  core.info(`Native status #${issue.number}: "${(issue.status && issue.status.name) || '(empty)'}" -> "${targetNativeName}"`);
+                } catch (err) {
+                  core.warning(`Failed to update native status on #${issue.number}: ${err.message}`);
                 }
-                core.info(`Marked #${issue.number} as ${ACCEPT_LABEL}`);
-              } else if (!isAllDone && hasAcceptLabel) {
-                await github.rest.issues.removeLabel({
-                  owner,
-                  repo,
-                  issue_number: issue.number,
-                  name: ACCEPT_LABEL,
-                });
-                core.info(`Removed stale ${ACCEPT_LABEL} from #${issue.number}`);
               }
             }
 
-            core.info(`Tracking sync finished: updated ${updatedCount} issue(s).`);
+            core.info(`Tracking sync finished: updated ${updatedBodyCount} body(ies), ${updatedNativeStatusCount} native status(es).`);
 
       - name: Sync GitHub Projects v2 Status (Todo -> In Progress / Done)
         uses: actions/github-script@v7
@@ -208,7 +336,7 @@ jobs:
             const repoFullName = `${owner}/${repo}`.toLowerCase();
 
             try {
-              // 1. Discover open linked Projects v2 and currently open PR -> closing issues map.
+              // 1. Discover open linked Projects v2, open PRs, and open issue hierarchy.
               const discoveryQuery = `
                 query($owner: String!, $repo: String!) {
                   repository(owner: $owner, name: $repo) {
@@ -235,21 +363,49 @@ jobs:
                         }
                       }
                     }
+                    issues(states: OPEN, first: 100) {
+                      nodes {
+                        number
+                        subIssuesSummary { total completed }
+                        subIssues(first: 100) {
+                          nodes { number state }
+                        }
+                      }
+                    }
                   }
                 }
               `;
 
               const disc = await github.graphql(discoveryQuery, { owner, repo });
-              const openPRIssues = new Set();
-              for (const pr of disc.repository.pullRequests.nodes || []) {
+              const activeIssueNums = new Set();
+              for (const pr of (disc.repository.pullRequests && disc.repository.pullRequests.nodes) || []) {
                 for (const ref of (pr.closingIssuesReferences && pr.closingIssuesReferences.nodes) || []) {
-                  openPRIssues.add(ref.number);
+                  activeIssueNums.add(ref.number);
                 }
                 const body = pr.body || '';
                 const regex = /(?:closes|fixes|resolves)\s+#(\d+)\b/gi;
                 let m;
                 while ((m = regex.exec(body)) !== null) {
-                  openPRIssues.add(Number(m[1]));
+                  activeIssueNums.add(Number(m[1]));
+                }
+              }
+
+              const openIssueNodes = (disc.repository.issues && disc.repository.issues.nodes) || [];
+              for (const iss of openIssueNodes) {
+                if (iss.subIssuesSummary && iss.subIssuesSummary.completed > 0) {
+                  activeIssueNums.add(iss.number);
+                }
+              }
+              let propagated = true;
+              while (propagated) {
+                propagated = false;
+                for (const iss of openIssueNodes) {
+                  if (activeIssueNums.has(iss.number)) continue;
+                  const subs = (iss.subIssues && iss.subIssues.nodes) || [];
+                  if (subs.some((s) => s.state === 'CLOSED' || activeIssueNums.has(s.number))) {
+                    activeIssueNums.add(iss.number);
+                    propagated = true;
+                  }
                 }
               }
 
@@ -277,7 +433,6 @@ jobs:
                               state
                               repository { nameWithOwner }
                               labels(first: 20) { nodes { name } }
-                              subIssuesSummary { total completed }
                             }
                             ... on PullRequest {
                               number
@@ -338,9 +493,7 @@ jobs:
                       if (c.state === 'CLOSED') {
                         if (currentStatus !== 'Done') targetStatus = 'Done';
                       } else if (c.state === 'OPEN') {
-                        const hasSubIssues = c.subIssuesSummary && c.subIssuesSummary.total > 0;
-                        const hasOpenPR = openPRIssues.has(c.number);
-                        if ((hasSubIssues || hasOpenPR) && (currentStatus === '' || currentStatus === 'Todo')) {
+                        if (activeIssueNums.has(c.number) && (currentStatus === '' || currentStatus === 'Todo')) {
                           targetStatus = 'In Progress';
                         }
                       }
