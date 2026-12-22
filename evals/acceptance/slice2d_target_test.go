@@ -23,8 +23,6 @@ import (
 )
 
 func TestA4_SyntheticMsgAnd2D(t *testing.T) {
-	harness.RequireTarget(t, "2d")
-
 	t.Run("synthetic_user_message_protocol_human_steer_completion_and_length", func(t *testing.T) {
 		llm := harness.NewMockLLM(t)
 		home := harness.NewIsolatedHome(t, harness.HomeConfig{BaseURL: llm.URL})
