@@ -395,7 +395,7 @@ func TestWriteTool_MemoryRoutingAndErrors(t *testing.T) {
 		res, err := wt.Execute(ctx, core.Call{
 			ToolName:  tools.ToolNameWrite,
 			SessionID: "sess_m",
-			Input:     json.RawMessage(`{"path":"memory://project/./decisions.md","content":"# Decisions\n","expected_version":"sha256:m1"}`),
+			Input:     json.RawMessage(`{"path":"memory://project/./decisions.md","content":"# Decisions\n","expected_version":"  sha256:m1  "}`),
 		})
 		if err != nil || res.IsError {
 			t.Fatalf("memory write failed: res=%+v err=%v", res, err)
@@ -405,6 +405,15 @@ func TestWriteTool_MemoryRoutingAndErrors(t *testing.T) {
 		}
 		if res.EditDiffRef != "diff:mem:1" || res.Metadata["resource_kind"] != string(tools.ResourceKindMemory) || res.Metadata["target"] != "memory:project/decisions.md" || res.Metadata["version"] != "sha256:m2" {
 			t.Fatalf("unexpected memory write result: %+v", res)
+		}
+
+		wsRes, err := wt.Execute(ctx, core.Call{
+			ToolName:  tools.ToolNameWrite,
+			SessionID: "sess_m",
+			Input:     json.RawMessage(`{"path":"memory://global/new.md","content":"# New\n","create_only":true,"expected_version":"   "}`),
+		})
+		if err != nil || wsRes.IsError || captured.ExpectedVersion != "" || !captured.CreateOnly {
+			t.Fatalf("whitespace expected_version with create_only = (%+v, %v), captured=%+v", wsRes, err, captured)
 		}
 	})
 
@@ -430,6 +439,10 @@ func TestWriteTool_MemoryRoutingAndErrors(t *testing.T) {
 					return tools.WriteKnowledgeResult{}, &tools.SecretDetectedError{Path: req.Path, Rule: "openai_api_key"}
 				case "global/secret_raw.md":
 					return tools.WriteKnowledgeResult{}, fmt.Errorf("%w: matched %s", tools.ErrSecretDetected, leakedSecret)
+				case "global/secret_nil.md":
+					return tools.WriteKnowledgeResult{}, (*tools.SecretDetectedError)(nil)
+				case "global/vc_nil.md":
+					return tools.WriteKnowledgeResult{}, (*tools.VersionConflictError)(nil)
 				case "global/unavail.md":
 					return tools.WriteKnowledgeResult{}, fmt.Errorf("%w: store disabled", tools.ErrCapabilityUnavailable)
 				case "global/sub_timeout.md":
@@ -450,12 +463,15 @@ func TestWriteTool_MemoryRoutingAndErrors(t *testing.T) {
 		}{
 			{"version_conflict", `{"path":"memory://global/vc.md","content":"x","expected_version":"sha256:old"}`, "version_conflict", `"memory://global/vc.md"`, "current_version", "sha256:latest"},
 			{"version_conflict_missing_expected", `{"path":"memory://global/vc_no_ver.md","content":"x"}`, "version_conflict", `requires expected_version`, "current_version", "sha256:cur"},
+			{"version_conflict_whitespace_expected", `{"path":"memory://global/vc_no_ver.md","content":"x","expected_version":"   "}`, "version_conflict", `requires expected_version`, "current_version", "sha256:cur"},
 			{"version_conflict_deleted", `{"path":"memory://global/vc_missing.md","content":"x","expected_version":"sha256:old"}`, "version_conflict", `"memory://global/vc_missing.md"`, "file_missing", "true"},
 			{"already_exists", `{"path":"memory://global/exists.md","content":"x","create_only":true}`, "already_exists", `"memory://global/exists.md"`, "", ""},
 			{"not_found", `{"path":"memory://global/missing.md","content":"x"}`, "not_found", "not found", "", ""},
 			{"invalid_target_from_backend", `{"path":"memory://project/unbound.md","content":"x"}`, "invalid_arguments", "memory://global", "", ""},
 			{"secret_with_rule", `{"path":"memory://global/secret_rule.md","content":"x"}`, "secret_detected", "openai_api_key", "rule", "openai_api_key"},
 			{"secret_never_leaks_plaintext", `{"path":"memory://global/secret_raw.md","content":"x"}`, "secret_detected", "redacted reference", "", ""},
+			{"secret_typed_nil", `{"path":"memory://global/secret_nil.md","content":"x"}`, "secret_detected", "redacted reference", "", ""},
+			{"version_conflict_typed_nil", `{"path":"memory://global/vc_nil.md","content":"x"}`, "version_conflict", "requires expected_version", "", ""},
 			{"capability_unavailable", `{"path":"memory://global/unavail.md","content":"x"}`, "capability_unavailable", "memory writer", "", ""},
 			{"backend_sub_timeout", `{"path":"memory://global/sub_timeout.md","content":"x"}`, "write_failed", "deadline exceeded", "", ""},
 			{"generic_error", `{"path":"memory://global/other.md","content":"x"}`, "write_failed", "io error", "", ""},

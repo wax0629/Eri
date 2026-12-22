@@ -80,6 +80,7 @@ func parseEditTarget(raw json.RawMessage) (editInput, ResourceTarget, error) {
 	if target.Kind != ResourceKindWorkspaceFile && target.Kind != ResourceKindMemory {
 		return editInput{}, target, fmt.Errorf("%w: edit only supports workspace files and memory:// resources, got %s (%s)", ErrUnsupportedTargetKind, target.Kind, target.ResolvedTarget)
 	}
+	in.ExpectedVersion = strings.TrimSpace(in.ExpectedVersion)
 	return in, target, nil
 }
 
@@ -246,7 +247,7 @@ func handleEditError(ctx context.Context, target ResourceTarget, reqExpectedVers
 		matchCount := ""
 		countHint := ""
 		var ambErr *AmbiguousMatchError
-		if errors.As(err, &ambErr) && ambErr.MatchCount > 0 {
+		if errors.As(err, &ambErr) && ambErr != nil && ambErr.MatchCount > 0 {
 			matchCount = strconv.Itoa(ambErr.MatchCount)
 			countHint = fmt.Sprintf(" (%d matches)", ambErr.MatchCount)
 		}

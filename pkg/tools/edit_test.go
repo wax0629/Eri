@@ -357,7 +357,7 @@ func TestEditTool_MemoryRoutingAndErrors(t *testing.T) {
 		res, err := et.Execute(ctx, core.Call{
 			ToolName:  tools.ToolNameEdit,
 			SessionID: "sess_me",
-			Input:     json.RawMessage(`{"path":"memory://global/MEMORY.md","old_text":"old","new_text":"new","expected_version":"sha256:m2","replace_all":true}`),
+			Input:     json.RawMessage(`{"path":"memory://global/MEMORY.md","old_text":"old","new_text":"new","expected_version":"  sha256:m2  ","replace_all":true}`),
 		})
 		if err != nil || res.IsError {
 			t.Fatalf("memory edit failed: res=%+v err=%v", res, err)
@@ -382,6 +382,14 @@ func TestEditTool_MemoryRoutingAndErrors(t *testing.T) {
 					return tools.EditKnowledgeResult{}, &tools.AmbiguousMatchError{Path: req.Path, MatchCount: 2}
 				case "global/vc.md":
 					return tools.EditKnowledgeResult{}, &tools.VersionConflictError{Path: req.Path, ExpectedVersion: req.ExpectedVersion, CurrentVersion: "sha256:latest"}
+				case "global/vc_missing.md":
+					return tools.EditKnowledgeResult{}, &tools.VersionConflictError{Path: req.Path, ExpectedVersion: req.ExpectedVersion, Missing: true}
+				case "global/vc_empty_expected.md":
+					return tools.EditKnowledgeResult{}, &tools.VersionConflictError{Path: req.Path, CurrentVersion: "sha256:latest"}
+				case "global/ambig_nil.md":
+					return tools.EditKnowledgeResult{}, (*tools.AmbiguousMatchError)(nil)
+				case "global/secret_nil.md":
+					return tools.EditKnowledgeResult{}, (*tools.SecretDetectedError)(nil)
 				case "global/notfound.md":
 					return tools.EditKnowledgeResult{}, tools.ErrNotFound
 				case "project/unbound.md":
@@ -403,32 +411,41 @@ func TestEditTool_MemoryRoutingAndErrors(t *testing.T) {
 		cases := []struct {
 			name        string
 			path        string
+			expectedVer string
 			wantCode    string
 			wantHint    string
+			forbidHint  string
 			wantMetaKey string
 			wantMetaVal string
 		}{
-			{"match_not_found", "memory://global/miss.md", "match_not_found", `"memory://global/miss.md"`, "", ""},
-			{"ambiguous_match", "memory://global/ambig.md", "ambiguous_match", "replace_all=true", "match_count", "2"},
-			{"version_conflict", "memory://global/vc.md", "version_conflict", `"memory://global/vc.md"`, "current_version", "sha256:latest"},
-			{"not_found", "memory://global/notfound.md", "not_found", "memory resource does not exist", "", ""},
-			{"invalid_target_from_backend", "memory://project/unbound.md", "invalid_arguments", "no project", "", ""},
-			{"secret_with_rule", "memory://global/secret_rule.md", "secret_detected", "private_key", "rule", "private_key"},
-			{"secret_never_leaks_plaintext", "memory://global/secret_raw.md", "secret_detected", "redacted reference", "", ""},
-			{"capability_unavailable", "memory://global/unavail.md", "capability_unavailable", "memory editor", "", ""},
-			{"backend_sub_timeout", "memory://global/sub_timeout.md", "edit_failed", "deadline exceeded", "", ""},
-			{"generic_error", "memory://global/other.md", "edit_failed", "io error", "", ""},
+			{"match_not_found", "memory://global/miss.md", "sha256:stale", "match_not_found", `"memory://global/miss.md"`, "", "", ""},
+			{"ambiguous_match", "memory://global/ambig.md", "sha256:stale", "ambiguous_match", "replace_all=true", "", "match_count", "2"},
+			{"ambiguous_match_typed_nil", "memory://global/ambig_nil.md", "sha256:stale", "ambiguous_match", "replace_all=true", "", "", ""},
+			{"version_conflict", "memory://global/vc.md", "sha256:stale", "version_conflict", `"memory://global/vc.md"`, "", "current_version", "sha256:latest"},
+			{"version_conflict_deleted_points_to_write", "memory://global/vc_missing.md", "sha256:stale", "version_conflict", "use write without expected_version", "omit expected_version (or set create_only=true)", "file_missing", "true"},
+			{"version_conflict_empty_expected_not_write_rule", "memory://global/vc_empty_expected.md", "", "version_conflict", "was modified since your last read", "requires expected_version", "current_version", "sha256:latest"},
+			{"not_found", "memory://global/notfound.md", "sha256:stale", "not_found", "memory resource does not exist", "", "", ""},
+			{"invalid_target_from_backend", "memory://project/unbound.md", "sha256:stale", "invalid_arguments", "no project", "", "", ""},
+			{"secret_with_rule", "memory://global/secret_rule.md", "sha256:stale", "secret_detected", "private_key", "", "rule", "private_key"},
+			{"secret_never_leaks_plaintext", "memory://global/secret_raw.md", "sha256:stale", "secret_detected", "redacted reference", "", "", ""},
+			{"secret_typed_nil", "memory://global/secret_nil.md", "sha256:stale", "secret_detected", "redacted reference", "", "", ""},
+			{"capability_unavailable", "memory://global/unavail.md", "sha256:stale", "capability_unavailable", "memory editor", "", "", ""},
+			{"backend_sub_timeout", "memory://global/sub_timeout.md", "sha256:stale", "edit_failed", "deadline exceeded", "", "", ""},
+			{"generic_error", "memory://global/other.md", "sha256:stale", "edit_failed", "io error", "", "", ""},
 		}
 
 		for _, tc := range cases {
 			t.Run(tc.name, func(t *testing.T) {
 				t.Parallel()
-				in, _ := json.Marshal(map[string]any{
-					"path":             tc.path,
-					"old_text":         "a",
-					"new_text":         "b",
-					"expected_version": "sha256:stale",
-				})
+				payload := map[string]any{
+					"path":     tc.path,
+					"old_text": "a",
+					"new_text": "b",
+				}
+				if tc.expectedVer != "" {
+					payload["expected_version"] = tc.expectedVer
+				}
+				in, _ := json.Marshal(payload)
 				r, err := et.Execute(ctx, core.Call{ToolName: tools.ToolNameEdit, Input: in})
 				if err != nil {
 					t.Fatalf("unexpected Go error: %v", err)
@@ -438,6 +455,9 @@ func TestEditTool_MemoryRoutingAndErrors(t *testing.T) {
 				}
 				if !strings.Contains(r.Output, tc.wantHint) {
 					t.Errorf("output missing %q:\n%s", tc.wantHint, r.Output)
+				}
+				if tc.forbidHint != "" && strings.Contains(r.Output, tc.forbidHint) {
+					t.Errorf("output must not contain %q:\n%s", tc.forbidHint, r.Output)
 				}
 				if strings.Contains(r.Output, leakedSecret) {
 					t.Fatalf("output leaked plaintext secret: %s", r.Output)

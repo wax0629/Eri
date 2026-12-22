@@ -79,6 +79,7 @@ func parseWriteTarget(raw json.RawMessage) (writeInput, ResourceTarget, error) {
 	if target.Kind != ResourceKindWorkspaceFile && target.Kind != ResourceKindMemory {
 		return writeInput{}, target, fmt.Errorf("%w: write only supports workspace files and memory:// resources, got %s (%s)", ErrUnsupportedTargetKind, target.Kind, target.ResolvedTarget)
 	}
+	in.ExpectedVersion = strings.TrimSpace(in.ExpectedVersion)
 	return in, target, nil
 }
 
@@ -119,7 +120,7 @@ func (t *WriteTool) Execute(ctx context.Context, call core.Call) (core.Result, e
 	if in.Content == nil {
 		return errorResult("invalid_arguments", target.ResolvedTarget, "invalid write arguments: content is required (pass an empty string \"\" to write an empty file)"), nil
 	}
-	if in.CreateOnly && strings.TrimSpace(in.ExpectedVersion) != "" {
+	if in.CreateOnly && in.ExpectedVersion != "" {
 		return errorResult("invalid_arguments", target.ResolvedTarget, "invalid write arguments: create_only and expected_version cannot both be set"), nil
 	}
 
@@ -258,7 +259,7 @@ func handleWriteError(ctx context.Context, target ResourceTarget, reqExpectedVer
 func secretDetectedResult(op string, target ResourceTarget, err error) core.Result {
 	rule := ""
 	var secErr *SecretDetectedError
-	if errors.As(err, &secErr) {
+	if errors.As(err, &secErr) && secErr != nil {
 		rule = strings.TrimSpace(secErr.Rule)
 	}
 	var msg string
@@ -277,12 +278,12 @@ func secretDetectedResult(op string, target ResourceTarget, err error) core.Resu
 }
 
 func versionConflictResult(op string, target ResourceTarget, reqExpectedVersion string, err error) core.Result {
-	expected := reqExpectedVersion
+	expected := strings.TrimSpace(reqExpectedVersion)
 	current := ""
 	missing := false
 	var vcErr *VersionConflictError
-	if errors.As(err, &vcErr) {
-		expected = cmp.Or(vcErr.ExpectedVersion, expected)
+	if errors.As(err, &vcErr) && vcErr != nil {
+		expected = cmp.Or(strings.TrimSpace(vcErr.ExpectedVersion), expected)
 		current = vcErr.CurrentVersion
 		missing = vcErr.Missing
 	}
@@ -298,7 +299,11 @@ func versionConflictResult(op string, target ResourceTarget, reqExpectedVersion 
 		if expected != "" {
 			fmt.Fprintf(&b, " (expected_version=%q)", expected)
 		}
-		fmt.Fprintf(&b, ". Verify whether %q was deleted or moved; omit expected_version (or set create_only=true) to recreate it.", retryTarget)
+		if op == "edit" {
+			fmt.Fprintf(&b, ". Verify whether %q was deleted or moved; use write without expected_version (or with create_only=true) to recreate it.", retryTarget)
+		} else {
+			fmt.Fprintf(&b, ". Verify whether %q was deleted or moved; omit expected_version (or set create_only=true) to recreate it.", retryTarget)
+		}
 		return errorResult(
 			"version_conflict",
 			target.ResolvedTarget,
@@ -310,7 +315,7 @@ func versionConflictResult(op string, target ResourceTarget, reqExpectedVersion 
 	}
 
 	var b strings.Builder
-	if target.Kind == ResourceKindMemory && expected == "" {
+	if op == "write" && target.Kind == ResourceKindMemory && expected == "" {
 		fmt.Fprintf(&b, "version conflict during %s on %s: overwriting an existing memory resource requires expected_version", op, target.ResolvedTarget)
 		if current != "" {
 			fmt.Fprintf(&b, " (current_version=%q)", current)

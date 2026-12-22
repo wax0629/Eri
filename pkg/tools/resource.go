@@ -81,6 +81,9 @@ type VersionConflictError struct {
 
 // Error implements the error interface.
 func (e *VersionConflictError) Error() string {
+	if e == nil {
+		return ErrVersionConflict.Error()
+	}
 	switch {
 	case e.Missing && e.ExpectedVersion != "":
 		return fmt.Sprintf("%s: %s no longer exists (expected %q)", ErrVersionConflict, e.Path, e.ExpectedVersion)
@@ -104,6 +107,9 @@ type AmbiguousMatchError struct {
 
 // Error implements the error interface.
 func (e *AmbiguousMatchError) Error() string {
+	if e == nil {
+		return ErrEditAmbiguousMatch.Error()
+	}
 	if e.MatchCount > 0 {
 		return fmt.Sprintf("%s: %s (%d matches)", ErrEditAmbiguousMatch, e.Path, e.MatchCount)
 	}
@@ -124,6 +130,9 @@ type SecretDetectedError struct {
 
 // Error implements the error interface without exposing any secret material.
 func (e *SecretDetectedError) Error() string {
+	if e == nil {
+		return ErrSecretDetected.Error()
+	}
 	switch {
 	case e.Path != "" && e.Rule != "":
 		return fmt.Sprintf("%s: %s (rule %s)", ErrSecretDetected, e.Path, e.Rule)
@@ -483,6 +492,9 @@ func normalizeWorkingDirRelative(rawRel string) (string, error) {
 	if cleaned == "." {
 		return "", fmt.Errorf("%w: %s path %q refers to the working directory itself", ErrInvalidResourceTarget, scope, rawRel)
 	}
+	if _, _, hasColon := splitFirstSegmentColon(cleaned); hasColon {
+		return "", fmt.Errorf("%w: %s path %q must not contain a colon prefix in its first segment", ErrInvalidResourceTarget, scope, rawRel)
+	}
 	return cleaned, nil
 }
 
@@ -504,6 +516,9 @@ func normalizeRelativeLocator(rawRel, scope string) (string, error) {
 	}
 	if hasDrivePrefix(cleaned) {
 		return "", fmt.Errorf("%w: %s path %q must be relative", ErrInvalidResourceTarget, scope, rawRel)
+	}
+	if strings.ContainsAny(cleaned, ":?#") {
+		return "", fmt.Errorf("%w: %s path %q must not contain ':', '?', or '#'", ErrInvalidResourceTarget, scope, rawRel)
 	}
 	return cleaned, nil
 }
@@ -649,6 +664,7 @@ type WebReader interface {
 }
 
 // ReadKnowledgeRequest describes a bounded read of a memory:// resource.
+// Path is the scheme-less logical memory locator (e.g. "global/MEMORY.md" or "project/decisions.md").
 type ReadKnowledgeRequest struct {
 	SessionID string
 	Path      string
@@ -657,6 +673,7 @@ type ReadKnowledgeRequest struct {
 }
 
 // ReadKnowledgeResult returns content and optional version metadata for a memory:// asset.
+// When populated, Path MUST use the scheme-less logical locator format (never a host filesystem path).
 type ReadKnowledgeResult struct {
 	Path             string
 	Content          string
@@ -676,6 +693,7 @@ type KnowledgeReader interface {
 }
 
 // WriteKnowledgeRequest describes an atomic create or overwrite of a memory:// resource.
+// Path is the scheme-less logical memory locator (e.g. "global/MEMORY.md" or "project/decisions.md").
 type WriteKnowledgeRequest struct {
 	SessionID       string
 	Path            string
@@ -685,6 +703,7 @@ type WriteKnowledgeRequest struct {
 }
 
 // WriteKnowledgeResult reports the outcome of an atomic memory:// resource write.
+// When populated, Path MUST use the scheme-less logical locator format (never a host filesystem path).
 type WriteKnowledgeResult struct {
 	Path         string
 	Version      string
@@ -701,6 +720,7 @@ type KnowledgeWriter interface {
 }
 
 // EditKnowledgeRequest describes an exact text replacement on an existing memory:// resource.
+// Path is the scheme-less logical memory locator (e.g. "global/MEMORY.md" or "project/decisions.md").
 type EditKnowledgeRequest struct {
 	SessionID       string
 	Path            string
@@ -711,6 +731,7 @@ type EditKnowledgeRequest struct {
 }
 
 // EditKnowledgeResult reports the outcome and diff metadata of an exact memory:// resource edit.
+// When populated, Path MUST use the scheme-less logical locator format (never a host filesystem path).
 type EditKnowledgeResult struct {
 	Path         string
 	Version      string

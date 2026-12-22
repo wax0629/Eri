@@ -301,6 +301,13 @@ func TestParseResourceTarget_Valid(t *testing.T) {
 			if got.Raw != tc.raw {
 				t.Errorf("Raw = %q, want %q", got.Raw, tc.raw)
 			}
+			reparsed, err := tools.ParseResourceTarget(got.ResolvedTarget)
+			if err != nil {
+				t.Fatalf("ParseResourceTarget(ResolvedTarget=%q) err = %v", got.ResolvedTarget, err)
+			}
+			if reparsed.Kind != got.Kind || reparsed.Locator != got.Locator || reparsed.ResolvedTarget != got.ResolvedTarget {
+				t.Fatalf("round-trip mismatch for %q: got %+v, want %+v", got.ResolvedTarget, reparsed, got)
+			}
 			testkit.AssertJSONRoundtrip(t, got)
 
 			rawJSON, err := json.Marshal(got)
@@ -368,6 +375,11 @@ func TestParseResourceTarget_Invalid(t *testing.T) {
 		{"memory_backslash_absolute", `memory://\etc\passwd`},
 		{"memory_drive_prefix", "memory://C:/outside.md"},
 		{"memory_control_char", "memory://global/a\nb.md"},
+		{"memory_query", "memory://global/MEMORY.md?raw=1"},
+		{"memory_fragment", "memory://global/MEMORY.md#heading"},
+		{"memory_colon_in_segment", "memory://global/a:b.md"},
+		{"memory_dot_slash_nested_prefix", "memory://./memory:global/MEMORY.md"},
+		{"memory_dot_slash_nested_scheme", "memory://a/../http://example.com/x.md"},
 		{"skill_scheme_removed", "skill://dream/SKILL.md"},
 		{"skill_scheme_uppercase_removed", "SKILL://custom/references/checklist.md"},
 		{"skill_canonical_removed", "skill:dream/SKILL.md"},
@@ -381,6 +393,8 @@ func TestParseResourceTarget_Invalid(t *testing.T) {
 		{"single_colon_mailto_uri", "mailto:dev@example.com"},
 		{"leading_colon", ":foo.txt"},
 		{"nested_workspace_prefix", "workspace:workspace:src/main.go"},
+		{"nested_workspace_dot_slash_prefix", "workspace:./workspace:src/main.go"},
+		{"plain_dot_slash_colon_prefix", "./workspace:src/main.go"},
 		{"nested_workspace_blob_prefix", "workspace:blob:act_1"},
 		{"nested_workspace_file_uri", "workspace:file://src/main.go"},
 		{"file_uri_with_colon_prefix", "file://workspace:src/main.go"},
@@ -455,5 +469,14 @@ func TestStructuredErrorWrappers(t *testing.T) {
 	}
 	if msg := (&tools.SecretDetectedError{}).Error(); msg != tools.ErrSecretDetected.Error() {
 		t.Fatalf("SecretDetectedError(empty) = %q", msg)
+	}
+	if msg := (*tools.VersionConflictError)(nil).Error(); msg != tools.ErrVersionConflict.Error() {
+		t.Fatalf("typed-nil VersionConflictError.Error() = %q", msg)
+	}
+	if msg := (*tools.AmbiguousMatchError)(nil).Error(); msg != tools.ErrEditAmbiguousMatch.Error() {
+		t.Fatalf("typed-nil AmbiguousMatchError.Error() = %q", msg)
+	}
+	if msg := (*tools.SecretDetectedError)(nil).Error(); msg != tools.ErrSecretDetected.Error() {
+		t.Fatalf("typed-nil SecretDetectedError.Error() = %q", msg)
 	}
 }
