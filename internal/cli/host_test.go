@@ -2287,5 +2287,44 @@ func TestHostContextTelemetryAndUnifiedBlobWiring(t *testing.T) {
 		if resp == nil || !slices.Equal(resp.SummaryIndexes, []int{0}) || !slices.Equal(resp.DynamicTailIndexes, []int{5}) {
 			t.Fatalf("openai responses hints = %+v", resp)
 		}
+
+		multiSpans, _ := json.Marshal([]model.MessageLayerSpan{
+			{Index: 0, Layer: 2, Role: model.RoleUser, BlockCount: 2},
+			{Index: 1, Layer: 3, Role: model.RoleUser, BlockCount: 1},
+			{Index: 2, Layer: 4, Role: model.RoleUser, BlockCount: 1},
+			{Index: 3, Layer: 4, Role: model.RoleUser, BlockCount: 2},
+		})
+		multiMeta := map[string]string{model.MetadataKeyLayerMap: string(multiSpans)}
+		antMulti := layerHintsFromWireEvent(model.WireRequestEvent{
+			WireAPI: model.WireAPIAnthropicMessages, Metadata: multiMeta,
+			Body: []byte(`{"messages":[{"role":"user","content":[{"type":"text","text":"s1"},{"type":"text","text":"s2"},{"type":"text","text":"u1"},{"type":"text","text":"t1"},{"type":"text","text":"t2"},{"type":"text","text":"t3"}]}]}`),
+		})
+		if antMulti == nil ||
+			!slices.Equal(antMulti.SummarySubBlocks, []telemetry.SubBlockRef{{MessageIndex: 0, PartIndex: 0}, {MessageIndex: 0, PartIndex: 1}}) ||
+			!slices.Equal(antMulti.DynamicTailSubBlocks, []telemetry.SubBlockRef{{MessageIndex: 0, PartIndex: 3}, {MessageIndex: 0, PartIndex: 4}, {MessageIndex: 0, PartIndex: 5}}) {
+			t.Fatalf("anthropic multi-block hints = %+v", antMulti)
+		}
+		gemMulti := layerHintsFromWireEvent(model.WireRequestEvent{
+			WireAPI: model.WireAPIGoogleGemini, Metadata: multiMeta,
+			Body: []byte(`{"contents":[{"role":"user","parts":[{"text":"s1"},{"text":"s2"},{"text":"u1"}]},{"role":"user","parts":[{"text":"t1"},{"text":"t2"},{"text":"t3"}]}]}`),
+		})
+		if gemMulti == nil ||
+			!slices.Equal(gemMulti.SummarySubBlocks, []telemetry.SubBlockRef{{MessageIndex: 0, PartIndex: 0}, {MessageIndex: 0, PartIndex: 1}}) ||
+			!slices.Equal(gemMulti.DynamicTailSubBlocks, []telemetry.SubBlockRef{{MessageIndex: 1, PartIndex: 0}, {MessageIndex: 1, PartIndex: 1}, {MessageIndex: 1, PartIndex: 2}}) {
+			t.Fatalf("gemini multi-block hints = %+v", gemMulti)
+		}
+		oaiMulti := layerHintsFromWireEvent(model.WireRequestEvent{
+			WireAPI: model.WireAPIOpenAICompletions, Metadata: multiMeta,
+			Body: []byte(`{"messages":[{"role":"system"},{"role":"user"},{"role":"user"},{"role":"user"},{"role":"user"}]}`),
+		})
+		if oaiMulti == nil || !slices.Equal(oaiMulti.SummaryIndexes, []int{1}) || !slices.Equal(oaiMulti.DynamicTailIndexes, []int{3, 4}) {
+			t.Fatalf("openai completions multi-span hints = %+v", oaiMulti)
+		}
+		respMulti := layerHintsFromWireEvent(model.WireRequestEvent{
+			WireAPI: model.WireAPIOpenAIResponses, Metadata: multiMeta, Body: []byte(`{"input":[{},{},{},{}]}`),
+		})
+		if respMulti == nil || !slices.Equal(respMulti.SummaryIndexes, []int{0}) || !slices.Equal(respMulti.DynamicTailIndexes, []int{2, 3}) {
+			t.Fatalf("openai responses multi-span hints = %+v", respMulti)
+		}
 	})
 }

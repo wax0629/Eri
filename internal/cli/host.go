@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -1493,45 +1494,86 @@ func collectAuthSecrets(auth *model.AuthStore) []string {
 	return secrets
 }
 
+type layerSpanCounts struct {
+	l2Msgs, l2Blocks, l4Msgs, l4Blocks int
+}
+
 func layerHintsFromWireEvent(ev model.WireRequestEvent) *telemetry.LayerHints {
 	var spans []model.MessageLayerSpan
 	if err := json.Unmarshal([]byte(ev.Metadata[model.MetadataKeyLayerMap]), &spans); err != nil || len(spans) == 0 {
 		return nil
 	}
-	var hasL2, hasL4 bool
+	var counts layerSpanCounts
 	for _, sp := range spans {
-		hasL2, hasL4 = hasL2 || sp.Layer == 2, hasL4 || sp.Layer == 4
+		blocks := max(1, sp.BlockCount)
+		switch sp.Layer {
+		case 2:
+			counts.l2Msgs++
+			counts.l2Blocks += blocks
+		case 4:
+			counts.l4Msgs++
+			counts.l4Blocks += blocks
+		}
 	}
-	if !hasL2 && !hasL4 {
+	if counts.l2Msgs == 0 && counts.l4Msgs == 0 {
 		return nil
 	}
-	if hints, ok := layerHintsFromWireBody(ev.WireAPI, ev.Body, hasL2, hasL4); ok {
+	if hints, ok := layerHintsFromWireBody(ev.WireAPI, ev.Body, counts); ok {
 		return hints
 	}
 	return layerHintsFromSpansFallback(ev.WireAPI, ev.Body, spans)
 }
 
-func layerHintsFromWireBody(wireAPI model.WireAPI, raw []byte, hasL2, hasL4 bool) (*telemetry.LayerHints, bool) {
+func layerHintsFromWireBody(wireAPI model.WireAPI, raw []byte, c layerSpanCounts) (*telemetry.LayerHints, bool) {
 	if len(raw) == 0 {
 		return nil, false
 	}
 	var hints telemetry.LayerHints
-	markSub := func(isL2 bool, msgIdx int, rawParts json.RawMessage) {
-		var parts []json.RawMessage
-		if json.Unmarshal(rawParts, &parts) == nil && len(parts) > 0 {
-			ref := telemetry.SubBlockRef{MessageIndex: msgIdx, PartIndex: len(parts) - 1}
-			if isL2 {
-				ref.PartIndex = 0
-				hints.SummarySubBlocks = []telemetry.SubBlockRef{ref}
+	markLeadingSub := func(rawMsgs []json.RawMessage, wantBlocks int) {
+		rem := wantBlocks
+		for msgIdx := 0; msgIdx < len(rawMsgs) && rem > 0; msgIdx++ {
+			var parts []json.RawMessage
+			if json.Unmarshal(rawMsgs[msgIdx], &parts) == nil && len(parts) > 0 {
+				for partIdx := 0; partIdx < len(parts) && rem > 0; partIdx++ {
+					hints.SummarySubBlocks = append(hints.SummarySubBlocks, telemetry.SubBlockRef{MessageIndex: msgIdx, PartIndex: partIdx})
+					rem--
+				}
 			} else {
-				hints.DynamicTailSubBlocks = []telemetry.SubBlockRef{ref}
+				hints.SummaryIndexes = append(hints.SummaryIndexes, msgIdx)
+				rem--
 			}
-			return
 		}
-		if isL2 {
-			hints.SummaryIndexes = []int{msgIdx}
-		} else {
-			hints.DynamicTailIndexes = []int{msgIdx}
+	}
+	markTrailingSub := func(rawMsgs []json.RawMessage, wantBlocks int) {
+		rem := wantBlocks
+		var refs []telemetry.SubBlockRef
+		var idxs []int
+		for msgIdx := len(rawMsgs) - 1; msgIdx >= 0 && rem > 0; msgIdx-- {
+			var parts []json.RawMessage
+			if json.Unmarshal(rawMsgs[msgIdx], &parts) == nil && len(parts) > 0 {
+				for partIdx := len(parts) - 1; partIdx >= 0 && rem > 0; partIdx-- {
+					refs = append(refs, telemetry.SubBlockRef{MessageIndex: msgIdx, PartIndex: partIdx})
+					rem--
+				}
+			} else {
+				idxs = append(idxs, msgIdx)
+				rem--
+			}
+		}
+		slices.Reverse(refs)
+		slices.Reverse(idxs)
+		hints.DynamicTailSubBlocks = append(hints.DynamicTailSubBlocks, refs...)
+		hints.DynamicTailIndexes = append(hints.DynamicTailIndexes, idxs...)
+	}
+	markIndexRange := func(first, total int) {
+		for i := 0; i < c.l2Msgs && first+i < total; i++ {
+			hints.SummaryIndexes = append(hints.SummaryIndexes, first+i)
+		}
+		if c.l4Msgs > 0 {
+			start := max(first, total-c.l4Msgs)
+			for i := start; i < total; i++ {
+				hints.DynamicTailIndexes = append(hints.DynamicTailIndexes, i)
+			}
 		}
 	}
 	switch wireAPI {
@@ -1547,21 +1589,26 @@ func layerHintsFromWireBody(wireAPI model.WireAPI, raw []byte, hasL2, hasL4 bool
 		if json.Unmarshal(raw, &body) != nil {
 			return nil, false
 		}
-		var firstParts, lastParts json.RawMessage
-		var lastIdx int
+		var rawMsgs []json.RawMessage
 		switch {
 		case wireAPI == model.WireAPIAnthropicMessages && len(body.Messages) > 0:
-			firstParts, lastIdx, lastParts = body.Messages[0].Content, len(body.Messages)-1, body.Messages[len(body.Messages)-1].Content
+			rawMsgs = make([]json.RawMessage, len(body.Messages))
+			for i := range body.Messages {
+				rawMsgs[i] = body.Messages[i].Content
+			}
 		case wireAPI == model.WireAPIGoogleGemini && len(body.Contents) > 0:
-			firstParts, lastIdx, lastParts = body.Contents[0].Parts, len(body.Contents)-1, body.Contents[len(body.Contents)-1].Parts
+			rawMsgs = make([]json.RawMessage, len(body.Contents))
+			for i := range body.Contents {
+				rawMsgs[i] = body.Contents[i].Parts
+			}
 		default:
 			return nil, false
 		}
-		if hasL2 {
-			markSub(true, 0, firstParts)
+		if c.l2Blocks > 0 {
+			markLeadingSub(rawMsgs, c.l2Blocks)
 		}
-		if hasL4 {
-			markSub(false, lastIdx, lastParts)
+		if c.l4Blocks > 0 {
+			markTrailingSub(rawMsgs, c.l4Blocks)
 		}
 		return &hints, true
 	case model.WireAPIOpenAICompletions:
@@ -1578,12 +1625,7 @@ func layerHintsFromWireBody(wireAPI model.WireAPI, raw []byte, hasL2, hasL4 bool
 		if first >= len(body.Messages) {
 			return nil, false
 		}
-		if hasL2 {
-			hints.SummaryIndexes = []int{first}
-		}
-		if hasL4 {
-			hints.DynamicTailIndexes = []int{len(body.Messages) - 1}
-		}
+		markIndexRange(first, len(body.Messages))
 		return &hints, true
 	case model.WireAPIOpenAIResponses:
 		var body struct {
@@ -1592,12 +1634,7 @@ func layerHintsFromWireBody(wireAPI model.WireAPI, raw []byte, hasL2, hasL4 bool
 		if json.Unmarshal(raw, &body) != nil || len(body.Input) == 0 {
 			return nil, false
 		}
-		if hasL2 {
-			hints.SummaryIndexes = []int{0}
-		}
-		if hasL4 {
-			hints.DynamicTailIndexes = []int{len(body.Input) - 1}
-		}
+		markIndexRange(0, len(body.Input))
 		return &hints, true
 	default:
 		return nil, false

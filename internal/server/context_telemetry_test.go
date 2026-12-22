@@ -5,12 +5,15 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/wax0629/eri/pkg/core"
 	"github.com/wax0629/eri/pkg/core/model"
@@ -31,14 +34,20 @@ type ctxTelemetryFixture struct {
 }
 
 type blockingProvider struct {
-	entered chan struct{}
-	release chan struct{}
-	turn    model.ReplayTurn
+	entered      chan struct{}
+	release      chan struct{}
+	turn         model.ReplayTurn
+	summaryCalls atomic.Int32
 }
 
 func (p *blockingProvider) Name() string { return "mock" }
 
-func (p *blockingProvider) Stream(ctx context.Context, _ *model.GenerateRequest) (<-chan model.StreamEvent, error) {
+func (p *blockingProvider) Stream(ctx context.Context, req *model.GenerateRequest) (<-chan model.StreamEvent, error) {
+	if req != nil {
+		if purpose := req.Metadata[model.MetadataKeyPurpose]; purpose == string(model.UsagePurposeCompaction) || purpose == string(ctxmod.UsagePurposeHandoff) {
+			p.summaryCalls.Add(1)
+		}
+	}
 	select {
 	case p.entered <- struct{}{}:
 	default:
@@ -84,6 +93,7 @@ func newContextTelemetryFixtureWithProvider(t *testing.T, prov model.Provider, r
 	rt, err := core.New(
 		core.WithHome(home), core.WithStore(st), core.WithProvider("mock", prov),
 		core.WithModelSpec("mock/m1", spec), core.WithModelSpec("mock/m2", spec2), core.WithDefaultModel("mock/m1"),
+		core.WithPollInterval(5*time.Millisecond),
 		workspace.ModuleOption(ws), ctxmod.ModuleOption(eng), telemetry.ModuleOption(rec),
 	)
 	if err != nil {
@@ -281,6 +291,8 @@ func TestHandoffForkAndMetadataProtectionEndpoints(t *testing.T) {
 	f := newContextTelemetryFixture(t,
 		replayTextTurn("## 1. Goal\nHandoff brief.", 1500, 180),
 		model.ReplayTurn{Events: []model.StreamEvent{{Type: model.StreamEventTextDelta, Delta: "cut"}, {Type: model.StreamEventDone, StopReason: model.StopReasonLength}}},
+		model.ReplayTurn{Err: model.ErrProviderRateLimited},
+		model.ReplayTurn{Err: model.ErrAuthNotConfigured},
 	)
 	proj, _ := f.st.CreateProject(ctx, store.Project{Name: "p1"})
 	workDir := t.TempDir()
@@ -350,8 +362,14 @@ func TestHandoffForkAndMetadataProtectionEndpoints(t *testing.T) {
 		assertAPIError(t, f.do(t, http.MethodPatch, "/api/sessions/"+sess.ID, `{"version":1,"metadata":{"handoff_parent_session_id":"ses_x"}}`), http.StatusBadRequest, ErrCodeInvalidInput)
 	})
 
-	t.Run("truncated handoff summary maps to 502 upstream_error", func(t *testing.T) {
+	t.Run("truncated handoff summary maps to 502 while typed errors pass through", func(t *testing.T) {
 		assertAPIError(t, f.do(t, http.MethodPost, "/api/sessions/"+sess.ID+"/handoff", `{}`), http.StatusBadGateway, ErrCodeUpstreamError)
+		assertAPIError(t, f.do(t, http.MethodPost, "/api/sessions/"+sess.ID+"/handoff", `{}`), http.StatusTooManyRequests, ErrCodeRateLimited)
+		assertAPIError(t, f.do(t, http.MethodPost, "/api/sessions/"+sess.ID+"/handoff", `{}`), http.StatusUnprocessableEntity, ErrCodeAuthNotConfigured)
+		wrapped := mapHandoffBuildError(fmt.Errorf("handoff summary failed: %w", model.ErrProviderRateLimited))
+		if got := mapDomainError(wrapped); got.Status != http.StatusTooManyRequests || got.Code != ErrCodeRateLimited {
+			t.Fatalf("wrapped sentinel mapped to %+v, want 429 rate_limited", got)
+		}
 	})
 
 	t.Run("missing dedicated workspace fails fast with 422 before calling provider", func(t *testing.T) {
@@ -418,6 +436,30 @@ func TestSessionMaintenanceConcurrencyAndDeletedSource(t *testing.T) {
 	}
 	close(prov.release)
 	assertAPIError(t, <-done, http.StatusNotFound, ErrCodeNotFound)
+
+	t.Run("compact rejects during live worker claim boundary after send message", func(t *testing.T) {
+		liveProv := &blockingProvider{
+			entered: make(chan struct{}, 2),
+			release: make(chan struct{}),
+			turn:    replayTextTurn("ok", 10, 5),
+		}
+		live := newContextTelemetryFixtureWithProvider(t, liveProv, nil)
+		defer close(liveProv.release)
+		if err := live.rt.Start(ctx); err != nil {
+			t.Fatalf("Start: %v", err)
+		}
+		liveSess := live.seedCompactableSession(t, "")
+		sendRec := live.do(t, http.MethodPost, "/api/sessions/"+liveSess.ID+"/messages", `{"idempotency_key":"k-live","text":"run"}`)
+		if sendRec.Code != http.StatusAccepted {
+			t.Fatalf("send status=%d body=%s", sendRec.Code, sendRec.Body.String())
+		}
+		assertAPIError(t, live.do(t, http.MethodPost, "/api/sessions/"+liveSess.ID+"/compact", `{}`), http.StatusConflict, ErrCodeConflict)
+		<-liveProv.entered
+		assertAPIError(t, live.do(t, http.MethodPost, "/api/sessions/"+liveSess.ID+"/compact", `{}`), http.StatusConflict, ErrCodeConflict)
+		if liveProv.summaryCalls.Load() != 0 {
+			t.Fatalf("unexpected compaction calls during active run: %d", liveProv.summaryCalls.Load())
+		}
+	})
 }
 
 func TestTelemetrySettingsEndpoints(t *testing.T) {

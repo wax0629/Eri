@@ -187,7 +187,7 @@ func (s *Server) compactSession(w http.ResponseWriter, r *http.Request) (any, er
 		BeforeTokens: res.BeforeTokens,
 		AfterTokens:  res.AfterTokens,
 		Usage:        res.Usage,
-		Cost:         normalizeOptionalCost(res.Cost, true),
+		Cost:         normalizeOptionalCost(res.Cost),
 	}, nil
 }
 
@@ -257,12 +257,12 @@ func (s *Server) handoffSession(w http.ResponseWriter, r *http.Request) (handoff
 		Session:        toSessionResponse(created),
 		HandoffSummary: res.Summary,
 		Usage:          res.Usage,
-		Cost:           normalizeOptionalCost(res.Cost, true),
+		Cost:           normalizeOptionalCost(res.Cost),
 	}, nil
 }
 
 func mapHandoffBuildError(err error) error {
-	if err != nil && strings.HasPrefix(err.Error(), "handoff summary failed:") {
+	if err != nil && mapDomainError(err).Code == ErrCodeInternalError && strings.HasPrefix(err.Error(), "handoff summary failed:") {
 		return newAPIError(http.StatusBadGateway, ErrCodeUpstreamError, "upstream provider returned an unusable handoff summary", nil)
 	}
 	return err
@@ -288,7 +288,11 @@ func (s *Server) persistHandoffChild(
 	if err != nil {
 		return store.Session{}, store.StoredMessage{}, err
 	}
+	boundDedicated := false
 	rollback := func(cause error) (store.Session, store.StoredMessage, error) {
+		if boundDedicated && s.workspace != nil {
+			_ = s.workspace.UnbindSessionDir(context.WithoutCancel(ctx), created.ID)
+		}
 		_ = st.DeleteSession(context.WithoutCancel(ctx), created.ID)
 		return store.Session{}, store.StoredMessage{}, cause
 	}
@@ -296,6 +300,7 @@ func (s *Server) persistHandoffChild(
 		if _, err := s.workspace.BindSessionDir(ctx, created.ID, dedicatedRoot); err != nil {
 			return rollback(err)
 		}
+		boundDedicated = true
 	}
 	msgMeta, err := json.Marshal(map[string]any{
 		core.MessageMetadataKeySynthetic: true,
@@ -352,13 +357,8 @@ func (s *Server) loadIdleSession(ctx context.Context, sessionID, action string) 
 	if err != nil {
 		return nil, store.Session{}, err
 	}
-	activeRuns, err := st.ListActiveRunsBySession(ctx, sessionID)
-	if err != nil {
-		return nil, store.Session{}, err
-	}
-	if len(activeRuns) > 0 {
-		return nil, store.Session{}, newAPIError(http.StatusConflict, ErrCodeConflict, fmt.Sprintf("cannot %s session while a run is active", action), nil)
-	}
+	// Check pending inbox events before active runs: maintenance mode blocks new HTTP writes,
+	// so state transitions monotonically (pending -> active run -> terminal) without TOCTOU gaps.
 	if !sess.Paused {
 		pending, err := st.ListPendingEvents(ctx, sessionID)
 		if err != nil {
@@ -367,6 +367,13 @@ func (s *Server) loadIdleSession(ctx context.Context, sessionID, action string) 
 		if len(pending) > 0 {
 			return nil, store.Session{}, newAPIError(http.StatusConflict, ErrCodeConflict, fmt.Sprintf("cannot %s session while messages are queued to run", action), nil)
 		}
+	}
+	activeRuns, err := st.ListActiveRunsBySession(ctx, sessionID)
+	if err != nil {
+		return nil, store.Session{}, err
+	}
+	if len(activeRuns) > 0 {
+		return nil, store.Session{}, newAPIError(http.StatusConflict, ErrCodeConflict, fmt.Sprintf("cannot %s session while a run is active", action), nil)
 	}
 	return st, sess, nil
 }
@@ -487,11 +494,8 @@ func buildHandoffSessionMetadata(srcMeta json.RawMessage, parentSessionID string
 	return json.Marshal(obj)
 }
 
-func normalizeOptionalCost(c *model.Cost, requireDefault bool) *model.Cost {
+func normalizeOptionalCost(c *model.Cost) *model.Cost {
 	if c == nil {
-		if !requireDefault {
-			return nil
-		}
 		return &model.Cost{Status: model.CostStatusUnknown}
 	}
 	cp := c.Clone()
@@ -515,7 +519,7 @@ func (s *Server) publishMessageAppendedEvent(m store.StoredMessage) {
 		Role:      m.Role,
 		Content:   m.Content,
 		Usage:     m.Usage.Clone(),
-		Cost:      *normalizeOptionalCost(&m.Cost, true),
+		Cost:      *normalizeOptionalCost(&m.Cost),
 		Metadata:  fallbackMetadata(m.Metadata),
 	})
 	if err == nil {
