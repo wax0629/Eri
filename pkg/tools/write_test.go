@@ -58,7 +58,7 @@ func TestWriteTool_ClassifyCallAndNonWorkspaceRejection(t *testing.T) {
 		{`{"path":"/tmp/eri/out.txt","content":"hi"}`, "file:/tmp/eri/out.txt"},
 		{`{"path":"~/notes.md","content":"hi"}`, "file:~/notes.md"},
 		{`{"path":"memory://global/MEMORY.md","content":"# Memory"}`, "memory:global/MEMORY.md"},
-		{`{"path":"memory://project/./decisions.md","content":"# Decisions"}`, "memory:project/decisions.md"},
+		{`{"path":"memory://project/decisions.md","content":"# Decisions"}`, "memory:project/decisions.md"},
 		{`{"path":"memory:global/MEMORY.md","content":"# Memory"}`, "memory:global/MEMORY.md"},
 	} {
 		meta, err := core.ResolveCallMetadata(ctx, wt, core.Call{ToolName: tools.ToolNameWrite, Input: json.RawMessage(tc.input)})
@@ -104,6 +104,9 @@ func TestWriteTool_ClassifyCallAndNonWorkspaceRejection(t *testing.T) {
 		`{"path":"skill://dream/SKILL.md","content":"x"}`,
 		`{"path":"skill:dream/SKILL.md","content":"x"}`,
 		`{"path":"memory://../escape.md","content":"x"}`,
+		`{"path":"memory://project/../global/n.md","content":"x"}`,
+		`{"path":"memory://global//abs.md","content":"x"}`,
+		`{"path":"src/main.go","content":"x","expected_version":"   "}`,
 		`{"path":"workspace:workspace:src/main.go","content":"x"}`,
 		`{"path":"src/main.go","content":"x","expectedVersion":"v1"}`,
 		`{"path":"src/main.go","content":"x","createOnly":true}`,
@@ -234,6 +237,17 @@ func TestInvariant_WriteVersionConflictNeverSilentlyOverwrites(t *testing.T) {
 	})
 	if err != nil || !missRes.IsError || missRes.Metadata["error_code"] != "version_conflict" || missRes.Metadata["file_missing"] != "true" || !strings.Contains(missRes.Output, "no longer exists") {
 		t.Fatalf("missing version conflict result = (%+v, %v)", missRes, err)
+	}
+
+	wsVerRes, err := wt.Execute(ctx, core.Call{
+		ToolName: tools.ToolNameWrite,
+		Input:    json.RawMessage(`{"path":"src/main.go","content":"silent clobber","expected_version":"   "}`),
+	})
+	if err != nil || !wsVerRes.IsError || wsVerRes.Metadata["error_code"] != "invalid_arguments" {
+		t.Fatalf("whitespace expected_version = (%+v, %v), want invalid_arguments", wsVerRes, err)
+	}
+	if currentContent != "original v2 content" {
+		t.Fatalf("whitespace expected_version overwrote file: %q", currentContent)
 	}
 }
 
@@ -367,8 +381,10 @@ func TestWriteTool_MemoryRoutingAndErrors(t *testing.T) {
 	t.Run("routes_global_and_project_memory_and_rejects_skill", func(t *testing.T) {
 		t.Parallel()
 		var captured tools.WriteKnowledgeRequest
+		backendCalls := 0
 		wt := tools.NewWriteToolWithDeps(tools.WriteDeps{
 			Knowledge: stubKnowledgeWriter{fn: func(_ context.Context, req tools.WriteKnowledgeRequest) (tools.WriteKnowledgeResult, error) {
+				backendCalls++
 				captured = req
 				return tools.WriteKnowledgeResult{
 					Path:         req.Path,
@@ -387,15 +403,26 @@ func TestWriteTool_MemoryRoutingAndErrors(t *testing.T) {
 			t.Fatalf("unwired file write = (%+v, %v), want capability_unavailable", unwiredFile, err)
 		}
 
-		skillRes, err := wt.Execute(ctx, core.Call{Input: json.RawMessage(`{"path":"skill://dream/SKILL.md","content":"x"}`)})
-		if err != nil || !skillRes.IsError || skillRes.Metadata["error_code"] != "invalid_arguments" {
-			t.Fatalf("skill write = (%+v, %v), want invalid_arguments", skillRes, err)
+		for _, badInput := range []string{
+			`{"path":"skill://dream/SKILL.md","content":"x"}`,
+			`{"path":"memory://project/../global/n.md","content":"x"}`,
+			`{"path":"memory://global//abs.md","content":"x"}`,
+			`{"path":"memory://global/.x/../n.md","content":"x"}`,
+			`{"path":"memory://global/new.md","content":"# New\n","create_only":true,"expected_version":"   "}`,
+		} {
+			badRes, err := wt.Execute(ctx, core.Call{Input: json.RawMessage(badInput)})
+			if err != nil || !badRes.IsError || badRes.Metadata["error_code"] != "invalid_arguments" {
+				t.Fatalf("Execute(%s) = (%+v, %v), want invalid_arguments", badInput, badRes, err)
+			}
+		}
+		if backendCalls != 0 {
+			t.Fatalf("invalid memory write inputs must never invoke backend, got %d calls", backendCalls)
 		}
 
 		res, err := wt.Execute(ctx, core.Call{
 			ToolName:  tools.ToolNameWrite,
 			SessionID: "sess_m",
-			Input:     json.RawMessage(`{"path":"memory://project/./decisions.md","content":"# Decisions\n","expected_version":"  sha256:m1  "}`),
+			Input:     json.RawMessage(`{"path":"memory://project/decisions.md","content":"# Decisions\n","expected_version":"  sha256:m1  "}`),
 		})
 		if err != nil || res.IsError {
 			t.Fatalf("memory write failed: res=%+v err=%v", res, err)
@@ -405,15 +432,6 @@ func TestWriteTool_MemoryRoutingAndErrors(t *testing.T) {
 		}
 		if res.EditDiffRef != "diff:mem:1" || res.Metadata["resource_kind"] != string(tools.ResourceKindMemory) || res.Metadata["target"] != "memory:project/decisions.md" || res.Metadata["version"] != "sha256:m2" {
 			t.Fatalf("unexpected memory write result: %+v", res)
-		}
-
-		wsRes, err := wt.Execute(ctx, core.Call{
-			ToolName:  tools.ToolNameWrite,
-			SessionID: "sess_m",
-			Input:     json.RawMessage(`{"path":"memory://global/new.md","content":"# New\n","create_only":true,"expected_version":"   "}`),
-		})
-		if err != nil || wsRes.IsError || captured.ExpectedVersion != "" || !captured.CreateOnly {
-			t.Fatalf("whitespace expected_version with create_only = (%+v, %v), captured=%+v", wsRes, err, captured)
 		}
 	})
 
@@ -437,7 +455,7 @@ func TestWriteTool_MemoryRoutingAndErrors(t *testing.T) {
 					return tools.WriteKnowledgeResult{}, fmt.Errorf("%w: session has no project; use memory://global", tools.ErrInvalidResourceTarget)
 				case "global/secret_rule.md":
 					return tools.WriteKnowledgeResult{}, &tools.SecretDetectedError{Path: req.Path, Rule: "openai_api_key"}
-				case "global/secret_raw.md":
+				case "global/secret_raw.md", "global/" + leakedSecret + ".md":
 					return tools.WriteKnowledgeResult{}, fmt.Errorf("%w: matched %s", tools.ErrSecretDetected, leakedSecret)
 				case "global/secret_nil.md":
 					return tools.WriteKnowledgeResult{}, (*tools.SecretDetectedError)(nil)
@@ -463,13 +481,13 @@ func TestWriteTool_MemoryRoutingAndErrors(t *testing.T) {
 		}{
 			{"version_conflict", `{"path":"memory://global/vc.md","content":"x","expected_version":"sha256:old"}`, "version_conflict", `"memory://global/vc.md"`, "current_version", "sha256:latest"},
 			{"version_conflict_missing_expected", `{"path":"memory://global/vc_no_ver.md","content":"x"}`, "version_conflict", `requires expected_version`, "current_version", "sha256:cur"},
-			{"version_conflict_whitespace_expected", `{"path":"memory://global/vc_no_ver.md","content":"x","expected_version":"   "}`, "version_conflict", `requires expected_version`, "current_version", "sha256:cur"},
 			{"version_conflict_deleted", `{"path":"memory://global/vc_missing.md","content":"x","expected_version":"sha256:old"}`, "version_conflict", `"memory://global/vc_missing.md"`, "file_missing", "true"},
 			{"already_exists", `{"path":"memory://global/exists.md","content":"x","create_only":true}`, "already_exists", `"memory://global/exists.md"`, "", ""},
 			{"not_found", `{"path":"memory://global/missing.md","content":"x"}`, "not_found", "not found", "", ""},
 			{"invalid_target_from_backend", `{"path":"memory://project/unbound.md","content":"x"}`, "invalid_arguments", "memory://global", "", ""},
 			{"secret_with_rule", `{"path":"memory://global/secret_rule.md","content":"x"}`, "secret_detected", "openai_api_key", "rule", "openai_api_key"},
 			{"secret_never_leaks_plaintext", `{"path":"memory://global/secret_raw.md","content":"x"}`, "secret_detected", "redacted reference", "", ""},
+			{"secret_never_leaks_target_path", `{"path":"memory://global/` + leakedSecret + `.md","content":"` + leakedSecret + `"}`, "secret_detected", "redacted reference", "", ""},
 			{"secret_typed_nil", `{"path":"memory://global/secret_nil.md","content":"x"}`, "secret_detected", "redacted reference", "", ""},
 			{"version_conflict_typed_nil", `{"path":"memory://global/vc_nil.md","content":"x"}`, "version_conflict", "requires expected_version", "", ""},
 			{"capability_unavailable", `{"path":"memory://global/unavail.md","content":"x"}`, "capability_unavailable", "memory writer", "", ""},
@@ -492,6 +510,14 @@ func TestWriteTool_MemoryRoutingAndErrors(t *testing.T) {
 				}
 				if strings.Contains(r.Output, leakedSecret) {
 					t.Fatalf("output leaked plaintext secret: %s", r.Output)
+				}
+				for k, v := range r.Metadata {
+					if strings.Contains(v, leakedSecret) {
+						t.Fatalf("Metadata[%q] leaked plaintext secret: %q", k, v)
+					}
+				}
+				if tc.wantCode == "secret_detected" && r.Metadata["target"] != "" {
+					t.Fatalf("secret_detected must omit target metadata, got %q", r.Metadata["target"])
 				}
 				if tc.wantMetaKey != "" && r.Metadata[tc.wantMetaKey] != tc.wantMetaVal {
 					t.Errorf("Metadata[%q] = %q, want %q", tc.wantMetaKey, r.Metadata[tc.wantMetaKey], tc.wantMetaVal)

@@ -332,13 +332,22 @@ func parseCanonicalWebTarget(raw, rest string) (ResourceTarget, error) {
 	return parseWebTarget(raw, trimmed)
 }
 
+func isCanonicalTargetPrefix(prefix string) bool {
+	switch strings.ToLower(prefix) {
+	case "workspace", "file", "blob", "web", "memory":
+		return true
+	default:
+		return false
+	}
+}
+
 func parseCanonicalWorkspaceTarget(raw, rest string) (ResourceTarget, error) {
 	trimmed := strings.TrimSpace(rest)
 	if _, _, hasScheme := splitURIScheme(trimmed); hasScheme {
 		return ResourceTarget{}, fmt.Errorf("%w: workspace path must not contain a URI scheme", ErrInvalidResourceTarget)
 	}
-	if _, _, hasColon := splitFirstSegmentColon(trimmed); hasColon {
-		return ResourceTarget{}, fmt.Errorf("%w: workspace path must not contain a colon prefix in its first segment", ErrInvalidResourceTarget)
+	if prefix, _, hasColon := splitFirstSegmentColon(trimmed); hasColon && isCanonicalTargetPrefix(prefix) {
+		return ResourceTarget{}, fmt.Errorf("%w: workspace path must not contain a canonical target prefix %q", ErrInvalidResourceTarget, prefix)
 	}
 	return parseWorkspaceTarget(raw, rest)
 }
@@ -456,6 +465,9 @@ func formatRetryTarget(target ResourceTarget) string {
 	if strings.TrimSpace(target.Locator) != target.Locator {
 		return "./" + target.Locator
 	}
+	if _, _, hasColon := splitFirstSegmentColon(target.Locator); hasColon {
+		return "./" + target.Locator
+	}
 	return target.Locator
 }
 
@@ -492,8 +504,14 @@ func normalizeWorkingDirRelative(rawRel string) (string, error) {
 	if cleaned == "." {
 		return "", fmt.Errorf("%w: %s path %q refers to the working directory itself", ErrInvalidResourceTarget, scope, rawRel)
 	}
-	if _, _, hasColon := splitFirstSegmentColon(cleaned); hasColon {
-		return "", fmt.Errorf("%w: %s path %q must not contain a colon prefix in its first segment", ErrInvalidResourceTarget, scope, rawRel)
+	if hasDrivePrefix(cleaned) {
+		return "", fmt.Errorf("%w: %s path %q is drive-relative; use an absolute path such as C:\\dir\\file", ErrInvalidResourceTarget, scope, rawRel)
+	}
+	if _, _, hasScheme := splitURIScheme(cleaned); hasScheme {
+		return "", fmt.Errorf("%w: %s path %q must not contain a URI scheme", ErrInvalidResourceTarget, scope, rawRel)
+	}
+	if prefix, _, hasColon := splitFirstSegmentColon(cleaned); hasColon && isCanonicalTargetPrefix(prefix) {
+		return "", fmt.Errorf("%w: %s path %q must not contain a canonical target prefix %q", ErrInvalidResourceTarget, scope, rawRel, prefix)
 	}
 	return cleaned, nil
 }
@@ -510,15 +528,24 @@ func normalizeRelativeLocator(rawRel, scope string) (string, error) {
 	if strings.HasPrefix(slashed, "/") {
 		return "", fmt.Errorf("%w: %s path %q must be relative", ErrInvalidResourceTarget, scope, rawRel)
 	}
+	// Reject traversal/empty/dot segments before path.Clean so callers cannot silently rewrite scopes or hide segments.
+	for _, seg := range strings.Split(slashed, "/") {
+		if seg == "" {
+			return "", fmt.Errorf("%w: %s path %q must not contain empty path segments", ErrInvalidResourceTarget, scope, rawRel)
+		}
+		if seg == ".." || seg == "." {
+			return "", fmt.Errorf("%w: %s path %q must not contain %q segments", ErrInvalidResourceTarget, scope, rawRel, seg)
+		}
+	}
+	if strings.ContainsAny(slashed, ":?#") {
+		return "", fmt.Errorf("%w: %s path %q must not contain ':', '?', or '#'", ErrInvalidResourceTarget, scope, rawRel)
+	}
 	cleaned := path.Clean(slashed)
 	if cleaned == "" || cleaned == "." || cleaned == ".." || strings.HasPrefix(cleaned, "../") || strings.HasPrefix(cleaned, "/") {
 		return "", fmt.Errorf("%w: %s path %q escapes root", ErrInvalidResourceTarget, scope, rawRel)
 	}
 	if hasDrivePrefix(cleaned) {
 		return "", fmt.Errorf("%w: %s path %q must be relative", ErrInvalidResourceTarget, scope, rawRel)
-	}
-	if strings.ContainsAny(cleaned, ":?#") {
-		return "", fmt.Errorf("%w: %s path %q must not contain ':', '?', or '#'", ErrInvalidResourceTarget, scope, rawRel)
 	}
 	return cleaned, nil
 }

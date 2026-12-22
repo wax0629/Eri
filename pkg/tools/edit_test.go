@@ -54,7 +54,7 @@ func TestEditTool_ClassifyCallAndNonWorkspaceRejection(t *testing.T) {
 		{`{"path":"./pkg/app.go","old_text":"a","new_text":"b"}`, "workspace:pkg/app.go"},
 		{`{"path":"workspace:pkg/app.go","old_text":"a","new_text":"b"}`, "workspace:pkg/app.go"},
 		{`{"path":"memory://global/MEMORY.md","old_text":"a","new_text":"b"}`, "memory:global/MEMORY.md"},
-		{`{"path":"memory://project/./decisions.md","old_text":"a","new_text":"b"}`, "memory:project/decisions.md"},
+		{`{"path":"memory://project/decisions.md","old_text":"a","new_text":"b"}`, "memory:project/decisions.md"},
 		{`{"path":"memory:global/MEMORY.md","old_text":"a","new_text":"b"}`, "memory:global/MEMORY.md"},
 	} {
 		meta, err := core.ResolveCallMetadata(ctx, et, core.Call{ToolName: tools.ToolNameEdit, Input: json.RawMessage(tc.input)})
@@ -91,6 +91,9 @@ func TestEditTool_ClassifyCallAndNonWorkspaceRejection(t *testing.T) {
 		`{"path":"skill://dream/SKILL.md","old_text":"a","new_text":"b"}`,
 		`{"path":"skill:dream/SKILL.md","old_text":"a","new_text":"b"}`,
 		`{"path":"memory://../escape.md","old_text":"a","new_text":"b"}`,
+		`{"path":"memory://project/../global/n.md","old_text":"a","new_text":"b"}`,
+		`{"path":"memory://global//abs.md","old_text":"a","new_text":"b"}`,
+		`{"path":"a.go","old_text":"a","new_text":"b","expected_version":"   "}`,
 		`{"path":"workspace:workspace:a.go","old_text":"a","new_text":"b"}`,
 		`{"path":"a.go","old_text":"a","new_text":"b","replaceAll":true}`,
 		`{"path":"a.go","old_text":"a","new_text":"b","expectedVersion":"v1"}`,
@@ -213,6 +216,7 @@ func TestEditTool_SelfCorrectingErrorsAndValidation(t *testing.T) {
 	}{
 		{`{"path":"src/main.go","old_text":"a","new_text":"b","replaceAll":true}`, "replaceAll"},
 		{`{"path":"src/main.go","old_text":"a","new_text":"b","expectedVersion":"v1"}`, "expectedVersion"},
+		{`{"path":"src/main.go","old_text":"a","new_text":"b","expected_version":"   "}`, "whitespace-only"},
 		{`{"path":"src/main.go","old_text":"a","new_text":"b"}{"extra":1}`, "single JSON object"},
 	} {
 		r, err := guardedET.Execute(ctx, core.Call{ToolName: tools.ToolNameEdit, Input: json.RawMessage(tc.input)})
@@ -330,8 +334,10 @@ func TestEditTool_MemoryRoutingAndErrors(t *testing.T) {
 	t.Run("routes_memory_and_rejects_skill", func(t *testing.T) {
 		t.Parallel()
 		var captured tools.EditKnowledgeRequest
+		backendCalls := 0
 		et := tools.NewEditToolWithDeps(tools.EditDeps{
 			Knowledge: stubKnowledgeEditor{fn: func(_ context.Context, req tools.EditKnowledgeRequest) (tools.EditKnowledgeResult, error) {
+				backendCalls++
 				captured = req
 				return tools.EditKnowledgeResult{
 					Path:         req.Path,
@@ -349,9 +355,23 @@ func TestEditTool_MemoryRoutingAndErrors(t *testing.T) {
 			t.Fatalf("unwired file edit = (%+v, %v), want capability_unavailable", unwiredFile, err)
 		}
 
-		skillRes, err := et.Execute(ctx, core.Call{Input: json.RawMessage(`{"path":"skill://dream/SKILL.md","old_text":"a","new_text":"b"}`)})
-		if err != nil || !skillRes.IsError || skillRes.Metadata["error_code"] != "invalid_arguments" {
-			t.Fatalf("skill edit = (%+v, %v), want invalid_arguments", skillRes, err)
+		for _, tc := range []struct {
+			input    string
+			wantHint string
+		}{
+			{`{"path":"skill://dream/SKILL.md","old_text":"a","new_text":"b"}`, "unsupported URI scheme"},
+			{`{"path":"memory://project/../global/n.md","old_text":"a","new_text":"b"}`, ".."},
+			{`{"path":"memory://global//abs.md","old_text":"a","new_text":"b"}`, "empty path segments"},
+			{`{"path":"memory://global/MEMORY.md","old_text":"a","new_text":"b","expected_version":"   "}`, "whitespace-only"},
+			{`{"path":"memory://global/MEMORY.md","old_text":"a","new_text":"b","replace_all":true}`, `"memory://global/MEMORY.md"`},
+		} {
+			badRes, err := et.Execute(ctx, core.Call{Input: json.RawMessage(tc.input)})
+			if err != nil || !badRes.IsError || badRes.Metadata["error_code"] != "invalid_arguments" || !strings.Contains(badRes.Output, tc.wantHint) {
+				t.Fatalf("Execute(%s) = (%+v, %v), want invalid_arguments containing %q", tc.input, badRes, err, tc.wantHint)
+			}
+		}
+		if backendCalls != 0 {
+			t.Fatalf("invalid memory edit inputs must never invoke backend, got %d calls", backendCalls)
 		}
 
 		res, err := et.Execute(ctx, core.Call{
@@ -396,7 +416,7 @@ func TestEditTool_MemoryRoutingAndErrors(t *testing.T) {
 					return tools.EditKnowledgeResult{}, fmt.Errorf("%w: session has no project", tools.ErrInvalidResourceTarget)
 				case "global/secret_rule.md":
 					return tools.EditKnowledgeResult{}, &tools.SecretDetectedError{Path: req.Path, Rule: "private_key"}
-				case "global/secret_raw.md":
+				case "global/secret_raw.md", "global/" + leakedSecret + ".md":
 					return tools.EditKnowledgeResult{}, fmt.Errorf("%w: token %s", tools.ErrSecretDetected, leakedSecret)
 				case "global/unavail.md":
 					return tools.EditKnowledgeResult{}, fmt.Errorf("%w: store disabled", tools.ErrCapabilityUnavailable)
@@ -419,15 +439,16 @@ func TestEditTool_MemoryRoutingAndErrors(t *testing.T) {
 			wantMetaVal string
 		}{
 			{"match_not_found", "memory://global/miss.md", "sha256:stale", "match_not_found", `"memory://global/miss.md"`, "", "", ""},
-			{"ambiguous_match", "memory://global/ambig.md", "sha256:stale", "ambiguous_match", "replace_all=true", "", "match_count", "2"},
-			{"ambiguous_match_typed_nil", "memory://global/ambig_nil.md", "sha256:stale", "ambiguous_match", "replace_all=true", "", "", ""},
+			{"ambiguous_match", "memory://global/ambig.md", "sha256:stale", "ambiguous_match", "pass expected_version with replace_all=true", "", "match_count", "2"},
+			{"ambiguous_match_typed_nil", "memory://global/ambig_nil.md", "sha256:stale", "ambiguous_match", "pass expected_version with replace_all=true", "", "", ""},
 			{"version_conflict", "memory://global/vc.md", "sha256:stale", "version_conflict", `"memory://global/vc.md"`, "", "current_version", "sha256:latest"},
 			{"version_conflict_deleted_points_to_write", "memory://global/vc_missing.md", "sha256:stale", "version_conflict", "use write without expected_version", "omit expected_version (or set create_only=true)", "file_missing", "true"},
 			{"version_conflict_empty_expected_not_write_rule", "memory://global/vc_empty_expected.md", "", "version_conflict", "was modified since your last read", "requires expected_version", "current_version", "sha256:latest"},
-			{"not_found", "memory://global/notfound.md", "sha256:stale", "not_found", "memory resource does not exist", "", "", ""},
+			{"not_found", "memory://global/notfound.md", "sha256:stale", "not_found", "may have been deleted", "", "", ""},
 			{"invalid_target_from_backend", "memory://project/unbound.md", "sha256:stale", "invalid_arguments", "no project", "", "", ""},
 			{"secret_with_rule", "memory://global/secret_rule.md", "sha256:stale", "secret_detected", "private_key", "", "rule", "private_key"},
 			{"secret_never_leaks_plaintext", "memory://global/secret_raw.md", "sha256:stale", "secret_detected", "redacted reference", "", "", ""},
+			{"secret_never_leaks_target_path", "memory://global/" + leakedSecret + ".md", "sha256:stale", "secret_detected", "redacted reference", "", "", ""},
 			{"secret_typed_nil", "memory://global/secret_nil.md", "sha256:stale", "secret_detected", "redacted reference", "", "", ""},
 			{"capability_unavailable", "memory://global/unavail.md", "sha256:stale", "capability_unavailable", "memory editor", "", "", ""},
 			{"backend_sub_timeout", "memory://global/sub_timeout.md", "sha256:stale", "edit_failed", "deadline exceeded", "", "", ""},
@@ -461,6 +482,14 @@ func TestEditTool_MemoryRoutingAndErrors(t *testing.T) {
 				}
 				if strings.Contains(r.Output, leakedSecret) {
 					t.Fatalf("output leaked plaintext secret: %s", r.Output)
+				}
+				for k, v := range r.Metadata {
+					if strings.Contains(v, leakedSecret) {
+						t.Fatalf("Metadata[%q] leaked plaintext secret: %q", k, v)
+					}
+				}
+				if tc.wantCode == "secret_detected" && r.Metadata["target"] != "" {
+					t.Fatalf("secret_detected must omit target metadata, got %q", r.Metadata["target"])
 				}
 				if tc.wantMetaKey != "" && r.Metadata[tc.wantMetaKey] != tc.wantMetaVal {
 					t.Errorf("Metadata[%q] = %q, want %q", tc.wantMetaKey, r.Metadata[tc.wantMetaKey], tc.wantMetaVal)

@@ -19,7 +19,7 @@ const (
 	ToolNameEdit = "edit"
 )
 
-var editToolSchema = []byte(`{"type":"object","properties":{"path":{"type":"string","description":"Path or URI of the existing resource to edit: local file path (relative to the session working directory, absolute, or ~/ path) or memory://global/<rel> / memory://project/<rel>."},"old_text":{"type":"string","description":"Exact existing text to find and replace (must be non-empty)."},"new_text":{"type":"string","description":"Replacement text (may be empty to delete old_text)."},"expected_version":{"type":"string","description":"Optional version fingerprint from a prior read; fails with a conflict error if the resource changed."},"replace_all":{"type":"boolean","description":"When true, replace every occurrence of old_text; when false, old_text must match exactly once."}},"required":["path","old_text","new_text"],"additionalProperties":false}`)
+var editToolSchema = []byte(`{"type":"object","properties":{"path":{"type":"string","description":"Path or URI of the existing resource to edit: local file path (relative to the session working directory, absolute, or ~/ path) or memory://global/<rel> / memory://project/<rel>."},"old_text":{"type":"string","description":"Exact existing text to find and replace (must be non-empty)."},"new_text":{"type":"string","description":"Replacement text (may be empty to delete old_text)."},"expected_version":{"type":"string","description":"Optional version fingerprint from a prior read (required when replace_all=true on a memory:// resource); fails with a conflict error if the resource changed."},"replace_all":{"type":"boolean","description":"When true, replace every occurrence of old_text (requires expected_version on memory:// resources); when false, old_text must match exactly once."}},"required":["path","old_text","new_text"],"additionalProperties":false}`)
 
 // EditDeps wires optional narrow resource editors into EditTool.
 type EditDeps struct {
@@ -80,7 +80,13 @@ func parseEditTarget(raw json.RawMessage) (editInput, ResourceTarget, error) {
 	if target.Kind != ResourceKindWorkspaceFile && target.Kind != ResourceKindMemory {
 		return editInput{}, target, fmt.Errorf("%w: edit only supports workspace files and memory:// resources, got %s (%s)", ErrUnsupportedTargetKind, target.Kind, target.ResolvedTarget)
 	}
-	in.ExpectedVersion = strings.TrimSpace(in.ExpectedVersion)
+	if in.ExpectedVersion != "" {
+		trimmed := strings.TrimSpace(in.ExpectedVersion)
+		if trimmed == "" {
+			return editInput{}, target, fmt.Errorf("%w: expected_version must not be whitespace-only", ErrInvalidResourceTarget)
+		}
+		in.ExpectedVersion = trimmed
+	}
 	return in, target, nil
 }
 
@@ -126,6 +132,10 @@ func (t *EditTool) Execute(ctx context.Context, call core.Call) (core.Result, er
 	}
 	if *in.OldText == *in.NewText {
 		return errorResult("invalid_arguments", target.ResolvedTarget, "invalid edit arguments: old_text and new_text are identical; no change requested"), nil
+	}
+	if target.Kind == ResourceKindMemory && in.ReplaceAll && in.ExpectedVersion == "" {
+		msg := fmt.Sprintf("invalid edit arguments: replace_all=true on %s requires expected_version; call read on %q first to obtain the latest version fingerprint", target.ResolvedTarget, formatRetryTarget(target))
+		return errorResult("invalid_arguments", target.ResolvedTarget, msg, "resource_kind", string(target.Kind)), nil
 	}
 
 	switch target.Kind {
@@ -252,11 +262,14 @@ func handleEditError(ctx context.Context, target ResourceTarget, reqExpectedVers
 			countHint = fmt.Sprintf(" (%d matches)", ambErr.MatchCount)
 		}
 		msg := fmt.Sprintf("old_text matched multiple locations%s in %s; include more surrounding context in old_text for a unique match, or set replace_all=true to replace all occurrences", countHint, target.ResolvedTarget)
+		if target.Kind == ResourceKindMemory {
+			msg = fmt.Sprintf("old_text matched multiple locations%s in %s; call read on %q to inspect the latest content, then either include more surrounding context in old_text for a unique match or pass expected_version with replace_all=true", countHint, target.ResolvedTarget, formatRetryTarget(target))
+		}
 		return errorResult("ambiguous_match", target.ResolvedTarget, msg, "resource_kind", string(target.Kind), "match_count", matchCount), nil
 	case errors.Is(err, ErrNotFound), errors.Is(err, fs.ErrNotExist):
 		msg := fmt.Sprintf("cannot edit %s because the file does not exist; use write to create a new file", target.ResolvedTarget)
 		if target.Kind == ResourceKindMemory {
-			msg = fmt.Sprintf("cannot edit %s because the memory resource does not exist; use write to create it", target.ResolvedTarget)
+			msg = fmt.Sprintf("cannot edit %s because the memory resource does not exist (it may have been deleted); verify whether it should be recreated before using write", target.ResolvedTarget)
 		}
 		return errorResult("not_found", target.ResolvedTarget, msg, "resource_kind", string(target.Kind)), nil
 	case errors.Is(err, ErrBinaryFile):

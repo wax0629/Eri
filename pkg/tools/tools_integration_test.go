@@ -180,6 +180,9 @@ func TestStandardTools_ActionExecutorPolicyAndConcurrencyIntegration(t *testing.
 	if roResults[4].IsError || !strings.Contains(roResults[4].ToolOutput, "pref=old") {
 		t.Fatalf("memory read under readonly failed: %+v", roResults[4])
 	}
+	if gotSess := memKnowledge.lastSession(); gotSess != sess.ID {
+		t.Fatalf("memory read SessionID = %q, want %q", gotSess, sess.ID)
+	}
 	if !roResults[5].IsError || !strings.Contains(roResults[5].ToolOutput, "not allowed under profile") {
 		t.Fatalf("memory write under readonly should be denied: %+v", roResults[5])
 	}
@@ -266,7 +269,7 @@ func TestStandardTools_ActionExecutorPolicyAndConcurrencyIntegration(t *testing.
 		"expected_version": vMem,
 	})
 	memBlocks := executeTestStep(ctx, t, st, exec, fullRun, 3, []model.ContentBlock{
-		{Type: model.BlockTypeToolUse, ToolUseID: "u_m_write", ToolName: "write", ToolInput: json.RawMessage(`{"path":"memory://project/decisions.md","content":"# Decisions\n","create_only":true}`)},
+		{Type: model.BlockTypeToolUse, ToolUseID: "u_m_write", ToolName: "write", ToolInput: json.RawMessage(`{"path":"memory://global/notes.md","content":"# Notes\n","create_only":true}`)},
 		{Type: model.BlockTypeToolUse, ToolUseID: "u_m_edit", ToolName: "edit", ToolInput: memEditInput},
 	})
 	if memBlocks[0].IsError || !strings.Contains(memBlocks[0].ToolOutput, "status: created") {
@@ -275,8 +278,11 @@ func TestStandardTools_ActionExecutorPolicyAndConcurrencyIntegration(t *testing.
 	if memBlocks[1].IsError || !strings.Contains(memBlocks[1].ToolOutput, "status: edited") {
 		t.Fatalf("memory edit under full failed: %+v", memBlocks[1])
 	}
+	if gotSess := memKnowledge.lastSession(); gotSess != fullSess.ID {
+		t.Fatalf("memory mutate SessionID = %q, want %q", gotSess, fullSess.ID)
+	}
 	step3Acts := listStepActions(ctx, t, st, fullRun.ID, 3)
-	if len(step3Acts) != 2 || step3Acts[0].ResolvedTarget != "memory:project/decisions.md" || step3Acts[0].State != store.ActionStateAccepted || step3Acts[0].EditDiffRef == "" {
+	if len(step3Acts) != 2 || step3Acts[0].ResolvedTarget != "memory:global/notes.md" || step3Acts[0].State != store.ActionStateAccepted || step3Acts[0].EditDiffRef == "" {
 		t.Fatalf("unexpected memory write action: %+v", step3Acts)
 	}
 	if step3Acts[1].ResolvedTarget != "memory:global/MEMORY.md" || step3Acts[1].State != store.ActionStateAccepted || step3Acts[1].EditDiffRef == "" {
@@ -407,11 +413,12 @@ func defNames(defs []core.Definition) []string {
 }
 
 type inMemoryWorkspace struct {
-	mu     sync.Mutex
-	files  map[string]string
-	seq    int
-	writes atomic.Int32
-	edits  atomic.Int32
+	mu            sync.Mutex
+	files         map[string]string
+	seq           int
+	lastSessionID string
+	writes        atomic.Int32
+	edits         atomic.Int32
 }
 
 func newInMemoryWorkspace(seed map[string]string) *inMemoryWorkspace {
@@ -433,9 +440,16 @@ func (w *inMemoryWorkspace) versionOf(p string) string {
 	return versionHash(w.files[p])
 }
 
+func (w *inMemoryWorkspace) lastSession() string {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return w.lastSessionID
+}
+
 func (w *inMemoryWorkspace) ReadFile(_ context.Context, req tools.ReadFileRequest) (tools.ReadFileResult, error) {
 	w.mu.Lock()
 	defer w.mu.Unlock()
+	w.lastSessionID = req.SessionID
 	content, ok := w.files[req.Path]
 	if !ok {
 		return tools.ReadFileResult{}, tools.ErrNotFound
@@ -459,6 +473,7 @@ func (w *inMemoryWorkspace) WriteFile(_ context.Context, req tools.WriteFileRequ
 	w.writes.Add(1)
 	w.mu.Lock()
 	defer w.mu.Unlock()
+	w.lastSessionID = req.SessionID
 
 	cur, exists := w.files[req.Path]
 	if req.CreateOnly && exists {
@@ -486,6 +501,7 @@ func (w *inMemoryWorkspace) EditFile(_ context.Context, req tools.EditFileReques
 	w.edits.Add(1)
 	w.mu.Lock()
 	defer w.mu.Unlock()
+	w.lastSessionID = req.SessionID
 
 	cur, exists := w.files[req.Path]
 	if !exists {

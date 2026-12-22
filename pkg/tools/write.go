@@ -79,7 +79,13 @@ func parseWriteTarget(raw json.RawMessage) (writeInput, ResourceTarget, error) {
 	if target.Kind != ResourceKindWorkspaceFile && target.Kind != ResourceKindMemory {
 		return writeInput{}, target, fmt.Errorf("%w: write only supports workspace files and memory:// resources, got %s (%s)", ErrUnsupportedTargetKind, target.Kind, target.ResolvedTarget)
 	}
-	in.ExpectedVersion = strings.TrimSpace(in.ExpectedVersion)
+	if in.ExpectedVersion != "" {
+		trimmed := strings.TrimSpace(in.ExpectedVersion)
+		if trimmed == "" {
+			return writeInput{}, target, fmt.Errorf("%w: expected_version must not be whitespace-only", ErrInvalidResourceTarget)
+		}
+		in.ExpectedVersion = trimmed
+	}
 	return in, target, nil
 }
 
@@ -255,7 +261,8 @@ func handleWriteError(ctx context.Context, target ResourceTarget, reqExpectedVer
 	}
 }
 
-// secretDetectedResult never formats err.Error() so plaintext credentials cannot leak even if a backend wrapped raw values.
+// secretDetectedResult never formats err.Error() or target.ResolvedTarget so plaintext credentials
+// cannot leak even if embedded in backend error text or the target filename.
 func secretDetectedResult(op string, target ResourceTarget, err error) core.Result {
 	rule := ""
 	var secErr *SecretDetectedError
@@ -264,13 +271,13 @@ func secretDetectedResult(op string, target ResourceTarget, err error) core.Resu
 	}
 	var msg string
 	if rule != "" {
-		msg = fmt.Sprintf("%s on %s was blocked because secret detection rule %q matched; remove plaintext credentials or tokens and retry with a redacted reference instead", op, target.ResolvedTarget, rule)
+		msg = fmt.Sprintf("%s on %s resource was blocked because secret detection rule %q matched; remove plaintext credentials or tokens and retry with a redacted reference instead", op, target.Kind, rule)
 	} else {
-		msg = fmt.Sprintf("%s on %s was blocked because potential secret or credential material was detected; remove plaintext credentials or tokens and retry with a redacted reference instead", op, target.ResolvedTarget)
+		msg = fmt.Sprintf("%s on %s resource was blocked because potential secret or credential material was detected; remove plaintext credentials or tokens and retry with a redacted reference instead", op, target.Kind)
 	}
 	return errorResult(
 		"secret_detected",
-		target.ResolvedTarget,
+		"",
 		msg,
 		"resource_kind", string(target.Kind),
 		"rule", rule,

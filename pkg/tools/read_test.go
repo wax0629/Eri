@@ -422,6 +422,18 @@ func TestReadTool_BlobWebKnowledgeAndMissingBackends(t *testing.T) {
 	if err != nil || !noProjRes.IsError || noProjRes.Metadata["error_code"] != "invalid_arguments" || noProjRes.Metadata["resource_kind"] != string(tools.ResourceKindMemory) {
 		t.Fatalf("backend invalid memory target = (%+v, %v), want invalid_arguments", noProjRes, err)
 	}
+
+	beforeCalls := len(capturedKnowledge)
+	for _, badMemURI := range []string{"memory://project/../global/n.md", "memory://global//abs.md", "memory://global/.x/../n.md"} {
+		in, _ := json.Marshal(map[string]string{"path": badMemURI})
+		badRes, err := rt.Execute(ctx, core.Call{SessionID: "sess_k", Input: in})
+		if err != nil || !badRes.IsError || badRes.Metadata["error_code"] != "invalid_arguments" {
+			t.Fatalf("Execute(%s) = (%+v, %v), want invalid_arguments", badMemURI, badRes, err)
+		}
+	}
+	if len(capturedKnowledge) != beforeCalls {
+		t.Fatalf("invalid memory read paths must never reach KnowledgeReader, got %d extra calls", len(capturedKnowledge)-beforeCalls)
+	}
 }
 
 func TestReadTool_ConcurrentExecute(t *testing.T) {
