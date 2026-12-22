@@ -78,7 +78,7 @@ func (e *Engine) recordCompactionFailure(key string) int {
 	if e.runFailures == nil {
 		e.runFailures = make(map[string]int)
 	}
-	if len(e.runFailures) >= 1024 {
+	if _, exists := e.runFailures[key]; !exists && len(e.runFailures) >= 1024 {
 		clear(e.runFailures)
 	}
 	e.runFailures[key]++
@@ -160,6 +160,34 @@ func (e *Engine) RecordCompaction(ctx context.Context, rec CompactionRecord) (Co
 	c := ctxOrBG(ctx)
 	var out CompactionRecord
 	err := e.store.WithTx(c, func(tx *sql.Tx) error {
+		var wErr error
+		out, wErr = insertCompactionTx(c, tx, rec, e.cfg.Clock())
+		return wErr
+	})
+	return out, err
+}
+
+func (e *Engine) recordCompactionCAS(ctx context.Context, rec CompactionRecord, expectedParentID string) (CompactionRecord, error) {
+	if e == nil || e.store == nil {
+		return CompactionRecord{}, fmt.Errorf("%w: context engine is nil", ErrInvalidConfig)
+	}
+	c := ctxOrBG(ctx)
+	var out CompactionRecord
+	err := e.store.WithTx(c, func(tx *sql.Tx) error {
+		var (
+			curID   string
+			curUpTo int64
+		)
+		qErr := tx.QueryRowContext(c,
+			`SELECT id, up_to_seq FROM context_compactions WHERE session_id = ?
+			 ORDER BY up_to_seq DESC, created_at DESC, id DESC LIMIT 1`, rec.SessionID,
+		).Scan(&curID, &curUpTo)
+		if qErr != nil && !errors.Is(qErr, sql.ErrNoRows) {
+			return qErr
+		}
+		if curID != expectedParentID || rec.UpToSeq <= curUpTo {
+			return fmt.Errorf("%w: compaction anchor changed concurrently", store.ErrConflict)
+		}
 		var wErr error
 		out, wErr = insertCompactionTx(c, tx, rec, e.cfg.Clock())
 		return wErr
@@ -281,7 +309,7 @@ func (e *Engine) BuildContext(ctx context.Context, in core.ContextHookInput) (co
 	if baseMsgs == nil {
 		baseMsgs = storedToModelMessages(in.StoredMessages)
 	}
-	activeStored, activeMsgs, layer2Summary, compactedUpTo, compactedAt := sliceActiveHistory(in.StoredMessages, baseMsgs, latestComp)
+	activeStored, activeMsgs, layer2Summary, compactedUpTo, compactedAtSeq, compactedAt := sliceActiveHistory(in.StoredMessages, baseMsgs, latestComp)
 	if len(activeStored) == 0 {
 		if latestComp != nil {
 			return core.ContextContribution{Layer2Summary: layer2Summary, Layer3Messages: []model.Message{}}, nil
@@ -289,7 +317,7 @@ func (e *Engine) BuildContext(ctx context.Context, in core.ContextHookInput) (co
 		return core.ContextContribution{}, nil
 	}
 
-	t1, err := e.applyTier1(c, sid, in, activeStored, activeMsgs, maskState, layer2Summary, compactedUpTo, compactedAt)
+	t1, err := e.applyTier1(c, sid, in, activeStored, activeMsgs, maskState, layer2Summary, compactedUpTo, compactedAtSeq, compactedAt)
 	if err != nil {
 		return core.ContextContribution{}, err
 	}
@@ -323,6 +351,9 @@ func (e *Engine) runAutoTier2(
 	if attempt.ctxErr != nil {
 		return core.ContextContribution{ExtraUsageRecords: attempt.usageRecords}, attempt.ctxErr
 	}
+	if attempt.providerErr != nil && isDirectPassthroughCompactionErr(attempt.providerErr) {
+		return core.ContextContribution{ExtraUsageRecords: attempt.usageRecords}, attempt.providerErr
+	}
 	const exhaustedSuggestion = "use /handoff to continue in a fresh session, /fork from an earlier turn, or switch to a larger-window model"
 	if attempt.compacted {
 		e.resetCompactionFailure(failKey)
@@ -336,9 +367,19 @@ func (e *Engine) runAutoTier2(
 	}
 	failures := e.recordCompactionFailure(failKey)
 	if t1.est.Tokens > t1.thresholds.HardInputLimit || failures >= DefaultMaxConsecutiveFailures {
-		reason := fmt.Sprintf("compaction yielded no usable reduction (%s)", attempt.reason)
 		if failures >= DefaultMaxConsecutiveFailures {
+			e.resetCompactionFailure(failKey)
+		}
+		var reason string
+		switch {
+		case attempt.providerErr != nil && failures >= DefaultMaxConsecutiveFailures:
+			reason = fmt.Sprintf("compaction call failed %d consecutive times: %s", failures, attempt.providerErr.Error())
+		case attempt.providerErr != nil:
+			reason = fmt.Sprintf("compaction call failed: %s", attempt.providerErr.Error())
+		case failures >= DefaultMaxConsecutiveFailures:
 			reason = fmt.Sprintf("compaction failed %d consecutive times (%s)", failures, attempt.reason)
+		default:
+			reason = fmt.Sprintf("compaction yielded no usable reduction (%s)", attempt.reason)
 		}
 		return core.ContextContribution{ExtraUsageRecords: attempt.usageRecords}, &core.ContextExhaustedError{
 			Reason: reason, EstimatedTokens: t1.est.Tokens, HardLimitTokens: t1.thresholds.HardInputLimit, Suggestion: exhaustedSuggestion,
@@ -362,7 +403,7 @@ type tier1Outcome struct {
 func (e *Engine) applyTier1(
 	ctx context.Context, sessionID string, in core.ContextHookInput,
 	activeStored []store.StoredMessage, activeMsgs []model.Message,
-	maskState MaskState, layer2Summary string, compactedUpTo int64, compactedAt time.Time,
+	maskState MaskState, layer2Summary string, compactedUpTo, compactedAtSeq int64, compactedAt time.Time,
 ) (tier1Outcome, error) {
 	projected, modified := activeMsgs, false
 	var (
@@ -399,7 +440,7 @@ func (e *Engine) applyTier1(
 	}
 
 	var anc anchorBaseline
-	if anchorIdx, ok := findSameModelAnchor(activeStored, in.ModelSpec, compactedUpTo, compactedAt); ok {
+	if anchorIdx, ok := findSameModelAnchor(activeStored, in.ModelSpec, compactedUpTo, compactedAtSeq, compactedAt); ok {
 		var err error
 		if anc, err = e.loadAnchorBaseline(ctx, sessionID, activeStored[anchorIdx], in.Run, curL1Hash, curL1Tokens, maskState.MaskedUpToSeq); err != nil {
 			return tier1Outcome{}, err
@@ -411,7 +452,7 @@ func (e *Engine) applyTier1(
 		return EstimateInputTokens(EstimateInput{
 			ModelSpec: in.ModelSpec, Layer1System: in.Layer1System, Tools: in.Tools, Layer2Summary: layer2Summary,
 			StoredMessages: activeStored, Messages: msgs, Layer4Prompts: in.Layer4Prompts,
-			CompactedUpTo: compactedUpTo, CompactedAt: compactedAt, MaskedUpTo: watermark,
+			CompactedUpTo: compactedUpTo, CompactedAtSeq: compactedAtSeq, CompactedAt: compactedAt, MaskedUpTo: watermark,
 			AnchorMaskedUpTo: anc.maskedUpTo, AnchorMaskedKnown: anc.maskedKnown,
 			Layer1Delta: anc.layer1Delta, ForceColdStart: anc.forceColdStart,
 		})
@@ -644,9 +685,9 @@ func queryMaskEventsForAnchorTx(ctx context.Context, tx *sql.Tx, sessionID strin
 	return maxRecorded, atAnchor, err
 }
 
-func sliceActiveHistory(stored []store.StoredMessage, msgs []model.Message, latestComp *CompactionRecord) ([]store.StoredMessage, []model.Message, string, int64, time.Time) {
+func sliceActiveHistory(stored []store.StoredMessage, msgs []model.Message, latestComp *CompactionRecord) ([]store.StoredMessage, []model.Message, string, int64, int64, time.Time) {
 	if latestComp == nil || latestComp.UpToSeq <= 0 {
-		return stored, msgs, "", 0, time.Time{}
+		return stored, msgs, "", 0, 0, time.Time{}
 	}
 	start := len(stored)
 	for i := range stored {
@@ -655,7 +696,13 @@ func sliceActiveHistory(stored []store.StoredMessage, msgs []model.Message, late
 			break
 		}
 	}
-	return stored[start:], msgs[start:], latestComp.SummaryText, latestComp.UpToSeq, latestComp.CreatedAt
+	atSeq := parseCompactionMetadata(latestComp.Metadata).AtSessionSeq
+	return stored[start:], msgs[start:], latestComp.SummaryText, latestComp.UpToSeq, atSeq, latestComp.CreatedAt
+}
+
+func isDirectPassthroughCompactionErr(err error) bool {
+	return errors.Is(err, context.Canceled) || errors.Is(err, model.ErrProviderCanceled) ||
+		errors.Is(err, model.ErrProviderAuth) || errors.Is(err, model.ErrProviderInvalidInput)
 }
 
 func ctxOrBG(ctx context.Context) context.Context {

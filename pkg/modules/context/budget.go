@@ -193,16 +193,16 @@ const (
 
 // EstimateInput supplies the current prompt layers, active messages, and metadata for input estimation.
 type EstimateInput struct {
-	ModelSpec                                   model.ModelSpec
-	Layer1System, Layer2Summary                 string
-	Tools                                       []model.ToolDefinition
-	StoredMessages                              []store.StoredMessage
-	Messages                                    []model.Message
-	Layer4Prompts                               []string
-	CompactedUpTo, MaskedUpTo, AnchorMaskedUpTo int64
-	Layer1Delta                                 int64
-	CompactedAt                                 time.Time
-	AnchorMaskedKnown, ForceColdStart           bool
+	ModelSpec                                                   model.ModelSpec
+	Layer1System, Layer2Summary                                 string
+	Tools                                                       []model.ToolDefinition
+	StoredMessages                                              []store.StoredMessage
+	Messages                                                    []model.Message
+	Layer4Prompts                                               []string
+	CompactedUpTo, CompactedAtSeq, MaskedUpTo, AnchorMaskedUpTo int64
+	Layer1Delta                                                 int64
+	CompactedAt                                                 time.Time
+	AnchorMaskedKnown, ForceColdStart                           bool
 }
 
 // InputEstimate reports estimated input tokens and whether a same-model upstream anchor was used.
@@ -224,7 +224,7 @@ func EstimateInputTokens(in EstimateInput) InputEstimate {
 	}
 
 	if aligned && !in.ForceColdStart {
-		if anchorIdx, ok := findSameModelAnchor(in.StoredMessages, in.ModelSpec, in.CompactedUpTo, in.CompactedAt); ok {
+		if anchorIdx, ok := findSameModelAnchor(in.StoredMessages, in.ModelSpec, in.CompactedUpTo, in.CompactedAtSeq, in.CompactedAt); ok {
 			anchor := in.StoredMessages[anchorIdx]
 			base := anchor.Usage.TotalInput()
 			var delta, preAnchorSavings int64
@@ -279,17 +279,18 @@ func EstimateLayer3Tokens(msgs []model.Message) int64 {
 	return total
 }
 
-func findSameModelAnchor(stored []store.StoredMessage, spec model.ModelSpec, compactedUpTo int64, compactedAt time.Time) (int, bool) {
+func findSameModelAnchor(stored []store.StoredMessage, spec model.ModelSpec, compactedUpTo, compactedAtSeq int64, compactedAt time.Time) (int, bool) {
 	if strings.TrimSpace(spec.Model) == "" {
 		return -1, false
 	}
+	cutoffSeq := max(compactedUpTo, compactedAtSeq)
 	for i := len(stored) - 1; i >= 0; i-- {
 		m := stored[i]
 		if m.Role != model.RoleAssistant || m.Provider != spec.Provider || m.WireAPI != spec.WireAPI || m.Model != spec.Model ||
 			!m.Usage.IsValid() || m.Usage.TotalInput() <= 0 {
 			continue
 		}
-		if (compactedUpTo > 0 && m.Seq <= compactedUpTo) ||
+		if (cutoffSeq > 0 && m.Seq <= cutoffSeq) ||
 			(!compactedAt.IsZero() && !m.CreatedAt.IsZero() && compactedAt.After(m.CreatedAt)) {
 			return -1, false
 		}

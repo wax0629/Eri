@@ -90,11 +90,19 @@ type MaskState struct {
 
 // CompactionRecord stores an immutable Tier 2 anchored compaction summary anchored at UpToSeq.
 type CompactionRecord struct {
-	ID, SessionID, ParentCompactionID, SummaryText, Provider, Model string
-	UpToSeq, SummaryTokens, BudgetTokens, SourceEstimatedTokens     int64
-	WireAPI                                                         model.WireAPI
-	Metadata                                                        json.RawMessage
-	CreatedAt                                                       time.Time
+	ID                    string          `json:"id"`
+	SessionID             string          `json:"session_id"`
+	UpToSeq               int64           `json:"up_to_seq"`
+	ParentCompactionID    string          `json:"parent_compaction_id,omitempty"`
+	SummaryText           string          `json:"summary_text"`
+	SummaryTokens         int64           `json:"summary_tokens"`
+	BudgetTokens          int64           `json:"budget_tokens"`
+	SourceEstimatedTokens int64           `json:"source_estimated_tokens"`
+	Provider              string          `json:"provider,omitempty"`
+	WireAPI               model.WireAPI   `json:"wire_api,omitempty"`
+	Model                 string          `json:"model,omitempty"`
+	Metadata              json.RawMessage `json:"metadata,omitempty"`
+	CreatedAt             time.Time       `json:"created_at"`
 }
 
 // Migrations returns a defensive copy of the versioned SQLite migrations owned by pkg/modules/context.

@@ -56,6 +56,7 @@ type CompactionMetadata struct {
 	ReadFiles     []string `json:"read_files,omitempty"`
 	Trigger       string   `json:"trigger,omitempty"`
 	ChunkCount    int      `json:"chunk_count,omitempty"`
+	AtSessionSeq  int64    `json:"at_session_seq,omitempty"`
 }
 
 // CompactSessionInput configures a manual Tier 2 compaction for a session.
@@ -130,11 +131,14 @@ func (e *Engine) executeTier2Compaction(ctx context.Context, p tier2Params) (tie
 		tailBudget = min(tailBudget, int64(float64(EstimateLayer3Tokens(p.projectedMsgs))*manualTailRatio))
 	}
 	cutSeq, ok := FindProtectedTailBoundary(p.allStored, p.activeStored, p.projectedMsgs, tailBudget)
-	var compactedUpTo int64
-	var prevSummary string
-	var prevMeta CompactionMetadata
+	var (
+		compactedUpTo int64
+		prevSummary   string
+		parentID      string
+		prevMeta      CompactionMetadata
+	)
 	if p.latestComp != nil {
-		compactedUpTo, prevSummary, prevMeta = p.latestComp.UpToSeq, strings.TrimSpace(p.latestComp.SummaryText), parseCompactionMetadata(p.latestComp.Metadata)
+		compactedUpTo, parentID, prevSummary, prevMeta = p.latestComp.UpToSeq, p.latestComp.ID, strings.TrimSpace(p.latestComp.SummaryText), parseCompactionMetadata(p.latestComp.Metadata)
 	}
 	if !ok || cutSeq <= compactedUpTo {
 		return tier2AttemptResult{reason: ReasonNothingToCompact, afterTokens: p.beforeEst.Tokens}, nil
@@ -160,6 +164,15 @@ func (e *Engine) executeTier2Compaction(ctx context.Context, p tier2Params) (tie
 		}
 	}
 
+	var prevSummaryLayer2 int64
+	if prevSummary != "" {
+		prevSummaryLayer2 = addSatNonNeg(messageFramingTokens, estimateStringTokens(prevSummary))
+	}
+	replacedTokens := addSatNonNeg(prevSummaryLayer2, EstimateLayer3Tokens(overflowProjected))
+	if !meetsNetGain(p.beforeEst.Tokens, replacedTokens-(messageFramingTokens+1)) {
+		return tier2AttemptResult{reason: ReasonNothingToCompact, afterTokens: p.beforeEst.Tokens}, nil
+	}
+
 	// In-memory-only pre-masking of overflow tool_results (> MaskMinBytes with blob://)
 	// without advancing persisted masked_up_to_seq past the Tier 1 protected tail.
 	summaryInputMsgs, _ := applyMaskWatermark(overflowStored, overflowProjected, cutSeq, e.cfg.MaskMinBytes, pairSeqs, actions)
@@ -177,41 +190,32 @@ func (e *Engine) executeTier2Compaction(ctx context.Context, p tier2Params) (tie
 		fileLedger: formatTrackedFiles(modifiedFiles, readFiles), instructions: strings.TrimSpace(p.instructions), entries: entries,
 	})
 	if callErr != nil {
-		return tier2AttemptResult{
-			reason: cmp.Or(failReason, "compaction_call_failed"), afterTokens: p.beforeEst.Tokens,
-			usageRecords: usageRecords, providerErr: callErr, ctxErr: ctx.Err(),
-		}, nil
+		return tier2AttemptResult{reason: cmp.Or(failReason, "compaction_call_failed"), afterTokens: p.beforeEst.Tokens, usageRecords: usageRecords, providerErr: callErr, ctxErr: ctx.Err()}, nil
 	}
 	if failReason != "" {
 		return tier2AttemptResult{reason: failReason, afterTokens: p.beforeEst.Tokens, usageRecords: usageRecords}, nil
 	}
 
 	summaryTokens := estimateStringTokens(summaryText)
-	var prevSummaryLayer2 int64
-	if prevSummary != "" {
-		prevSummaryLayer2 = addSatNonNeg(messageFramingTokens, estimateStringTokens(prevSummary))
-	}
-	replacedTokens := addSatNonNeg(prevSummaryLayer2, EstimateLayer3Tokens(overflowProjected))
 	newSummaryLayer2 := addSatNonNeg(messageFramingTokens, summaryTokens)
 	netReduction := replacedTokens - newSummaryLayer2
-	if summaryTokens > softBudget || newSummaryLayer2 >= replacedTokens ||
-		netReduction <= 0 || (netReduction < minNetGainTokens && float64(netReduction) < minNetGainRatio*float64(p.beforeEst.Tokens)) {
+	if summaryTokens > softBudget || newSummaryLayer2 >= replacedTokens || !meetsNetGain(p.beforeEst.Tokens, netReduction) {
 		return tier2AttemptResult{reason: ReasonNoNetGain, afterTokens: p.beforeEst.Tokens, usageRecords: usageRecords}, nil
 	}
 
-	metaRaw, err := json.Marshal(CompactionMetadata{ModifiedFiles: modifiedFiles, ReadFiles: readFiles, Trigger: p.trigger, ChunkCount: chunkCount})
+	var atSessionSeq int64
+	if len(p.allStored) > 0 {
+		atSessionSeq = p.allStored[len(p.allStored)-1].Seq
+	}
+	metaRaw, err := json.Marshal(CompactionMetadata{ModifiedFiles: modifiedFiles, ReadFiles: readFiles, Trigger: p.trigger, ChunkCount: chunkCount, AtSessionSeq: atSessionSeq})
 	if err != nil {
 		return tier2AttemptResult{}, fmt.Errorf("marshal compaction metadata: %w", err)
 	}
-	parentID := ""
-	if p.latestComp != nil {
-		parentID = p.latestComp.ID
-	}
-	saved, err := e.RecordCompaction(ctx, CompactionRecord{
+	saved, err := e.recordCompactionCAS(ctx, CompactionRecord{
 		SessionID: p.sessionID, UpToSeq: cutSeq, ParentCompactionID: parentID, SummaryText: summaryText,
 		SummaryTokens: summaryTokens, BudgetTokens: softBudget, SourceEstimatedTokens: replacedTokens,
 		Provider: p.spec.Provider, WireAPI: p.spec.WireAPI, Model: p.spec.Model, Metadata: metaRaw,
-	})
+	}, parentID)
 	if err != nil {
 		return tier2AttemptResult{usageRecords: usageRecords}, fmt.Errorf("persist compaction record: %w", err)
 	}
@@ -230,14 +234,14 @@ func (e *Engine) executeTier2Compaction(ctx context.Context, p tier2Params) (tie
 }
 
 type sessionSnapshot struct {
-	sid                      string
-	storedMsgs, activeStored []store.StoredMessage
-	activeMsgs               []model.Message
-	maskState                MaskState
-	latestComp               *CompactionRecord
-	layer2Summary            string
-	compactedUpTo            int64
-	compactedAt              time.Time
+	sid                           string
+	storedMsgs, activeStored      []store.StoredMessage
+	activeMsgs                    []model.Message
+	maskState                     MaskState
+	latestComp                    *CompactionRecord
+	layer2Summary                 string
+	compactedUpTo, compactedAtSeq int64
+	compactedAt                   time.Time
 }
 
 func (e *Engine) loadSessionSnapshot(ctx context.Context, sessionID string, provider model.Provider) (sessionSnapshot, error) {
@@ -266,11 +270,11 @@ func (e *Engine) loadSessionSnapshot(ctx context.Context, sessionID string, prov
 	if err != nil {
 		return sessionSnapshot{}, fmt.Errorf("load latest compaction: %w", err)
 	}
-	activeStored, activeMsgs, layer2Summary, compactedUpTo, compactedAt := sliceActiveHistory(storedMsgs, storedToModelMessages(storedMsgs), latestComp)
+	activeStored, activeMsgs, layer2Summary, compactedUpTo, compactedAtSeq, compactedAt := sliceActiveHistory(storedMsgs, storedToModelMessages(storedMsgs), latestComp)
 	return sessionSnapshot{
 		sid: sid, storedMsgs: storedMsgs, activeStored: activeStored, activeMsgs: activeMsgs,
 		maskState: maskState, latestComp: latestComp, layer2Summary: layer2Summary,
-		compactedUpTo: compactedUpTo, compactedAt: compactedAt,
+		compactedUpTo: compactedUpTo, compactedAtSeq: compactedAtSeq, compactedAt: compactedAt,
 	}, nil
 }
 
@@ -300,7 +304,7 @@ func (e *Engine) CompactSession(ctx context.Context, in CompactSessionInput) (Co
 
 	curL1Hash, curL1Tokens := hashLayer1(in.Layer1System, in.Tools), estimateLayer1Tokens(in.Layer1System, in.Tools)
 	var anc anchorBaseline
-	if anchorIdx, ok := findSameModelAnchor(snap.activeStored, in.ModelSpec, snap.compactedUpTo, snap.compactedAt); ok {
+	if anchorIdx, ok := findSameModelAnchor(snap.activeStored, in.ModelSpec, snap.compactedUpTo, snap.compactedAtSeq, snap.compactedAt); ok {
 		if anc, err = e.loadAnchorBaseline(c, snap.sid, snap.activeStored[anchorIdx], store.Run{}, curL1Hash, curL1Tokens, snap.maskState.MaskedUpToSeq); err != nil {
 			return CompactSessionResult{}, err
 		}
@@ -308,7 +312,7 @@ func (e *Engine) CompactSession(ctx context.Context, in CompactSessionInput) (Co
 	thresholds := ComputeThresholds(in.ModelSpec, e.cfg)
 	beforeEst := EstimateInputTokens(EstimateInput{
 		ModelSpec: in.ModelSpec, Layer1System: in.Layer1System, Tools: in.Tools, Layer2Summary: snap.layer2Summary,
-		StoredMessages: snap.activeStored, Messages: projected, CompactedUpTo: snap.compactedUpTo, CompactedAt: snap.compactedAt,
+		StoredMessages: snap.activeStored, Messages: projected, CompactedUpTo: snap.compactedUpTo, CompactedAtSeq: snap.compactedAtSeq, CompactedAt: snap.compactedAt,
 		MaskedUpTo: snap.maskState.MaskedUpToSeq, AnchorMaskedUpTo: anc.maskedUpTo, AnchorMaskedKnown: anc.maskedKnown,
 		Layer1Delta: anc.layer1Delta, ForceColdStart: anc.forceColdStart,
 	})
@@ -359,12 +363,11 @@ func (e *Engine) BuildHandoff(ctx context.Context, in BuildHandoffInput) (BuildH
 		readFiles     = slices.Clone(prevMeta.ReadFiles)
 	)
 	if len(snap.activeStored) > 0 {
-		pairSeqs := buildToolResultAssistantSeqs(snap.activeStored)
 		actions, err := loadSessionActionMap(c, e.store, snap.sid, sourceUpToSeq)
 		if err != nil {
 			return BuildHandoffResult{}, fmt.Errorf("load action references for handoff: %w", err)
 		}
-		maskedActive, _ := applyMaskWatermark(snap.activeStored, snap.activeMsgs, sourceUpToSeq, e.cfg.MaskMinBytes, pairSeqs, actions)
+		maskedActive, _ := applyMaskWatermark(snap.activeStored, snap.activeMsgs, sourceUpToSeq, e.cfg.MaskMinBytes, buildToolResultAssistantSeqs(snap.activeStored), actions)
 		entries = serializeConversationEntries(snap.activeStored, maskedActive)
 		modifiedFiles, readFiles = collectTrackedFiles(prevMeta.ModifiedFiles, prevMeta.ReadFiles, snap.activeStored, actions, DefaultMaxTrackedFiles)
 	}
@@ -381,10 +384,7 @@ func (e *Engine) BuildHandoff(ctx context.Context, in BuildHandoffInput) (BuildH
 		instructions: strings.TrimSpace(in.Instructions), entries: entries, isHandoff: true,
 	})
 	aggUsage, aggCost := aggregateUsageRecords(usageRecords)
-	out := BuildHandoffResult{
-		SourceUpToSeq: sourceUpToSeq, ModifiedFiles: modifiedFiles, ReadFiles: readFiles,
-		Usage: aggUsage, Cost: aggCost, UsageRecords: usageRecords,
-	}
+	out := BuildHandoffResult{SourceUpToSeq: sourceUpToSeq, ModifiedFiles: modifiedFiles, ReadFiles: readFiles, Usage: aggUsage, Cost: aggCost, UsageRecords: usageRecords}
 	if callErr != nil {
 		return out, callErr
 	}
@@ -440,16 +440,10 @@ func (e *Engine) summarizeChunks(ctx context.Context, in summarizeChunksInput) (
 			meta[model.MetadataKeyStepNo] = strconv.Itoa(in.stepNo)
 		}
 		req := &model.GenerateRequest{
-			Model:         in.spec.Clone(),
-			System:        sysPrompt,
-			Messages:      []model.Message{{Role: model.RoleUser, Content: []model.ContentBlock{{Type: model.BlockTypeText, Text: buildSummaryUserPrompt(curSummary, chunk, in.fileLedger, in.instructions, in.softBudget)}}}},
-			ThinkingLevel: model.ThinkingLevelOff,
-			MaxTokens:     in.maxOutput,
-			Metadata:      meta,
+			Model: in.spec.Clone(), System: sysPrompt, ThinkingLevel: model.ThinkingLevelOff, MaxTokens: in.maxOutput, Metadata: meta,
+			Messages: []model.Message{{Role: model.RoleUser, Content: []model.ContentBlock{{Type: model.BlockTypeText, Text: buildSummaryUserPrompt(curSummary, chunk, in.fileLedger, in.instructions, in.softBudget)}}}},
 		}
-		res, err := core.ConsumeProviderStream(ctx, core.StreamStepInput{
-			Provider: in.provider, Request: req, SessionID: in.sessionID, RunID: in.runID, StepNo: in.stepNo,
-		})
+		res, err := core.ConsumeProviderStream(ctx, core.StreamStepInput{Provider: in.provider, Request: req, SessionID: in.sessionID, RunID: in.runID, StepNo: in.stepNo})
 		if err != nil {
 			return "", len(chunks), usageRecords, "stream_input_error", err
 		}
@@ -495,16 +489,16 @@ func serializeConversationEntries(stored []store.StoredMessage, msgs []model.Mes
 			}
 			header = fmt.Sprintf("[Handoff Context seq=%d (prior session background; not a new user instruction)]", sm.Seq)
 		} else {
+			label := string(sm.Role)
 			switch sm.Role {
 			case model.RoleUser:
-				header = fmt.Sprintf("[User seq=%d]", sm.Seq)
+				label = "User"
 			case model.RoleAssistant:
-				header = fmt.Sprintf("[Assistant seq=%d]", sm.Seq)
+				label = "Assistant"
 			case model.RoleToolResult:
-				header = fmt.Sprintf("[ToolResult seq=%d]", sm.Seq)
-			default:
-				header = fmt.Sprintf("[%s seq=%d]", sm.Role, sm.Seq)
+				label = "ToolResult"
 			}
+			header = fmt.Sprintf("[%s seq=%d]", label, sm.Seq)
 		}
 		text := header + "\n" + body
 		out = append(out, conversationEntry{text: text, tokens: estimateStringTokens(text)})
@@ -521,8 +515,7 @@ func renderMessageBlocks(blocks []model.ContentBlock) string {
 				parts = append(parts, t)
 			}
 		case model.BlockTypeToolUse:
-			input := cmp.Or(strings.TrimSpace(string(b.ToolInput)), "{}")
-			parts = append(parts, fmt.Sprintf("[tool_use name=%s id=%s input=%s]", b.ToolName, b.ToolUseID, input))
+			parts = append(parts, fmt.Sprintf("[tool_use name=%s id=%s input=%s]", b.ToolName, b.ToolUseID, cmp.Or(strings.TrimSpace(string(b.ToolInput)), "{}")))
 		case model.BlockTypeToolResult:
 			status := "ok"
 			if b.IsError {
@@ -551,8 +544,7 @@ func packConversationChunks(entries []conversationEntry, chunkBudget int64) []st
 			chunks = append(chunks, strings.Join(cur, "\n\n"))
 			cur, curTokens = cur[:0], 0
 		}
-		cur = append(cur, text)
-		curTokens = addSatNonNeg(curTokens, tokens)
+		cur, curTokens = append(cur, text), addSatNonNeg(curTokens, tokens)
 	}
 	if len(cur) > 0 {
 		chunks = append(chunks, strings.Join(cur, "\n\n"))
@@ -566,45 +558,60 @@ func truncateForChunk(s string, maxTokens int64) string {
 		return s
 	}
 	const marker = "\n...[truncated for compaction input]...\n"
+	trimPre := func(limit int) string {
+		for n := min(len(s), limit); n > 0; n-- {
+			if n == len(s) || utf8.RuneStart(s[n]) {
+				return s[:n]
+			}
+		}
+		return ""
+	}
 	if maxBytes <= len(marker)+16 {
-		return trimUTF8Prefix(s, maxBytes)
+		return trimPre(maxBytes)
 	}
 	half := (maxBytes - len(marker)) / 2
-	return trimUTF8Prefix(s, half) + marker + trimUTF8Suffix(s, half)
-}
-
-func trimUTF8Prefix(s string, maxBytes int) string {
-	for n := min(len(s), maxBytes); n > 0; n-- {
-		if n == len(s) || utf8.RuneStart(s[n]) {
-			return s[:n]
-		}
-	}
-	return ""
-}
-
-func trimUTF8Suffix(s string, maxBytes int) string {
-	if len(s) <= maxBytes {
-		return s
-	}
-	start := len(s) - maxBytes
+	start := max(0, len(s)-half)
 	for start < len(s) && !utf8.RuneStart(s[start]) {
 		start++
 	}
-	return s[start:]
+	return trimPre(half) + marker + s[start:]
+}
+
+func meetsNetGain(beforeTokens, netReduction int64) bool {
+	return netReduction > 0 && (netReduction >= minNetGainTokens || float64(netReduction) >= minNetGainRatio*float64(beforeTokens))
 }
 
 func buildSummaryUserPrompt(prevSummary, conversation, fileLedger, instructions string, softBudget int64) string {
 	var b strings.Builder
 	fmt.Fprintf(&b, "Target summary budget: <= %d tokens.\n", softBudget)
-	writeTag := func(tag, body string) {
-		if body != "" {
-			fmt.Fprintf(&b, "\n<%s>\n%s\n</%s>\n", tag, body, tag)
+	for _, s := range []struct{ tag, body string }{
+		{"previous_summary", prevSummary}, {"tracked_files", fileLedger}, {"focus_instructions", instructions},
+	} {
+		if s.body != "" {
+			fmt.Fprintf(&b, "\n<%s>\n%s\n</%s>\n", s.tag, escapeClosingTag(s.body, s.tag), s.tag)
 		}
 	}
-	writeTag("previous_summary", prevSummary)
-	writeTag("tracked_files", fileLedger)
-	writeTag("focus_instructions", instructions)
-	fmt.Fprintf(&b, "\n<conversation>\n%s\n</conversation>\n", conversation)
+	fmt.Fprintf(&b, "\n<conversation>\n%s\n</conversation>\n", escapeClosingTag(conversation, "conversation"))
+	return b.String()
+}
+
+func escapeClosingTag(body, tag string) string {
+	needle := "</" + tag + ">"
+	n := len(needle)
+	var b strings.Builder
+	last := 0
+	for i := 0; i <= len(body)-n; i++ {
+		if body[i] == '<' && body[i+1] == '/' && strings.EqualFold(body[i:i+n], needle) {
+			b.WriteString(body[last:i])
+			b.WriteString(`<\/` + body[i+2:i+n])
+			i += n - 1
+			last = i + 1
+		}
+	}
+	if last == 0 {
+		return body
+	}
+	b.WriteString(body[last:])
 	return b.String()
 }
 
@@ -618,21 +625,34 @@ func parseCompactionMetadata(raw json.RawMessage) CompactionMetadata {
 
 func collectTrackedFiles(prevModified, prevRead []string, stored []store.StoredMessage, actions map[actionLookupKey]actionMeta, limit int) (modified, read []string) {
 	modified, read = dedupCapTail(prevModified, limit), dedupCapTail(prevRead, limit)
+	pairSeqs := buildToolResultAssistantSeqs(stored)
+	resultOK := make(map[actionLookupKey]bool)
+	for i := range stored {
+		for j, blk := range stored[i].Content {
+			if asstSeq, ok := pairSeqs[resultBlockCoord{i, j}]; blk.Type == model.BlockTypeToolResult && blk.ToolUseID != "" && ok {
+				resultOK[actionLookupKey{assistantSeq: asstSeq, toolUseID: blk.ToolUseID}] = !blk.IsError
+			}
+		}
+	}
 	for _, sm := range stored {
-		if isDroppedAssistant(sm) || sm.Role != model.RoleAssistant {
+		if isDroppedAssistant(sm) || sm.Role != model.RoleAssistant || sm.StopReason == model.StopReasonLength {
 			continue
 		}
 		for _, blk := range sm.Content {
 			if blk.Type != model.BlockTypeToolUse {
 				continue
 			}
-			act, hasAct := actions[actionLookupKey{assistantSeq: sm.Seq, toolUseID: blk.ToolUseID}]
-			if hasAct && act.state == store.ActionStateBlocked {
+			key := actionLookupKey{assistantSeq: sm.Seq, toolUseID: blk.ToolUseID}
+			act, hasAct := actions[key]
+			if hasAct && (act.state != store.ActionStateAccepted || act.resultIsError || act.manualResolution) {
+				continue
+			}
+			if !hasAct && !resultOK[key] {
 				continue
 			}
 			path := extractToolPath(blk.ToolInput)
 			if path == "" && hasAct {
-				path = strings.TrimSpace(act.resolvedTarget)
+				path = normalizeResolvedTargetPath(act.resolvedTarget)
 			}
 			if !isTrackableFilePath(path) {
 				continue
@@ -660,24 +680,34 @@ func extractToolPath(raw json.RawMessage) string {
 	return strings.TrimSpace(cmp.Or(args.Path, args.FilePath, args.TargetFile))
 }
 
+func normalizeResolvedTargetPath(raw string) string {
+	trimmed := strings.TrimSpace(raw)
+	for _, prefix := range []string{"workspace:", "file:"} {
+		if len(trimmed) >= len(prefix) && strings.EqualFold(trimmed[:len(prefix)], prefix) {
+			return strings.TrimSpace(trimmed[len(prefix):])
+		}
+	}
+	return trimmed
+}
+
 func isTrackableFilePath(p string) bool {
 	if p == "" {
 		return false
 	}
 	lower := strings.ToLower(p)
-	return !strings.HasPrefix(lower, "blob://") && !strings.HasPrefix(lower, "http://") && !strings.HasPrefix(lower, "https://")
+	for _, prefix := range []string{"blob://", "http://", "https://", "memory://", "skill://", "blob:", "web:", "memory:", "skill:"} {
+		if strings.HasPrefix(lower, prefix) {
+			return false
+		}
+	}
+	return true
 }
 
 func appendTrackedFile(list []string, path string, limit int) []string {
-	out := make([]string, 0, len(list)+1)
-	for _, item := range list {
-		if item != path {
-			out = append(out, item)
-		}
-	}
+	out := slices.DeleteFunc(slices.Clone(list), func(s string) bool { return s == path })
 	out = append(out, path)
 	if limit > 0 && len(out) > limit {
-		out = out[len(out)-limit:]
+		return out[len(out)-limit:]
 	}
 	return out
 }
@@ -694,17 +724,18 @@ func dedupCapTail(list []string, limit int) []string {
 
 func formatTrackedFiles(modified, read []string) string {
 	var b strings.Builder
-	writeList := func(title string, items []string) {
-		if len(items) == 0 {
-			return
+	for _, sec := range []struct {
+		title string
+		items []string
+	}{{"modified_files", modified}, {"read_files", read}} {
+		if len(sec.items) == 0 {
+			continue
 		}
-		b.WriteString(title + ":\n")
-		for _, f := range items {
+		b.WriteString(sec.title + ":\n")
+		for _, f := range sec.items {
 			b.WriteString("- " + f + "\n")
 		}
 	}
-	writeList("modified_files", modified)
-	writeList("read_files", read)
 	return strings.TrimSpace(b.String())
 }
 
@@ -737,11 +768,10 @@ func aggregateUsageRecords(records []model.UsageRecord) (*model.Usage, *model.Co
 		return records[0].Usage.Clone(), &c
 	}
 	summary := model.SummarizeUsage(records)
-	hasAnyUsage, hasBreakdown := false, false
+	var hasAnyUsage, hasBreakdown bool
 	for _, r := range records {
 		if r.Usage.IsValid() {
-			hasAnyUsage = true
-			hasBreakdown = hasBreakdown || r.Usage.HasCacheBreakdown
+			hasAnyUsage, hasBreakdown = true, hasBreakdown || r.Usage.HasCacheBreakdown
 		}
 	}
 	var usage *model.Usage

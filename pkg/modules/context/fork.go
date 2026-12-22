@@ -3,6 +3,7 @@ package context
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
 	"errors"
 	"fmt"
 
@@ -22,10 +23,12 @@ func ModuleOption(eng *Engine) core.Option {
 		}
 		opts := make([]core.Option, 0, 4)
 		if !eng.store.ReadOnly() {
-			opts = append(opts, core.WithStoreMigration(MigrationNamespace, Migrations()))
+			opts = append(opts,
+				core.WithStoreMigration(MigrationNamespace, Migrations()),
+				core.WithForkHook(eng.ForkHook()),
+			)
 		}
 		opts = append(opts,
-			core.WithForkHook(eng.ForkHook()),
 			core.WithContextHooks(eng),
 			core.WithCapability(core.CapabilityRegistration{Module: CapabilityModule, Close: eng.Close}),
 		)
@@ -129,6 +132,24 @@ func copyForkCompactionsTx(ctx context.Context, tx *sql.Tx, ev store.ForkSession
 	for _, src := range records {
 		child := src
 		child.ID, child.SessionID, child.ParentCompactionID = "", ev.NewSessionID, idMap[src.ParentCompactionID]
+		// Clamp or backfill at_session_seq <= ev.UpToSeq so ForkSession's rewritten message timestamps
+		// neither resurrect pre-compaction anchors in the protected tail nor invalidate new child messages.
+		atSeq := parseCompactionMetadata(src.Metadata).AtSessionSeq
+		if atSeq <= 0 && !src.CreatedAt.IsZero() {
+			if err := tx.QueryRowContext(ctx,
+				`SELECT COALESCE(MAX(seq), 0) FROM messages WHERE session_id = ? AND seq <= ? AND created_at <= ?`,
+				ev.SourceSessionID, ev.UpToSeq, src.CreatedAt.UTC().Format(fixedRFC3339NanoUTC),
+			).Scan(&atSeq); err != nil {
+				return err
+			}
+		}
+		if atSeq > 0 {
+			meta, err := withCompactionAtSessionSeq(src.Metadata, min(atSeq, ev.UpToSeq))
+			if err != nil {
+				return err
+			}
+			child.Metadata = meta
+		}
 		saved, err := insertCompactionTx(ctx, tx, child, src.CreatedAt)
 		if err != nil {
 			return err
@@ -136,6 +157,17 @@ func copyForkCompactionsTx(ctx context.Context, tx *sql.Tx, ev store.ForkSession
 		idMap[src.ID] = saved.ID
 	}
 	return nil
+}
+
+func withCompactionAtSessionSeq(raw json.RawMessage, atSeq int64) (json.RawMessage, error) {
+	m := map[string]any{}
+	if len(raw) > 0 {
+		if err := json.Unmarshal(raw, &m); err != nil {
+			return raw, err
+		}
+	}
+	m["at_session_seq"] = atSeq
+	return json.Marshal(m)
 }
 
 func loadCompactionsUpToTx(ctx context.Context, tx *sql.Tx, sessionID string, upToSeq int64) ([]CompactionRecord, error) {

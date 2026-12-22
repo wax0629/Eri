@@ -1,6 +1,7 @@
 package context_test
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -8,7 +9,9 @@ import (
 	"reflect"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
+	"time"
 
 	"github.com/wax0629/eri/pkg/core"
 	"github.com/wax0629/eri/pkg/core/model"
@@ -47,12 +50,16 @@ func validSixSectionSummary(tag string) string {
 
 func appendFileToolStep(
 	t *testing.T, st *store.Store, run store.Run, stepNo int,
-	toolUseID, toolName, path, output string, state store.ActionState, spec model.ModelSpec, promptTokens int64,
+	toolUseID, toolName, path, target, output string, state store.ActionState, resErr bool, spec model.ModelSpec, promptTokens int64,
 ) (store.Run, store.Action) {
 	t.Helper()
 	ctx := t.Context()
-	args, err := json.Marshal(map[string]string{"path": path})
-	noErr(t, err)
+	args := json.RawMessage(`{}`)
+	if path != "" {
+		var err error
+		args, err = json.Marshal(map[string]string{"path": path})
+		noErr(t, err)
+	}
 	_, acts, err := st.CommitAssistantStepActions(ctx, store.CommitStepActionsParams{
 		RunID: run.ID, ExpectedEpoch: run.Epoch, StepNo: stepNo,
 		Message: store.StoredMessage{
@@ -60,44 +67,48 @@ func appendFileToolStep(
 			Content: []model.ContentBlock{{Type: model.BlockTypeToolUse, ToolUseID: toolUseID, ToolName: toolName, ToolInput: args}},
 			Usage:   &model.Usage{UncachedInputTokens: promptTokens},
 		},
-		Actions: []store.Action{{ToolUseID: toolUseID, ToolName: toolName, ResolvedTarget: path, ArgsJSON: args}},
+		Actions: []store.Action{{ToolUseID: toolUseID, ToolName: toolName, ResolvedTarget: target, ArgsJSON: args}},
 	})
 	noErr(t, err)
 	act := acts[0]
-	if state == store.ActionStateAccepted {
+	if state != store.ActionStateBlocked {
 		_, err = st.TransitionActionState(ctx, store.TransitionActionParams{ActionID: act.ID, ExpectedEpoch: run.Epoch, ToState: store.ActionStateRunning})
 		noErr(t, err)
 	}
 	_, err = st.TransitionActionState(ctx, store.TransitionActionParams{
-		ActionID: act.ID, ExpectedEpoch: run.Epoch, ToState: state, ResultContent: output, ResultIsError: state != store.ActionStateAccepted,
+		ActionID: act.ID, ExpectedEpoch: run.Epoch, ToState: state, ResultContent: output, ResultIsError: resErr,
 	})
 	noErr(t, err)
 	run = commitMsgs(t, st, run, stepNo, store.StoredMessage{
-		Role: model.RoleToolResult,
-		Content: []model.ContentBlock{{
-			Type: model.BlockTypeToolResult, ToolUseID: toolUseID, ToolName: toolName, ToolOutput: output, IsError: state != store.ActionStateAccepted,
-		}},
+		Role:    model.RoleToolResult,
+		Content: []model.ContentBlock{{Type: model.BlockTypeToolResult, ToolUseID: toolUseID, ToolName: toolName, ToolOutput: output, IsError: resErr}},
 	})
 	return run, act
 }
 
-func TestBuildContext_Tier2AnchoredCompactionPromptsFilesAndSyntheticIsolation(t *testing.T) {
-	ctx := t.Context()
+func newTier2Fixture(t *testing.T, cfg ctxmod.Config) (*store.Store, *ctxmod.Engine, store.Session, store.Run) {
+	t.Helper()
 	st, _ := openTestStore(t)
-	spec := pricedSpec32()
-	eng, err := ctxmod.NewEngine(ctxmod.Config{Store: st})
+	cfg.Store = st
+	eng, err := ctxmod.NewEngine(cfg)
 	noErr(t, err)
 	sess, run := createSessionAndRun(t, st)
+	return st, eng, sess, run
+}
+
+func TestBuildContext_Tier2AnchoredCompactionPromptsFilesAndSyntheticIsolation(t *testing.T) {
+	ctx, spec := t.Context(), pricedSpec32()
+	st, eng, sess, run := newTier2Fixture(t, ctxmod.Config{})
 
 	run = commitMsgs(t, st, run, 1,
 		store.StoredMessage{Role: model.RoleUser, Content: []model.ContentBlock{{Type: model.BlockTypeText, Text: "Old rule: use JSON. " + strings.Repeat("bg ", 300)}}},
 		store.StoredMessage{Role: model.RoleUser, Metadata: core.SyntheticMessageMetadata(core.MessageSourceCompletionCheck), Content: []model.ContentBlock{{Type: model.BlockTypeText, Text: "SYNTHETIC_COMPLETION_MUST_BE_IGNORED"}}},
 		store.StoredMessage{Role: model.RoleUser, Metadata: json.RawMessage(`{"synthetic":true,"source":"handoff","parent_session_id":"ses_parent"}`), Content: []model.ContentBlock{{Type: model.BlockTypeText, Text: "HANDOFF_BACKGROUND_CONTEXT_01"}}},
 	)
-	run, _ = appendFileToolStep(t, st, run, 1, "tu_r1", "read", "pkg/core/loop.go", "read ok", store.ActionStateAccepted, spec, 10000)
-	run, _ = appendFileToolStep(t, st, run, 2, "tu_w1", "edit", "pkg/modules/context/compact.go", "edited", store.ActionStateAccepted, spec, 12000)
-	run, _ = appendFileToolStep(t, st, run, 3, "tu_blk", "write", "forbidden/blocked.go", "blocked", store.ActionStateBlocked, spec, 13000)
-	run, _ = appendFileToolStep(t, st, run, 4, "tu_blob", "read", "blob://act_prev_1", "blob text", store.ActionStateAccepted, spec, 14000)
+	run, _ = appendFileToolStep(t, st, run, 1, "tu_r1", "read", "pkg/core/loop.go", "pkg/core/loop.go", "read ok", store.ActionStateAccepted, false, spec, 10000)
+	run, _ = appendFileToolStep(t, st, run, 2, "tu_w1", "edit", "pkg/modules/context/compact.go", "pkg/modules/context/compact.go", "edited", store.ActionStateAccepted, false, spec, 12000)
+	run, _ = appendFileToolStep(t, st, run, 3, "tu_blk", "write", "forbidden/blocked.go", "forbidden/blocked.go", "blocked", store.ActionStateBlocked, true, spec, 13000)
+	run, _ = appendFileToolStep(t, st, run, 4, "tu_blob", "read", "blob://act_prev_1", "blob://act_prev_1", "blob text", store.ActionStateAccepted, false, spec, 14000)
 	run = appendTextTurn(t, st, run, 5, "Latest human rule: switch to YAML; keep RunStep and E_42. "+strings.Repeat("detail ", 1500), strings.Repeat("analysis ", 1500), spec, 18000)
 	run = appendTextTurn(t, st, run, 6, "recent question", strings.Repeat("protected-tail-context ", 300), spec, 21000)
 
@@ -149,7 +160,8 @@ func TestBuildContext_Tier2AnchoredCompactionPromptsFilesAndSyntheticIsolation(t
 	}
 
 	for i := range 55 {
-		run, _ = appendFileToolStep(t, st, run, 8+i, fmt.Sprintf("tu_batch_%d", i), "edit", fmt.Sprintf("pkg/f%02d.go", i), "ok", store.ActionStateAccepted, spec, 19000)
+		p := fmt.Sprintf("pkg/f%02d.go", i)
+		run, _ = appendFileToolStep(t, st, run, 8+i, fmt.Sprintf("tu_batch_%d", i), "edit", p, p, "ok", store.ActionStateAccepted, false, spec, 19000)
 	}
 	run = appendTextTurn(t, st, run, 70, strings.Repeat("more-overflow ", 1800), strings.Repeat("more-analysis ", 1800), spec, 21500)
 	run = appendTextTurn(t, st, run, 71, "new tail", strings.Repeat("new-tail ", 300), spec, 21800)
@@ -174,12 +186,8 @@ func TestBuildContext_Tier2AnchoredCompactionPromptsFilesAndSyntheticIsolation(t
 }
 
 func TestBuildContext_OverflowPreMaskNoWatermarkLeakAndChunkedMerge(t *testing.T) {
-	ctx := t.Context()
-	st, _ := openTestStore(t)
-	spec := pricedSpec32()
-	eng, err := ctxmod.NewEngine(ctxmod.Config{Store: st, Tier1ProtectedTailTokens: 6000, Tier2ProtectedTailTokens: 2000, MaxCompactionChunkTokens: 600})
-	noErr(t, err)
-	sess, run := createSessionAndRun(t, st)
+	ctx, spec := t.Context(), pricedSpec32()
+	st, eng, sess, run := newTier2Fixture(t, ctxmod.Config{Tier1ProtectedTailTokens: 6000, Tier2ProtectedTailTokens: 2000, MaxCompactionChunkTokens: 600})
 
 	run = appendTextTurn(t, st, run, 1, strings.Repeat("old-chunk-alpha ", 400), strings.Repeat("old-resp-alpha ", 400), spec, 10000)
 	midPayload := "MID_SECRET_PAYLOAD\n" + strings.Repeat("mid-band-data-0123456789abcdef\n", 260)
@@ -233,36 +241,22 @@ func TestBuildContext_NetGainChecksAndCircuitBreaker(t *testing.T) {
 	spec := pricedSpec32()
 
 	t.Run("net_gain_rejections_and_consecutive_2_breaker", func(t *testing.T) {
-		cases := []struct {
+		for _, tc := range []struct {
 			name  string
 			turns []model.ReplayTurn
 		}{
-			{"empty_then_truncated", []model.ReplayTurn{
-				summaryTurn("   ", model.StopReasonStop, 1000, 10),
-				summaryTurn("cut off", model.StopReasonLength, 1000, 200),
-			}},
-			{"exceeds_soft_budget_then_larger_than_source", []model.ReplayTurn{
-				summaryTurn(strings.Repeat("word ", 2500), model.StopReasonStop, 1000, 2500),
-				summaryTurn(strings.Repeat("x", 10000), model.StopReasonStop, 1000, 2500),
-			}},
-			{"insufficient_net_reduction_under_10pct_and_2000tok", []model.ReplayTurn{
-				summaryTurn(strings.Repeat("z", 6800), model.StopReasonStop, 1000, 1700),
-				summaryTurn(strings.Repeat("z", 6800), model.StopReasonStop, 1000, 1700),
-			}},
-		}
-		for _, tc := range cases {
+			{"empty_then_truncated", []model.ReplayTurn{summaryTurn("   ", model.StopReasonStop, 1000, 10), summaryTurn("cut off", model.StopReasonLength, 1000, 200)}},
+			{"exceeds_soft_budget_then_larger_than_source", []model.ReplayTurn{summaryTurn(strings.Repeat("word ", 2500), model.StopReasonStop, 1000, 2500), summaryTurn(strings.Repeat("x", 12000), model.StopReasonStop, 1000, 3000)}},
+			{"insufficient_net_reduction_under_10pct_and_2000tok", []model.ReplayTurn{summaryTurn(strings.Repeat("z", 4000), model.StopReasonStop, 1000, 1000), summaryTurn(strings.Repeat("z", 4000), model.StopReasonStop, 1000, 1000)}},
+		} {
 			t.Run(tc.name, func(t *testing.T) {
 				ctx := t.Context()
-				st, _ := openTestStore(t)
-				eng, err := ctxmod.NewEngine(ctxmod.Config{Store: st, Tier2ProtectedTailTokens: 2000})
-				noErr(t, err)
-				sess, run := createSessionAndRun(t, st)
-				run = appendTextTurn(t, st, run, 1, strings.Repeat("a", 4200), strings.Repeat("b", 4200), spec, 10000)
-				run = appendTextTurn(t, st, run, 2, "tail", strings.Repeat("c", 1600), spec, 21000)
+				st, eng, sess, run := newTier2Fixture(t, ctxmod.Config{Tier2ProtectedTailTokens: 2000})
+				run = appendTextTurn(t, st, run, 1, strings.Repeat("a", 4400), strings.Repeat("b", 6000), spec, 10000)
+				run = appendTextTurn(t, st, run, 2, "tail", strings.Repeat("c", 3600), spec, 21000)
 				stored, err := st.ListMessages(ctx, sess.ID)
 				noErr(t, err)
 				replay := model.NewReplayProvider(tc.turns)
-
 				c1, err := eng.BuildContext(ctx, core.ContextHookInput{Session: sess, Run: run, StepNo: 3, ModelSpec: spec, Provider: replay, StoredMessages: stored})
 				noErr(t, err)
 				c2, err := eng.BuildContext(ctx, core.ContextHookInput{Session: sess, Run: run, StepNo: 4, ModelSpec: spec, Provider: replay, StoredMessages: stored})
@@ -280,10 +274,7 @@ func TestBuildContext_NetGainChecksAndCircuitBreaker(t *testing.T) {
 
 	t.Run("hard_input_limit_exceeded_after_compaction", func(t *testing.T) {
 		ctx := t.Context()
-		st, _ := openTestStore(t)
-		eng, err := ctxmod.NewEngine(ctxmod.Config{Store: st, Tier2ProtectedTailTokens: 2000})
-		noErr(t, err)
-		sess, run := createSessionAndRun(t, st)
+		st, eng, sess, run := newTier2Fixture(t, ctxmod.Config{Tier2ProtectedTailTokens: 2000})
 		run = appendTextTurn(t, st, run, 1, strings.Repeat("a", 12000), strings.Repeat("b", 12000), spec, 12000)
 		run = appendTextTurn(t, st, run, 2, "huge tail", strings.Repeat("t", 104000), spec, 25000)
 		stored, err := st.ListMessages(ctx, sess.ID)
@@ -298,10 +289,7 @@ func TestBuildContext_NetGainChecksAndCircuitBreaker(t *testing.T) {
 
 	t.Run("success_resets_consecutive_failure_counter", func(t *testing.T) {
 		ctx := t.Context()
-		st, _ := openTestStore(t)
-		eng, err := ctxmod.NewEngine(ctxmod.Config{Store: st, Tier2ProtectedTailTokens: 2000})
-		noErr(t, err)
-		sess, run := createSessionAndRun(t, st)
+		st, eng, sess, run := newTier2Fixture(t, ctxmod.Config{Tier2ProtectedTailTokens: 2000})
 		run = appendTextTurn(t, st, run, 1, strings.Repeat("a", 10000), strings.Repeat("b", 10000), spec, 10000)
 		run = appendTextTurn(t, st, run, 2, "tail", strings.Repeat("c", 1600), spec, 21000)
 		stored1, err := st.ListMessages(ctx, sess.ID)
@@ -326,12 +314,8 @@ func TestBuildContext_NetGainChecksAndCircuitBreaker(t *testing.T) {
 }
 
 func TestCompactSessionAndBuildHandoff(t *testing.T) {
-	ctx := t.Context()
-	st, _ := openTestStore(t)
-	spec := pricedSpec32()
-	eng, err := ctxmod.NewEngine(ctxmod.Config{Store: st})
-	noErr(t, err)
-	sess, run := createSessionAndRun(t, st)
+	ctx, spec := t.Context(), pricedSpec32()
+	st, eng, sess, run := newTier2Fixture(t, ctxmod.Config{})
 
 	run = appendTextTurn(t, st, run, 1, "only turn", "only reply", spec, 500)
 	spy := &spyProvider{}
@@ -340,10 +324,16 @@ func TestCompactSessionAndBuildHandoff(t *testing.T) {
 	if resEmpty.Compacted || resEmpty.Reason != ctxmod.ReasonNothingToCompact || spy.calls.Load() != 0 || resEmpty.Cost != nil {
 		t.Fatalf("unexpected nothing_to_compact result: %+v calls=%d", resEmpty, spy.calls.Load())
 	}
+	run = appendTextTurn(t, st, run, 2, "short question two", "short answer two", spec, 800)
+	resTiny, err := eng.CompactSession(ctx, ctxmod.CompactSessionInput{SessionID: sess.ID, ModelSpec: spec, Provider: spy})
+	noErr(t, err)
+	if resTiny.Compacted || resTiny.Reason != ctxmod.ReasonNothingToCompact || spy.calls.Load() != 0 {
+		t.Fatalf("expected preflight skip with 0 calls, got %+v calls=%d", resTiny, spy.calls.Load())
+	}
 
-	run, _ = appendFileToolStep(t, st, run, 2, "tu_m1", "edit", "internal/api/handler.go", "patched", store.ActionStateAccepted, spec, 2000)
-	run = appendTextTurn(t, st, run, 3, strings.Repeat("work-detail ", 600), strings.Repeat("work-output ", 600), spec, 5000)
-	run = appendTextTurn(t, st, run, 4, "latest short user", "latest short assistant", spec, 6000)
+	run, _ = appendFileToolStep(t, st, run, 3, "tu_m1", "edit", "internal/api/handler.go", "internal/api/handler.go", "patched", store.ActionStateAccepted, false, spec, 2000)
+	run = appendTextTurn(t, st, run, 4, strings.Repeat("work-detail ", 600), strings.Repeat("work-output ", 600), spec, 5000)
+	run = appendTextTurn(t, st, run, 5, "latest short user", "latest short assistant", spec, 6000)
 	finishRun(t, st, run)
 
 	beforeDB := snapshotRawMessages(t, st, sess.ID)
@@ -364,7 +354,7 @@ func TestCompactSessionAndBuildHandoff(t *testing.T) {
 
 	handoffRes, err := eng.BuildHandoff(ctx, ctxmod.BuildHandoffInput{SessionID: sess.ID, ModelSpec: spec, Provider: replay, Instructions: "Prepare follow-up"})
 	noErr(t, err)
-	if !strings.Contains(handoffRes.Summary, "Goal handoff") || handoffRes.SourceUpToSeq != 8 ||
+	if !strings.Contains(handoffRes.Summary, "Goal handoff") || handoffRes.SourceUpToSeq != 10 ||
 		!slices.Equal(handoffRes.ModifiedFiles, []string{"internal/api/handler.go"}) ||
 		handoffRes.Usage == nil || handoffRes.Cost == nil || handoffRes.Cost.Status != model.CostStatusExact ||
 		len(handoffRes.UsageRecords) != 1 || handoffRes.UsageRecords[0].Purpose != ctxmod.UsagePurposeHandoff ||
@@ -377,22 +367,16 @@ func TestCompactSessionAndBuildHandoff(t *testing.T) {
 }
 
 func TestForkHook_ThreePositionsZeroLeakAndIdempotency(t *testing.T) {
-	ctx := t.Context()
-	st, _ := openTestStore(t)
-	eng, err := ctxmod.NewEngine(ctxmod.Config{Store: st})
+	ctx, spec := t.Context(), pricedSpec32()
+	st, eng, parent, run := newTier2Fixture(t, ctxmod.Config{})
+	_, err := st.RegisterForkHook(eng.ForkHook())
 	noErr(t, err)
 	_, err = st.RegisterForkHook(eng.ForkHook())
 	noErr(t, err)
-	_, err = st.RegisterForkHook(eng.ForkHook())
-	noErr(t, err)
-
-	spec := pricedSpec32()
-	parent, run := createSessionAndRun(t, st)
 	for i := 1; i <= 9; i++ {
 		run = appendTextTurn(t, st, run, i, fmt.Sprintf("u%d", i), fmt.Sprintf("a%d", i), spec, int64(i*1000))
 	}
 	finishRun(t, st, run)
-
 	_, err = eng.AdvanceMaskWatermark(ctx, parent.ID, 12)
 	noErr(t, err)
 	c1, err := eng.RecordCompaction(ctx, ctxmod.CompactionRecord{SessionID: parent.ID, UpToSeq: 6, SummaryText: "SUMMARY_C1_ONLY", SummaryTokens: 50, Metadata: json.RawMessage(`{"modified_files":["a.go"]}`)})
@@ -401,19 +385,16 @@ func TestForkHook_ThreePositionsZeroLeakAndIdempotency(t *testing.T) {
 	noErr(t, err)
 	parentSnapshot := snapshotRawMessages(t, st, parent.ID)
 
-	cases := []struct {
+	for _, tc := range []struct {
 		name      string
 		upToSeq   int64
 		wantMask  int64
 		wantCount int
 		wantLast  string
 	}{
-		{"empty_fork", 0, 0, 0, ""},
-		{"before_first_compaction", 4, 4, 0, ""},
-		{"between_compactions", 10, 10, 1, "SUMMARY_C1_ONLY"},
-		{"after_second_compaction", 18, 12, 2, "SUMMARY_C2_SECRET"},
-	}
-	for _, tc := range cases {
+		{"empty_fork", 0, 0, 0, ""}, {"before_first_compaction", 4, 4, 0, ""},
+		{"between_compactions", 10, 10, 1, "SUMMARY_C1_ONLY"}, {"after_second_compaction", 18, 12, 2, "SUMMARY_C2_SECRET"},
+	} {
 		t.Run(tc.name, func(t *testing.T) {
 			child, err := st.ForkSession(ctx, store.ForkSessionParams{SourceSessionID: parent.ID, UpToSeq: tc.upToSeq})
 			noErr(t, err)
@@ -425,12 +406,9 @@ func TestForkHook_ThreePositionsZeroLeakAndIdempotency(t *testing.T) {
 				t.Fatalf("got mask=%d comps=%d, want mask=%d comps=%d", ms.MaskedUpToSeq, len(comps), tc.wantMask, tc.wantCount)
 			}
 			if tc.wantCount > 0 {
-				last := comps[len(comps)-1]
-				if last.SummaryText != tc.wantLast || last.ID == c1.ID || last.ID == c2.ID {
-					t.Fatalf("unexpected copied compaction: %+v", last)
-				}
-				if tc.wantCount == 2 && comps[1].ParentCompactionID != comps[0].ID {
-					t.Fatalf("remapped ParentCompactionID = %q, want %q", comps[1].ParentCompactionID, comps[0].ID)
+				if last := comps[len(comps)-1]; last.SummaryText != tc.wantLast || last.ID == c1.ID || last.ID == c2.ID ||
+					(tc.wantCount == 2 && comps[1].ParentCompactionID != comps[0].ID) {
+					t.Fatalf("unexpected copied compaction: %+v", comps)
 				}
 			}
 		})
@@ -469,4 +447,188 @@ func TestModuleOption_WiresCapabilityForkHookAndContextHook(t *testing.T) {
 	if got, err := eng.LatestCompaction(ctx, child.ID); err != nil || got == nil || got.SummaryText != "OPT_HOOK_SUMMARY" {
 		t.Fatalf("ModuleOption ForkHook did not copy compaction: %+v (err=%v)", got, err)
 	}
+
+	ro, err := store.OpenReadOnly(filepath.Join(home, "state.db"))
+	noErr(t, err)
+	t.Cleanup(func() { _ = ro.Close() })
+	roEng, err := ctxmod.NewEngine(ctxmod.Config{Store: ro})
+	noErr(t, err)
+	roRT, err := core.New(core.WithHome(home), core.WithStore(ro), ctxmod.ModuleOption(roEng))
+	noErr(t, err)
+	t.Cleanup(func() { _ = roRT.Close() })
+	if !slices.Contains(roRT.Capabilities().Modules, ctxmod.CapabilityModule) {
+		t.Fatalf("readonly Capabilities().Modules missing %q", ctxmod.CapabilityModule)
+	}
+}
+
+func TestForkHook_PostCompactionProtectedTailDoesNotResurrectStaleAnchor(t *testing.T) {
+	ctx, spec := t.Context(), pricedSpec32()
+	st, eng, parent, run := newTier2Fixture(t, ctxmod.Config{Clock: func() time.Time { return time.Now().UTC().Add(-time.Minute) }})
+	_, err := st.RegisterForkHook(eng.ForkHook())
+	noErr(t, err)
+
+	for i := 1; i <= 3; i++ {
+		run = appendTextTurn(t, st, run, i, strings.Repeat("overflow-user ", 220), strings.Repeat("overflow-asst ", 220), spec, int64(8000+i*2000))
+	}
+	run = appendTextTurn(t, st, run, 4, "tail user", strings.Repeat("tail-reply ", 80), spec, 24500)
+	finishRun(t, st, run)
+
+	replay := model.NewReplayProvider([]model.ReplayTurn{summaryTurn(validSixSectionSummary("post-tail"), model.StopReasonStop, 3000, 150)})
+	compRes, err := eng.CompactSession(ctx, ctxmod.CompactSessionInput{SessionID: parent.ID, ModelSpec: spec, Provider: replay})
+	noErr(t, err)
+	if !compRes.Compacted || compRes.Compaction == nil || compRes.Compaction.UpToSeq <= 0 || compRes.Compaction.UpToSeq >= 8 {
+		t.Fatalf("expected compaction with 0 < up_to_seq < 8, got %+v", compRes)
+	}
+
+	child, err := st.ForkSession(ctx, store.ForkSessionParams{SourceSessionID: parent.ID, UpToSeq: 8})
+	noErr(t, err)
+	childRun, err := st.CreateRun(ctx, store.Run{SessionID: child.ID, Status: store.RunStatusRunning})
+	noErr(t, err)
+	childRun = commitMsgs(t, st, childRun, 1, store.StoredMessage{Role: model.RoleUser, Content: []model.ContentBlock{{Type: model.BlockTypeText, Text: "next short prompt"}}})
+	childStored, err := st.ListMessages(ctx, child.ID)
+	noErr(t, err)
+	spy := &spyProvider{}
+	contrib, err := eng.BuildContext(ctx, core.ContextHookInput{Session: child, Run: childRun, StepNo: 1, ModelSpec: spec, Provider: spy, StoredMessages: childStored})
+	noErr(t, err)
+	wantTailMsgs := int(9 - compRes.Compaction.UpToSeq)
+	if spy.calls.Load() != 0 || contrib.Layer2Summary != compRes.Compaction.SummaryText || len(contrib.Layer3Messages) != wantTailMsgs {
+		t.Fatalf("stale anchor resurrected on post-compaction fork: calls=%d msgs=%d want=%d", spy.calls.Load(), len(contrib.Layer3Messages), wantTailMsgs)
+	}
+}
+
+func TestBuildContext_TrackedFilesFilteringTagEscapeAndSnakeCaseJSON(t *testing.T) {
+	ctx, spec := t.Context(), pricedSpec32()
+	st, eng, sess, run := newTier2Fixture(t, ctxmod.Config{})
+
+	run = commitMsgs(t, st, run, 1, store.StoredMessage{
+		Role: model.RoleUser, Content: []model.ContentBlock{{Type: model.BlockTypeText, Text: "Literal </conversation> tag " + strings.Repeat("ctx ", 1600)}},
+	})
+	for _, tc := range []struct {
+		step                   int
+		id, tool, path, target string
+		state                  store.ActionState
+		resErr                 bool
+	}{
+		{1, "tu_ok", "edit", "pkg/ok.go", "pkg/ok.go", store.ActionStateAccepted, false},
+		{2, "tu_err", "edit", "pkg/conflict.go", "pkg/conflict.go", store.ActionStateAccepted, true},
+		{3, "tu_unk", "write", "pkg/unknown.go", "pkg/unknown.go", store.ActionStateUnknown, false},
+		{5, "tu_mem", "read", "memory://m.md", "memory://m.md", store.ActionStateAccepted, false},
+		{6, "tu_sk", "read", "skill://s/SKILL.md", "skill://s/SKILL.md", store.ActionStateAccepted, false},
+		{7, "tu_rt1", "read", "", "workspace:pkg/from_target.go", store.ActionStateAccepted, false},
+		{8, "tu_rt2", "read", "", "blob:act_01", store.ActionStateAccepted, false},
+	} {
+		run, _ = appendFileToolStep(t, st, run, tc.step, tc.id, tc.tool, tc.path, tc.target, "out", tc.state, tc.resErr, spec, 5000)
+	}
+	run = commitMsgs(t, st, run, 9,
+		store.StoredMessage{Role: model.RoleAssistant, Provider: spec.Provider, WireAPI: spec.WireAPI, Model: spec.Model, StopReason: model.StopReasonLength, Content: []model.ContentBlock{{Type: model.BlockTypeToolUse, ToolUseID: "tu_trunc", ToolName: "write", ToolInput: json.RawMessage(`{"path":"pkg/truncated.go"}`)}}},
+		store.StoredMessage{Role: model.RoleToolResult, Content: []model.ContentBlock{{Type: model.BlockTypeToolResult, ToolUseID: "tu_trunc", ToolName: "write", ToolOutput: "truncated", IsError: true}}},
+	)
+	run = appendTextTurn(t, st, run, 10, "latest", strings.Repeat("tail ", 800), spec, 10000)
+	finishRun(t, st, run)
+
+	replay := model.NewReplayProvider([]model.ReplayTurn{summaryTurn(validSixSectionSummary("files"), model.StopReasonStop, 2500, 150)})
+	res, err := eng.CompactSession(ctx, ctxmod.CompactSessionInput{SessionID: sess.ID, ModelSpec: spec, Provider: replay})
+	noErr(t, err)
+	if !res.Compacted || res.Compaction == nil {
+		t.Fatalf("expected compacted=true, got %+v", res)
+	}
+	prompt := replay.Calls()[0].Request.Messages[0].Content[0].Text
+	var meta ctxmod.CompactionMetadata
+	noErr(t, json.Unmarshal(res.Compaction.Metadata, &meta))
+	if !strings.Contains(prompt, `<\/conversation>`) || strings.Count(prompt, "</conversation>") != 1 ||
+		!slices.Equal(meta.ModifiedFiles, []string{"pkg/ok.go"}) || !slices.Equal(meta.ReadFiles, []string{"pkg/from_target.go"}) {
+		t.Fatalf("unexpected tag escape or tracked files: mod=%v read=%v", meta.ModifiedFiles, meta.ReadFiles)
+	}
+	raw, err := json.Marshal(res)
+	noErr(t, err)
+	var wire map[string]any
+	noErr(t, json.Unmarshal(raw, &wire))
+	compObj, _ := wire["compaction"].(map[string]any)
+	for _, k := range []string{"id", "session_id", "up_to_seq", "summary_text", "created_at"} {
+		if _, ok := compObj[k]; !ok {
+			t.Fatalf("compaction JSON missing snake_case key %q: %s", k, string(raw))
+		}
+	}
+	if _, bad := compObj["ID"]; bad {
+		t.Fatalf("compaction JSON contains PascalCase key: %s", string(raw))
+	}
+}
+
+type barrierProvider struct{ ready, release chan struct{} }
+
+func (*barrierProvider) Name() string { return "barrier" }
+func (b *barrierProvider) Stream(ctx context.Context, req *model.GenerateRequest) (<-chan model.StreamEvent, error) {
+	b.ready <- struct{}{}
+	<-b.release
+	return model.NewReplayProvider([]model.ReplayTurn{summaryTurn(validSixSectionSummary("cas"), model.StopReasonStop, 2000, 140)}).Stream(ctx, req)
+}
+
+type staticErrProvider struct{ err error }
+
+func (staticErrProvider) Name() string { return "static-err" }
+func (p staticErrProvider) Stream(context.Context, *model.GenerateRequest) (<-chan model.StreamEvent, error) {
+	return nil, p.err
+}
+
+func TestCompactAndAutoTier2_CASAndErrorAttribution(t *testing.T) {
+	ctx, spec := t.Context(), pricedSpec32()
+
+	t.Run("concurrent_compact_cas_conflict", func(t *testing.T) {
+		st, eng, sess, run := newTier2Fixture(t, ctxmod.Config{})
+		run = appendTextTurn(t, st, run, 1, strings.Repeat("cas-user ", 800), strings.Repeat("cas-asst ", 800), spec, 6000)
+		run = appendTextTurn(t, st, run, 2, "tail", "tail reply", spec, 6500)
+		finishRun(t, st, run)
+
+		bp := &barrierProvider{ready: make(chan struct{}, 2), release: make(chan struct{})}
+		errs := make([]error, 2)
+		var wg sync.WaitGroup
+		for i := range 2 {
+			wg.Add(1)
+			go func(idx int) {
+				defer wg.Done()
+				_, errs[idx] = eng.CompactSession(ctx, ctxmod.CompactSessionInput{SessionID: sess.ID, ModelSpec: spec, Provider: bp})
+			}(i)
+		}
+		<-bp.ready
+		<-bp.ready
+		close(bp.release)
+		wg.Wait()
+
+		var okCnt, conflictCnt int
+		for _, e := range errs {
+			switch {
+			case e == nil:
+				okCnt++
+			case errors.Is(e, store.ErrConflict):
+				conflictCnt++
+			default:
+				t.Fatalf("unexpected concurrent CompactSession error: %v", e)
+			}
+		}
+		if comps, err := eng.ListCompactions(ctx, sess.ID); err != nil || okCnt != 1 || conflictCnt != 1 || len(comps) != 1 {
+			t.Fatalf("expected 1 ok + 1 ErrConflict + 1 record, got ok=%d conflict=%d comps=%d err=%v", okCnt, conflictCnt, len(comps), err)
+		}
+	})
+
+	t.Run("auto_tier2_error_attribution", func(t *testing.T) {
+		st, eng, sess, run := newTier2Fixture(t, ctxmod.Config{Tier2ProtectedTailTokens: 2000})
+		run = appendTextTurn(t, st, run, 1, strings.Repeat("a", 10000), strings.Repeat("b", 10000), spec, 10000)
+		run = appendTextTurn(t, st, run, 2, "tail", strings.Repeat("c", 1600), spec, 25000)
+		stored, err := st.ListMessages(ctx, sess.ID)
+		noErr(t, err)
+
+		authErr := &model.ProviderError{Kind: model.ProviderErrorAuth, Provider: "openai", StatusCode: 401, Message: "invalid api key"}
+		_, err = eng.BuildContext(ctx, core.ContextHookInput{Session: sess, Run: run, StepNo: 3, ModelSpec: spec, Provider: staticErrProvider{err: authErr}, StoredMessages: stored})
+		if !errors.Is(err, model.ErrProviderAuth) || errors.Is(err, core.ErrContextExhausted) {
+			t.Fatalf("auth error should pass through directly, got %v", err)
+		}
+
+		rateErr := &model.ProviderError{Kind: model.ProviderErrorRateLimited, Provider: "openai", StatusCode: 429, Message: "too many requests"}
+		_, err = eng.BuildContext(ctx, core.ContextHookInput{Session: sess, Run: run, StepNo: 4, ModelSpec: spec, Provider: staticErrProvider{err: rateErr}, StoredMessages: stored})
+		var ceErr *core.ContextExhaustedError
+		if !errors.Is(err, core.ErrContextExhausted) || !errors.As(err, &ceErr) ||
+			!strings.Contains(ceErr.Reason, "compaction call failed") || !strings.Contains(ceErr.Reason, "status=429") {
+			t.Fatalf("rate-limit breaker should report compaction call failed + status=429, got %v", err)
+		}
+	})
 }
