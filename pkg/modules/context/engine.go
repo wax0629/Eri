@@ -167,13 +167,31 @@ func (e *Engine) RecordCompaction(ctx context.Context, rec CompactionRecord) (Co
 	return out, err
 }
 
-func (e *Engine) recordCompactionCAS(ctx context.Context, rec CompactionRecord, expectedParentID string) (CompactionRecord, error) {
+func (e *Engine) recordCompactionCAS(ctx context.Context, rec CompactionRecord, expectedParentID, runID string, expectedRunEpoch int64) (CompactionRecord, error) {
 	if e == nil || e.store == nil {
 		return CompactionRecord{}, fmt.Errorf("%w: context engine is nil", ErrInvalidConfig)
 	}
 	c := ctxOrBG(ctx)
 	var out CompactionRecord
 	err := e.store.WithTx(c, func(tx *sql.Tx) error {
+		if runID != "" {
+			var (
+				runSessID, runStatus string
+				curEpoch             int64
+			)
+			if qErr := tx.QueryRowContext(c, `SELECT session_id, status, epoch FROM runs WHERE id = ?`, runID).Scan(&runSessID, &runStatus, &curEpoch); qErr != nil {
+				if errors.Is(qErr, sql.ErrNoRows) {
+					return fmt.Errorf("%w: run %s not found", store.ErrNotFound, runID)
+				}
+				return qErr
+			}
+			if runSessID != rec.SessionID || store.RunStatus(runStatus) != store.RunStatusRunning {
+				return fmt.Errorf("%w: run %s is not active for session %s (status=%s)", store.ErrInvalidTransition, runID, rec.SessionID, runStatus)
+			}
+			if expectedRunEpoch > 0 && curEpoch != expectedRunEpoch {
+				return fmt.Errorf("%w: run %s epoch got %d, current %d", store.ErrStaleEpoch, runID, expectedRunEpoch, curEpoch)
+			}
+		}
 		var (
 			curID   string
 			curUpTo int64
@@ -340,7 +358,7 @@ func (e *Engine) runAutoTier2(
 		failKey = "session:" + sid
 	}
 	attempt, err := e.executeTier2Compaction(ctx, tier2Params{
-		sessionID: sid, runID: in.Run.ID, stepNo: in.StepNo, spec: in.ModelSpec, provider: in.Provider,
+		sessionID: sid, runID: in.Run.ID, runEpoch: in.Run.Epoch, stepNo: in.StepNo, spec: in.ModelSpec, provider: in.Provider,
 		thresholds: t1.thresholds, layer1System: in.Layer1System, tools: in.Tools, layer4Prompts: in.Layer4Prompts,
 		allStored: in.StoredMessages, activeStored: activeStored, projectedMsgs: t1.projected,
 		latestComp: latestComp, beforeEst: t1.est, trigger: "auto", pairSeqs: t1.pairSeqs, actions: t1.actions,
