@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/wax0629/eri/pkg/core"
@@ -16,11 +17,15 @@ import (
 var _ core.ContextHook = (*Engine)(nil)
 
 // Engine manages persistent context compaction state, physical budget thresholds,
-// anchored input token estimation, and Tier 1 zero-model full-clear observation masking.
+// anchored input token estimation, Tier 1 observation masking, Tier 2 bounded
+// 6-section anchored compaction, manual /compact and /handoff, and transactional ForkHook.
 type Engine struct {
 	store              *store.Store
 	cfg                Config
 	unmigratedReadOnly bool
+
+	failMu      sync.Mutex
+	runFailures map[string]int
 }
 
 // NewEngine validates cfg, idempotently applies context SQLite migrations on writable stores,
@@ -44,7 +49,46 @@ func NewEngine(cfg Config) (*Engine, error) {
 		}
 		unmigratedRO = !hasTables
 	}
-	return &Engine{store: cfg.Store, cfg: cfg.normalized(), unmigratedReadOnly: unmigratedRO}, nil
+	return &Engine{
+		store:              cfg.Store,
+		cfg:                cfg.normalized(),
+		unmigratedReadOnly: unmigratedRO,
+		runFailures:        make(map[string]int),
+	}, nil
+}
+
+// Close releases in-memory per-run circuit breaker counters owned by Engine.
+func (e *Engine) Close(context.Context) error {
+	if e == nil {
+		return nil
+	}
+	e.failMu.Lock()
+	clear(e.runFailures)
+	e.failMu.Unlock()
+	return nil
+}
+
+func (e *Engine) clock() string {
+	return e.cfg.Clock().UTC().Format(fixedRFC3339NanoUTC)
+}
+
+func (e *Engine) recordCompactionFailure(key string) int {
+	e.failMu.Lock()
+	defer e.failMu.Unlock()
+	if e.runFailures == nil {
+		e.runFailures = make(map[string]int)
+	}
+	if len(e.runFailures) >= 1024 {
+		clear(e.runFailures)
+	}
+	e.runFailures[key]++
+	return e.runFailures[key]
+}
+
+func (e *Engine) resetCompactionFailure(key string) {
+	e.failMu.Lock()
+	defer e.failMu.Unlock()
+	delete(e.runFailures, key)
 }
 
 // Thresholds computes the physical budget and protected-tail thresholds for spec using the engine's configuration.
@@ -203,8 +247,8 @@ func (e *Engine) listCompactions(ctx context.Context, sessionID string, upToSeq 
 	return items, err
 }
 
-// BuildContext evaluates input budget thresholds and applies read-only Tier 1 observation masking
-// (and any previously persisted Layer 2 summary projection) without mutating stored messages.
+// BuildContext evaluates input budget thresholds, applies Tier 1 zero-model observation masking,
+// and triggers Tier 2 bounded 6-section anchored compaction (or circuit breaking) when still >= T2.
 func (e *Engine) BuildContext(ctx context.Context, in core.ContextHookInput) (core.ContextContribution, error) {
 	sid, err := e.requireSession(in.Session.ID)
 	if err != nil {
@@ -245,21 +289,81 @@ func (e *Engine) BuildContext(ctx context.Context, in core.ContextHookInput) (co
 		return core.ContextContribution{}, nil
 	}
 
-	projected, modified, err := e.applyTier1(c, sid, in, activeStored, activeMsgs, maskState, layer2Summary, compactedUpTo, compactedAt)
+	t1, err := e.applyTier1(c, sid, in, activeStored, activeMsgs, maskState, layer2Summary, compactedUpTo, compactedAt)
 	if err != nil {
 		return core.ContextContribution{}, err
 	}
-	if !modified && latestComp == nil {
+
+	if t1.est.Tokens >= t1.thresholds.T2Compact && in.Provider != nil {
+		return e.runAutoTier2(c, sid, in, activeStored, latestComp, layer2Summary, t1)
+	}
+	if !t1.modified && latestComp == nil {
 		return core.ContextContribution{}, nil
 	}
-	return core.ContextContribution{Layer2Summary: layer2Summary, Layer3Messages: projected}, nil
+	return core.ContextContribution{Layer2Summary: layer2Summary, Layer3Messages: t1.projected}, nil
+}
+
+func (e *Engine) runAutoTier2(
+	ctx context.Context, sid string, in core.ContextHookInput,
+	activeStored []store.StoredMessage, latestComp *CompactionRecord, layer2Summary string, t1 tier1Outcome,
+) (core.ContextContribution, error) {
+	failKey := in.Run.ID
+	if failKey == "" {
+		failKey = "session:" + sid
+	}
+	attempt, err := e.executeTier2Compaction(ctx, tier2Params{
+		sessionID: sid, runID: in.Run.ID, stepNo: in.StepNo, spec: in.ModelSpec, provider: in.Provider,
+		thresholds: t1.thresholds, layer1System: in.Layer1System, tools: in.Tools, layer4Prompts: in.Layer4Prompts,
+		allStored: in.StoredMessages, activeStored: activeStored, projectedMsgs: t1.projected,
+		latestComp: latestComp, beforeEst: t1.est, trigger: "auto", pairSeqs: t1.pairSeqs, actions: t1.actions,
+	})
+	if err != nil {
+		return core.ContextContribution{ExtraUsageRecords: attempt.usageRecords}, err
+	}
+	if attempt.ctxErr != nil {
+		return core.ContextContribution{ExtraUsageRecords: attempt.usageRecords}, attempt.ctxErr
+	}
+	const exhaustedSuggestion = "use /handoff to continue in a fresh session, /fork from an earlier turn, or switch to a larger-window model"
+	if attempt.compacted {
+		e.resetCompactionFailure(failKey)
+		if attempt.afterTokens > t1.thresholds.HardInputLimit {
+			return core.ContextContribution{ExtraUsageRecords: attempt.usageRecords}, &core.ContextExhaustedError{
+				Reason: "compacted context still exceeds hard model input limit", EstimatedTokens: attempt.afterTokens,
+				HardLimitTokens: t1.thresholds.HardInputLimit, Suggestion: exhaustedSuggestion,
+			}
+		}
+		return core.ContextContribution{Layer2Summary: attempt.record.SummaryText, Layer3Messages: attempt.remainingMsgs, ExtraUsageRecords: attempt.usageRecords}, nil
+	}
+	failures := e.recordCompactionFailure(failKey)
+	if t1.est.Tokens > t1.thresholds.HardInputLimit || failures >= DefaultMaxConsecutiveFailures {
+		reason := fmt.Sprintf("compaction yielded no usable reduction (%s)", attempt.reason)
+		if failures >= DefaultMaxConsecutiveFailures {
+			reason = fmt.Sprintf("compaction failed %d consecutive times (%s)", failures, attempt.reason)
+		}
+		return core.ContextContribution{ExtraUsageRecords: attempt.usageRecords}, &core.ContextExhaustedError{
+			Reason: reason, EstimatedTokens: t1.est.Tokens, HardLimitTokens: t1.thresholds.HardInputLimit, Suggestion: exhaustedSuggestion,
+		}
+	}
+	if !t1.modified && latestComp == nil {
+		return core.ContextContribution{ExtraUsageRecords: attempt.usageRecords}, nil
+	}
+	return core.ContextContribution{Layer2Summary: layer2Summary, Layer3Messages: t1.projected, ExtraUsageRecords: attempt.usageRecords}, nil
+}
+
+type tier1Outcome struct {
+	projected  []model.Message
+	modified   bool
+	est        InputEstimate
+	thresholds Thresholds
+	pairSeqs   map[resultBlockCoord]int64
+	actions    map[actionLookupKey]actionMeta
 }
 
 func (e *Engine) applyTier1(
 	ctx context.Context, sessionID string, in core.ContextHookInput,
 	activeStored []store.StoredMessage, activeMsgs []model.Message,
 	maskState MaskState, layer2Summary string, compactedUpTo int64, compactedAt time.Time,
-) ([]model.Message, bool, error) {
+) (tier1Outcome, error) {
 	projected, modified := activeMsgs, false
 	var (
 		pairSeqs map[resultBlockCoord]int64
@@ -280,7 +384,7 @@ func (e *Engine) applyTier1(
 
 	if maskState.MaskedUpToSeq > 0 && hasLargeToolResultInRange(activeStored, activeMsgs, 0, maskState.MaskedUpToSeq, e.cfg.MaskMinBytes) {
 		if err := ensureLookup(); err != nil {
-			return nil, false, fmt.Errorf("load action references for existing mask watermark: %w", err)
+			return tier1Outcome{}, fmt.Errorf("load action references for existing mask watermark: %w", err)
 		}
 		projected, modified = applyMaskWatermark(activeStored, activeMsgs, maskState.MaskedUpToSeq, e.cfg.MaskMinBytes, pairSeqs, actions)
 	}
@@ -290,7 +394,7 @@ func (e *Engine) applyTier1(
 		if err := e.store.WithTx(ctx, func(tx *sql.Tx) error {
 			return recordLayer1EventTx(ctx, tx, sessionID, curL1Hash, curL1Tokens, maxActiveSeq, e.cfg.Clock())
 		}); err != nil {
-			return nil, false, fmt.Errorf("sync layer1 fingerprint: %w", err)
+			return tier1Outcome{}, fmt.Errorf("sync layer1 fingerprint: %w", err)
 		}
 	}
 
@@ -298,47 +402,72 @@ func (e *Engine) applyTier1(
 	if anchorIdx, ok := findSameModelAnchor(activeStored, in.ModelSpec, compactedUpTo, compactedAt); ok {
 		var err error
 		if anc, err = e.loadAnchorBaseline(ctx, sessionID, activeStored[anchorIdx], in.Run, curL1Hash, curL1Tokens, maskState.MaskedUpToSeq); err != nil {
-			return nil, false, err
+			return tier1Outcome{}, err
 		}
 	}
 
 	thresholds := ComputeThresholds(in.ModelSpec, e.cfg)
-	est := EstimateInputTokens(EstimateInput{
-		ModelSpec: in.ModelSpec, Layer1System: in.Layer1System, Tools: in.Tools, Layer2Summary: layer2Summary,
-		StoredMessages: activeStored, Messages: projected, Layer4Prompts: in.Layer4Prompts,
-		CompactedUpTo: compactedUpTo, CompactedAt: compactedAt, MaskedUpTo: maskState.MaskedUpToSeq,
-		AnchorMaskedUpTo: anc.maskedUpTo, AnchorMaskedKnown: anc.maskedKnown,
-		Layer1Delta: anc.layer1Delta, ForceColdStart: anc.forceColdStart,
-	})
+	estimateWith := func(msgs []model.Message, watermark int64) InputEstimate {
+		return EstimateInputTokens(EstimateInput{
+			ModelSpec: in.ModelSpec, Layer1System: in.Layer1System, Tools: in.Tools, Layer2Summary: layer2Summary,
+			StoredMessages: activeStored, Messages: msgs, Layer4Prompts: in.Layer4Prompts,
+			CompactedUpTo: compactedUpTo, CompactedAt: compactedAt, MaskedUpTo: watermark,
+			AnchorMaskedUpTo: anc.maskedUpTo, AnchorMaskedKnown: anc.maskedKnown,
+			Layer1Delta: anc.layer1Delta, ForceColdStart: anc.forceColdStart,
+		})
+	}
+	est := estimateWith(projected, maskState.MaskedUpToSeq)
+	result := tier1Outcome{projected: projected, modified: modified, est: est, thresholds: thresholds, pairSeqs: pairSeqs, actions: actions}
 	if est.Tokens < thresholds.T1Mask {
-		return projected, modified, nil
+		return result, nil
 	}
 
 	maxSafeSeq, ok := FindProtectedTailBoundary(in.StoredMessages, activeStored, projected, thresholds.Tier1ProtectedTailTokens)
 	if !ok || maxSafeSeq <= maskState.MaskedUpToSeq ||
 		!hasLargeToolResultInRange(activeStored, activeMsgs, maskState.MaskedUpToSeq, maxSafeSeq, e.cfg.MaskMinBytes) {
-		return projected, modified, nil
+		return result, nil
 	}
 	if err := ensureLookup(); err != nil {
-		return nil, false, fmt.Errorf("load action references for tier1 masking: %w", err)
+		return tier1Outcome{}, fmt.Errorf("load action references for tier1 masking: %w", err)
 	}
+	result.pairSeqs, result.actions = pairSeqs, actions
 	maskableCount, reclaimable := measureMaskableInRange(
 		activeStored, activeMsgs, maskState.MaskedUpToSeq, maxSafeSeq, e.cfg.MaskMinBytes, pairSeqs, actions,
 	)
 	if maskableCount == 0 {
-		return projected, modified, nil
+		return result, nil
 	}
 	if thresholds.MinReclaimTokens > 0 {
 		if reclaimable < min(thresholds.MinReclaimTokens, max(int64(0), thresholds.T2Compact-est.Tokens)) {
-			return projected, modified, nil
+			return result, nil
 		}
 	}
 	updatedState, err := e.advanceMaskWatermarkAt(ctx, sessionID, maxSafeSeq, maxActiveSeq)
 	if err != nil {
-		return nil, false, fmt.Errorf("persist context mask watermark: %w", err)
+		return tier1Outcome{}, fmt.Errorf("persist context mask watermark: %w", err)
 	}
 	nextProjected, nextModified := applyMaskWatermark(activeStored, activeMsgs, updatedState.MaskedUpToSeq, e.cfg.MaskMinBytes, pairSeqs, actions)
-	return nextProjected, modified || nextModified, nil
+	nextEst := estimateWith(nextProjected, updatedState.MaskedUpToSeq)
+	// When anchor baseline mask state was unknown (e.g. orphaned fork), still credit tokens freshly reclaimed by this step.
+	if nextEst.Source == EstimateSourceAnchored && !anc.maskedKnown && nextModified {
+		var freshPreAnchorSaved int64
+		for i := range activeStored {
+			if activeStored[i].Seq >= nextEst.AnchorSeq {
+				break
+			}
+			if saved := estimateBlocksTokens(projected[i].Content) - estimateBlocksTokens(nextProjected[i].Content); saved > 0 {
+				freshPreAnchorSaved = addSatNonNeg(freshPreAnchorSaved, saved)
+			}
+		}
+		if freshPreAnchorSaved > 0 {
+			nextEst.Tokens = max(int64(0), nextEst.Tokens-freshPreAnchorSaved)
+			nextEst.Delta -= freshPreAnchorSaved
+		}
+	}
+	return tier1Outcome{
+		projected: nextProjected, modified: modified || nextModified, est: nextEst,
+		thresholds: thresholds, pairSeqs: pairSeqs, actions: actions,
+	}, nil
 }
 
 type anchorBaseline struct {
@@ -427,36 +556,57 @@ func (e *Engine) loadAnchorBaseline(
 			}
 		}
 
-		if !out.forceColdStart && currentWatermark > 0 && !e.unmigratedReadOnly {
-			maxRec, atAnc, qErr := queryMaskEventsForAnchorTx(ctx, tx, sessionID, anchor.Seq)
-			if qErr != nil {
-				return fmt.Errorf("load anchor mask baseline: %w", qErr)
-			}
-			if maxRec == currentWatermark {
-				complete := true
-				if anchor.RunID == "" {
-					if orphanedFork {
-						complete = false
-					} else {
-						for _, hop := range hops {
-							ancState, sErr := loadMaskStateTx(ctx, tx, hop.sessionID)
-							if sErr != nil {
-								return fmt.Errorf("load ancestor mask state: %w", sErr)
-							}
-							ancMaxRec, ancAtAnc, mErr := queryMaskEventsForAnchorTx(ctx, tx, hop.sessionID, anchor.Seq)
-							if mErr != nil {
-								return fmt.Errorf("load ancestor mask baseline: %w", mErr)
-							}
-							if ancState.MaskedUpToSeq > 0 && ancMaxRec != ancState.MaskedUpToSeq {
-								complete = false
-								break
-							}
-							atAnc = max(atAnc, min(ancAtAnc, hop.inheritedMaxSeq))
+		if !out.forceColdStart && !e.unmigratedReadOnly {
+			if currentWatermark == 0 {
+				if anchor.RunID != "" {
+					out.maskedUpTo, out.maskedKnown = 0, true
+				} else if !orphanedFork {
+					allZero := true
+					for _, hop := range hops {
+						ancState, sErr := loadMaskStateTx(ctx, tx, hop.sessionID)
+						if sErr != nil {
+							return fmt.Errorf("load ancestor mask state: %w", sErr)
+						}
+						if ancState.MaskedUpToSeq > 0 {
+							allZero = false
+							break
 						}
 					}
+					if allZero {
+						out.maskedUpTo, out.maskedKnown = 0, true
+					}
 				}
-				if complete {
-					out.maskedUpTo, out.maskedKnown = min(atAnc, currentWatermark), true
+			} else {
+				maxRec, atAnc, qErr := queryMaskEventsForAnchorTx(ctx, tx, sessionID, anchor.Seq)
+				if qErr != nil {
+					return fmt.Errorf("load anchor mask baseline: %w", qErr)
+				}
+				if maxRec == currentWatermark {
+					complete := true
+					if anchor.RunID == "" {
+						if orphanedFork {
+							complete = false
+						} else {
+							for _, hop := range hops {
+								ancState, sErr := loadMaskStateTx(ctx, tx, hop.sessionID)
+								if sErr != nil {
+									return fmt.Errorf("load ancestor mask state: %w", sErr)
+								}
+								ancMaxRec, ancAtAnc, mErr := queryMaskEventsForAnchorTx(ctx, tx, hop.sessionID, anchor.Seq)
+								if mErr != nil {
+									return fmt.Errorf("load ancestor mask baseline: %w", mErr)
+								}
+								if ancState.MaskedUpToSeq > 0 && ancMaxRec != ancState.MaskedUpToSeq {
+									complete = false
+									break
+								}
+								atAnc = max(atAnc, min(ancAtAnc, hop.inheritedMaxSeq))
+							}
+						}
+					}
+					if complete {
+						out.maskedUpTo, out.maskedKnown = min(atAnc, currentWatermark), true
+					}
 				}
 			}
 		}
