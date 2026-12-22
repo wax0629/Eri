@@ -321,8 +321,12 @@ func TestBuildContext_FullClearRestartAndSteerFloor(t *testing.T) {
 	}
 	freshPayload := "FRESH_UNCONSUMED\n" + strings.Repeat("fresh-chunk-0123456789abcdef\n", 1000)
 	run, acts[3] = appendToolStep(t, st, run, 4, "call_3", "bash", freshPayload, store.ActionStateAccepted, false, spec, 21000)
-	// Inject trailing steer message right after unconsumed tool_result (P1-1 regression).
-	run = commitMsgs(t, st, run, 4, store.StoredMessage{Role: model.RoleUser, Content: []model.ContentBlock{{Type: model.BlockTypeText, Text: "steer: focus on errors"}}})
+	// Inject steer -> aborted stream -> user retry after unconsumed tool_result (P1-1 regression).
+	run = commitMsgs(t, st, run, 4,
+		store.StoredMessage{Role: model.RoleUser, Content: []model.ContentBlock{{Type: model.BlockTypeText, Text: "steer: focus on errors"}}},
+		store.StoredMessage{Role: model.RoleAssistant, StopReason: model.StopReasonAborted, Content: []model.ContentBlock{{Type: model.BlockTypeText, Text: "interrupted"}}},
+		store.StoredMessage{Role: model.RoleUser, Content: []model.ContentBlock{{Type: model.BlockTypeText, Text: "retry please"}}},
+	)
 
 	stored, err := st.ListMessages(ctx, sess.ID)
 	noErr(t, err)
@@ -639,6 +643,82 @@ func TestBuildContext_UpstreamHookMultiAdvanceLayer1ConcurrencyAndIdempotency(t 
 			if got := findToolResult(second.Layer3Messages, "cc1"); got != wantPlaceholder {
 				t.Fatalf("repeated projection mutated placeholder: got %q want %q", got, wantPlaceholder)
 			}
+		}
+	})
+
+	t.Run("forked_child_inherits_ancestor_layer1_and_mask_baselines", func(t *testing.T) {
+		st, _ := openTestStore(t)
+		spec100 := model.ModelSpec{Provider: "openai", WireAPI: model.WireAPIOpenAIResponses, Model: "gpt-100k", ContextWindow: 100000, MaxOutput: 4096}
+		eng, err := ctxmod.NewEngine(ctxmod.Config{Store: st, Tier1ProtectedTailTokens: 200})
+		noErr(t, err)
+
+		// Fork Layer 1 delta: parent runs readonly, child switches to full (+19KB tools) on first step.
+		pSess, err := st.CreateSession(ctx, store.Session{Title: "p-l1", ActiveModel: "openai/gpt-100k"})
+		noErr(t, err)
+		pRun, err := st.CreateRun(ctx, store.Run{SessionID: pSess.ID, ToolProfile: "readonly", Status: store.RunStatusRunning})
+		noErr(t, err)
+		roTools := []model.ToolDefinition{{Name: "read", Description: "read file", Parameters: json.RawMessage(`{}`)}}
+		pRun = commitMsgs(t, st, pRun, 1, store.StoredMessage{Role: model.RoleUser, Content: []model.ContentBlock{{Type: model.BlockTypeText, Text: "inspect"}}})
+		pStored1, err := st.ListMessages(ctx, pSess.ID)
+		noErr(t, err)
+		_, err = eng.BuildContext(ctx, core.ContextHookInput{Session: pSess, Run: pRun, ModelSpec: spec100, Tools: roTools, StoredMessages: pStored1})
+		noErr(t, err)
+		pRun, pAct := appendToolStep(t, st, pRun, 1, "c_fork_ro", "read", strings.Repeat("r", 4000), store.ActionStateAccepted, false, spec100, 79500)
+		pRun = appendTextTurn(t, st, pRun, 2, "u", strings.Repeat("t", 2400), spec100, 80000)
+		finishRun(t, st, pRun)
+
+		cSess, err := st.ForkSession(ctx, store.ForkSessionParams{SourceSessionID: pSess.ID, UpToSeq: 5})
+		noErr(t, err)
+		cRun, err := st.CreateRun(ctx, store.Run{SessionID: cSess.ID, ToolProfile: "full", Status: store.RunStatusRunning})
+		noErr(t, err)
+		fullTools := []model.ToolDefinition{roTools[0], {Name: "bash", Description: strings.Repeat("tool-schema-doc ", 1200), Parameters: json.RawMessage(`{"type":"object"}`)}}
+		cMsgs, err := st.ListMessages(ctx, cSess.ID)
+		noErr(t, err)
+		contribL1, err := eng.BuildContext(ctx, core.ContextHookInput{Session: cSess, Run: cRun, ModelSpec: spec100, Tools: fullTools, StoredMessages: cMsgs})
+		noErr(t, err)
+		if !strings.Contains(findToolResult(contribL1.Layer3Messages, "c_fork_ro"), "blob://"+pAct.ID) {
+			t.Fatalf("forked child missed parent Layer 1 delta (+19KB tools)")
+		}
+
+		// Fork mask baseline: parent masked c1 before anchor; child advancing watermark must not double-subtract c1.
+		pmSess, pmRun := createSessionAndRun(t, st)
+		pmRun, _ = appendToolStep(t, st, pmRun, 1, "fc1", "bash", strings.Repeat("1", 12000), store.ActionStateAccepted, false, spec32, 20500)
+		pmRun = appendTextTurn(t, st, pmRun, 2, "u1", strings.Repeat("a", 1200), spec32, 20500)
+		pmStored, err := st.ListMessages(ctx, pmSess.ID)
+		noErr(t, err)
+		_, err = eng.BuildContext(ctx, core.ContextHookInput{Session: pmSess, Run: pmRun, ModelSpec: spec32, StoredMessages: pmStored})
+		noErr(t, err)
+		pmRun, _ = appendToolStep(t, st, pmRun, 3, "fc2", "bash", strings.Repeat("2", 4096), store.ActionStateAccepted, false, spec32, 20200)
+		pmRun, actFC3 := appendToolStep(t, st, pmRun, 4, "fc3", "bash", strings.Repeat("3", 4096), store.ActionStateAccepted, false, spec32, 20200)
+		pmRun = appendTextTurn(t, st, pmRun, 5, "u2", strings.Repeat("b", 6000), spec32, 20200)
+		finishRun(t, st, pmRun)
+
+		cmSess, err := st.ForkSession(ctx, store.ForkSessionParams{SourceSessionID: pmSess.ID, UpToSeq: 10})
+		noErr(t, err)
+		cmRun, err := st.CreateRun(ctx, store.Run{SessionID: cmSess.ID, Status: store.RunStatusRunning})
+		noErr(t, err)
+		_, err = eng.AdvanceMaskWatermark(ctx, cmSess.ID, 6)
+		noErr(t, err)
+		cmMsgs, err := st.ListMessages(ctx, cmSess.ID)
+		noErr(t, err)
+		contribMask, err := eng.BuildContext(ctx, core.ContextHookInput{Session: cmSess, Run: cmRun, ModelSpec: spec32, StoredMessages: cmMsgs})
+		noErr(t, err)
+		if !strings.Contains(findToolResult(contribMask.Layer3Messages, "fc3"), "blob://"+actFC3.ID) {
+			t.Fatalf("forked child double-subtracted parent mask savings and missed fc3: %q", findToolResult(contribMask.Layer3Messages, "fc3"))
+		}
+
+		// Deleted parent session makes fork lineage untraceable -> conservative (must not double-subtract).
+		cmSess2, err := st.ForkSession(ctx, store.ForkSessionParams{SourceSessionID: pmSess.ID, UpToSeq: 10})
+		noErr(t, err)
+		noErr(t, st.DeleteSession(ctx, pmSess.ID))
+		cmRun2, err := st.CreateRun(ctx, store.Run{SessionID: cmSess2.ID, Status: store.RunStatusRunning})
+		noErr(t, err)
+		_, err = eng.AdvanceMaskWatermark(ctx, cmSess2.ID, 6)
+		noErr(t, err)
+		cmMsgs2, err := st.ListMessages(ctx, cmSess2.ID)
+		noErr(t, err)
+		if _, err := eng.BuildContext(ctx, core.ContextHookInput{Session: cmSess2, Run: cmRun2, ModelSpec: spec32, StoredMessages: cmMsgs2}); err != nil {
+			t.Fatalf("orphaned fork BuildContext unexpected err: %v", err)
 		}
 	})
 }

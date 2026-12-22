@@ -352,59 +352,146 @@ func (e *Engine) loadAnchorBaseline(
 ) (anchorBaseline, error) {
 	var out anchorBaseline
 	err := e.store.WithReadTx(ctx, func(tx *sql.Tx) error {
+		var (
+			hops         []forkAncestorHop
+			orphanedFork bool
+		)
+		if anchor.RunID == "" {
+			rawHops, orphaned, hErr := walkVerifiedForkLineageTx(ctx, tx, sessionID, anchor.Seq)
+			if hErr != nil {
+				return fmt.Errorf("walk fork lineage for anchor baseline: %w", hErr)
+			}
+			orphanedFork = orphaned
+			for _, h := range rawHops {
+				if h.inheritedMaxSeq >= anchor.Seq {
+					hops = append(hops, h)
+				}
+			}
+		}
+
 		hasAnchorL1 := false
 		if !e.unmigratedReadOnly {
-			var (
-				aHash   string
-				aTokens int64
-			)
-			qErr := tx.QueryRowContext(ctx,
-				`SELECT layer1_hash, layer1_tokens FROM context_layer1_events
-				 WHERE session_id = ? AND at_session_seq < ? ORDER BY at_session_seq DESC, id DESC LIMIT 1`,
-				sessionID, anchor.Seq,
-			).Scan(&aHash, &aTokens)
-			if qErr != nil && !errors.Is(qErr, sql.ErrNoRows) {
+			aHash, aTokens, found, qErr := queryLayer1BeforeSeqTx(ctx, tx, sessionID, anchor.Seq)
+			if qErr != nil {
 				return fmt.Errorf("load anchor layer1 baseline: %w", qErr)
 			}
-			if qErr == nil {
+			if !found && len(hops) > 0 {
+				for _, hop := range hops {
+					aHash, aTokens, found, qErr = queryLayer1BeforeSeqTx(ctx, tx, hop.sessionID, anchor.Seq)
+					if qErr != nil {
+						return fmt.Errorf("load ancestor layer1 baseline: %w", qErr)
+					}
+					if found {
+						break
+					}
+				}
+			}
+			if found {
 				hasAnchorL1 = true
 				if aHash != curL1Hash {
 					out.layer1Delta = curL1Tokens - aTokens
 				}
 			}
 		}
-		if !hasAnchorL1 && anchor.RunID != "" && (currentRun.ID == "" || anchor.RunID != currentRun.ID) {
-			var aProf, cProf string
-			cProf = strings.TrimSpace(currentRun.ToolProfile)
-			if qErr := tx.QueryRowContext(ctx, `SELECT tool_profile FROM runs WHERE id = ?`, anchor.RunID).Scan(&aProf); qErr != nil && !errors.Is(qErr, sql.ErrNoRows) {
-				return fmt.Errorf("check anchor run tool profile: %w", qErr)
-			}
-			if cProf == "" && currentRun.ID != "" {
-				if qErr := tx.QueryRowContext(ctx, `SELECT tool_profile FROM runs WHERE id = ?`, currentRun.ID).Scan(&cProf); qErr != nil && !errors.Is(qErr, sql.ErrNoRows) {
-					return fmt.Errorf("check current run tool profile: %w", qErr)
+
+		if !hasAnchorL1 {
+			anchorRunID := anchor.RunID
+			if anchorRunID == "" && len(hops) > 0 {
+				for _, hop := range hops {
+					var runNS sql.NullString
+					if qErr := tx.QueryRowContext(ctx, `SELECT run_id FROM messages WHERE session_id = ? AND seq = ?`, hop.sessionID, anchor.Seq).Scan(&runNS); qErr != nil && !errors.Is(qErr, sql.ErrNoRows) {
+						return fmt.Errorf("lookup ancestor anchor run_id: %w", qErr)
+					}
+					if runNS.Valid && runNS.String != "" {
+						anchorRunID = runNS.String
+						break
+					}
 				}
 			}
-			if aProf = strings.TrimSpace(aProf); aProf != "" && cProf != "" && aProf != cProf {
+			if anchorRunID == "" && orphanedFork {
 				out.forceColdStart = true
+			} else if anchorRunID != "" && (currentRun.ID == "" || anchorRunID != currentRun.ID) {
+				var aProf, cProf string
+				cProf = strings.TrimSpace(currentRun.ToolProfile)
+				if qErr := tx.QueryRowContext(ctx, `SELECT tool_profile FROM runs WHERE id = ?`, anchorRunID).Scan(&aProf); qErr != nil && !errors.Is(qErr, sql.ErrNoRows) {
+					return fmt.Errorf("check anchor run tool profile: %w", qErr)
+				}
+				if cProf == "" && currentRun.ID != "" {
+					if qErr := tx.QueryRowContext(ctx, `SELECT tool_profile FROM runs WHERE id = ?`, currentRun.ID).Scan(&cProf); qErr != nil && !errors.Is(qErr, sql.ErrNoRows) {
+						return fmt.Errorf("check current run tool profile: %w", qErr)
+					}
+				}
+				if aProf = strings.TrimSpace(aProf); aProf != "" && cProf != "" && aProf != cProf {
+					out.forceColdStart = true
+				}
 			}
 		}
+
 		if !out.forceColdStart && currentWatermark > 0 && !e.unmigratedReadOnly {
-			var maxRec, atAnc int64
-			if qErr := tx.QueryRowContext(ctx,
-				`SELECT COALESCE(MAX(masked_up_to_seq), 0),
-				        COALESCE(MAX(CASE WHEN at_session_seq < ? THEN masked_up_to_seq ELSE 0 END), 0)
-				 FROM context_mask_events WHERE session_id = ?`,
-				anchor.Seq, sessionID,
-			).Scan(&maxRec, &atAnc); qErr != nil {
+			maxRec, atAnc, qErr := queryMaskEventsForAnchorTx(ctx, tx, sessionID, anchor.Seq)
+			if qErr != nil {
 				return fmt.Errorf("load anchor mask baseline: %w", qErr)
 			}
 			if maxRec == currentWatermark {
-				out.maskedUpTo, out.maskedKnown = atAnc, true
+				complete := true
+				if anchor.RunID == "" {
+					if orphanedFork {
+						complete = false
+					} else {
+						for _, hop := range hops {
+							ancState, sErr := loadMaskStateTx(ctx, tx, hop.sessionID)
+							if sErr != nil {
+								return fmt.Errorf("load ancestor mask state: %w", sErr)
+							}
+							ancMaxRec, ancAtAnc, mErr := queryMaskEventsForAnchorTx(ctx, tx, hop.sessionID, anchor.Seq)
+							if mErr != nil {
+								return fmt.Errorf("load ancestor mask baseline: %w", mErr)
+							}
+							if ancState.MaskedUpToSeq > 0 && ancMaxRec != ancState.MaskedUpToSeq {
+								complete = false
+								break
+							}
+							atAnc = max(atAnc, min(ancAtAnc, hop.inheritedMaxSeq))
+						}
+					}
+				}
+				if complete {
+					out.maskedUpTo, out.maskedKnown = min(atAnc, currentWatermark), true
+				}
 			}
 		}
 		return nil
 	})
 	return out, err
+}
+
+func queryLayer1BeforeSeqTx(ctx context.Context, tx *sql.Tx, sessionID string, anchorSeq int64) (string, int64, bool, error) {
+	var (
+		hash   string
+		tokens int64
+	)
+	err := tx.QueryRowContext(ctx,
+		`SELECT layer1_hash, layer1_tokens FROM context_layer1_events
+		 WHERE session_id = ? AND at_session_seq < ? ORDER BY at_session_seq DESC, id DESC LIMIT 1`,
+		sessionID, anchorSeq,
+	).Scan(&hash, &tokens)
+	if errors.Is(err, sql.ErrNoRows) {
+		return "", 0, false, nil
+	}
+	if err != nil {
+		return "", 0, false, err
+	}
+	return hash, tokens, true, nil
+}
+
+func queryMaskEventsForAnchorTx(ctx context.Context, tx *sql.Tx, sessionID string, anchorSeq int64) (maxRecorded, atAnchor int64, err error) {
+	err = tx.QueryRowContext(ctx,
+		`SELECT COALESCE(MAX(masked_up_to_seq), 0),
+		        COALESCE(MAX(CASE WHEN at_session_seq < ? THEN masked_up_to_seq ELSE 0 END), 0)
+		 FROM context_mask_events WHERE session_id = ?`,
+		anchorSeq, sessionID,
+	).Scan(&maxRecorded, &atAnchor)
+	return maxRecorded, atAnchor, err
 }
 
 func sliceActiveHistory(stored []store.StoredMessage, msgs []model.Message, latestComp *CompactionRecord) ([]store.StoredMessage, []model.Message, string, int64, time.Time) {

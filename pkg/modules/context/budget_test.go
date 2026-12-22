@@ -83,7 +83,9 @@ func TestFindProtectedTailBoundary(t *testing.T) {
 	tres := func(seq int64, id string, n int) store.StoredMessage {
 		return store.StoredMessage{Seq: seq, Role: model.RoleToolResult, Content: []model.ContentBlock{{Type: model.BlockTypeToolResult, ToolUseID: id, ToolName: "bash", ToolOutput: strings.Repeat("y", n)}}}
 	}
-	aborted := store.StoredMessage{Seq: 4, Role: model.RoleAssistant, StopReason: model.StopReasonAborted, Content: []model.ContentBlock{{Type: model.BlockTypeText, Text: "partial"}}}
+	aborted := func(seq int64, n int) store.StoredMessage {
+		return store.StoredMessage{Seq: seq, Role: model.RoleAssistant, StopReason: model.StopReasonAborted, Content: []model.ContentBlock{{Type: model.BlockTypeText, Text: strings.Repeat("a", n)}}}
+	}
 
 	cases := []struct {
 		name    string
@@ -95,7 +97,10 @@ func TestFindProtectedTailBoundary(t *testing.T) {
 		{"reverse_layer3_budget_excludes_older_tool_result", []store.StoredMessage{txt(1, model.RoleUser, 40), tuse(2, "c1"), tres(3, "c1", 8000), txt(4, model.RoleAssistant, 4000), txt(5, model.RoleUser, 40)}, 1500, 3, true},
 		{"hard_floor_protects_oversized_unconsumed_latest_tool_step", []store.StoredMessage{txt(1, model.RoleUser, 40), tuse(2, "c1"), tres(3, "c1", 20000), tuse(4, "c2"), tres(5, "c2", 80000)}, 5000, 3, true},
 		{"steer_after_unconsumed_tool_result_protects_tool_step", []store.StoredMessage{txt(1, model.RoleUser, 40), tuse(2, "c1"), tres(3, "c1", 24000), txt(4, model.RoleUser, 40), txt(5, model.RoleUser, 40)}, 5000, 1, true},
-		{"aborted_assistant_and_steer_still_protect_unconsumed_tool_step", []store.StoredMessage{txt(1, model.RoleUser, 40), tuse(2, "c1"), tres(3, "c1", 24000), aborted, txt(5, model.RoleUser, 40)}, 5000, 1, true},
+		{"aborted_assistant_and_steer_still_protect_unconsumed_tool_step", []store.StoredMessage{txt(1, model.RoleUser, 40), tuse(2, "c1"), tres(3, "c1", 24000), aborted(4, 20), txt(5, model.RoleUser, 40)}, 5000, 1, true},
+		{"steer_then_aborted_then_retry_protects_unconsumed_tool_step", []store.StoredMessage{txt(1, model.RoleUser, 40), tuse(2, "c1"), tres(3, "c1", 26000), txt(4, model.RoleUser, 40), aborted(5, 20), txt(6, model.RoleUser, 40)}, 5000, 1, true},
+		{"trailing_aborted_assistant_protects_unconsumed_tool_step", []store.StoredMessage{txt(1, model.RoleUser, 40), tuse(2, "c1"), tres(3, "c1", 26000), aborted(4, 20)}, 5000, 1, true},
+		{"dropped_aborted_assistant_tokens_do_not_consume_tail_budget", []store.StoredMessage{txt(1, model.RoleUser, 40), tuse(2, "c1"), tres(3, "c1", 4000), aborted(4, 40000), txt(5, model.RoleAssistant, 400), txt(6, model.RoleUser, 40)}, 2000, 0, false},
 		{"hard_floor_protects_latest_user_assistant_turn", []store.StoredMessage{txt(1, model.RoleUser, 40), txt(2, model.RoleAssistant, 40), txt(3, model.RoleUser, 40000), txt(4, model.RoleAssistant, 400)}, 1000, 2, true},
 		{"never_splits_multi_tool_use_result_pair", []store.StoredMessage{txt(1, model.RoleUser, 40), tuse(2, "c1", "c2"), tres(3, "c1", 12000), tres(4, "c2", 4000), txt(5, model.RoleAssistant, 400), txt(6, model.RoleUser, 40)}, 2000, 1, true},
 		{"all_messages_fit_within_tail_budget", []store.StoredMessage{txt(1, model.RoleUser, 100), txt(2, model.RoleAssistant, 100)}, 40000, 0, false},

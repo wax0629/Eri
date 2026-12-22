@@ -62,7 +62,10 @@ func FindProtectedTailBoundary(
 	var tailTokens int64
 	tailStart := n
 	for i := n - 1; i >= 0; i-- {
-		msgTokens := estimateBlocksTokens(msgs[i].Content)
+		var msgTokens int64
+		if !isDroppedAssistant(activeStored[i]) {
+			msgTokens = estimateBlocksTokens(msgs[i].Content)
+		}
 		if i >= minTailStart {
 			tailTokens = addSatNonNeg(tailTokens, msgTokens)
 			tailStart = i
@@ -84,33 +87,46 @@ func FindProtectedTailBoundary(
 	return safeSeq, true
 }
 
+func isDroppedAssistant(m store.StoredMessage) bool {
+	return m.Role == model.RoleAssistant && (m.StopReason == model.StopReasonAborted || m.StopReason == model.StopReasonError)
+}
+
 func latestInteractionStartIdx(activeStored []store.StoredMessage) int {
 	n := len(activeStored)
 	if n <= 1 {
 		return 0
 	}
 	i := n - 1
+	// Skip trailing aborted/errored assistant messages stripped by model.TransformMessages.
+	for i > 0 && isDroppedAssistant(activeStored[i]) {
+		i--
+	}
 	switch activeStored[i].Role {
 	case model.RoleToolResult:
 		return rewindToolStepStart(activeStored, i)
 	case model.RoleAssistant:
-		if i > 0 && activeStored[i-1].Role == model.RoleUser {
-			i--
+		if isDroppedAssistant(activeStored[i]) {
+			return 0
+		}
+		j := i - 1
+		for j >= 0 && isDroppedAssistant(activeStored[j]) {
+			j--
+		}
+		if j >= 0 && activeStored[j].Role == model.RoleUser {
+			i = j
+			for i > 0 && (activeStored[i-1].Role == model.RoleUser || isDroppedAssistant(activeStored[i-1])) {
+				i--
+			}
 		}
 		return i
 	case model.RoleUser:
-		for i > 0 && activeStored[i-1].Role == model.RoleUser {
+		// Cross any interleaved steer/retry user messages and stripped aborted/errored assistant turns
+		// so unconsumed tool_result blocks immediately before them remain protected.
+		for i > 0 && (activeStored[i-1].Role == model.RoleUser || isDroppedAssistant(activeStored[i-1])) {
 			i--
 		}
-		// Protect unconsumed tool_result steps immediately preceding trailing steer user messages
-		// (including across aborted/errored assistant retries that never consumed the result).
-		j := i - 1
-		for j >= 0 && activeStored[j].Role == model.RoleAssistant &&
-			(activeStored[j].StopReason == model.StopReasonAborted || activeStored[j].StopReason == model.StopReasonError) {
-			j--
-		}
-		if j >= 0 && activeStored[j].Role == model.RoleToolResult {
-			return rewindToolStepStart(activeStored, j)
+		if i > 0 && activeStored[i-1].Role == model.RoleToolResult {
+			return rewindToolStepStart(activeStored, i-1)
 		}
 		return i
 	}
@@ -118,10 +134,10 @@ func latestInteractionStartIdx(activeStored []store.StoredMessage) int {
 }
 
 func rewindToolStepStart(activeStored []store.StoredMessage, i int) int {
-	for i > 0 && activeStored[i-1].Role == model.RoleToolResult {
+	for i > 0 && (activeStored[i-1].Role == model.RoleToolResult || isDroppedAssistant(activeStored[i-1])) {
 		i--
 	}
-	if i > 0 && activeStored[i-1].Role == model.RoleAssistant {
+	if i > 0 && activeStored[i-1].Role == model.RoleAssistant && !isDroppedAssistant(activeStored[i-1]) {
 		i--
 	}
 	return i
@@ -198,6 +214,62 @@ func buildToolResultAssistantSeqs(msgs []store.StoredMessage) map[resultBlockCoo
 	return out
 }
 
+type forkAncestorHop struct {
+	sessionID       string
+	inheritedMaxSeq int64
+}
+
+func walkVerifiedForkLineageTx(
+	ctx context.Context, tx *sql.Tx, sessionID string, maxSeq int64,
+) (hops []forkAncestorHop, orphanedFork bool, err error) {
+	// Forked child sessions copy an inherited prefix with run_id=NULL; verify each hop's
+	// actual inherited prefix so inflated forked_up_to_seq can never claim post-fork parent records.
+	curID, effectiveBound := sessionID, maxSeq
+	visited := map[string]struct{}{sessionID: {}}
+	for range maxForkLineageDepth {
+		var (
+			parentNS      sql.NullString
+			forkedUpToSeq int64
+			curCreatedRaw string
+		)
+		qErr := tx.QueryRowContext(ctx, `SELECT parent_session_id, forked_up_to_seq, created_at FROM sessions WHERE id = ?`, curID).
+			Scan(&parentNS, &forkedUpToSeq, &curCreatedRaw)
+		if errors.Is(qErr, sql.ErrNoRows) {
+			return hops, orphanedFork, nil
+		}
+		if qErr != nil {
+			return nil, false, qErr
+		}
+		if forkedUpToSeq <= 0 {
+			return hops, orphanedFork, nil
+		}
+		if !parentNS.Valid || parentNS.String == "" {
+			return hops, true, nil
+		}
+		parentID := parentNS.String
+		if _, seen := visited[parentID]; seen {
+			return hops, orphanedFork, nil
+		}
+		visited[parentID] = struct{}{}
+		curCreated, pErr := time.Parse(time.RFC3339Nano, curCreatedRaw)
+		if pErr != nil {
+			return nil, false, fmt.Errorf("parse session created_at %q: %w", curCreatedRaw, pErr)
+		}
+		effectiveBound = min(effectiveBound, forkedUpToSeq)
+		inheritedMaxSeq, vErr := verifiedForkPrefixSeqTx(ctx, tx, curID, parentID, curCreated.UTC(), effectiveBound)
+		if vErr != nil {
+			return nil, false, vErr
+		}
+		if inheritedMaxSeq <= 0 {
+			return hops, orphanedFork, nil
+		}
+		effectiveBound = inheritedMaxSeq
+		hops = append(hops, forkAncestorHop{sessionID: parentID, inheritedMaxSeq: effectiveBound})
+		curID = parentID
+	}
+	return hops, orphanedFork, nil
+}
+
 func loadSessionActionMap(ctx context.Context, st *store.Store, sessionID string, maxSeq int64) (map[actionLookupKey]actionMeta, error) {
 	result := make(map[actionLookupKey]actionMeta)
 	if st == nil || strings.TrimSpace(sessionID) == "" || maxSeq <= 0 {
@@ -207,49 +279,14 @@ func loadSessionActionMap(ctx context.Context, st *store.Store, sessionID string
 		if err := querySessionActionsTx(ctx, tx, sessionID, maxSeq, result); err != nil {
 			return err
 		}
-		// Forked child sessions copy an inherited prefix with run_id=NULL; verify each hop's
-		// actual inherited prefix so inflated forked_up_to_seq can never claim post-fork parent actions.
-		curID, effectiveBound := sessionID, maxSeq
-		visited := map[string]struct{}{sessionID: {}}
-		for range maxForkLineageDepth {
-			var (
-				parentNS      sql.NullString
-				forkedUpToSeq int64
-				curCreatedRaw string
-			)
-			err := tx.QueryRowContext(ctx, `SELECT parent_session_id, forked_up_to_seq, created_at FROM sessions WHERE id = ?`, curID).
-				Scan(&parentNS, &forkedUpToSeq, &curCreatedRaw)
-			if errors.Is(err, sql.ErrNoRows) {
-				return nil
-			}
-			if err != nil {
+		hops, _, err := walkVerifiedForkLineageTx(ctx, tx, sessionID, maxSeq)
+		if err != nil {
+			return err
+		}
+		for _, hop := range hops {
+			if err := querySessionActionsTx(ctx, tx, hop.sessionID, hop.inheritedMaxSeq, result); err != nil {
 				return err
 			}
-			if !parentNS.Valid || parentNS.String == "" || forkedUpToSeq <= 0 {
-				return nil
-			}
-			parentID := parentNS.String
-			if _, seen := visited[parentID]; seen {
-				return nil
-			}
-			visited[parentID] = struct{}{}
-			curCreated, err := time.Parse(time.RFC3339Nano, curCreatedRaw)
-			if err != nil {
-				return fmt.Errorf("parse session created_at %q: %w", curCreatedRaw, err)
-			}
-			effectiveBound = min(effectiveBound, forkedUpToSeq)
-			inheritedMaxSeq, err := verifiedForkPrefixSeqTx(ctx, tx, curID, parentID, curCreated.UTC(), effectiveBound)
-			if err != nil {
-				return err
-			}
-			if inheritedMaxSeq <= 0 {
-				return nil
-			}
-			effectiveBound = inheritedMaxSeq
-			if err := querySessionActionsTx(ctx, tx, parentID, effectiveBound, result); err != nil {
-				return err
-			}
-			curID = parentID
 		}
 		return nil
 	})
