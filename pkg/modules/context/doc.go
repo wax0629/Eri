@@ -1,5 +1,13 @@
-// Package context provides two-tier context compaction (Tier 1 observation masking
-// + blob readback + Tier 2 anchored summary) and the compactions storage migration.
+// Package context provides SQLite state migrations, physical context budget
+// thresholds, anchored input token estimation, Layer 3 token-protected tail
+// boundary calculation, and Tier 1 zero-model full-clear observation masking
+// with minimalist blob://<action_id> placeholders.
 //
-// Dependency boundary: Layer 4 module; MAY import pkg/core/... only; MUST NOT import pkg/tools, other pkg/modules/*, or internal/*.
+// All persisted state lives in module-owned tables under migration namespace
+// "context" (context_mask_state, context_mask_events, context_layer1_events,
+// and context_compactions) without mutating the immutable core messages table
+// (Issue #5 §3.2 Invariant #5).
+//
+// Dependency boundary: Layer 4 module; MAY import pkg/core/... only; MUST NOT
+// import pkg/tools, other pkg/modules/*, or internal/*.
 package context
