@@ -14,6 +14,7 @@ Eri 是零 CGO 的单二进制 Go Agent 微内核（SDK 与 Runtime），提供�
 | 目录、依赖、构建、测试、CI 或工作树规范 | [#6 工程规范](https://github.com/wax0629/Eri/issues/6) |
 | 工作台交互与视觉设计 | [#7 体验规范](https://github.com/wax0629/Eri/issues/7) |
 | 黑盒验收、Agent Eval、PR 体积与注释/汇报规范 | [#205 Eval 与工程交付防线基线](https://github.com/wax0629/Eri/issues/205) |
+| 各 Slice / 大功能的细粒度执行契约 | 对应 Slice 父 Issue（如 `#167`、`#168`、`#192`）；开工前须按 `#205 §1.4` 核对定稿并以最新单源覆盖维护 |
 | HTTP 或 SSE 对外契约 | [docs/api/](docs/api/)，随实现同步路径、字段、错误码与分页 |
 
 改动内核、主循环、存储、工具、MCP、计费或 Pack 前，逐条核对 #5 §3.2 的十项不变量。对受影响的行为补具名回归测试。凭证另按 `auth.json` 权限 `0600` 和脱敏要求处理。
