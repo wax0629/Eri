@@ -167,7 +167,7 @@ jobs:
           EVAL_BIN="${RUNNER_TEMP:-/tmp}/eri-eval"
           BASE_WT=""
           TEST_JSON="$(mktemp "${RUNNER_TEMP:-/tmp}/eval-test.XXXXXX.json")"
-          trap 'rm -f "$TEST_JSON"; [ -n "$BASE_WT" ] && (git worktree remove --force "$BASE_WT" 2>/dev/null || rm -rf "$BASE_WT")' EXIT
+          trap 'rm -f "$TEST_JSON" "$EVAL_BIN"; [ -n "$BASE_WT" ] && (git worktree remove --force "$BASE_WT" 2>/dev/null || rm -rf "$BASE_WT")' EXIT
 
           commit_has_acceptance() {
             local sha="$1" entry tree_file
@@ -215,12 +215,8 @@ jobs:
               ;;
             main_self)
               if ! worktree_has_acceptance; then
-                if git rev-parse --verify HEAD~1 >/dev/null 2>&1 && commit_has_acceptance HEAD~1; then
-                  echo "::error::evals/acceptance existed on HEAD~1; main must not empty the acceptance suite."
-                  exit 1
-                fi
-                echo "No Go acceptance tests found in evals/acceptance; skipping."
-                exit 0
+                echo "::error::evals/acceptance is missing or empty on main; required black-box acceptance suite must exist."
+                exit 1
               fi
               CGO_ENABLED=0 go build -o "$EVAL_BIN" ./cmd/eri
               ;;
@@ -327,6 +323,9 @@ jobs:
 
           if rc != 0:
               sys.exit(rc)
+          if failed:
+              print(f"::error::Black-box acceptance reported {len(failed)} failed/incomplete test(s).", file=sys.stderr)
+              sys.exit(1)
           if not passed:
               print("::error::Black-box acceptance passed zero Test* cases ([no test files] or all skipped). At least one required test must pass.", file=sys.stderr)
               sys.exit(1)
@@ -401,7 +400,8 @@ jobs:
           set -euo pipefail
           EVAL_BIN="${RUNNER_TEMP:-/tmp}/eri-eval-web"
           BASE_WT=""
-          trap '[ -n "$BASE_WT" ] && (git worktree remove --force "$BASE_WT" 2>/dev/null || rm -rf "$BASE_WT")' EXIT
+          HANDED_OFF=0
+          trap 'if [ "$HANDED_OFF" -ne 1 ]; then rm -f "$EVAL_BIN"; fi; [ -n "$BASE_WT" ] && (git worktree remove --force "$BASE_WT" 2>/dev/null || rm -rf "$BASE_WT")' EXIT
 
           commit_has_web_evals() {
             local sha="$1" entry tree_file
@@ -463,13 +463,8 @@ jobs:
               ;;
             main_self)
               if ! worktree_has_web_evals; then
-                if git rev-parse --verify HEAD~1 >/dev/null 2>&1 && commit_has_web_evals HEAD~1; then
-                  echo "::error::evals/web existed on HEAD~1; main must not empty or break the web acceptance suite."
-                  exit 1
-                fi
-                echo "No web acceptance tests found in evals/web; skipping."
-                echo "run_eval=false" >> "$GITHUB_OUTPUT"
-                exit 0
+                echo "::error::evals/web is missing or empty on main; required 1440x900 web acceptance suite must exist."
+                exit 1
               fi
               build_embedweb_bin
               ;;
@@ -479,6 +474,7 @@ jobs:
               ;;
           esac
 
+          HANDED_OFF=1
           echo "run_eval=true" >> "$GITHUB_OUTPUT"
           echo "eval_bin=${EVAL_BIN}" >> "$GITHUB_OUTPUT"
       - name: Cache Playwright browsers
@@ -518,7 +514,7 @@ jobs:
           set -e
 
           python3 - "$PW_JSON" "$PW_RC" <<'PY'
-          import json, os, re, sys
+          import html, json, os, re, sys
 
           path, rc = sys.argv[1], int(sys.argv[2])
           mode = os.environ.get("EVAL_MODE", "main_self")
@@ -527,6 +523,13 @@ jobs:
 
           def clean_text(raw):
               return ansi_re.sub("", raw or "").strip().replace("```", "'''")
+
+          def escape_md_inline(raw):
+              s = " ".join((raw or "").splitlines()).strip()
+              s = html.escape(s, quote=False)
+              for ch in ("|", "`", "*", "_", "~"):
+                  s = s.replace(ch, "\\" + ch)
+              return s
 
           def write_summary(lines):
               if summary_path:
@@ -612,8 +615,7 @@ jobs:
           ])
           if rows:
               for title, _, label, dur_ms in rows:
-                  safe_title = title.replace("|", "\\|").replace("\n", " ")
-                  lines.append(f"| {safe_title} | {label} | {fmt_dur(dur_ms)} |")
+                  lines.append(f"| {escape_md_inline(title)} | {label} | {fmt_dur(dur_ms)} |")
           else:
               lines.append("| *(no Playwright tests reported)* | ❌ fail | - |")
           lines.append("")
@@ -625,7 +627,7 @@ jobs:
               for title, msgs in failures:
                   body = "\n\n".join(msgs) if msgs else "(no error message captured)"
                   body_lines = body.splitlines()[:60]
-                  lines.append(f"**{title}**")
+                  lines.append(f"**{escape_md_inline(title)}**")
                   lines.append("")
                   lines.append("```text")
                   lines.extend(body_lines)
@@ -665,3 +667,9 @@ jobs:
           path: evals/web/test-results/
           retention-days: 14
           if-no-files-found: ignore
+      - name: Clean up temporary eval binary
+        if: always() && steps.prep.outputs.eval_bin != ''
+        shell: bash
+        env:
+          EVAL_BIN: ${{ steps.prep.outputs.eval_bin }}
+        run: rm -f "$EVAL_BIN"

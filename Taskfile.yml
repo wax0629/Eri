@@ -159,7 +159,7 @@ tasks:
         fi
 
   eval:acceptance:
-    desc: 运行离线 $0 黑盒验收题（-tags eval，支持 TARGET=2d 加跑目标切片题）
+    desc: 运行离线 $0 黑盒验收题（-tags eval，支持 TARGET=2d 或 ERI_EVAL_TARGET=2d 加跑目标切片题）
     vars:
       TARGET: '{{.TARGET | default ""}}'
     cmds:
@@ -178,14 +178,18 @@ tasks:
           printf '==> [eval:acceptance] 尚未发现 evals/acceptance 考题，跳过执行（待纯 evals/ 考卷 PR 落地）\n'
           exit 0
         fi
-        if [ -n '{{.TARGET}}' ]; then
-          printf '==> [eval:acceptance] 运行 required + target:%s 离线黑盒验收 (-tags eval, CGO_ENABLED=0)...\n' '{{.TARGET}}'
+        EFFECTIVE_TARGET='{{.TARGET}}'
+        if [ -z "$EFFECTIVE_TARGET" ]; then
+          EFFECTIVE_TARGET="${ERI_EVAL_TARGET:-}"
+        fi
+        if [ -n "$EFFECTIVE_TARGET" ]; then
+          printf '==> [eval:acceptance] 运行 required + target:%s 离线黑盒验收 (-tags eval, CGO_ENABLED=0)...\n' "$EFFECTIVE_TARGET"
         else
           printf '==> [eval:acceptance] 运行 required 离线黑盒验收 (-tags eval, CGO_ENABLED=0)...\n'
         fi
-        if ! CGO_ENABLED=0 ERI_EVAL_TARGET='{{.TARGET}}' go test -tags eval -count=1 -v ./evals/acceptance/...; then
+        if ! CGO_ENABLED=0 ERI_EVAL_TARGET="$EFFECTIVE_TARGET" go test -tags eval -count=1 -v ./evals/acceptance/...; then
           printf '\n✖ [eval:acceptance] 离线黑盒验收未通过（详见上方 FAIL 用例）\n' >&2
-          printf '  HINT: 单跑失败用例：CGO_ENABLED=0 ERI_EVAL_TARGET=%s go test -tags eval -count=1 -v -run <TestName> ./evals/acceptance/...\n\n' '{{.TARGET}}' >&2
+          printf '  HINT: 单跑失败用例：CGO_ENABLED=0 ERI_EVAL_TARGET=%s go test -tags eval -count=1 -v -run <TestName> ./evals/acceptance/...\n\n' "$EFFECTIVE_TARGET" >&2
           exit 1
         fi
 
@@ -208,7 +212,7 @@ tasks:
         fi
 
   eval:web:
-    desc: 运行 1440x900 Web 黑盒验收（默认 required W1-W3，支持 TARGET=192-3/192-4a/192 与 ERI_EVAL_BIN）
+    desc: 运行 1440x900 Web 黑盒验收（默认 required W1-W3，支持 TARGET/ERI_EVAL_TARGET 与 ERI_EVAL_BIN）
     deps: [eval:web:deps]
     vars:
       TARGET: '{{.TARGET | default ""}}'
@@ -228,18 +232,30 @@ tasks:
           printf '==> [eval:web] 尚未发现 evals/web 考题，跳过执行\n'
           exit 0
         fi
+        if ! node -e "const fs=require('node:fs'); const {chromium}=require('./evals/web/node_modules/@playwright/test'); const p=chromium.executablePath(); process.exit(p && fs.existsSync(p) ? 0 : 1);" >/dev/null 2>&1; then
+          printf '\n✖ [eval:web] 未检测到 Playwright Chromium 浏览器，已跳过编译提前中止\n' >&2
+          if [ "$(uname -s)" = "Linux" ]; then
+            printf '  HINT: 请先安装浏览器及系统依赖：npx --prefix evals/web playwright install --with-deps chromium\n\n' >&2
+          else
+            printf '  HINT: 请先安装浏览器：npx --prefix evals/web playwright install chromium\n\n' >&2
+          fi
+          exit 1
+        fi
         BIN_ARG='{{.ERI_EVAL_BIN | default ""}}'
         if [ -n "$BIN_ARG" ]; then
           export ERI_EVAL_BIN="$BIN_ARG"
         fi
-        if [ -n '{{.TARGET}}' ]; then
-          printf '==> [eval:web] 运行 required + target:%s 1440x900 Web 黑盒验收...\n' '{{.TARGET}}'
+        EFFECTIVE_TARGET='{{.TARGET}}'
+        if [ -z "$EFFECTIVE_TARGET" ]; then
+          EFFECTIVE_TARGET="${ERI_EVAL_TARGET:-}"
+        fi
+        if [ -n "$EFFECTIVE_TARGET" ]; then
+          printf '==> [eval:web] 运行 required + target:%s 1440x900 Web 黑盒验收...\n' "$EFFECTIVE_TARGET"
         else
           printf '==> [eval:web] 运行 required (W1-W3) 1440x900 Web 黑盒验收...\n'
         fi
-        if ! ERI_EVAL_TARGET='{{.TARGET}}' npm --prefix evals/web run test -- {{.CLI_ARGS}}; then
+        if ! ERI_EVAL_TARGET="$EFFECTIVE_TARGET" npm --prefix evals/web run test -- {{.CLI_ARGS}}; then
           printf '\n✖ [eval:web] Web 黑盒验收未通过（详见上方失败用例，失败截图与 Trace 见 evals/web/test-results/）\n' >&2
-          printf '  HINT: 若首次运行缺少浏览器，请先执行：npx --prefix evals/web playwright install chromium\n\n' >&2
           exit 1
         fi
         printf '✓ [eval:web] Web 黑盒验收通过\n'
