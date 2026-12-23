@@ -29,8 +29,6 @@ import (
 type jsonObj = map[string]any
 
 func TestAcceptance_A5_Slice2EKnowledge(t *testing.T) {
-	harness.RequireTarget(t, "2e")
-
 	t.Run("capabilities_declares_knowledge_module", func(t *testing.T) {
 		_, home, srv := startKnowledgeEnv(t, harness.HomeConfig{})
 		if caps := srv.Capabilities(t); !slices.Contains(caps.Modules, "pkg/modules/knowledge") {
