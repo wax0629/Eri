@@ -170,7 +170,7 @@ func waitE2ERunTerminalWithTimeout(t *testing.T, api *e2eAPIClient, sessionID, e
 }
 
 // TestE2EPreview2CodingLoopWorktreeBashGit exercises the complete Preview 2 offline $0 coding loop:
-//  1. Real `eri serve` declares ["core", "pkg/modules/reliability", "pkg/modules/web", "pkg/modules/workspace"] and mounts
+//  1. Real `eri serve` declares Preview 2 modules (core, reliability, web, workspace) and mounts
 //     Git, Worktree, and Tasks endpoints;
 //  2. ReplayProvider + isolated managed Git worktree: read failing test -> bash reproduces failure ->
 //     edit fixes code -> bash re-runs `go test ./...` and passes while keeping main repo untouched;
@@ -370,7 +370,6 @@ func TestE2EPreview2CodingLoopWorktreeBashGit(t *testing.T) {
 
 	api := newE2EAPIClient(ts.URL)
 
-	// 1. Capabilities check.
 	rawCaps, _ := api.doJSON(t, http.MethodGet, "/api/capabilities", nil, http.StatusOK)
 	caps := mustDecodeJSON[server.Capabilities](t, rawCaps)
 	wantMods := []string{"core", reliability.CapabilityModule, web.CapabilityModule, workspace.CapabilityModule}

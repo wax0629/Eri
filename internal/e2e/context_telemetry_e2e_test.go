@@ -222,6 +222,72 @@ func (e *ctxTelEnv) seedTextTurns(t *testing.T, sessID string, n, repeat int) {
 	}
 }
 
+func mustRawJSON(v any) json.RawMessage {
+	raw, err := json.Marshal(v)
+	if err != nil {
+		panic(fmt.Sprintf("marshal e2e json: %v", err))
+	}
+	return raw
+}
+
+func assertSlice2DCapabilities(t *testing.T, api *e2eAPIClient) {
+	t.Helper()
+	rawCaps, _ := api.doJSON(t, http.MethodGet, "/api/capabilities", nil, http.StatusOK)
+	mods := mustDecodeJSON[server.Capabilities](t, rawCaps).Modules
+	if !slices.IsSorted(mods) || len(slices.Compact(slices.Clone(mods))) != len(mods) || slices.Contains(mods, "") ||
+		!slices.Contains(mods, ctxmod.CapabilityModule) || !slices.Contains(mods, telemetry.CapabilityModule) {
+		t.Fatalf("GET /api/capabilities invalid or missing context/telemetry: %v", mods)
+	}
+}
+
+func verifyRealEriServeSlice2DRoutes(t *testing.T) {
+	t.Helper()
+	serveHome := filepath.Join(t.TempDir(), "real-serve-2d-home")
+	serveCtx, cancelServe := context.WithCancel(context.Background())
+	var stdout, stderr bytes.Buffer
+	doneCh := make(chan int, 1)
+	go func() {
+		doneCh <- cli.Run(serveCtx, []string{"serve", "--home", serveHome, "--addr", "127.0.0.1:0"}, &stdout, &stderr)
+	}()
+	t.Cleanup(func() {
+		cancelServe()
+		if code := <-doneCh; code != 0 {
+			t.Errorf("eri serve exit code = %d, want 0 (stderr=%q)", code, stderr.String())
+		}
+	})
+	var ep core.ServerEndpoint
+	for deadline := time.Now().Add(5 * time.Second); time.Now().Before(deadline); {
+		if got, err := core.ReadServerEndpoint(serveHome); err == nil && got.Addr != "" {
+			ep = got
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	if ep.Addr == "" {
+		t.Fatalf("eri serve did not publish server.json (stderr=%q)", stderr.String())
+	}
+	api := newE2EAPIClient("http://" + ep.Addr)
+	assertSlice2DCapabilities(t, api)
+	rawSet, _ := api.doJSON(t, http.MethodGet, "/api/telemetry/settings", nil, http.StatusOK)
+	if !mustDecodeJSON[struct {
+		DetailCaptureEnabled bool `json:"detail_capture_enabled"`
+	}](t, rawSet).DetailCaptureEnabled {
+		t.Fatal("real eri serve GET /api/telemetry/settings expected true")
+	}
+	rawSess, _ := api.doJSON(t, http.MethodPost, "/api/sessions", map[string]any{"title": "RealServe2D"}, http.StatusCreated)
+	sessID := mustDecodeJSON[e2eSessionDTO](t, rawSess).ID
+	for _, path := range []string{"/compact", "/handoff"} {
+		rawErr, _ := api.doJSON(t, http.MethodPost, "/api/sessions/"+sessID+path, map[string]any{}, http.StatusBadRequest)
+		if errDTO := mustDecodeJSON[struct {
+			Error struct {
+				Code string `json:"code"`
+			} `json:"error"`
+		}](t, rawErr); errDTO.Error.Code != "invalid_input" {
+			t.Fatalf("real eri serve POST %s error = %+v, want invalid_input", path, errDTO)
+		}
+	}
+}
+
 func ctxUsage(in, out int64) *model.Usage {
 	return &model.Usage{UncachedInputTokens: in, OutputTokens: out}
 }
@@ -290,10 +356,11 @@ func TestSlice2DTwoTierCompactionAndBlobReadback(t *testing.T) {
 		mu                                      sync.Mutex
 		mainStep, missingStep                   int
 		compactionReqs                          []*model.GenerateRequest
+		step5Req                                *model.GenerateRequest
 		inlineActID, extActID                   string
 		tier1Checked, tier2Checked, blobChecked bool
 		runPhase                                atomic.Int32
-		env                                     *ctxTelEnv
+		storePtr                                atomic.Pointer[store.Store]
 	)
 
 	prov := &dynamicE2EProvider{
@@ -312,7 +379,7 @@ func TestSlice2DTwoTierCompactionAndBlobReadback(t *testing.T) {
 				step, exID := missingStep, extActID
 				mu.Unlock()
 				if step == 1 {
-					return emitToolTurn(ctxUsage(600, 40), ctxToolCall{"tu_missing_blob", "read", e2eJSONRaw(t, map[string]any{"path": "blob://" + exID})})
+					return emitToolTurn(ctxUsage(600, 40), ctxToolCall{"tu_missing_blob", "read", mustRawJSON(map[string]any{"path": "blob://" + exID})})
 				}
 				return emitTextTurn("Blocker confirmed: blob_missing_locally.", model.StopReasonStop, ctxUsage(700, 30))
 			}
@@ -323,11 +390,11 @@ func TestSlice2DTwoTierCompactionAndBlobReadback(t *testing.T) {
 			switch step {
 			case 1:
 				return emitToolTurn(ctxUsage(1200, 80),
-					ctxToolCall{"tu_small", "e2e_payload", e2eJSONRaw(t, map[string]any{"tag": "small", "bytes": 1200})},
-					ctxToolCall{"tu_inline", "e2e_payload", e2eJSONRaw(t, map[string]any{"tag": "inline64k", "bytes": core.DefaultInlineActionResultBytes})},
+					ctxToolCall{"tu_small", "e2e_payload", mustRawJSON(map[string]any{"tag": "small", "bytes": 1200})},
+					ctxToolCall{"tu_inline", "e2e_payload", mustRawJSON(map[string]any{"tag": "inline64k", "bytes": core.DefaultInlineActionResultBytes})},
 				)
 			case 2:
-				return emitToolTurn(ctxUsage(17000, 80), ctxToolCall{"tu_ext", "e2e_payload", e2eJSONRaw(t, map[string]any{"tag": "ext64kplus", "bytes": core.DefaultInlineActionResultBytes + 1})})
+				return emitToolTurn(ctxUsage(17000, 80), ctxToolCall{"tu_ext", "e2e_payload", mustRawJSON(map[string]any{"tag": "ext64kplus", "bytes": core.DefaultInlineActionResultBytes + 1})})
 			case 3:
 				// Tier 1 clears tu_inline (>2 KiB) while preserving tu_small (<=2 KiB) and the protected-tail tu_ext, staying < T2.
 				smallOut, okS := findToolOutput(req, "tu_small")
@@ -335,10 +402,11 @@ func TestSlice2DTwoTierCompactionAndBlobReadback(t *testing.T) {
 				extOut, okE := findToolOutput(req, "tu_ext")
 				if !okS || !okI || !okE || !strings.Contains(smallOut, "HEADER_small") || strings.Contains(smallOut, "[tool_result masked:") ||
 					!strings.Contains(inlineOut, "[tool_result masked: tool=e2e_payload, status=ok, original_bytes=65536, ref=blob://") ||
+					strings.Contains(inlineOut, "HEADER_inline64k") || strings.Contains(inlineOut, "FOOTER_inline64k") ||
 					!strings.Contains(extOut, "HEADER_ext64kplus") || strings.Contains(extOut, "[tool_result masked:") || strings.Contains(flattenReqText(req), "ref=unavailable") {
 					return nil, fmt.Errorf("tier 1 projection mismatch: ok=(%v,%v,%v) inline=%q", okS, okI, okE, inlineOut)
 				}
-				acts, err := env.host.Store.ListActionsByRun(ctx, req.Metadata[model.MetadataKeyRunID])
+				acts, err := storePtr.Load().ListActionsByRun(ctx, req.Metadata[model.MetadataKeyRunID])
 				if err != nil {
 					return nil, err
 				}
@@ -364,49 +432,49 @@ func TestSlice2DTwoTierCompactionAndBlobReadback(t *testing.T) {
 			case 5:
 				mu.Lock()
 				inID, exID, compCount := inlineActID, extActID, len(compactionReqs)
+				step5Req = req.Clone()
 				tier2Checked = compCount > 0 && strings.Contains(flattenReqText(req), "## 4. Completion Evidence & Key blob:// Pointers")
 				mu.Unlock()
 				return emitToolTurn(ctxUsage(2500, 80),
-					ctxToolCall{"tu_read_inline", "read", e2eJSONRaw(t, map[string]any{"path": "blob://" + inID, "offset": 1, "limit": 3})},
-					ctxToolCall{"tu_read_ext", "read", e2eJSONRaw(t, map[string]any{"path": "blob://" + exID, "offset": 1, "limit": 3})},
+					ctxToolCall{"tu_read_inline", "read", mustRawJSON(map[string]any{"path": "blob://" + inID, "offset": 1, "limit": 3})},
+					ctxToolCall{"tu_read_ext", "read", mustRawJSON(map[string]any{"path": "blob://" + exID, "offset": 1, "limit": 3})},
 				)
 			default:
 				inRes, okIn := findToolOutput(req, "tu_read_inline")
 				exRes, okEx := findToolOutput(req, "tu_read_ext")
 				mu.Lock()
-				blobChecked = okIn && okEx && strings.Contains(inRes, "HEADER_inline64k") && strings.Contains(exRes, "HEADER_ext64kplus")
+				blobChecked = okIn && okEx && strings.Contains(inRes, "HEADER_inline64k") && !strings.Contains(inRes, "FOOTER_inline64k") &&
+					strings.Contains(exRes, "HEADER_ext64kplus") && !strings.Contains(exRes, "FOOTER_ext64kplus")
 				mu.Unlock()
 				return emitTextTurn("tier1-tier2-blob-ok", model.StopReasonStop, ctxUsage(2800, 60))
 			}
 		},
 	}
 
-	env = newCtxTelEnv(t, ctxTelEnvCfg{
+	verifyRealEriServeSlice2DRoutes(t)
+	env := newCtxTelEnv(t, ctxTelEnvCfg{
 		provider: prov, models: []model.ModelConfig{ctxModelCfg("ctx1", 24000, 2048)},
 		hostOpts: cli.HostOptions{ContextConfig: ctxmod.Config{SafetyBuffer: 2000, Tier1ProtectedTailTokens: 2000, Tier2ProtectedTailTokens: 1200, SummarySoftBudgetTokens: 800}},
 	})
-	rawCaps, _ := env.api.doJSON(t, http.MethodGet, "/api/capabilities", nil, http.StatusOK)
-	if caps := mustDecodeJSON[server.Capabilities](t, rawCaps); !slices.Contains(caps.Modules, ctxmod.CapabilityModule) || !slices.Contains(caps.Modules, telemetry.CapabilityModule) {
-		t.Fatalf("GET /api/capabilities modules=%v missing context/telemetry", caps.Modules)
-	}
+	storePtr.Store(env.host.Store)
+	assertSlice2DCapabilities(t, env.api)
 
 	sess, _ := env.createSession(t, map[string]any{"title": "TwoTierBlob", "active_model": "replay/ctx1", "thinking_level": "high"})
 	runPhase.Store(1)
 	run1 := env.mustSendOK(t, sess.ID, "k-2tier-1", "Run two-tier compaction and blob verification.")
 
 	mu.Lock()
-	gotT1, gotT2, gotBlob, compReqs, inID, exID := tier1Checked, tier2Checked, blobChecked, slices.Clone(compactionReqs), inlineActID, extActID
+	gotT1, gotT2, gotBlob, compReqs, s5Req, inID, exID := tier1Checked, tier2Checked, blobChecked, slices.Clone(compactionReqs), step5Req, inlineActID, extActID
 	mu.Unlock()
-	if !gotT1 || !gotT2 || !gotBlob || len(compReqs) != 1 || compReqs[0].ThinkingLevel != model.ThinkingLevelOff {
+	if !gotT1 || !gotT2 || !gotBlob || len(compReqs) != 1 || compReqs[0].ThinkingLevel != model.ThinkingLevelOff || s5Req == nil {
 		t.Fatalf("pipeline flags: tier1=%v tier2=%v blob=%v compactions=%d", gotT1, gotT2, gotBlob, len(compReqs))
 	}
-	if cText := flattenReqText(compReqs[0]); !strings.Contains(cText, "<conversation>") || strings.Contains(cText, "Continue from where you left off") {
-		t.Fatal("compaction prompt must wrap <conversation> and exclude #204 synthetic messages")
+	if run1.UsageTotal.CallCount != 7 || run1.UsageTotal.Tokens.UncachedInputTokens != 57900 || run1.UsageTotal.Tokens.OutputTokens != 2480 ||
+		run1.UsageTotal.Cost.Status != model.CostStatusExact || run1.UsageTotal.Cost.CostUSD == nil || *run1.UsageTotal.Cost.CostUSD <= 0 {
+		t.Fatalf("run1 usage_total mismatch: %+v", run1.UsageTotal)
 	}
-	if run1.UsageTotal.CallCount < 7 || run1.UsageTotal.Cost.Status != model.CostStatusExact || run1.UsageTotal.Cost.CostUSD == nil || *run1.UsageTotal.Cost.CostUSD <= 0 {
-		t.Fatalf("run1 usage_total missing compaction extra usage/cost: %+v", run1.UsageTotal)
-	}
-	if rec, err := env.host.Context.LatestCompaction(context.Background(), sess.ID); err != nil || rec == nil || rec.UpToSeq <= 0 {
+	rec, err := env.host.Context.LatestCompaction(context.Background(), sess.ID)
+	if err != nil || rec == nil || rec.UpToSeq <= 0 {
 		t.Fatalf("LatestCompaction = (%+v, %v)", rec, err)
 	}
 	if ms, err := env.host.Context.MaskState(context.Background(), sess.ID); err != nil || ms.MaskedUpToSeq <= 0 {
@@ -416,6 +484,33 @@ func TestSlice2DTwoTierCompactionAndBlobReadback(t *testing.T) {
 	storedMsgs, err := env.host.Store.ListMessages(context.Background(), sess.ID)
 	if err != nil {
 		t.Fatal(err)
+	}
+	cText := flattenReqText(compReqs[0])
+	if !strings.Contains(cText, "<conversation>") {
+		t.Fatal("compaction prompt must wrap <conversation>")
+	}
+	var syntheticInCompacted bool
+	var phase2Seq int64
+	for _, m := range storedMsgs {
+		if m.Seq <= rec.UpToSeq && core.IsSyntheticMessage(m.Metadata) && strings.Contains(string(m.Metadata), `"length_continue"`) && len(m.Content) > 0 {
+			syntheticInCompacted = true
+			if strings.Contains(cText, m.Content[0].Text) {
+				t.Fatalf("compaction prompt leaked synthetic length_continue text: %q", m.Content[0].Text)
+			}
+		}
+		if len(m.Content) > 0 && strings.Contains(m.Content[0].Text, "PHASE_LEN_2") {
+			phase2Seq = m.Seq
+		}
+	}
+	if !syntheticInCompacted || phase2Seq == 0 {
+		t.Fatalf("expected synthetic length_continue in compacted range (%v) and PHASE_LEN_2 seq (%d)", syntheticInCompacted, phase2Seq)
+	}
+	s5Text := flattenReqText(s5Req)
+	if strings.Contains(s5Text, "HEADER_small") || strings.Contains(s5Text, "PHASE_LEN_1") {
+		t.Fatal("step 5 prompt still contains evicted pre-compaction messages")
+	}
+	if (phase2Seq <= rec.UpToSeq) == strings.Contains(s5Text, "PHASE_LEN_2") {
+		t.Fatalf("PHASE_LEN_2 presence mismatch against cutSeq=%d (phase2Seq=%d)", rec.UpToSeq, phase2Seq)
 	}
 	rawStored := string(e2eJSONRaw(t, storedMsgs))
 	if !strings.Contains(rawStored, "FOOTER_inline64k") || !strings.Contains(rawStored, "FOOTER_ext64kplus") || strings.Contains(rawStored, "[tool_result masked:") {
@@ -509,10 +604,11 @@ func TestSlice2DManualCompactAndHandoff(t *testing.T) {
 	ho := env.handoff(t, srcSess.ID, map[string]any{
 		"title": "Handoff Child", "active_model": "replay/ctx2", "thinking_level": "low", "instructions": "carry forward remaining work",
 	})
+	handoffUpToSeq, okUpTo := ho.Session.Metadata["handoff_up_to_seq"].(float64)
 	if ho.Session.ID == "" || ho.Session.ProjectID != proj.ID || ho.Session.ParentSessionID != srcSess.ID ||
 		ho.Session.ForkedUpToSeq != 0 || ho.Session.ActiveModel != "replay/ctx2" || ho.Session.ThinkingLevel != model.ThinkingLevelLow ||
 		ho.HandoffSummary == "" || ho.Usage == nil || ho.Cost == nil || ho.Cost.Status != model.CostStatusExact ||
-		ho.Session.Metadata["handoff_parent_session_id"] != srcSess.ID {
+		ho.Session.Metadata["handoff_parent_session_id"] != srcSess.ID || !okUpTo || handoffUpToSeq <= 0 {
 		t.Fatalf("handoff response = %+v", ho)
 	}
 
@@ -543,7 +639,8 @@ func TestSlice2DManualCompactAndHandoff(t *testing.T) {
 	cReqs, hReqs := slices.Clone(compReqs), slices.Clone(handoffReqs)
 	mu.Unlock()
 	if len(cReqs) != 1 || cReqs[0].ThinkingLevel != model.ThinkingLevelOff || !strings.Contains(flattenReqText(cReqs[0]), "preserve exact API endpoints") ||
-		len(hReqs) != 2 || hReqs[0].ThinkingLevel != model.ThinkingLevelOff || hReqs[1].ThinkingLevel != model.ThinkingLevelOff {
+		len(hReqs) != 2 || hReqs[0].ThinkingLevel != model.ThinkingLevelOff || hReqs[0].Model.Model != "ctx2" ||
+		!strings.Contains(flattenReqText(hReqs[0]), "carry forward remaining work") || hReqs[1].ThinkingLevel != model.ThinkingLevelOff {
 		t.Fatalf("unexpected compact/handoff requests: comp=%d handoff=%d", len(cReqs), len(hReqs))
 	}
 }
@@ -551,7 +648,7 @@ func TestSlice2DManualCompactAndHandoff(t *testing.T) {
 func TestSlice2DContextExhaustedCircuitBreaker(t *testing.T) {
 	t.Parallel()
 
-	runCase := func(t *testing.T, modelID string, win int, ctxCfg ctxmod.Config, seedN, seedRep int, triggerPrompt string, prov model.Provider, postCheck func()) {
+	runCase := func(t *testing.T, modelID string, win int, ctxCfg ctxmod.Config, seedN, seedRep int, triggerPrompt string, prov model.Provider, postCheck func(*ctxTelEnv, string, e2eRunDTO)) {
 		t.Helper()
 		env := newCtxTelEnv(t, ctxTelEnvCfg{
 			provider: prov, models: []model.ModelConfig{ctxModelCfg(modelID, win, 512), ctxModelCfg("large", 128000, 4096)},
@@ -567,7 +664,7 @@ func TestSlice2DContextExhaustedCircuitBreaker(t *testing.T) {
 			t.Fatalf("expected context_exhausted: run=%+v sse=%+v", failedRun, finEv)
 		}
 		if postCheck != nil {
-			postCheck()
+			postCheck(env, sess.ID, failedRun)
 		}
 		rawGet, _ := env.api.doJSON(t, http.MethodGet, "/api/sessions/"+sess.ID, nil, http.StatusOK)
 		cur := mustDecodeJSON[ctxTelSessionDTO](t, rawGet)
@@ -592,32 +689,41 @@ func TestSlice2DContextExhaustedCircuitBreaker(t *testing.T) {
 					return emitTextTurn("recovered-on-large-window", model.StopReasonStop, ctxUsage(5000, 30))
 				}
 				if mainCalls.Add(1) == 1 {
-					return emitToolTurn(ctxUsage(6600, 60), ctxToolCall{"tu_small_step", "e2e_payload", e2eJSONRaw(t, map[string]any{"tag": "tiny", "bytes": 120})})
+					return emitToolTurn(ctxUsage(6600, 60), ctxToolCall{"tu_small_step", "e2e_payload", mustRawJSON(map[string]any{"tag": "tiny", "bytes": 120})})
 				}
 				return emitTextTurn("unreachable", model.StopReasonStop, nil)
 			},
 		}
 		runCase(t, "small", 8000, ctxmod.Config{SafetyBuffer: 1000, Tier1ProtectedTailTokens: 400, Tier2ProtectedTailTokens: 200, SummarySoftBudgetTokens: 400},
-			4, 130, "trigger two consecutive compaction failures", prov, func() {
-				if compCalls.Load() != 2 {
-					t.Fatalf("compCalls = %d, want 2", compCalls.Load())
+			4, 130, "trigger two consecutive compaction failures", prov, func(_ *ctxTelEnv, _ string, _ e2eRunDTO) {
+				if compCalls.Load() != 2 || mainCalls.Load() != 1 {
+					t.Fatalf("compCalls=%d mainCalls=%d, want (2, 1)", compCalls.Load(), mainCalls.Load())
 				}
 			})
 	})
 
 	t.Run("post_compaction_exceeds_hard_limit", func(t *testing.T) {
 		t.Parallel()
+		var compCalls atomic.Int32
 		prov := &dynamicE2EProvider{
 			name: "replay-2d-exhaust-hard",
 			streamFn: func(_ context.Context, req *model.GenerateRequest) (<-chan model.StreamEvent, error) {
 				if req.Metadata[model.MetadataKeyPurpose] == string(model.UsagePurposeCompaction) {
+					compCalls.Add(1)
 					return emitTextTurn("## 1. Goal\nTiny summary.", model.StopReasonStop, ctxUsage(2000, 20))
 				}
 				return emitTextTurn("recovered-after-hard-limit", model.StopReasonStop, ctxUsage(4000, 20))
 			},
 		}
 		runCase(t, "tiny", 6000, ctxmod.Config{SafetyBuffer: 600, Tier1ProtectedTailTokens: 200, Tier2ProtectedTailTokens: 200, SummarySoftBudgetTokens: 300},
-			2, 180, "HUGE_TAIL "+strings.Repeat("uncompactable-latest-turn-0123456789abcdef\n", 450), prov, nil)
+			2, 180, "HUGE_TAIL "+strings.Repeat("uncompactable-latest-turn-0123456789abcdef\n", 450), prov, func(env *ctxTelEnv, sessID string, failedRun e2eRunDTO) {
+				if compCalls.Load() != 1 || !strings.Contains(failedRun.ErrorMessage, "compacted context still exceeds hard model input limit") {
+					t.Fatalf("hard-limit branch mismatch: compCalls=%d err=%q", compCalls.Load(), failedRun.ErrorMessage)
+				}
+				if rec, err := env.host.Context.LatestCompaction(context.Background(), sessID); err != nil || rec == nil || rec.UpToSeq <= 0 {
+					t.Fatalf("expected persisted compaction before hard-limit abort: (%+v, %v)", rec, err)
+				}
+			})
 	})
 }
 
@@ -643,14 +749,17 @@ func TestSlice2DCrossCompactionThreePointFork(t *testing.T) {
 			mu.Lock()
 			observedBySess[sid] = append(observedBySess[sid], req.Clone())
 			mu.Unlock()
-			if txt := flattenReqText(req); strings.Contains(txt, "CALL_TOOL_NOW") && !strings.Contains(txt, "HEADER_forktool") {
-				return emitToolTurn(nil, ctxToolCall{"tu_fork_pair", "e2e_payload", e2eJSONRaw(t, map[string]any{"tag": "forktool", "bytes": 4096})})
+			if txt := flattenReqText(req); strings.Contains(txt, "CALL_TOOL_NOW") && !strings.Contains(txt, "HEADER_forktool") && !strings.Contains(txt, "[tool_result masked:") {
+				return emitToolTurn(nil, ctxToolCall{"tu_fork_pair", "e2e_payload", mustRawJSON(map[string]any{"tag": "forktool", "bytes": 4096})})
 			}
 			return emitTextTurn("fork-turn-ack", model.StopReasonStop, nil)
 		},
 	}
 
-	env := newCtxTelEnv(t, ctxTelEnvCfg{provider: prov, models: []model.ModelConfig{ctxModelCfg("ctx1", 64000, 4096)}})
+	env := newCtxTelEnv(t, ctxTelEnvCfg{
+		provider: prov, models: []model.ModelConfig{ctxModelCfg("ctx1", 64000, 4096)},
+		hostOpts: cli.HostOptions{ContextConfig: ctxmod.Config{Tier2ProtectedTailTokens: 200}},
+	})
 	src, _ := env.createSession(t, map[string]any{"title": "ForkSource", "active_model": "replay/ctx1"})
 
 	env.mustSendOK(t, src.ID, "k-f-p1a", "PHASE1_SECRET "+strings.Repeat("p1a-context-0123456789abcdef\n", 100))
@@ -664,6 +773,7 @@ func TestSlice2DCrossCompactionThreePointFork(t *testing.T) {
 	}
 	env.api.doJSON(t, http.MethodPost, "/api/sessions/"+src.ID+"/fork", map[string]any{"up_to_seq": splitSeq}, http.StatusConflict)
 
+	env.mustSendOK(t, src.ID, "k-f-p1b", "phase1-after-tool "+strings.Repeat("p1b-detail-0123456789abcdef\n", 100))
 	env.mustSendOK(t, src.ID, "k-f-p1c", "phase1-short")
 	c1 := env.compact(t, src.ID, map[string]any{})
 	if !c1.Compacted || c1.Compaction == nil {
@@ -693,7 +803,7 @@ func TestSlice2DCrossCompactionThreePointFork(t *testing.T) {
 	afterSeq := origBefore[len(origBefore)-1].Seq
 	for i, m := range origBefore {
 		if m.Role == model.RoleAssistant && len(m.Content) > 0 && m.Content[0].Type == model.BlockTypeText {
-			if beforeSeq == 0 && m.Seq < c1Seq {
+			if beforeSeq == 0 && m.Seq > splitSeq && m.Seq < c1Seq {
 				beforeSeq = m.Seq
 			}
 			if i > 0 && len(origBefore[i-1].Content) > 0 && strings.Contains(origBefore[i-1].Content[0].Text, "PHASE2_SECRET") && m.Seq > c1Seq && m.Seq < c2Seq {
@@ -711,9 +821,9 @@ func TestSlice2DCrossCompactionThreePointFork(t *testing.T) {
 		wantComps               int
 		wantPresent, wantAbsent []string
 	}{
-		{"before_C1", beforeSeq, beforeSeq, 0, []string{"PHASE1_SECRET"}, []string{"SUMMARY_C1_MARKER", "SUMMARY_C2_MARKER", "PHASE2_SECRET", "PHASE3_SECRET"}},
+		{"before_C1", beforeSeq, beforeSeq, 0, []string{"PHASE1_SECRET", "[tool_result masked: tool=e2e_payload"}, []string{"HEADER_forktool", "SUMMARY_C1_MARKER", "SUMMARY_C2_MARKER", "PHASE2_SECRET", "PHASE3_SECRET"}},
 		{"between_C1_and_C2", betweenSeq, betweenSeq, 1, []string{"SUMMARY_C1_MARKER", "PHASE2_SECRET"}, []string{"SUMMARY_C2_MARKER", "PHASE3_SECRET"}},
-		{"after_C2", afterSeq, c2Seq, 2, []string{"SUMMARY_C2_MARKER", "PHASE3_SECRET"}, []string{"SUMMARY_C1_MARKER"}},
+		{"after_C2", afterSeq, c2Seq, 2, []string{"SUMMARY_C2_MARKER", "PHASE3_SECRET"}, []string{"SUMMARY_C1_MARKER", "PHASE1_SECRET", "PHASE2_SECRET"}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			rawFork, _ := env.api.doJSON(t, http.MethodPost, "/api/sessions/"+src.ID+"/fork", map[string]any{"up_to_seq": tc.upToSeq, "title": "fork-" + tc.name}, http.StatusCreated)
@@ -786,7 +896,7 @@ func TestSlice2DTelemetryWireCaptureDedupRedactionAndToggle(t *testing.T) {
 			{"id": "cmpl-tel", "object": "chat.completion.chunk", "model": "o1", "choices": []map[string]any{{"index": 0, "delta": map[string]any{}, "finish_reason": "stop"}}},
 			{"id": "cmpl-tel", "object": "chat.completion.chunk", "model": "o1", "choices": []any{}, "usage": map[string]any{"prompt_tokens": 500 * n, "completion_tokens": 30}},
 		} {
-			_, _ = fmt.Fprintf(w, "data: %s\n\n", e2eJSONRaw(t, payload))
+			_, _ = fmt.Fprintf(w, "data: %s\n\n", mustRawJSON(payload))
 		}
 		_, _ = fmt.Fprint(w, "data: [DONE]\n\n")
 	}))
@@ -818,6 +928,7 @@ func TestSlice2DTelemetryWireCaptureDedupRedactionAndToggle(t *testing.T) {
 	sess, _ := env.createSession(t, map[string]any{"title": "TelemetryE2E", "active_model": "mock-openai/o1"})
 	env.mustSendOK(t, sess.ID, "k-tel-1", "Turn 1 secret check: "+bodySecret+" and "+apiSecret)
 	env.mustSendOK(t, sess.ID, "k-tel-2", "Turn 2 reusing layer1 and turn 1")
+	env.handoff(t, sess.ID, map[string]any{"title": "TelemetryHandoff", "instructions": "handoff check " + bodySecret})
 
 	ctx := context.Background()
 	calls, err := env.host.Telemetry.ListWireCalls(ctx, telemetry.ListWireCallsFilter{SessionID: sess.ID})
@@ -827,8 +938,10 @@ func TestSlice2DTelemetryWireCaptureDedupRedactionAndToggle(t *testing.T) {
 	mu.Lock()
 	rawBodies, rawAuths := slices.Clone(upstreamBodies), slices.Clone(upstreamAuths)
 	mu.Unlock()
-	if len(rawBodies) != 2 || len(calls) != 2 || rawAuths[0] != "Bearer "+apiSecret || rawAuths[1] != "Bearer "+apiSecret {
-		t.Fatalf("upstream=%d calls=%d auths=%v", len(rawBodies), len(calls), rawAuths)
+	if len(rawBodies) != 3 || len(calls) != 3 || rawAuths[0] != "Bearer "+apiSecret || rawAuths[1] != "Bearer "+apiSecret || rawAuths[2] != "Bearer "+apiSecret ||
+		calls[0].Purpose != string(model.UsagePurposeMain) || calls[1].Purpose != string(model.UsagePurposeMain) || calls[2].Purpose != string(ctxmod.UsagePurposeHandoff) {
+		t.Fatalf("upstream=%d calls=%d auths=%v purposes=(%q,%q,%q)", len(rawBodies), len(calls), rawAuths,
+			calls[0].Purpose, calls[1].Purpose, calls[2].Purpose)
 	}
 
 	for i, call := range calls {
@@ -837,8 +950,16 @@ func TestSlice2DTelemetryWireCaptureDedupRedactionAndToggle(t *testing.T) {
 			t.Fatalf("ReconstructWireCall[%d]: %v", i, err)
 		}
 		wantBody := bytes.ReplaceAll(bytes.ReplaceAll(rawBodies[i], []byte(apiSecret), []byte(telemetry.RedactedValue)), []byte(bodySecret), []byte(telemetry.RedactedValue))
+		bodyMatch := bytes.Equal(rec.Body, wantBody)
+		if !bodyMatch && i == 2 {
+			// Handoff prompts contain HTML chars (\u003c/\u003e) that telemetry re-encodes unescaped only in modified JSON strings.
+			var gotObj, wantObj any
+			if json.Unmarshal(rec.Body, &gotObj) == nil && json.Unmarshal(wantBody, &wantObj) == nil {
+				bodyMatch = bytes.Equal(mustRawJSON(gotObj), mustRawJSON(wantObj))
+			}
+		}
 		gotAuth := rec.Headers.Get("Authorization")
-		if !bytes.Equal(rec.Body, wantBody) || gotAuth == "" || strings.Contains(gotAuth, apiSecret) || !strings.Contains(gotAuth, telemetry.RedactedValue) ||
+		if !bodyMatch || gotAuth == "" || strings.Contains(gotAuth, apiSecret) || !strings.Contains(gotAuth, telemetry.RedactedValue) ||
 			strings.Contains(string(rec.Body), apiSecret) || strings.Contains(string(rec.Body), bodySecret) {
 			t.Fatalf("wire call[%d] reconstruction/redaction mismatch (auth=%q got=%d want=%d)", i, gotAuth, len(rec.Body), len(wantBody))
 		}
@@ -846,17 +967,21 @@ func TestSlice2DTelemetryWireCaptureDedupRedactionAndToggle(t *testing.T) {
 	if calls[1].DedupReusedBlocks <= 0 || calls[1].DedupReusedBytes <= 0 {
 		t.Fatalf("call[1] expected chunk reuse: %+v", calls[1])
 	}
-	if stats, err := env.host.Telemetry.StorageStats(ctx); err != nil || stats.TotalCalls != 2 || stats.TotalReusedBlocks <= 0 || stats.UniqueChunks >= stats.TotalManifestBlocks {
-		t.Fatalf("StorageStats = (%+v, %v)", stats, err)
+	statsBeforeOff, err := env.host.Telemetry.StorageStats(ctx)
+	if err != nil || statsBeforeOff.TotalCalls != 3 || statsBeforeOff.TotalReusedBlocks <= 0 || statsBeforeOff.UniqueChunks >= statsBeforeOff.TotalManifestBlocks {
+		t.Fatalf("StorageStats = (%+v, %v)", statsBeforeOff, err)
 	}
 
 	for _, secret := range []string{apiSecret, bodySecret} {
+		pat := "%" + secret + "%"
 		var cnt int
 		err := env.host.Store.WithReadTx(ctx, func(tx *sql.Tx) error {
 			return tx.QueryRowContext(ctx,
-				`SELECT (SELECT COUNT(1) FROM telemetry_wire_calls WHERE headers_json LIKE ? OR url LIKE ? OR metadata_json LIKE ?) +
-				 (SELECT COUNT(1) FROM telemetry_content_chunks WHERE CAST(body AS TEXT) LIKE ?)`,
-				"%"+secret+"%", "%"+secret+"%", "%"+secret+"%", "%"+secret+"%",
+				`SELECT
+				 (SELECT COUNT(1) FROM telemetry_wire_calls WHERE headers_json LIKE ? OR url LIKE ? OR metadata_json LIKE ? OR redaction_notes_json LIKE ? OR request_diff_json LIKE ? OR CAST(body_suffix AS TEXT) LIKE ?) +
+				 (SELECT COUNT(1) FROM telemetry_content_chunks WHERE CAST(body AS TEXT) LIKE ?) +
+				 (SELECT COUNT(1) FROM telemetry_manifest_blocks WHERE CAST(prefix_bytes AS TEXT) LIKE ? OR label LIKE ?)`,
+				pat, pat, pat, pat, pat, pat, pat, pat, pat,
 			).Scan(&cnt)
 		})
 		if err != nil || cnt != 0 {
@@ -872,13 +997,18 @@ func TestSlice2DTelemetryWireCaptureDedupRedactionAndToggle(t *testing.T) {
 	finalUpstream := len(upstreamBodies)
 	mu.Unlock()
 	callsAfterOff, err := env.host.Telemetry.ListWireCalls(ctx, telemetry.ListWireCallsFilter{SessionID: sess.ID})
-	if err != nil || finalUpstream != 3 || len(callsAfterOff) != 2 {
-		t.Fatalf("after capture disabled: upstream=%d calls=%d err=%v", finalUpstream, len(callsAfterOff), err)
+	statsAfterOff, statsErr := env.host.Telemetry.StorageStats(ctx)
+	if err != nil || statsErr != nil || finalUpstream != 4 || len(callsAfterOff) != 3 ||
+		statsAfterOff.TotalCalls != statsBeforeOff.TotalCalls ||
+		statsAfterOff.UniqueChunks != statsBeforeOff.UniqueChunks ||
+		statsAfterOff.TotalManifestBlocks != statsBeforeOff.TotalManifestBlocks {
+		t.Fatalf("after capture disabled: upstream=%d calls=%d stats=(%+v vs %+v) err=(%v,%v)",
+			finalUpstream, len(callsAfterOff), statsAfterOff, statsBeforeOff, err, statsErr)
 	}
 	if _, err := env.host.Telemetry.ReconstructWireCall(ctx, callsAfterOff[0].ID); err != nil {
 		t.Fatalf("existing snapshot should remain readable: %v", err)
 	}
-	if msgs := env.listMessages(t, sess.ID); len(msgs) != 6 || msgs[5].Content[0].Text != "reply-turn-3" {
-		t.Fatalf("turn 3 conversation affected by capture toggle: len=%d", len(msgs))
+	if msgs := env.listMessages(t, sess.ID); len(msgs) != 6 || msgs[5].Content[0].Text != "reply-turn-4" {
+		t.Fatalf("turn 3 conversation affected by capture toggle: len=%d text=%q", len(msgs), msgs[5].Content[0].Text)
 	}
 }
