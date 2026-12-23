@@ -262,6 +262,18 @@ func (s *Server) handlePatchSession(w http.ResponseWriter, r *http.Request) {
 		writeAPIError(w, err)
 		return
 	}
+	if req.ProjectID.set && cur.ProjectID != req.ProjectID.value {
+		unlock, ok := s.tryBeginSessionMaintenance(sessionID)
+		if !ok {
+			writeAPIError(w, sessionMaintenanceConflictError("update project_id"))
+			return
+		}
+		defer unlock()
+		if _, cur, err = s.loadIdleSession(r.Context(), sessionID, "change project"); err != nil {
+			writeAPIError(w, err)
+			return
+		}
+	}
 	if cur.Version != req.Version.value {
 		writeAPIError(w, fmt.Errorf("%w: session %s version %d is stale", store.ErrConflict, sessionID, req.Version.value))
 		return
@@ -275,6 +287,9 @@ func (s *Server) handlePatchSession(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		writeAPIError(w, err)
 		return
+	}
+	if s.knowledge != nil && cur.ProjectID != updated.ProjectID {
+		s.knowledge.InvalidateSession(sessionID)
 	}
 	if req.Archived.set && req.Archived.value && updated.ArchivedAt != nil {
 		s.reapSessionProcesses(r.Context(), sessionID)
@@ -297,6 +312,9 @@ func (s *Server) handleDeleteSession(w http.ResponseWriter, r *http.Request) {
 	if err := st.DeleteSession(r.Context(), sessionID); err != nil {
 		writeAPIError(w, err)
 		return
+	}
+	if s.knowledge != nil {
+		s.knowledge.InvalidateSession(sessionID)
 	}
 	if s.runtime != nil {
 		abortCtx, cancel := context.WithTimeout(context.WithoutCancel(r.Context()), sessionReapTimeout)

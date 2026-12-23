@@ -277,20 +277,34 @@ func (m *Module) lockSessionBuild(ctx context.Context, sid string) (func(), erro
 	}
 }
 
+// PeekLayer1Segments returns the session's locked Layer 1 segments if cached, or builds them
+// from disk without populating the session cache (used for side-effect-free budget inspection).
+func (m *Module) PeekLayer1Segments(ctx context.Context, sessionID, projectID string) ([]string, error) {
+	return m.buildLayer1(ctx, sessionID, projectID, false)
+}
+
 // BuildContext assembles and session-locks Layer 1 segments (Skill L0 -> root AGENTS.md -> global MEMORY.md -> project MEMORY.md).
 func (m *Module) BuildContext(ctx context.Context, in core.ContextHookInput) (core.ContextContribution, error) {
+	segs, err := m.buildLayer1(ctx, in.Session.ID, in.Session.ProjectID, true)
+	if err != nil {
+		return core.ContextContribution{}, err
+	}
+	return core.ContextContribution{Layer1Segments: segs}, nil
+}
+
+func (m *Module) buildLayer1(ctx context.Context, rawSID, rawPID string, cacheResult bool) ([]string, error) {
 	if m == nil {
-		return core.ContextContribution{}, fmt.Errorf("%w: knowledge module is nil", ErrInvalidConfig)
+		return nil, fmt.Errorf("%w: knowledge module is nil", ErrInvalidConfig)
 	}
 	c := ctxOrBG(ctx)
 	if err := c.Err(); err != nil {
-		return core.ContextContribution{}, err
+		return nil, err
 	}
-	sid, pid, startGen := strings.TrimSpace(in.Session.ID), strings.TrimSpace(in.Session.ProjectID), uint64(0)
+	sid, pid, startGen := strings.TrimSpace(rawSID), strings.TrimSpace(rawPID), uint64(0)
 	if sid != "" {
 		unlock, err := m.lockSessionBuild(c, sid)
 		if err != nil {
-			return core.ContextContribution{}, err
+			return nil, err
 		}
 		defer unlock()
 		m.mu.RLock()
@@ -300,13 +314,13 @@ func (m *Module) BuildContext(ctx context.Context, in core.ContextHookInput) (co
 	if pid == "" && sid != "" && m.sessionProject != nil {
 		resolvedPID, err := m.sessionProject(c, sid)
 		if err != nil {
-			return core.ContextContribution{}, fmt.Errorf("resolve session project: %w", err)
+			return nil, fmt.Errorf("resolve session project: %w", err)
 		}
 		pid = strings.TrimSpace(resolvedPID)
 	}
 	boundDir, err := m.resolveBoundDir(c, sid, pid)
 	if err != nil {
-		return core.ContextContribution{}, err
+		return nil, err
 	}
 	if sid != "" {
 		m.mu.RLock()
@@ -314,12 +328,12 @@ func (m *Module) BuildContext(ctx context.Context, in core.ContextHookInput) (co
 		genNow := m.gen[sid]
 		m.mu.RUnlock()
 		if ok && genNow == startGen && snap.boundDir == boundDir && snap.projectID == pid {
-			return core.ContextContribution{Layer1Segments: slices.Clone(snap.segments)}, nil
+			return slices.Clone(snap.segments), nil
 		}
 	}
 	skills, err := scanFourSourceSkills(c, m.homeDir, boundDir, m.packSkills)
 	if err != nil {
-		return core.ContextContribution{}, err
+		return nil, err
 	}
 	var segments []string
 	if l0 := formatSkillL0Index(skills); l0 != "" {
@@ -337,13 +351,13 @@ func (m *Module) BuildContext(ctx context.Context, in core.ContextHookInput) (co
 		}
 		seg, mErr := m.loadMemoryIndexSegment(c, r.scope, r.pid, r.title)
 		if mErr != nil {
-			return core.ContextContribution{}, mErr
+			return nil, mErr
 		}
 		if seg != "" {
 			segments = append(segments, seg)
 		}
 	}
-	if sid != "" {
+	if cacheResult && sid != "" {
 		m.mu.Lock()
 		if m.gen[sid] == startGen {
 			m.gen[sid]++
@@ -351,7 +365,7 @@ func (m *Module) BuildContext(ctx context.Context, in core.ContextHookInput) (co
 		}
 		m.mu.Unlock()
 	}
-	return core.ContextContribution{Layer1Segments: segments}, nil
+	return segments, nil
 }
 
 func (m *Module) loadMemoryIndexSegment(ctx context.Context, scope MemoryScope, projectID, title string) (string, error) {

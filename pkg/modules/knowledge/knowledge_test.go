@@ -357,10 +357,41 @@ func TestModuleOption_CoreRuntimeIntegration(t *testing.T) {
 	_, err := core.New(core.WithHome(t.TempDir()), knowledge.ModuleOption(nil))
 	assert(t, errors.Is(err, knowledge.ErrInvalidConfig), "ModuleOption(nil)")
 	home := t.TempDir()
-	rt, err := core.New(core.WithHome(home), knowledge.ModuleOption(newMod(t, knowledge.ModuleConfig{HomeDir: home})))
+	mod := newMod(t, knowledge.ModuleConfig{HomeDir: home})
+	rt, err := core.New(core.WithHome(home), knowledge.ModuleOption(mod))
 	assert(t, err == nil, "core.New: %v", err)
 	defer func() { _ = rt.Close() }()
 	assert(t, slices.Contains(rt.Capabilities().Modules, knowledge.CapabilityModule), "capability registered")
+
+	// List.Lines and Read.Lines must match across empty, trailing-newline, and non-trailing-newline files.
+	ctx := context.Background()
+	for _, tc := range []struct {
+		rel, content string
+		wantLines    int
+	}{
+		{"empty.md", "", 0}, {"one.md", "a\n", 1}, {"two_notrail.md", "a\nb", 2}, {"two_trail.md", "a\nb\n", 2},
+	} {
+		mustWriteMem(t, mod.Memory(), knowledge.WriteMemoryRequest{Scope: knowledge.ScopeGlobal, RelPath: tc.rel, Content: tc.content})
+		rd, err := mod.Memory().Read(ctx, knowledge.ReadMemoryRequest{Scope: knowledge.ScopeGlobal, RelPath: tc.rel})
+		assert(t, err == nil && rd.Lines == tc.wantLines, "Read(%s).Lines=%d err=%v, want %d", tc.rel, rd.Lines, err, tc.wantLines)
+	}
+	listed, err := mod.Memory().List(ctx, knowledge.ListMemoryRequest{Scope: knowledge.ScopeGlobal})
+	assert(t, err == nil && len(listed.Items) == 4, "List err=%v len=%d", err, len(listed.Items))
+	for _, it := range listed.Items {
+		rd, err := mod.Memory().Read(ctx, knowledge.ReadMemoryRequest{Scope: knowledge.ScopeGlobal, RelPath: it.RelPath})
+		assert(t, err == nil && it.Lines == rd.Lines, "List(%s).Lines=%d != Read.Lines=%d", it.RelPath, it.Lines, rd.Lines)
+	}
+
+	// PeekLayer1Segments must never lock an uncached session while respecting an already-locked snapshot.
+	w1 := mustWriteMem(t, mod.Memory(), knowledge.WriteMemoryRequest{Scope: knowledge.ScopeGlobal, RelPath: "MEMORY.md", Content: "PEEK_V1\n"})
+	peek1, err := mod.PeekLayer1Segments(ctx, "ses_peek", "")
+	assert(t, err == nil && strings.Contains(strings.Join(peek1, "\n"), "PEEK_V1"), "peek1=%v err=%v", peek1, err)
+	w2 := mustWriteMem(t, mod.Memory(), knowledge.WriteMemoryRequest{Scope: knowledge.ScopeGlobal, RelPath: "MEMORY.md", Content: "PEEK_V2\n", ExpectedVersion: w1.Version})
+	locked := buildL1(t, mod, store.Session{ID: "ses_peek"})
+	assert(t, strings.Contains(strings.Join(locked, "\n"), "PEEK_V2"), "unlocked session should observe V2 after peek: %v", locked)
+	mustWriteMem(t, mod.Memory(), knowledge.WriteMemoryRequest{Scope: knowledge.ScopeGlobal, RelPath: "MEMORY.md", Content: "PEEK_V3\n", ExpectedVersion: w2.Version})
+	peekLocked, err := mod.PeekLayer1Segments(ctx, "ses_peek", "")
+	assert(t, err == nil && strings.Contains(strings.Join(peekLocked, "\n"), "PEEK_V2"), "peek on locked session must keep V2: %v err=%v", peekLocked, err)
 }
 
 func wsStatic(dir string) knowledge.WorkspaceDirResolver {

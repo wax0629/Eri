@@ -24,6 +24,7 @@ import (
 	"github.com/wax0629/eri/pkg/core/model"
 	"github.com/wax0629/eri/pkg/core/store"
 	ctxmod "github.com/wax0629/eri/pkg/modules/context"
+	"github.com/wax0629/eri/pkg/modules/knowledge"
 	"github.com/wax0629/eri/pkg/modules/reliability"
 	"github.com/wax0629/eri/pkg/modules/telemetry"
 	"github.com/wax0629/eri/pkg/modules/web"
@@ -50,9 +51,9 @@ func TestNewHostRuntimeWiringAndInvariant5Layer1Stability(t *testing.T) {
 	if host.Store == nil || host.Runtime.Store() != host.Store {
 		t.Fatalf("host.Runtime.Store() must be the exact same *store.Store instance as host.Store")
 	}
-	if host.Workspace == nil || host.Processes == nil || host.Git == nil || host.Web == nil || host.Completion == nil || host.Watchdog == nil || host.Context == nil || host.Telemetry == nil {
-		t.Fatalf("host modules must all be non-nil: ws=%v proc=%v git=%v web=%v comp=%v wd=%v ctx=%v tel=%v",
-			host.Workspace != nil, host.Processes != nil, host.Git != nil, host.Web != nil, host.Completion != nil, host.Watchdog != nil, host.Context != nil, host.Telemetry != nil)
+	if host.Workspace == nil || host.Processes == nil || host.Git == nil || host.Web == nil || host.Completion == nil || host.Watchdog == nil || host.Context == nil || host.Knowledge == nil || host.Telemetry == nil {
+		t.Fatalf("host modules must all be non-nil: ws=%v proc=%v git=%v web=%v comp=%v wd=%v ctx=%v know=%v tel=%v",
+			host.Workspace != nil, host.Processes != nil, host.Git != nil, host.Web != nil, host.Completion != nil, host.Watchdog != nil, host.Context != nil, host.Knowledge != nil, host.Telemetry != nil)
 	}
 
 	if got := host.Runtime.MaxSteps(); got != 0 {
@@ -60,7 +61,7 @@ func TestNewHostRuntimeWiringAndInvariant5Layer1Stability(t *testing.T) {
 	}
 
 	caps := host.Runtime.Capabilities()
-	wantMods := []string{"core", ctxmod.CapabilityModule, reliability.CapabilityModule, telemetry.CapabilityModule, web.CapabilityModule, workspace.CapabilityModule}
+	wantMods := []string{"core", ctxmod.CapabilityModule, knowledge.CapabilityModule, reliability.CapabilityModule, telemetry.CapabilityModule, web.CapabilityModule, workspace.CapabilityModule}
 	if !slices.Equal(caps.Modules, wantMods) {
 		t.Fatalf("Runtime.Capabilities().Modules = %v, want %v", caps.Modules, wantMods)
 	}

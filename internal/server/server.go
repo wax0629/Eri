@@ -12,6 +12,7 @@ import (
 	"github.com/wax0629/eri/internal/webui"
 	"github.com/wax0629/eri/pkg/core"
 	ctxmod "github.com/wax0629/eri/pkg/modules/context"
+	"github.com/wax0629/eri/pkg/modules/knowledge"
 	"github.com/wax0629/eri/pkg/modules/telemetry"
 	"github.com/wax0629/eri/pkg/modules/workspace"
 )
@@ -85,6 +86,17 @@ func WithTelemetry(rec *telemetry.Recorder) Option {
 	}
 }
 
+// WithKnowledge injects a *knowledge.Module to mount white-box memory and Skill endpoints under /api/*.
+func WithKnowledge(mod *knowledge.Module) Option {
+	return func(s *Server) error {
+		if mod == nil {
+			return fmt.Errorf("%w: knowledge module is nil", core.ErrInvalidConfig)
+		}
+		s.knowledge = mod
+		return nil
+	}
+}
+
 // Server wraps the assembled HTTP handler for an Eri Runtime.
 type Server struct {
 	runtime      *core.Runtime
@@ -93,6 +105,7 @@ type Server struct {
 	git          *workspace.GitService
 	context      *ctxmod.Engine
 	telemetry    *telemetry.Recorder
+	knowledge    *knowledge.Module
 	webFS        fs.FS
 	webUIEmbed   bool
 	capabilities Capabilities
@@ -219,6 +232,9 @@ func (s *Server) registerCoreRoutes(mux *http.ServeMux) {
 	}
 	if s.telemetry != nil {
 		s.registerTelemetryRoutes(mux)
+	}
+	if s.knowledge != nil {
+		s.registerKnowledgeRoutes(mux)
 	}
 }
 

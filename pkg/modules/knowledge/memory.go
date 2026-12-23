@@ -1,6 +1,7 @@
 package knowledge
 
 import (
+	"bytes"
 	"cmp"
 	"context"
 	"crypto/rand"
@@ -62,6 +63,7 @@ type MemoryEntry struct {
 	URI       string      `json:"uri"`
 	Version   string      `json:"version"`
 	SizeBytes int64       `json:"size_bytes"`
+	Lines     int         `json:"lines"`
 	UpdatedAt time.Time   `json:"updated_at"`
 }
 
@@ -87,6 +89,7 @@ type ReadMemoryResult struct {
 	Content   string      `json:"content"`
 	Version   string      `json:"version"`
 	SizeBytes int64       `json:"size_bytes"`
+	Lines     int         `json:"lines"`
 	UpdatedAt time.Time   `json:"updated_at"`
 }
 
@@ -330,13 +333,24 @@ func (s *FileMemoryStore) List(ctx context.Context, req ListMemoryRequest) (List
 			}
 			return rErr
 		}
-		res.Items = append(res.Items, MemoryEntry{Scope: req.Scope, ProjectID: pid, RelPath: rel, URI: FormatMemoryURI(req.Scope, rel), Version: ContentVersion(data), SizeBytes: info.Size(), UpdatedAt: info.ModTime().UTC()})
+		res.Items = append(res.Items, MemoryEntry{Scope: req.Scope, ProjectID: pid, RelPath: rel, URI: FormatMemoryURI(req.Scope, rel), Version: ContentVersion(data), SizeBytes: info.Size(), Lines: countMemoryLines(data), UpdatedAt: info.ModTime().UTC()})
 		return nil
 	}); err != nil {
 		return ListMemoryResult{}, err
 	}
 	slices.SortFunc(res.Items, func(a, b MemoryEntry) int { return cmp.Compare(a.RelPath, b.RelPath) })
 	return res, nil
+}
+
+func countMemoryLines(data []byte) int {
+	if len(data) == 0 {
+		return 0
+	}
+	n := bytes.Count(data, []byte{'\n'})
+	if data[len(data)-1] != '\n' {
+		n++
+	}
+	return n
 }
 
 func (s *FileMemoryStore) withLockedTarget(ctx context.Context, scope MemoryScope, sid, pid, rawRel string, writeLock bool, fn func(resolvedTarget, *os.Root, string) error) error {
@@ -363,7 +377,7 @@ func (s *FileMemoryStore) Read(ctx context.Context, req ReadMemoryRequest) (Read
 	err := s.withLockedTarget(ctx, req.Scope, req.SessionID, req.ProjectID, req.RelPath, false, func(t resolvedTarget, dirRoot *os.Root, _ string) error {
 		data, info, rErr := readRegularInRoot(dirRoot, t.baseName, s.maxFileBytes, true)
 		if rErr == nil {
-			res = ReadMemoryResult{Scope: req.Scope, ProjectID: t.projectID, RelPath: t.relPath, URI: t.uri, Content: string(data), Version: ContentVersion(data), SizeBytes: info.Size(), UpdatedAt: info.ModTime().UTC()}
+			res = ReadMemoryResult{Scope: req.Scope, ProjectID: t.projectID, RelPath: t.relPath, URI: t.uri, Content: string(data), Version: ContentVersion(data), SizeBytes: info.Size(), Lines: countMemoryLines(data), UpdatedAt: info.ModTime().UTC()}
 		}
 		return rErr
 	})

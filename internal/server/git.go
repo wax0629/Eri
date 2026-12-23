@@ -234,6 +234,9 @@ func (s *Server) handleCreateSessionWorktree(w http.ResponseWriter, r *http.Requ
 		writeAPIError(w, err)
 		return
 	}
+	if s.knowledge != nil {
+		s.knowledge.InvalidateSession(sessionID)
+	}
 	writeJSON(w, http.StatusCreated, toWorktreeResponse(info))
 }
 
@@ -259,6 +262,9 @@ func (s *Server) handleDeleteSessionWorktree(w http.ResponseWriter, r *http.Requ
 	}); err != nil {
 		writeAPIError(w, err)
 		return
+	}
+	if s.knowledge != nil {
+		s.knowledge.InvalidateSession(sessionID)
 	}
 	w.WriteHeader(http.StatusNoContent)
 }
