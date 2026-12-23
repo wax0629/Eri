@@ -377,7 +377,7 @@ func (s *FileMemoryStore) Read(ctx context.Context, req ReadMemoryRequest) (Read
 	err := s.withLockedTarget(ctx, req.Scope, req.SessionID, req.ProjectID, req.RelPath, false, func(t resolvedTarget, dirRoot *os.Root, _ string) error {
 		data, info, rErr := readRegularInRoot(dirRoot, t.baseName, s.maxFileBytes, true)
 		if rErr == nil {
-			res = ReadMemoryResult{Scope: req.Scope, ProjectID: t.projectID, RelPath: t.relPath, URI: t.uri, Content: string(data), Version: ContentVersion(data), SizeBytes: info.Size(), UpdatedAt: info.ModTime().UTC()}
+			res = ReadMemoryResult{Scope: req.Scope, ProjectID: t.projectID, RelPath: t.relPath, URI: t.uri, Content: string(data), Version: ContentVersion(data), SizeBytes: info.Size(), Lines: countMemoryLines(data), UpdatedAt: info.ModTime().UTC()}
 		}
 		return rErr
 	})

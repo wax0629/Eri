@@ -167,11 +167,11 @@ func NewHostRuntimeWithOptions(homeDir string, hostOpts HostOptions, extraOpts .
 		_ = st.Close()
 	}()
 
-	scratchBase := absHome
+	realHome := absHome
 	if resolved, rErr := filepath.EvalSymlinks(absHome); rErr == nil && resolved != "" {
-		scratchBase = resolved
+		realHome = resolved
 	}
-	wsMgr, err := workspace.NewManager(st, workspace.WithScratchRoot(filepath.Join(scratchBase, "scratch")))
+	wsMgr, err := workspace.NewManager(st, workspace.WithScratchRoot(filepath.Join(realHome, "scratch")))
 	if err != nil {
 		return nil, fmt.Errorf("init workspace manager: %w", err)
 	}
@@ -239,14 +239,14 @@ func NewHostRuntimeWithOptions(homeDir string, hostOpts HostOptions, extraOpts .
 	if err != nil {
 		return nil, fmt.Errorf("load builtin skills assets: %w", err)
 	}
-	if err := knowledge.SyncBuiltinSkills(context.Background(), builtinSkillsFS, filepath.Join(absHome, "builtin", "skills")); err != nil {
+	if err := knowledge.SyncBuiltinSkills(context.Background(), builtinSkillsFS, filepath.Join(realHome, "builtin", "skills")); err != nil {
 		return nil, fmt.Errorf("sync builtin skills: %w", err)
 	}
 
 	var knowledgeAuth atomic.Pointer[model.AuthStore]
 	knowCfg := hostOpts.KnowledgeConfig
 	if strings.TrimSpace(knowCfg.HomeDir) == "" {
-		knowCfg.HomeDir = absHome
+		knowCfg.HomeDir = realHome
 	}
 	if knowCfg.WorkspaceDir == nil {
 		knowCfg.WorkspaceDir = newWorkspaceKnowledgeResolver(wsMgr)
@@ -266,7 +266,7 @@ func NewHostRuntimeWithOptions(homeDir string, hostOpts HostOptions, extraOpts .
 	if err != nil {
 		return nil, fmt.Errorf("init knowledge module: %w", err)
 	}
-	compactInvalidator := newCompactionInvalidator(ctxEngine, knowledgeMod)
+	knowledgeCtxHook := newKnowledgeContextHook(knowledgeMod, ctxEngine, ctxCfg)
 
 	telOpts := make([]telemetry.RecorderOption, 0, 1+len(hostOpts.TelemetryOptions))
 	if startupSecrets := loadInitialAuthSecrets(absHome); len(startupSecrets) > 0 {
@@ -298,12 +298,13 @@ func NewHostRuntimeWithOptions(homeDir string, hostOpts HostOptions, extraOpts .
 			Completion: completionChecker,
 			Watchdog:   watchdog,
 		}),
-		// Knowledge must register before context so two-tier compaction budgets include
-		// full Layer 1 segments; beforeHook runs first to catch compactions from aborted turns.
-		core.WithContextHooks(compactInvalidator.beforeHook()),
-		knowledge.ModuleOption(knowledgeMod),
-		ctxmod.ModuleOption(ctxEngine),
-		core.WithContextHooks(compactInvalidator.afterHook()),
+		// Coordinate knowledge Layer 1 and context compaction in one hook so auto Tier 2
+		// compaction or workspace unbind refreshes Layer 1 before the very first main request.
+		core.WithCapability(core.CapabilityRegistration{Module: knowledge.CapabilityModule}),
+		core.WithStoreMigration(ctxmod.MigrationNamespace, ctxmod.Migrations()),
+		core.WithForkHook(ctxEngine.ForkHook()),
+		core.WithCapability(core.CapabilityRegistration{Module: ctxmod.CapabilityModule, Close: ctxEngine.Close}),
+		core.WithContextHooks(knowledgeCtxHook),
 		telemetry.ModuleOption(telRec),
 		core.WithWireObservers(wireObs),
 		core.WithCapability(core.CapabilityRegistration{

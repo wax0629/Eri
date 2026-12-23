@@ -16,7 +16,7 @@
 
 ## 2. 记忆端点
 
-路径严格限定于 `<HomeDir>/memory/global/` 与 `<HomeDir>/memory/projects/<project_id>/` 下的相对 `.md` 文件，拒绝隐藏段、`.`/`..`、绝对路径、符号链接及非 `.md` 后缀（`400 invalid_input`）。`scope=project` 时必填存在的 `project_id`（不存在返回 `404 not_found`）；`scope=global` 时禁止传 `project_id`（`400 invalid_input`）。
+路径严格限定于 `<HomeDir>/memory/global/` 与 `<HomeDir>/memory/projects/<project_id>/` 下的相对 `.md` 文件，拒绝隐藏段、`.`/`..`、绝对路径、符号链接及非 `.md` 后缀（`400 invalid_input`）。`scope=project` 时必填存在的 `project_id`（不存在返回 `404 not_found`）；`scope=global` 时禁止传入非空 `project_id`（`400 invalid_input`）。
 
 ### 2.1 `GET /api/memory`
 * **查询参数**：`scope=global|project`（必填）；`project_id`（`scope=project` 必填）。

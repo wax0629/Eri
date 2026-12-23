@@ -330,7 +330,11 @@ func TestE2EWorkspaceLifecycleToolsAndConflict(t *testing.T) {
 		RootPath       string                 `json:"root_path"`
 		BlockingReason string                 `json:"blocking_reason"`
 	}](t, rawSessWS)
-	wantScratchDir := filepath.Join(home, "scratch", sess.ID)
+	wantHome := home
+	if resolved, err := filepath.EvalSymlinks(home); err == nil && resolved != "" {
+		wantHome = resolved
+	}
+	wantScratchDir := filepath.Join(wantHome, "scratch", sess.ID)
 	if sessWS.Bound || sessWS.Source != workspace.ScopeScratch || sessWS.RootPath != wantScratchDir || sessWS.BlockingReason != "" {
 		t.Fatalf("Phase 1 session scratch status = %+v, want source=scratch root=%q", sessWS, wantScratchDir)
 	}

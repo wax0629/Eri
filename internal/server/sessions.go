@@ -262,6 +262,18 @@ func (s *Server) handlePatchSession(w http.ResponseWriter, r *http.Request) {
 		writeAPIError(w, err)
 		return
 	}
+	if req.ProjectID.set && cur.ProjectID != req.ProjectID.value {
+		unlock, ok := s.tryBeginSessionMaintenance(sessionID)
+		if !ok {
+			writeAPIError(w, sessionMaintenanceConflictError("update project_id"))
+			return
+		}
+		defer unlock()
+		if _, cur, err = s.loadIdleSession(r.Context(), sessionID, "change project"); err != nil {
+			writeAPIError(w, err)
+			return
+		}
+	}
 	if cur.Version != req.Version.value {
 		writeAPIError(w, fmt.Errorf("%w: session %s version %d is stale", store.ErrConflict, sessionID, req.Version.value))
 		return

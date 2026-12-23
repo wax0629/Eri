@@ -25,12 +25,18 @@ import (
 
 type knowledgeFixture struct {
 	home    string
+	rt      *core.Runtime
 	st      *store.Store
+	ws      *workspace.Manager
 	know    *knowledge.Module
 	handler http.Handler
 }
 
 func newKnowledgeFixture(t *testing.T, knownSecret string, turns ...model.ReplayTurn) *knowledgeFixture {
+	return newKnowledgeFixtureWithProvider(t, knownSecret, model.NewReplayProvider(turns))
+}
+
+func newKnowledgeFixtureWithProvider(t *testing.T, knownSecret string, prov model.Provider) *knowledgeFixture {
 	t.Helper()
 	home := t.TempDir()
 	st, err := store.Open(filepath.Join(home, "state.db"))
@@ -75,7 +81,7 @@ func newKnowledgeFixture(t *testing.T, knownSecret string, turns ...model.Replay
 		t.Fatal(err)
 	}
 	rt, err := core.New(
-		core.WithHome(home), core.WithStore(st), core.WithProvider("mock", model.NewReplayProvider(turns)),
+		core.WithHome(home), core.WithStore(st), core.WithProvider("mock", prov),
 		core.WithModelSpec("mock/m1", model.ModelSpec{Provider: "mock", Model: "m1", WireAPI: model.WireAPIOpenAICompletions, ContextWindow: 32000, MaxOutput: 4096}),
 		core.WithDefaultModel("mock/m1"), core.WithPollInterval(5*time.Millisecond), workspace.ModuleOption(ws), knowledge.ModuleOption(know), ctxmod.ModuleOption(eng),
 	)
@@ -85,7 +91,7 @@ func newKnowledgeFixture(t *testing.T, knownSecret string, turns ...model.Replay
 	t.Cleanup(func() { _ = rt.Close() })
 	authPtr.Store(rt.Auth())
 	srv, _ := New(rt, WithWorkspace(ws), WithContext(eng), WithKnowledge(know))
-	return &knowledgeFixture{home: home, st: st, know: know, handler: srv.Handler()}
+	return &knowledgeFixture{home: home, rt: rt, st: st, ws: ws, know: know, handler: srv.Handler()}
 }
 
 func (f *knowledgeFixture) do(method, target, body string, headers ...[2]string) *httptest.ResponseRecorder {
@@ -192,17 +198,21 @@ func TestKnowledgeMemoryRESTAPI(t *testing.T) {
 func TestKnowledgeSkillsCompactAndInvalidation(t *testing.T) {
 	t.Parallel()
 	ctx := context.Background()
-	f := newKnowledgeFixture(t, "", model.ReplayTurn{Events: []model.StreamEvent{
+	summaryTurn := model.ReplayTurn{Events: []model.StreamEvent{
 		{Type: model.StreamEventTextDelta, Delta: "## Goal\nCompacted summary.\n"},
 		{Type: model.StreamEventDone, Usage: &model.Usage{UncachedInputTokens: 100, OutputTokens: 20}, StopReason: model.StopReasonStop},
-	}})
+	}}
+	f := newKnowledgeFixture(t, "", summaryTurn, summaryTurn)
 	proj, _ := f.st.CreateProject(ctx, store.Project{Name: "SkillProj"})
 	sess, _ := f.st.CreateSession(ctx, store.Session{ProjectID: proj.ID, ActiveModel: "mock/m1"})
-	wsDir := t.TempDir()
+	sessDedicated, _ := f.st.CreateSession(ctx, store.Session{ProjectID: proj.ID, ActiveModel: "mock/m1"})
+	wsDir, dedicatedDir := t.TempDir(), t.TempDir()
 	_ = os.WriteFile(filepath.Join(wsDir, "AGENTS.md"), []byte(strings.Repeat("rule line\n", 410)), 0o600)
+	_ = os.WriteFile(filepath.Join(dedicatedDir, "AGENTS.md"), []byte("DEDICATED_RULES\n"), 0o600)
 	wsSkill := filepath.Join(wsDir, ".agents", "skills", "demo", "SKILL.md")
 	_ = os.MkdirAll(filepath.Dir(wsSkill), 0o755)
 	_ = os.WriteFile(wsSkill, []byte("---\nname: demo\ndescription: Workspace demo\n---\n# Demo\n"), 0o600)
+	_, _ = f.ws.BindSessionDir(ctx, sessDedicated.ID, dedicatedDir)
 	if f.do(http.MethodPut, "/api/projects/"+proj.ID+"/workspace", `{"root_path":"`+wsDir+`"}`).Code != http.StatusOK {
 		t.Fatal("PUT project workspace failed")
 	}
@@ -213,31 +223,116 @@ func TestKnowledgeSkillsCompactAndInvalidation(t *testing.T) {
 	if f.do(http.MethodGet, "/api/skills?session_id="+sess.ID+"&project_id="+proj.ID, "").Code != http.StatusBadRequest || f.do(http.MethodGet, "/api/skills?session_id=ses_missing", "").Code != http.StatusNotFound {
 		t.Fatal("expected 400 on both ids and 404 on missing session")
 	}
+
+	// No-op /compact on empty session must not prematurely lock initial Layer 1 cache.
+	emptySess, _ := f.st.CreateSession(ctx, store.Session{ActiveModel: "mock/m1"})
+	wEmpty, _ := f.know.Memory().Write(ctx, knowledge.WriteMemoryRequest{Scope: knowledge.ScopeGlobal, RelPath: "MEMORY.md", Content: "EMPTY_V1\n"})
+	if r := f.do(http.MethodPost, "/api/sessions/"+emptySess.ID+"/compact", `{}`); r.Code != http.StatusOK || !strings.Contains(r.Body.String(), `"nothing_to_compact"`) {
+		t.Fatalf("empty /compact status=%d body=%s", r.Code, r.Body.String())
+	}
+	wEmpty2, _ := f.know.Memory().Write(ctx, knowledge.WriteMemoryRequest{Scope: knowledge.ScopeGlobal, RelPath: "MEMORY.md", Content: "EMPTY_V2\n", ExpectedVersion: wEmpty.Version})
+	if c, err := f.know.BuildContext(ctx, core.ContextHookInput{Session: emptySess}); err != nil || !strings.Contains(strings.Join(c.Layer1Segments, "\n"), "EMPTY_V2") {
+		t.Fatalf("empty /compact prematurely locked V1: %+v err=%v", c, err)
+	}
+
+	// Project workspace rebind refreshes sessions inheriting project default but never invalidates dedicated-dir sessions.
 	_, _ = f.know.BuildContext(ctx, core.ContextHookInput{Session: sess})
+	_, _ = f.know.BuildContext(ctx, core.ContextHookInput{Session: sessDedicated})
 	_ = os.WriteFile(filepath.Join(wsDir, "AGENTS.md"), []byte("AGENTS_REBOUND_V2\n"), 0o600)
+	wDed, _ := f.know.Memory().Write(ctx, knowledge.WriteMemoryRequest{Scope: knowledge.ScopeGlobal, RelPath: "MEMORY.md", Content: "AFTER_REBIND_V3\n", ExpectedVersion: wEmpty2.Version})
 	_ = f.do(http.MethodPut, "/api/projects/"+proj.ID+"/workspace", `{"root_path":"`+wsDir+`"}`)
 	if c, err := f.know.BuildContext(ctx, core.ContextHookInput{Session: sess}); err != nil || !strings.Contains(strings.Join(c.Layer1Segments, "\n"), "AGENTS_REBOUND_V2") {
-		t.Fatalf("project workspace rebind did not refresh Layer 1: %+v err=%v", c, err)
+		t.Fatalf("project workspace rebind did not refresh inheriting session: %+v err=%v", c, err)
 	}
-	largeMem := "COMPACT_V1\n" + strings.Repeat("mem knowledge entry "+strings.Repeat("x", 90)+"\n", 180)
-	w1, _ := f.know.Memory().Write(ctx, knowledge.WriteMemoryRequest{Scope: knowledge.ScopeGlobal, RelPath: "MEMORY.md", Content: largeMem})
-	f.know.InvalidateSession(sess.ID)
-	_, _ = f.know.BuildContext(ctx, core.ContextHookInput{Session: sess})
-	_, _ = f.know.Memory().Write(ctx, knowledge.WriteMemoryRequest{Scope: knowledge.ScopeGlobal, RelPath: "MEMORY.md", Content: "COMPACT_V2\n", ExpectedVersion: w1.Version})
-	pad := strings.Repeat("compactable padding line 0123456789abcdef\n", 180)
-	for range 4 {
-		for _, role := range []model.Role{model.RoleUser, model.RoleAssistant} {
-			_, _ = f.st.AppendMessage(ctx, store.StoredMessage{SessionID: sess.ID, Role: role, Content: []model.ContentBlock{{Type: model.BlockTypeText, Text: pad}}})
+	if c, err := f.know.BuildContext(ctx, core.ContextHookInput{Session: sessDedicated}); err != nil || !strings.Contains(strings.Join(c.Layer1Segments, "\n"), "EMPTY_V2") {
+		t.Fatalf("project workspace rebind spuriously invalidated dedicated session: %+v err=%v", c, err)
+	}
+
+	// Contrast identical-history manual /compact without vs with large MEMORY.md to verify Layer 1 token delta.
+	seedHistory := func(sid string) {
+		pad := strings.Repeat("compactable padding line 0123456789abcdef\n", 180)
+		for range 4 {
+			for _, role := range []model.Role{model.RoleUser, model.RoleAssistant} {
+				_, _ = f.st.AppendMessage(ctx, store.StoredMessage{SessionID: sid, Role: role, Content: []model.ContentBlock{{Type: model.BlockTypeText, Text: pad}}})
+			}
 		}
 	}
-	if rec := f.do(http.MethodPost, "/api/sessions/"+sess.ID+"/compact", `{}`); rec.Code != http.StatusOK || !decodeRec[compactSessionResponse](rec).Compacted || decodeRec[compactSessionResponse](rec).AfterTokens < 3500 {
-		t.Fatalf("POST /compact must include knowledge Layer 1 tokens: status=%d body=%s", rec.Code, rec.Body.String())
+	sessBase, _ := f.st.CreateSession(ctx, store.Session{ActiveModel: "mock/m1"})
+	seedHistory(sessBase.ID)
+	seedHistory(sess.ID)
+	wSmall, _ := f.know.Memory().Write(ctx, knowledge.WriteMemoryRequest{Scope: knowledge.ScopeGlobal, RelPath: "MEMORY.md", Content: "tiny\n", ExpectedVersion: wDed.Version})
+	baseResp := decodeRec[compactSessionResponse](f.do(http.MethodPost, "/api/sessions/"+sessBase.ID+"/compact", `{}`))
+
+	largeMem := "COMPACT_V1\n" + strings.Repeat("mem knowledge entry "+strings.Repeat("x", 90)+"\n", 180)
+	wLarge, _ := f.know.Memory().Write(ctx, knowledge.WriteMemoryRequest{Scope: knowledge.ScopeGlobal, RelPath: "MEMORY.md", Content: largeMem, ExpectedVersion: wSmall.Version})
+	f.know.InvalidateSession(sess.ID)
+	_, _ = f.know.BuildContext(ctx, core.ContextHookInput{Session: sess})
+	_, _ = f.know.Memory().Write(ctx, knowledge.WriteMemoryRequest{Scope: knowledge.ScopeGlobal, RelPath: "MEMORY.md", Content: "COMPACT_V2\n", ExpectedVersion: wLarge.Version})
+	rec := f.do(http.MethodPost, "/api/sessions/"+sess.ID+"/compact", `{}`)
+	withResp := decodeRec[compactSessionResponse](rec)
+	if rec.Code != http.StatusOK || !baseResp.Compacted || !withResp.Compacted || withResp.AfterTokens-baseResp.AfterTokens < 3000 {
+		t.Fatalf("POST /compact Layer 1 delta too small: base=%+v with=%+v", baseResp, withResp)
 	}
 	if after, err := f.know.BuildContext(ctx, core.ContextHookInput{Session: sess}); err != nil || !strings.Contains(strings.Join(after.Layer1Segments, "\n"), "COMPACT_V2") {
 		t.Fatalf("Layer 1 was not refreshed after POST /compact: %+v err=%v", after, err)
 	}
-	// Session project_id change and session delete also invalidate cached Layer 1.
 	if f.do(http.MethodPatch, "/api/sessions/"+sess.ID, `{"version":1,"project_id":""}`).Code != http.StatusOK || f.do(http.MethodDelete, "/api/sessions/"+sess.ID, "").Code != http.StatusNoContent {
 		t.Fatal("PATCH project_id or DELETE session failed")
+	}
+}
+
+type barrierProvider struct{ entered, release chan struct{} }
+
+func (p *barrierProvider) Name() string { return "mock" }
+
+func (p *barrierProvider) Stream(ctx context.Context, _ *model.GenerateRequest) (<-chan model.StreamEvent, error) {
+	close(p.entered)
+	select {
+	case <-p.release:
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
+	ch := make(chan model.StreamEvent, 2)
+	ch <- model.StreamEvent{Type: model.StreamEventTextDelta, Delta: "done"}
+	ch <- model.StreamEvent{Type: model.StreamEventDone, Usage: &model.Usage{UncachedInputTokens: 50, OutputTokens: 10}, StopReason: model.StopReasonStop}
+	close(ch)
+	return ch, nil
+}
+
+func TestPatchSessionProjectBlockedDuringActiveRun(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	bp := &barrierProvider{entered: make(chan struct{}), release: make(chan struct{})}
+	f := newKnowledgeFixtureWithProvider(t, "", bp)
+	if err := f.rt.Start(ctx); err != nil {
+		t.Fatal(err)
+	}
+	projA, _ := f.st.CreateProject(ctx, store.Project{Name: "ProjA"})
+	projB, _ := f.st.CreateProject(ctx, store.Project{Name: "ProjB"})
+	sess, _ := f.st.CreateSession(ctx, store.Session{ProjectID: projA.ID, ActiveModel: "mock/m1"})
+	if r := f.do(http.MethodPost, "/api/sessions/"+sess.ID+"/messages", `{"idempotency_key":"k1","text":"hi"}`); r.Code != http.StatusAccepted {
+		t.Fatalf("POST message status=%d body=%s", r.Code, r.Body.String())
+	}
+	select {
+	case <-bp.entered:
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for active run")
+	}
+	// Switching project_id while a run is active must fail with 409 conflict to prevent cross-project memory writes.
+	if r := f.do(http.MethodPatch, "/api/sessions/"+sess.ID, `{"version":1,"project_id":"`+projB.ID+`"}`); r.Code != http.StatusConflict || decodeRec[ErrorEnvelope](r).Error.Code != ErrCodeConflict {
+		t.Fatalf("PATCH project_id during active run status=%d body=%s, want 409 conflict", r.Code, r.Body.String())
+	}
+	close(bp.release)
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		if active, _ := f.st.ListActiveRunsBySession(ctx, sess.ID); len(active) == 0 {
+			if runs, _ := f.st.ListRuns(ctx, sess.ID); len(runs) > 0 && runs[0].Status == store.RunStatusCompleted {
+				break
+			}
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	if r := f.do(http.MethodPatch, "/api/sessions/"+sess.ID, `{"version":1,"project_id":"`+projB.ID+`"}`); r.Code != http.StatusOK {
+		t.Fatalf("PATCH project_id after run completed status=%d body=%s", r.Code, r.Body.String())
 	}
 }

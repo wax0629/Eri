@@ -17,7 +17,6 @@ import (
 	"unicode"
 
 	"github.com/wax0629/eri/internal/builtin"
-	"github.com/wax0629/eri/pkg/core"
 	"github.com/wax0629/eri/pkg/core/store"
 	"github.com/wax0629/eri/pkg/modules/knowledge"
 )
@@ -138,11 +137,7 @@ func (s *Server) getMemoryFile(_ http.ResponseWriter, r *http.Request) (any, err
 	if err != nil {
 		return nil, err
 	}
-	lines := strings.Count(res.Content, "\n")
-	if res.Content != "" && !strings.HasSuffix(res.Content, "\n") {
-		lines++
-	}
-	return memoryFileResponse{Scope: res.Scope, ProjectID: res.ProjectID, Path: res.RelPath, Content: res.Content, Version: res.Version, SizeBytes: res.SizeBytes, Lines: lines, UpdatedAt: res.UpdatedAt.UTC()}, nil
+	return memoryFileResponse{Scope: res.Scope, ProjectID: res.ProjectID, Path: res.RelPath, Content: res.Content, Version: res.Version, SizeBytes: res.SizeBytes, Lines: res.Lines, UpdatedAt: res.UpdatedAt.UTC()}, nil
 }
 
 func (s *Server) putMemoryFile(w http.ResponseWriter, r *http.Request) (any, error) {
@@ -307,11 +302,11 @@ func (s *Server) effectiveLayer1System(ctx context.Context, sess store.Session) 
 		parts = append(parts, base)
 	}
 	if s.knowledge != nil {
-		contrib, err := s.knowledge.BuildContext(ctx, core.ContextHookInput{Session: sess})
+		segs, err := s.knowledge.PeekLayer1Segments(ctx, sess.ID, sess.ProjectID)
 		if err != nil {
 			return "", err
 		}
-		for _, seg := range contrib.Layer1Segments {
+		for _, seg := range segs {
 			if trimmed := strings.TrimSpace(seg); trimmed != "" {
 				parts = append(parts, trimmed)
 			}
@@ -331,6 +326,12 @@ func (s *Server) invalidateProjectKnowledge(ctx context.Context, projectID strin
 			return
 		}
 		for _, sess := range page.Items {
+			// Skip sessions bound to a dedicated directory or managed worktree; project default changes do not affect them.
+			if s.workspace != nil {
+				if _, bErr := s.workspace.GetSessionBinding(ctx, sess.ID); bErr == nil {
+					continue
+				}
+			}
 			s.knowledge.InvalidateSession(sess.ID)
 		}
 		if !page.HasMore || page.NextMarker == "" {

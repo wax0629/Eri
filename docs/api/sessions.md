@@ -253,7 +253,7 @@ X-Eri-Snapshot-Seq: 1
 | 字段 | 必填 | 类型 | 说明 |
 | :--- | :---: | :--- | :--- |
 | `version` | **是** | `integer` | 客户端当前持有的乐观版本号（必须 `>= 1`；缺失、`null` 或 `< 1` 返回 `400 invalid_input`） |
-| `project_id` | 否 | `string \| null` | 更新关联项目 ID；传 `""` 或 `null` 解除项目关联；目标项目不存在返回 `400 invalid_input` |
+| `project_id` | 否 | `string \| null` | 更新关联项目 ID；传 `""` 或 `null` 解除项目关联；目标项目不存在返回 `400 invalid_input`；仅当会话空闲（无活跃 Run、排队消息或维护操作）时允许变更，否则返回 `409 conflict` |
 | `title` | 否 | `string` | 更新标题（传 `null` 返回 `400 invalid_input`） |
 | `active_model` | 否 | `string` | 切换活跃模型（沿用创建时的模型校验与 `<provider>/<model>` 归一化规则；传 `""` 清空绑定；传 `null` 返回 `400 invalid_input`） |
 | `thinking_level` | 否 | `string` | 更新会话级默认思考强度（支持 `""` 或标准 7 档枚举；传 `""` 重置为跟随模型 `default_thinking`；传 `null` 或非法值返回 `400 invalid_input`） |

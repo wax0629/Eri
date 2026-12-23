@@ -6,13 +6,14 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
+	"time"
 	"unicode/utf8"
 
 	"github.com/wax0629/eri/pkg/core"
 	"github.com/wax0629/eri/pkg/core/model"
 	"github.com/wax0629/eri/pkg/core/store"
-	ctxmod "github.com/wax0629/eri/pkg/modules/context"
 	"github.com/wax0629/eri/pkg/modules/knowledge"
 	"github.com/wax0629/eri/pkg/tools"
 )
@@ -128,34 +129,125 @@ func TestHostKnowledgeAssemblyAndMemoryTools(t *testing.T) {
 	})
 }
 
-func TestCompactionInvalidatorRefreshesKnowledgeLayer1(t *testing.T) {
+type compactCaptureProvider struct {
+	mu          sync.Mutex
+	mainSystems []string
+	compCalls   int
+	onCompact   func()
+}
+
+func (p *compactCaptureProvider) Name() string { return "mock" }
+
+func (p *compactCaptureProvider) Stream(_ context.Context, req *model.GenerateRequest) (<-chan model.StreamEvent, error) {
+	ch := make(chan model.StreamEvent, 2)
+	p.mu.Lock()
+	if req.Metadata[model.MetadataKeyPurpose] == string(model.UsagePurposeCompaction) {
+		p.compCalls++
+		cb := p.onCompact
+		p.mu.Unlock()
+		if cb != nil {
+			cb()
+		}
+		ch <- model.StreamEvent{Type: model.StreamEventTextDelta, Delta: "## Goal\nAuto compacted summary.\n"}
+		ch <- model.StreamEvent{Type: model.StreamEventDone, Usage: &model.Usage{UncachedInputTokens: 200, OutputTokens: 30}, StopReason: model.StopReasonStop}
+		close(ch)
+		return ch, nil
+	}
+	p.mainSystems = append(p.mainSystems, req.System)
+	p.mu.Unlock()
+	ch <- model.StreamEvent{Type: model.StreamEventTextDelta, Delta: "ok"}
+	ch <- model.StreamEvent{Type: model.StreamEventDone, Usage: &model.Usage{UncachedInputTokens: 300, OutputTokens: 10}, StopReason: model.StopReasonStop}
+	close(ch)
+	return ch, nil
+}
+
+func waitRunTerminal(t *testing.T, st *store.Store, sessID string, wantCompleted int) {
+	t.Helper()
+	deadline := time.Now().Add(10 * time.Second)
+	for time.Now().Before(deadline) {
+		runs, _ := st.ListRuns(context.Background(), sessID)
+		done := 0
+		for _, r := range runs {
+			if r.Status.IsTerminal() {
+				if r.Status != store.RunStatusCompleted {
+					t.Fatalf("run %s ended with status=%s err=%s", r.ID, r.Status, r.ErrorMessage)
+				}
+				done++
+			}
+		}
+		if done >= wantCompleted {
+			return
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	t.Fatalf("timed out waiting for %d completed runs on %s", wantCompleted, sessID)
+}
+
+func TestAutoTier2CompactionRefreshesFirstMainRequestAndSymlinkHome(t *testing.T) {
 	t.Parallel()
 	ctx := context.Background()
-	host, err := NewHostRuntime(filepath.Join(t.TempDir(), "eri-home"))
-	if err != nil {
+	realHome := filepath.Join(t.TempDir(), "real-eri-home")
+	if err := os.MkdirAll(realHome, 0o700); err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() { _ = host.Close() })
-	sess, _ := host.Store.CreateSession(ctx, store.Session{Title: "compact-l1"})
-	w1, _ := host.Knowledge.Memory().Write(ctx, knowledge.WriteMemoryRequest{Scope: knowledge.ScopeGlobal, RelPath: "MEMORY.md", Content: "MEM_V1_CANARY\n"})
-	inv, in := newCompactionInvalidator(host.Context, host.Knowledge), core.ContextHookInput{Session: sess, Provider: model.NewReplayProvider(nil)}
-	_, _ = inv.beforeHook().BuildContext(ctx, in)
-	if c1, err := host.Knowledge.BuildContext(ctx, in); err != nil || !strings.Contains(strings.Join(c1.Layer1Segments, "\n"), "MEM_V1_CANARY") {
-		t.Fatalf("initial Layer 1 missing V1: %+v err=%v", c1, err)
+	linkHome := filepath.Join(t.TempDir(), "link-eri-home")
+	if err := os.Symlink(realHome, linkHome); err != nil {
+		t.Skipf("symlink unavailable: %v", err)
 	}
-	for i, tc := range []struct{ content, want string }{{"MEM_V2_CANARY\n", "MEM_V2_CANARY"}, {"MEM_V3_CANARY\n", "MEM_V3_CANARY"}} {
-		w1, _ = host.Knowledge.Memory().Write(ctx, knowledge.WriteMemoryRequest{Scope: knowledge.ScopeGlobal, RelPath: "MEMORY.md", Content: tc.content, ExpectedVersion: w1.Version})
-		msg, _ := host.Store.AppendMessage(ctx, store.StoredMessage{SessionID: sess.ID, Role: model.RoleUser, Content: []model.ContentBlock{{Type: model.BlockTypeText, Text: tc.want}}})
-		_, _ = host.Context.RecordCompaction(ctx, ctxmod.CompactionRecord{SessionID: sess.ID, UpToSeq: msg.Seq, SummaryText: "## Goal\n" + tc.want})
-		in.StoredMessages = []store.StoredMessage{msg}
-		if i == 0 {
-			_, _ = inv.afterHook().BuildContext(ctx, in)
-		} else {
-			// Simulate ContextExhaustedError/cancel skipping afterHook: next turn's beforeHook must still refresh.
-			_, _ = inv.beforeHook().BuildContext(ctx, in)
-		}
-		if c, err := host.Knowledge.BuildContext(ctx, in); err != nil || !strings.Contains(strings.Join(c.Layer1Segments, "\n"), tc.want) {
-			t.Fatalf("Layer 1 not refreshed for %s: %+v err=%v", tc.want, c, err)
-		}
+
+	prov := &compactCaptureProvider{}
+	spec := model.ModelSpec{Provider: "mock", Model: "m32k", WireAPI: model.WireAPIOpenAICompletions, ContextWindow: 32000, MaxOutput: 4096}
+	host, err := NewHostRuntime(linkHome,
+		core.WithProvider("mock", prov), core.WithModelSpec("mock/m32k", spec),
+		core.WithDefaultModel("mock/m32k"), core.WithPollInterval(5*time.Millisecond),
+	)
+	if err != nil {
+		t.Fatalf("NewHostRuntime(symlink home) failed: %v", err)
+	}
+	t.Cleanup(func() { _ = host.Close() })
+	if err := host.Runtime.Start(ctx); err != nil {
+		t.Fatal(err)
+	}
+
+	wsDir := t.TempDir()
+	_ = os.WriteFile(filepath.Join(wsDir, "AGENTS.md"), []byte("BOUND_AGENTS_TO_UNBIND\n"), 0o600)
+	sess, _ := host.Store.CreateSession(ctx, store.Session{Title: "auto-compact-l1", ActiveModel: "mock/m32k"})
+	_, _ = host.Workspace.BindSessionDir(ctx, sess.ID, wsDir)
+	w1, _ := host.Knowledge.Memory().Write(ctx, knowledge.WriteMemoryRequest{Scope: knowledge.ScopeGlobal, RelPath: "MEMORY.md", Content: "MEM_V1_CANARY\n"})
+
+	// Turn 1 locks V1 + BOUND_AGENTS_TO_UNBIND.
+	if _, _, err := host.Runtime.SendUserMessage(ctx, core.SendUserMessageRequest{SessionID: sess.ID, IdempotencyKey: "k1", Text: "turn 1"}); err != nil {
+		t.Fatal(err)
+	}
+	waitRunTerminal(t, host.Store, sess.ID, 1)
+
+	// Update memory to V2 on disk, seed enough history to exceed 32K T2 threshold, and unbind workspace mid-compaction.
+	_, _ = host.Knowledge.Memory().Write(ctx, knowledge.WriteMemoryRequest{Scope: knowledge.ScopeGlobal, RelPath: "MEMORY.md", Content: "MEM_V2_CANARY\n", ExpectedVersion: w1.Version})
+	pad := strings.Repeat("history padding block 0123456789abcdef ", 260)
+	for range 12 {
+		_, _ = host.Store.AppendMessage(ctx, store.StoredMessage{SessionID: sess.ID, Role: model.RoleUser, Content: []model.ContentBlock{{Type: model.BlockTypeText, Text: pad}}})
+		_, _ = host.Store.AppendMessage(ctx, store.StoredMessage{SessionID: sess.ID, Role: model.RoleAssistant, Content: []model.ContentBlock{{Type: model.BlockTypeText, Text: pad}}})
+	}
+	prov.mu.Lock()
+	prov.onCompact = func() { _ = host.Workspace.UnbindSessionDir(context.Background(), sess.ID) }
+	prov.mu.Unlock()
+
+	if _, _, err := host.Runtime.SendUserMessage(ctx, core.SendUserMessageRequest{SessionID: sess.ID, IdempotencyKey: "k2", Text: "turn 2 triggers auto compact"}); err != nil {
+		t.Fatal(err)
+	}
+	waitRunTerminal(t, host.Store, sess.ID, 2)
+
+	prov.mu.Lock()
+	defer prov.mu.Unlock()
+	comps, err := host.Context.ListCompactions(ctx, sess.ID)
+	if err != nil || len(comps) != 1 || prov.compCalls < 1 || len(prov.mainSystems) != 2 {
+		t.Fatalf("comps=%d err=%v compCalls=%d mainSystems=%d, want 1 compaction and 2 main calls", len(comps), err, prov.compCalls, len(prov.mainSystems))
+	}
+	if !strings.Contains(prov.mainSystems[0], "MEM_V1_CANARY") || !strings.Contains(prov.mainSystems[0], "BOUND_AGENTS_TO_UNBIND") {
+		t.Fatalf("turn 1 missing initial Layer 1: %q", prov.mainSystems[0])
+	}
+	// Very first main request after auto Tier 2 compaction must already carry V2 and omit unbound AGENTS.md.
+	if !strings.Contains(prov.mainSystems[1], "MEM_V2_CANARY") || strings.Contains(prov.mainSystems[1], "MEM_V1_CANARY") || strings.Contains(prov.mainSystems[1], "BOUND_AGENTS_TO_UNBIND") {
+		t.Fatalf("first main request after auto compaction used stale Layer 1: %q", prov.mainSystems[1])
 	}
 }

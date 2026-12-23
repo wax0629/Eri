@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 	"sync"
 	"unicode/utf8"
@@ -51,66 +52,122 @@ func newStoreSessionProjectResolver(st *store.Store) knowledge.SessionProjectRes
 	}
 }
 
-type contextHookFunc func(context.Context, core.ContextHookInput) (core.ContextContribution, error)
-
-func (f contextHookFunc) BuildContext(ctx context.Context, in core.ContextHookInput) (core.ContextContribution, error) {
-	return f(ctx, in)
-}
-
-// compactionInvalidator tracks the last synced compaction ID per session across ContextHooks so
-// auto Tier 2 compaction (even when followed by ContextExhaustedError/cancel) refreshes Layer 1 (#168 Q5).
-type compactionInvalidator struct {
+// knowledgeContextHook coordinates knowledge Layer 1 with context.Engine so auto Tier 2
+// compaction (or directory unbind during summarization) refreshes Layer 1 before the very first
+// outgoing main request without double-summarizing (#168 Q5).
+type knowledgeContextHook struct {
+	know   *knowledge.Module
 	ctxEng *ctxmod.Engine
-	mod    *knowledge.Module
+	ctxCfg ctxmod.Config
 	mu     sync.Mutex
 	seenID map[string]string
 }
 
-func newCompactionInvalidator(ctxEng *ctxmod.Engine, mod *knowledge.Module) *compactionInvalidator {
-	return &compactionInvalidator{ctxEng: ctxEng, mod: mod, seenID: make(map[string]string)}
+func newKnowledgeContextHook(know *knowledge.Module, ctxEng *ctxmod.Engine, ctxCfg ctxmod.Config) *knowledgeContextHook {
+	return &knowledgeContextHook{know: know, ctxEng: ctxEng, ctxCfg: ctxCfg, seenID: make(map[string]string)}
 }
 
-func (c *compactionInvalidator) syncCompaction(ctx context.Context, sid string) {
-	if c == nil || c.ctxEng == nil || c.mod == nil || sid == "" {
-		return
+func (h *knowledgeContextHook) syncCompaction(ctx context.Context, sid string) bool {
+	if h == nil || h.ctxEng == nil || h.know == nil || sid == "" {
+		return false
 	}
-	rec, err := c.ctxEng.LatestCompaction(ctx, sid)
+	rec, err := h.ctxEng.LatestCompaction(ctx, sid)
 	if err != nil {
-		return
+		return false
 	}
 	curID := ""
 	if rec != nil {
 		curID = rec.ID
 	}
-	c.mu.Lock()
-	prevID, ok := c.seenID[sid]
-	if !ok && len(c.seenID) >= 1024 {
-		for k := range c.seenID {
-			delete(c.seenID, k)
-			break
+	h.mu.Lock()
+	prevID, ok := h.seenID[sid]
+	if !ok && len(h.seenID) >= 1024 {
+		for k := range h.seenID {
+			if k != sid {
+				delete(h.seenID, k)
+				break
+			}
 		}
 	}
-	c.seenID[sid] = curID
-	c.mu.Unlock()
+	h.seenID[sid] = curID
+	h.mu.Unlock()
 	if ok && curID != prevID {
-		c.mod.InvalidateSession(sid)
+		h.know.InvalidateSession(sid)
+		return true
 	}
+	return false
 }
 
-func (c *compactionInvalidator) beforeHook() core.ContextHook {
-	return contextHookFunc(func(ctx context.Context, in core.ContextHookInput) (core.ContextContribution, error) {
-		c.syncCompaction(ctx, strings.TrimSpace(in.Session.ID))
-		return core.ContextContribution{}, nil
-	})
-}
-
-func (c *compactionInvalidator) afterHook() core.ContextHook {
-	return contextHookFunc(func(ctx context.Context, in core.ContextHookInput) (core.ContextContribution, error) {
-		if len(in.StoredMessages) > 0 && in.Provider != nil {
-			c.syncCompaction(ctx, strings.TrimSpace(in.Session.ID))
+func (h *knowledgeContextHook) BuildContext(ctx context.Context, in core.ContextHookInput) (core.ContextContribution, error) {
+	sid := strings.TrimSpace(in.Session.ID)
+	h.syncCompaction(ctx, sid)
+	knowContrib, err := h.know.BuildContext(ctx, in)
+	if err != nil {
+		return core.ContextContribution{}, err
+	}
+	knowSegs := knowContrib.Layer1Segments
+	ctxIn := in
+	ctxIn.Layer1System = joinNonEmptyLayer1(in.Layer1System, knowSegs...)
+	ctxContrib, err := h.ctxEng.BuildContext(ctx, ctxIn)
+	if err != nil {
+		return core.ContextContribution{ExtraUsageRecords: ctxContrib.ExtraUsageRecords}, err
+	}
+	compacted := len(in.StoredMessages) > 0 && in.Provider != nil && h.syncCompaction(ctx, sid)
+	if compacted || len(ctxContrib.ExtraUsageRecords) > 0 {
+		refreshed, rErr := h.know.BuildContext(ctx, in)
+		if rErr != nil {
+			return core.ContextContribution{ExtraUsageRecords: ctxContrib.ExtraUsageRecords}, rErr
 		}
-		return core.ContextContribution{}, nil
-	})
+		if compacted || !slices.Equal(refreshed.Layer1Segments, knowSegs) {
+			knowSegs = refreshed.Layer1Segments
+			newL1 := joinNonEmptyLayer1(in.Layer1System, knowSegs...)
+			// Re-sync context_layer1_events and masking with Provider=nil so no second Tier 2 call occurs.
+			recheckIn := in
+			recheckIn.Layer1System, recheckIn.Provider = newL1, nil
+			recheckContrib, rcErr := h.ctxEng.BuildContext(ctx, recheckIn)
+			if rcErr != nil {
+				return core.ContextContribution{ExtraUsageRecords: ctxContrib.ExtraUsageRecords}, rcErr
+			}
+			ctxContrib.Layer2Summary, ctxContrib.Layer3Messages, ctxContrib.Layer4Entries = recheckContrib.Layer2Summary, recheckContrib.Layer3Messages, recheckContrib.Layer4Entries
+			thresholds := ctxmod.ComputeThresholds(in.ModelSpec, h.ctxCfg)
+			msgs := ctxContrib.Layer3Messages
+			if msgs == nil {
+				msgs = in.Messages
+			}
+			est := ctxmod.EstimateInputTokens(ctxmod.EstimateInput{
+				ModelSpec: in.ModelSpec, Layer1System: newL1, Tools: in.Tools,
+				Layer2Summary: ctxContrib.Layer2Summary, Messages: msgs,
+				Layer4Prompts: in.Layer4Prompts, ForceColdStart: true,
+			})
+			if est.Tokens > thresholds.HardInputLimit {
+				return core.ContextContribution{ExtraUsageRecords: ctxContrib.ExtraUsageRecords}, &core.ContextExhaustedError{
+					Reason:          "refreshed Layer 1 after compaction exceeds hard model input limit",
+					EstimatedTokens: est.Tokens, HardLimitTokens: thresholds.HardInputLimit,
+					Suggestion: "use /handoff to continue in a fresh session, /fork from an earlier turn, or switch to a larger-window model",
+				}
+			}
+		}
+	}
+	return core.ContextContribution{
+		Layer1Segments:    knowSegs,
+		Layer2Summary:     ctxContrib.Layer2Summary,
+		Layer3Messages:    ctxContrib.Layer3Messages,
+		Layer4Entries:     append(slices.Clone(knowContrib.Layer4Entries), ctxContrib.Layer4Entries...),
+		ExtraUsageRecords: ctxContrib.ExtraUsageRecords,
+	}, nil
+}
+
+func joinNonEmptyLayer1(base string, segments ...string) string {
+	parts := make([]string, 0, 1+len(segments))
+	if trimmed := strings.TrimSpace(base); trimmed != "" {
+		parts = append(parts, trimmed)
+	}
+	for _, seg := range segments {
+		if trimmed := strings.TrimSpace(seg); trimmed != "" {
+			parts = append(parts, trimmed)
+		}
+	}
+	return strings.Join(parts, "\n\n")
 }
 
 type knowledgeToolsAdapter struct{ mem knowledge.MemoryStore }
