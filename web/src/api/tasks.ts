@@ -1,4 +1,12 @@
-import { ApiError, request } from './transport';
+import {
+  buildQueryString,
+  encodePathSegment,
+  formatApiError,
+  getApiErrorCode,
+  isApiErrorCode,
+  request,
+  type ApiErrorMessageMap,
+} from './transport';
 
 export type TaskStatus = 'running' | 'exited' | 'failed' | 'stopped' | 'timed_out';
 
@@ -57,58 +65,27 @@ export interface ReadTaskOutputQuery {
   limit_bytes?: number;
 }
 
-function segment(id: string): string {
-  if (!id || id === '.' || id === '..') {
-    throw new TypeError('Invalid path segment');
-  }
-  return encodeURIComponent(id);
-}
-
-function query(params: Record<string, string | number | boolean | undefined> = {}): string {
-  const search = new URLSearchParams();
-  for (const [key, value] of Object.entries(params)) {
-    if (value !== undefined) {
-      search.set(key, String(value));
-    }
-  }
-  return search.size ? `?${search.toString()}` : '';
-}
+const TASK_ERROR_MESSAGES: ApiErrorMessageMap = {
+  task_not_running: '任务已结束，当前无法继续写入或操作',
+  not_found: '未找到该后台任务（可能已结束并被回收，或当前后端未启用进程管理）',
+  invalid_input: (error, fallback) =>
+    error.message ? `${fallback}：${error.message}` : `${fallback}：参数无效`,
+};
 
 export function getTaskApiErrorCode(error: unknown): string | undefined {
-  return error instanceof ApiError ? String(error.code) : undefined;
+  return getApiErrorCode(error) ?? undefined;
 }
 
 export function isTaskNotRunningError(error: unknown): boolean {
-  return error instanceof ApiError && String(error.code) === 'task_not_running';
+  return isApiErrorCode(error, 'task_not_running');
 }
 
 export function isTaskNotFoundError(error: unknown): boolean {
-  return error instanceof ApiError && String(error.code) === 'not_found';
+  return isApiErrorCode(error, 'not_found');
 }
 
 export function formatTaskApiError(error: unknown, fallback: string): string {
-  if (error instanceof ApiError) {
-    const code = String(error.code);
-    if (code === 'task_not_running') {
-      return '任务已结束，当前无法继续写入或操作';
-    }
-    if (code === 'not_found') {
-      return '未找到该后台任务（可能已结束并被回收，或当前后端未启用进程管理）';
-    }
-    if (code === 'runtime_closed') {
-      return '后端 Runtime 正在关闭或未连接';
-    }
-    if (code === 'invalid_input') {
-      return error.message ? `${fallback}：${error.message}` : `${fallback}：参数无效`;
-    }
-    if (error.message) {
-      return `${fallback}：${error.message}`;
-    }
-  }
-  if (error instanceof Error && error.message) {
-    return `${fallback}：${error.message}`;
-  }
-  return fallback;
+  return formatApiError(error, fallback, TASK_ERROR_MESSAGES);
 }
 
 export function listSessionTasks(
@@ -118,7 +95,7 @@ export function listSessionTasks(
 ): Promise<SessionTasks> {
   return request<SessionTasks>(
     'GET',
-    `/api/sessions/${segment(sessionId)}/tasks${query({
+    `/api/sessions/${encodePathSegment(sessionId)}/tasks${buildQueryString({
       include_finished: params?.include_finished,
     })}`,
     undefined,
@@ -127,7 +104,12 @@ export function listSessionTasks(
 }
 
 export function getTask(taskId: string, signal?: AbortSignal): Promise<TaskSnapshot> {
-  return request<TaskSnapshot>('GET', `/api/tasks/${segment(taskId)}`, undefined, signal);
+  return request<TaskSnapshot>(
+    'GET',
+    `/api/tasks/${encodePathSegment(taskId)}`,
+    undefined,
+    signal,
+  );
 }
 
 export function readTaskOutput(
@@ -137,7 +119,7 @@ export function readTaskOutput(
 ): Promise<TaskOutput> {
   return request<TaskOutput>(
     'GET',
-    `/api/tasks/${segment(taskId)}/output${query({
+    `/api/tasks/${encodePathSegment(taskId)}/output${buildQueryString({
       offset: params?.offset,
       limit_bytes: params?.limit_bytes,
     })}`,
@@ -151,9 +133,19 @@ export function writeTaskInput(
   body: TaskInputRequest,
   signal?: AbortSignal,
 ): Promise<TaskInputResponse> {
-  return request<TaskInputResponse>('POST', `/api/tasks/${segment(taskId)}/input`, body, signal);
+  return request<TaskInputResponse>(
+    'POST',
+    `/api/tasks/${encodePathSegment(taskId)}/input`,
+    body,
+    signal,
+  );
 }
 
 export function stopTask(taskId: string, signal?: AbortSignal): Promise<TaskSnapshot> {
-  return request<TaskSnapshot>('POST', `/api/tasks/${segment(taskId)}/stop`, {}, signal);
+  return request<TaskSnapshot>(
+    'POST',
+    `/api/tasks/${encodePathSegment(taskId)}/stop`,
+    {},
+    signal,
+  );
 }

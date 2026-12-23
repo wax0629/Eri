@@ -13,12 +13,11 @@
     'Noto Sans CJK SC', 'Microsoft YaHei', sans-serif;
   --font-mono: 'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
 
-  /* 圆角、顶栏尺寸与临界阻尼动效曲线（Apple 风格克制桌面微交互：零回弹、零按压抖动）
-   * 注意：自定义圆角令牌统一使用 --eri-radius-* 前缀，严禁覆盖 Tailwind v4 内置 --radius-sm/md/lg/xl。 */
-  --eri-radius-xs: 4px;
-  --eri-radius-sm: 6px;
-  --eri-radius-md: 10px;
-  --eri-radius-lg: 14px;
+  /* 顶栏尺寸与临界阻尼动效曲线（原型圆角比例尺由 index.css 的 Tailwind v4 @theme 统一锁定） */
+  --eri-radius-xs: var(--radius-xs, 4px);
+  --eri-radius-sm: var(--radius-sm, 6px);
+  --eri-radius-md: var(--radius-md, 10px);
+  --eri-radius-lg: var(--radius-lg, 14px);
   --topbar-height: 44px;
   --ease-out-quart: cubic-bezier(0.22, 1, 0.36, 1);
   --ease-swift: cubic-bezier(0.2, 0, 0, 1);

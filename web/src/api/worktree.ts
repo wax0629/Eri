@@ -1,31 +1,16 @@
-import { ApiError, request } from './transport';
+import { getSessionGitStatus, type GitStatus, type GitStatusEntry } from './git';
+import {
+  buildQueryString,
+  encodePathSegment,
+  formatApiError,
+  getApiErrorCode,
+  isApiErrorCode,
+  request,
+  type ApiErrorMessageMap,
+} from './transport';
 import type { WorkspaceBinding } from './types';
 
-export interface GitStatusEntry {
-  path: string;
-  old_path?: string;
-  code: string;
-  staged: boolean;
-  unstaged: boolean;
-  untracked: boolean;
-}
-
-export interface GitStatus {
-  project_id?: string;
-  session_id?: string;
-  is_git_repo: boolean;
-  root_path: string;
-  repo_root?: string;
-  branch?: string;
-  head_sha?: string;
-  detached: boolean;
-  is_worktree: boolean;
-  managed_worktree: boolean;
-  ahead: number;
-  behind: number;
-  clean: boolean;
-  entries: GitStatusEntry[];
-}
+export { getSessionGitStatus, type GitStatus, type GitStatusEntry };
 
 export interface CreateWorktreeRequest {
   branch?: string;
@@ -57,53 +42,34 @@ export type WorktreeErrorCode =
   | 'not_found'
   | 'runtime_closed';
 
+const WORKTREE_ERROR_MESSAGES: ApiErrorMessageMap = {
+  worktree_exists: '目标分支或托管 Worktree 已存在，请更换分支名后重试',
+  worktree_dirty: '托管 Worktree 存在未提交或未跟踪改动，确认放弃改动后可强制移除',
+  conflict: '当前会话已绑定专用目录，请先解绑后再创建托管 Worktree',
+  not_git_repo: '当前项目目录不是有效的 Git 仓库，或尚无可用提交，无法创建 Worktree',
+  worktree_not_managed: '当前目录不是 Eri 托管的会话 Worktree，无法执行 Worktree 清理',
+  workspace_unbound: '请先为所属项目绑定本机 Git 仓库目录，再创建托管 Worktree',
+  workspace_missing: '项目默认目录在本机缺失或不可访问，请先修复项目目录绑定',
+  dedicated_workspace_missing: '托管 Worktree 目录在本机已缺失（系统已拒绝静默回退主仓库）',
+  git_unavailable: '本机未检测到可用 Git 环境，请安装 git 后重试',
+  runtime_closed: 'Eri 后端已关闭，请稍后重试',
+  invalid_input: (error) =>
+    error.message
+      ? `分支名或基准引用无效：${error.message}`
+      : '分支名或基准引用格式无效，请检查后重试',
+  not_found: '会话不存在或当前服务端未启用 Git Worktree 能力',
+};
+
 export function getWorktreeErrorCode(error: unknown): string | null {
-  if (!(error instanceof ApiError)) return null;
-  return typeof error.code === 'string' ? error.code : null;
+  return getApiErrorCode(error);
 }
 
 export function isWorktreeErrorCode(error: unknown, code: WorktreeErrorCode): boolean {
-  return getWorktreeErrorCode(error) === code;
+  return isApiErrorCode(error, code);
 }
 
 export function formatWorktreeError(error: unknown, fallback: string): string {
-  const code = getWorktreeErrorCode(error);
-  switch (code) {
-    case 'worktree_exists':
-      return '目标分支或托管 Worktree 已存在，请更换分支名后重试';
-    case 'worktree_dirty':
-      return '托管 Worktree 存在未提交或未跟踪改动，确认放弃改动后可强制移除';
-    case 'conflict':
-      return '当前会话已绑定专用目录，请先解绑后再创建托管 Worktree';
-    case 'not_git_repo':
-      return '当前项目目录不是有效的 Git 仓库，或尚无可用提交，无法创建 Worktree';
-    case 'worktree_not_managed':
-      return '当前目录不是 Eri 托管的会话 Worktree，无法执行 Worktree 清理';
-    case 'workspace_unbound':
-      return '请先为所属项目绑定本机 Git 仓库目录，再创建托管 Worktree';
-    case 'workspace_missing':
-      return '项目默认目录在本机缺失或不可访问，请先修复项目目录绑定';
-    case 'dedicated_workspace_missing':
-      return '托管 Worktree 目录在本机已缺失（系统已拒绝静默回退主仓库）';
-    case 'git_unavailable':
-      return '本机未检测到可用 Git 环境，请安装 git 后重试';
-    case 'runtime_closed':
-      return 'Eri 后端已关闭，请稍后重试';
-    case 'invalid_input':
-      return error instanceof ApiError && error.message
-        ? `分支名或基准引用无效：${error.message}`
-        : '分支名或基准引用格式无效，请检查后重试';
-    case 'not_found':
-      return '会话不存在或当前服务端未启用 Git Worktree 能力';
-    default:
-      if (error instanceof ApiError && error.message) {
-        return `${fallback}：${error.message}`;
-      }
-      if (error instanceof Error && error.message) {
-        return `${fallback}：${error.message}`;
-      }
-      return fallback;
-  }
+  return formatApiError(error, fallback, WORKTREE_ERROR_MESSAGES);
 }
 
 export function isLikelyManagedWorktreePath(
@@ -121,18 +87,6 @@ export function isLikelyManagedWorktreePath(
   return segments.length > 0 && segments.every((seg) => seg !== '.' && seg !== '..');
 }
 
-export function getSessionGitStatus(
-  sessionId: string,
-  signal?: AbortSignal,
-): Promise<GitStatus> {
-  return request<GitStatus>(
-    'GET',
-    `/api/sessions/${encodeURIComponent(sessionId)}/git/status`,
-    undefined,
-    signal,
-  );
-}
-
 export function createSessionWorktree(
   sessionId: string,
   input: CreateWorktreeRequest = {},
@@ -145,7 +99,7 @@ export function createSessionWorktree(
   if (baseRef) body.base_ref = baseRef;
   return request<WorktreeInfo>(
     'POST',
-    `/api/sessions/${encodeURIComponent(sessionId)}/worktree`,
+    `/api/sessions/${encodePathSegment(sessionId)}/worktree`,
     body,
     signal,
   );
@@ -156,10 +110,10 @@ export function removeSessionWorktree(
   options: { force?: boolean } = {},
   signal?: AbortSignal,
 ): Promise<void> {
-  const query = options.force ? '?force=true' : '';
+  const query = buildQueryString({ force: options.force ? true : undefined });
   return request<void>(
     'DELETE',
-    `/api/sessions/${encodeURIComponent(sessionId)}/worktree${query}`,
+    `/api/sessions/${encodePathSegment(sessionId)}/worktree${query}`,
     undefined,
     signal,
   );

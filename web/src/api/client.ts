@@ -1,8 +1,29 @@
 import type * as DTO from './types';
-import { ApiError, latestSnapshot, request, StaleSnapshotError, type Method } from './transport';
+import {
+  ApiError,
+  buildQueryString,
+  encodePathSegment,
+  latestSnapshot,
+  request,
+  StaleSnapshotError,
+  type Method,
+} from './transport';
 
 export type * from './types';
-export { ApiError, latestSnapshot, pageWithFallback, StaleSnapshotError, type ApiErrorCode } from './transport';
+export {
+  ApiError,
+  formatApiError,
+  getApiErrorCode,
+  isApiError,
+  isApiErrorCode,
+  isApiErrorStatus,
+  latestSnapshot,
+  pageWithFallback,
+  StaleSnapshotError,
+  type ApiErrorCode,
+  type ApiErrorMessageMap,
+  type ApiErrorMessageResolver,
+} from './transport';
 
 export async function fetchCapabilities(signal?: AbortSignal): Promise<DTO.RuntimeCapabilities> {
   return request('GET', '/api/capabilities', undefined, signal);
@@ -12,24 +33,12 @@ export async function fetchHealthz(signal?: AbortSignal): Promise<DTO.RuntimeHea
   return request('GET', '/healthz', undefined, signal);
 }
 
-function segment(id: string) {
-  if (!id || id === '.' || id === '..') throw new TypeError('Invalid path segment');
-  return encodeURIComponent(id);
-}
-
-const provider = (id: string) => `/api/providers/${segment(id)}`;
-const model = (id: string, name: string) => `${provider(id)}/models/${segment(name)}`;
-const project = (id: string) => `/api/projects/${segment(id)}`;
-const session = (id: string) => `/api/sessions/${segment(id)}`;
-const inbox = (id: string) => `/api/inbox/${segment(id)}`;
-
-function query(params: object = {}) {
-  const search = new URLSearchParams();
-  for (const [key, value] of Object.entries(params)) {
-    if (value !== undefined) search.set(key, String(value));
-  }
-  return search.size ? '?' + search.toString() : '';
-}
+const provider = (id: string) => `/api/providers/${encodePathSegment(id)}`;
+const model = (id: string, name: string) => `${provider(id)}/models/${encodePathSegment(name)}`;
+const project = (id: string) => `/api/projects/${encodePathSegment(id)}`;
+const session = (id: string) => `/api/sessions/${encodePathSegment(id)}`;
+const inbox = (id: string) => `/api/inbox/${encodePathSegment(id)}`;
+const query = (params: object = {}) => buildQueryString(params);
 
 function client(signal?: AbortSignal, observe?: (cursor: DTO.Cursor) => void) {
   const send = <T>(method: Method, path: string, body?: unknown) =>
@@ -62,11 +71,11 @@ function client(signal?: AbortSignal, observe?: (cursor: DTO.Cursor) => void) {
     discoverModels: (id: string, merge = false) =>
       send<DTO.Discovery>('POST', provider(id) + '/discover', { merge }),
     listAuth: () => get<{ credentials: DTO.AuthCredentialView[] }>('/api/auth'),
-    getAuth: (id: string) => get<DTO.AuthCredentialView>('/api/auth/' + segment(id)),
+    getAuth: (id: string) => get<DTO.AuthCredentialView>('/api/auth/' + encodePathSegment(id)),
     putAuth: (id: string, body: DTO.AuthInput) =>
-      send<DTO.AuthCredentialView>('PUT', '/api/auth/' + segment(id), body),
+      send<DTO.AuthCredentialView>('PUT', '/api/auth/' + encodePathSegment(id), body),
     deleteAuth: (id: string) =>
-      send<{ deleted: boolean; provider: string }>('DELETE', '/api/auth/' + segment(id)),
+      send<{ deleted: boolean; provider: string }>('DELETE', '/api/auth/' + encodePathSegment(id)),
 
     listProjects: (params?: DTO.PageQuery) => get<DTO.Page<DTO.Project>>('/api/projects' + query(params)),
     getProject: (id: string) => get<DTO.Project>(project(id)),
@@ -145,11 +154,11 @@ function client(signal?: AbortSignal, observe?: (cursor: DTO.Cursor) => void) {
       send<{ session_id: string; aborted: boolean }>('POST', session(id) + '/abort', {}),
     listRuns: (id: string, params?: DTO.PageQuery) =>
       get<DTO.Page<DTO.Run>>(session(id) + '/runs' + query(params)),
-    getRun: (id: string) => get<DTO.Run>('/api/runs/' + segment(id)),
+    getRun: (id: string) => get<DTO.Run>('/api/runs/' + encodePathSegment(id)),
     abortRun: (id: string) =>
-      send<{ session_id: string; run_id: string; aborted: boolean }>('POST', '/api/runs/' + segment(id) + '/abort', {}),
+      send<{ session_id: string; run_id: string; aborted: boolean }>('POST', '/api/runs/' + encodePathSegment(id) + '/abort', {}),
     listActions: (id: string) =>
-      get<{ run_id: string; actions: DTO.Action[] }>('/api/runs/' + segment(id) + '/actions'),
+      get<{ run_id: string; actions: DTO.Action[] }>('/api/runs/' + encodePathSegment(id) + '/actions'),
     getInboxEvent: (id: string) => get<DTO.InboxEvent>(inbox(id)),
     cancelInboxEvent: (id: string) => send<DTO.CancelResponse>('POST', inbox(id) + '/cancel', {}),
     expediteInboxEvent: (id: string) => send<DTO.ExpediteResponse>('POST', inbox(id) + '/expedite', {}),
