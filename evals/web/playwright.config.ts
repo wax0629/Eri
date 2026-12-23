@@ -7,7 +7,7 @@ export default defineConfig({
   retries: 0,
   timeout: 60_000,
   expect: { timeout: 15_000 },
-  reporter: [['list']],
+  reporter: [['list'], ['html', { open: 'never' }]],
   globalSetup: './harness/global-setup.ts',
   use: {
     browserName: 'chromium',

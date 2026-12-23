@@ -20,6 +20,9 @@ ERI_EVAL_TARGET=192-4a npm --prefix evals/web test
 
 # 复用已编译的 -tags embedweb 二进制（跳过前端与 Go 重新编译）
 ERI_EVAL_BIN=./bin/eri ERI_EVAL_TARGET=192 npm --prefix evals/web test
+
+# 在浏览器中打开最近一次测试的交互式 HTML 报告（含失败截图与 Trace）
+npm --prefix evals/web run report
 ```
 
 未设置 `ERI_EVAL_BIN` 时每次默认构建最新前端（`npm --prefix web run build`）并在临时目录编译零 CGO `-tags embedweb` 二进制；启动时经 `GET /api/capabilities` 立即校验 `webui_embedded === true`，结束或超时失败时由 Playwright fixture 与进程退出钩子自动清理。

@@ -6,6 +6,7 @@
   "scripts": {
     "test": "playwright test",
     "test:192": "ERI_EVAL_TARGET=192 playwright test",
+    "report": "playwright show-report",
     "typecheck": "tsc --noEmit"
   },
   "devDependencies": {
