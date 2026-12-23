@@ -120,7 +120,12 @@ async function assertZeroPressOffset(page: Page, locator: Locator, label: string
   // Release pointer outside target so non-Radix toggle buttons do not mutate layout mid-loop.
   await page.mouse.move(1, 1);
   await page.mouse.up();
-  if (await page.locator('[role="menu"]').isVisible().catch(() => false)) await page.keyboard.press('Escape');
+  const openMenu = page.locator('[role="menu"]');
+  if (await openMenu.isVisible().catch(() => false)) {
+    await page.keyboard.press('Escape');
+    await expect(openMenu).toBeHidden();
+  }
+  await expect(page.locator('body')).not.toHaveAttribute('data-scroll-locked', /.+/);
   expect(active.matchedActive, `${label} entered :active state`).toBe(true);
   expect(Math.abs(active.left - before!.x), `${label} active dx <= 0.1px`).toBeLessThanOrEqual(0.1);
   expect(Math.abs(active.top - before!.y), `${label} active dy <= 0.1px`).toBeLessThanOrEqual(0.1);
