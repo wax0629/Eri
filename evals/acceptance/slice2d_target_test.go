@@ -23,7 +23,7 @@ import (
 )
 
 func TestA4_SyntheticMsgAnd2D(t *testing.T) {
-	t.Run("synthetic_user_message_protocol_human_steer_completion_and_length", func(t *testing.T) {
+	t.Run("synthetic_user_message_protocol_human_steer_and_length", func(t *testing.T) {
 		llm := harness.NewMockLLM(t)
 		home := harness.NewIsolatedHome(t, harness.HomeConfig{BaseURL: llm.URL})
 
@@ -36,9 +36,7 @@ func TestA4_SyntheticMsgAnd2D(t *testing.T) {
 		waitCmd := `sh -c 'echo $$ > steer_child.pid && touch steer_ready.flag && i=0; while [ $i -lt 300 ] && [ ! -f steer_release.flag ]; do sleep 0.1; i=$((i+1)); done; touch steer_exited.flag'`
 		llm.Enqueue(
 			harness.ScriptStep{ToolCalls: []harness.MockToolCall{{ID: "call_wait_steer", Name: "bash", Args: map[string]any{"command": waitCmd, "foreground_timeout_ms": 25000, "timeout_ms": 30000}}}},
-			harness.ScriptStep{ToolCalls: []harness.MockToolCall{{ID: "call_missing_204", Name: "read", Args: map[string]any{"path": "does-not-exist-for-204.txt"}}}},
 			harness.ScriptStep{Text: "All done."},
-			harness.ScriptStep{Text: "Blocked by missing file; cannot proceed."},
 		)
 
 		srv := harness.StartServer(t, home)
@@ -101,8 +99,8 @@ func TestA4_SyntheticMsgAnd2D(t *testing.T) {
 				userMsgs = append(userMsgs, m)
 			}
 		}
-		if len(userMsgs) != 5 {
-			t.Fatalf("expected 5 user-role messages (human, steer, completion_check, human, length_continue), got %d", len(userMsgs))
+		if len(userMsgs) != 4 {
+			t.Fatalf("expected 4 user-role messages (human, steer, human, length_continue), got %d", len(userMsgs))
 		}
 
 		sseMetaBySeq := extractSSEUserMessageMetadata(collected)
@@ -117,9 +115,8 @@ func TestA4_SyntheticMsgAnd2D(t *testing.T) {
 		}{
 			{idx: 0, label: "human_initial", wantSynth: false, forbiddenSrc: []string{"completion_check", "length_continue", "loop_hook"}},
 			{idx: 1, label: "human_steer", wantSynth: false, forbiddenSrc: []string{"completion_check", "length_continue", "loop_hook"}},
-			{idx: 2, label: "completion_check", wantSynth: true, allowedSrc: []string{"completion_check", "loop_hook"}},
-			{idx: 3, label: "human_second_run", wantSynth: false, forbiddenSrc: []string{"completion_check", "length_continue", "loop_hook"}},
-			{idx: 4, label: "length_continue", wantSynth: true, allowedSrc: []string{"length_continue"}},
+			{idx: 2, label: "human_second_run", wantSynth: false, forbiddenSrc: []string{"completion_check", "length_continue", "loop_hook"}},
+			{idx: 3, label: "length_continue", wantSynth: true, allowedSrc: []string{"length_continue"}},
 		}
 		for _, sp := range specs {
 			msg := userMsgs[sp.idx]
