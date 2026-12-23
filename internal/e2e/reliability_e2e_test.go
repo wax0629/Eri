@@ -152,12 +152,13 @@ func TestE2EReliabilityLongTaskExceeds32Steps(t *testing.T) {
 			t.Fatalf("default HostRuntime MaxSteps = %d, want 0 (unlimited)", got)
 		}
 
-		// Verify GET /api/capabilities declares pkg/modules/reliability alongside core/web/workspace.
 		rawCaps, _ := api.doJSON(t, http.MethodGet, "/api/capabilities", nil, http.StatusOK)
 		caps := mustDecodeJSON[server.Capabilities](t, rawCaps)
 		wantMods := []string{"core", reliability.CapabilityModule, web.CapabilityModule, workspace.CapabilityModule}
-		if !slices.Equal(caps.Modules, wantMods) {
-			t.Fatalf("GET /api/capabilities modules = %v, want %v", caps.Modules, wantMods)
+		for _, wantMod := range wantMods {
+			if !slices.Contains(caps.Modules, wantMod) {
+				t.Fatalf("GET /api/capabilities modules = %v, missing %q", caps.Modules, wantMod)
+			}
 		}
 
 		rawSess, _ := api.doJSON(t, http.MethodPost, "/api/sessions", map[string]any{

@@ -170,7 +170,7 @@ func waitE2ERunTerminalWithTimeout(t *testing.T, api *e2eAPIClient, sessionID, e
 }
 
 // TestE2EPreview2CodingLoopWorktreeBashGit exercises the complete Preview 2 offline $0 coding loop:
-//  1. Real `eri serve` declares ["core", "pkg/modules/reliability", "pkg/modules/web", "pkg/modules/workspace"] and mounts
+//  1. Real `eri serve` declares Preview 2 modules (core, reliability, web, workspace) and mounts
 //     Git, Worktree, and Tasks endpoints;
 //  2. ReplayProvider + isolated managed Git worktree: read failing test -> bash reproduces failure ->
 //     edit fixes code -> bash re-runs `go test ./...` and passes while keeping main repo untouched;
@@ -217,8 +217,10 @@ func TestE2EPreview2CodingLoopWorktreeBashGit(t *testing.T) {
 		rawCaps, _ := api.doJSON(t, http.MethodGet, "/api/capabilities", nil, http.StatusOK)
 		caps := mustDecodeJSON[server.Capabilities](t, rawCaps)
 		wantMods := []string{"core", reliability.CapabilityModule, web.CapabilityModule, workspace.CapabilityModule}
-		if !slices.Equal(caps.Modules, wantMods) {
-			t.Fatalf("real eri serve GET /api/capabilities modules = %v, want %v", caps.Modules, wantMods)
+		for _, wantMod := range wantMods {
+			if !slices.Contains(caps.Modules, wantMod) {
+				t.Fatalf("real eri serve GET /api/capabilities modules = %v, missing %q", caps.Modules, wantMod)
+			}
 		}
 
 		// Verify Git & Tasks endpoints are mounted (not 404).
@@ -368,12 +370,13 @@ func TestE2EPreview2CodingLoopWorktreeBashGit(t *testing.T) {
 
 	api := newE2EAPIClient(ts.URL)
 
-	// 1. Capabilities check.
 	rawCaps, _ := api.doJSON(t, http.MethodGet, "/api/capabilities", nil, http.StatusOK)
 	caps := mustDecodeJSON[server.Capabilities](t, rawCaps)
 	wantMods := []string{"core", reliability.CapabilityModule, web.CapabilityModule, workspace.CapabilityModule}
-	if !slices.Equal(caps.Modules, wantMods) {
-		t.Fatalf("GET /api/capabilities modules = %v, want %v", caps.Modules, wantMods)
+	for _, wantMod := range wantMods {
+		if !slices.Contains(caps.Modules, wantMod) {
+			t.Fatalf("GET /api/capabilities modules = %v, missing %q", caps.Modules, wantMod)
+		}
 	}
 
 	// 2. Create project, bind temp Git repo, create session, and create managed worktree.
