@@ -294,7 +294,7 @@ func TestAcceptance_A5_Slice2EKnowledge(t *testing.T) {
 
 		_, noProjActs := runToolTurn(t, srv, llm, srv.CreateSession(t, home.ModelRef), "try project memory without project", 1200, []harness.MockToolCall{
 			mkCall("call_mem_noproj", "read", jsonObj{"path": "memory://project/notes.md"}),
-		}, "Blocked: no project attached; use global memory.", "Confirmed projectless session error.")
+		}, "Blocked: no project attached; use global memory.")
 		lowNoProj := strings.ToLower(noProjActs[0].ResultContent)
 		if !noProjActs[0].ResultIsError || noProjActs[0].ResultMetadata["error_code"] == "capability_unavailable" || !strings.Contains(lowNoProj, "global") ||
 			!hasAnySubstr(lowNoProj, "no project", "without a project", "not attached", "not associated", "not bound", "unbound", "project_id", "requires a project", "project-scoped", "无归属", "未关联", "无项目", "没有项目") {
