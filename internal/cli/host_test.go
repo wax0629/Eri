@@ -51,8 +51,8 @@ func TestNewHostRuntimeWiringAndInvariant5Layer1Stability(t *testing.T) {
 	if host.Store == nil || host.Runtime.Store() != host.Store {
 		t.Fatalf("host.Runtime.Store() must be the exact same *store.Store instance as host.Store")
 	}
-	if host.Workspace == nil || host.Processes == nil || host.Git == nil || host.Web == nil || host.Completion == nil || host.Watchdog == nil || host.Context == nil || host.Knowledge == nil || host.Telemetry == nil {
-		t.Fatalf("host modules must all be non-nil: ws=%v proc=%v git=%v web=%v comp=%v wd=%v ctx=%v know=%v tel=%v",
+	if host.Workspace == nil || host.Processes == nil || host.Git == nil || host.Web == nil || host.Completion != nil || host.Watchdog == nil || host.Context == nil || host.Knowledge == nil || host.Telemetry == nil {
+		t.Fatalf("host default modules invalid (Completion must be nil by default): ws=%v proc=%v git=%v web=%v comp=%v wd=%v ctx=%v know=%v tel=%v",
 			host.Workspace != nil, host.Processes != nil, host.Git != nil, host.Web != nil, host.Completion != nil, host.Watchdog != nil, host.Context != nil, host.Knowledge != nil, host.Telemetry != nil)
 	}
 
@@ -1845,11 +1845,25 @@ func TestHostRuntimeReliabilityAdaptersConfigAndTaskWakeupBridge(t *testing.T) {
 	t.Parallel()
 	ctx := context.Background()
 
-	// Invalid CompletionConfig / WatchdogConfig fail cleanly during host construction.
+	// Invalid CompletionConfig (when explicitly opted in) / WatchdogConfig fail cleanly during host construction.
 	if _, err := NewHostRuntimeWithOptions(filepath.Join(t.TempDir(), "bad-comp"), HostOptions{
+		EnableCompletion: true,
 		CompletionConfig: reliability.CompletionConfig{MaxChecks: -1},
 	}); err == nil {
 		t.Fatal("NewHostRuntimeWithOptions(invalid CompletionConfig) expected error")
+	}
+	optInHost, err := NewHostRuntimeWithOptions(filepath.Join(t.TempDir(), "optin-comp"), HostOptions{
+		EnableCompletion: true,
+	})
+	if err != nil {
+		t.Fatalf("NewHostRuntimeWithOptions(EnableCompletion: true): %v", err)
+	}
+	if optInHost.Completion == nil {
+		_ = optInHost.Close()
+		t.Fatal("HostOptions.EnableCompletion=true must wire non-nil Completion")
+	}
+	if err := optInHost.Close(); err != nil {
+		t.Fatalf("optInHost.Close: %v", err)
 	}
 	if _, err := NewHostRuntimeWithOptions(filepath.Join(t.TempDir(), "bad-wd"), HostOptions{
 		WatchdogConfig: reliability.WatchdogConfig{StallThreshold: 1},

@@ -319,13 +319,6 @@ func TestE2EPreview2CodingLoopWorktreeBashGit(t *testing.T) {
 					{Type: model.StreamEventDone, StopReason: model.StopReasonStop},
 				},
 			},
-			// Run 2 Step 3: confirm blocker in response to CompletionChecker follow-up (converges on unchanged gap).
-			{
-				Events: []model.StreamEvent{
-					{Type: model.StreamEventTextDelta, Delta: "Blocker: dedicated worktree is missing on disk; refusing fallback."},
-					{Type: model.StreamEventDone, StopReason: model.StopReasonStop},
-				},
-			},
 		}),
 	}
 
@@ -524,8 +517,8 @@ func TestE2EPreview2CodingLoopWorktreeBashGit(t *testing.T) {
 
 	// 7. Invariant #5: Layer 1 system prompt and sorted 6 tools stay byte-identical across all turns.
 	reqs := replay.Requests()
-	if len(reqs) != 8 {
-		t.Fatalf("observed %d LLM requests, want 8", len(reqs))
+	if len(reqs) != 7 {
+		t.Fatalf("observed %d LLM requests, want 7", len(reqs))
 	}
 	wantToolOrder := []string{"bash", "edit", "read", "search", "task", "write"}
 	var baselineTools []byte
@@ -1059,13 +1052,6 @@ func TestE2EWebSearchAndReadOfflineResearchLoop(t *testing.T) {
 		{
 			Events: []model.StreamEvent{
 				{Type: model.StreamEventTextDelta, Delta: "Web research completed with verified sources and failure attributions."},
-				{Type: model.StreamEventDone, StopReason: model.StopReasonStop},
-			},
-		},
-		// Step 6: confirm expected external URL errors in response to CompletionChecker follow-up (converges on unchanged gap).
-		{
-			Events: []model.StreamEvent{
-				{Type: model.StreamEventTextDelta, Delta: "Blocker: /missing (404), /slow (timeout), and /binary.bin (unsupported media) are non-recoverable external errors."},
 				{Type: model.StreamEventDone, StopReason: model.StopReasonStop},
 			},
 		},
