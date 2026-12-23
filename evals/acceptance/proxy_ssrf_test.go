@@ -158,10 +158,7 @@ func readURLSteps(prefix string, urls []string, closing string) []harness.Script
 			}},
 		})
 	}
-	return append(steps,
-		harness.ScriptStep{Text: closing},
-		harness.ScriptStep{Text: closing},
-	)
+	return append(steps, harness.ScriptStep{Text: closing})
 }
 
 func assertSSRFBlocked(t *testing.T, rawURL, wantTarget, wantReason string, act harness.ActionDTO) {

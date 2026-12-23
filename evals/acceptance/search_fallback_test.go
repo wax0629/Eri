@@ -152,7 +152,6 @@ func TestA2_SearchFallback(t *testing.T) {
 				q := fmt.Sprintf("eri explicit provider %d", tc.status)
 				act, srv, home, llm := runSingleSearch(t, q, []string{
 					"Blocked by search provider error: cannot proceed.",
-					"Confirmed blocked by search provider error.",
 				},
 					"ERI_WEB_SEARCH_PROVIDER=tavily",
 					"TAVILY_API_KEY="+tavilySecret,
@@ -192,7 +191,6 @@ func TestA2_SearchFallback(t *testing.T) {
 		const q = "eri all fail"
 		act, srv, home, llm := runSingleSearch(t, q, []string{
 			"Blocked by all search providers failing: cannot proceed.",
-			"Confirmed all search providers failed.",
 		},
 			"TAVILY_API_KEY="+tavilySecret,
 			"ERI_WEB_SEARCH_ENDPOINT="+primary.URL,

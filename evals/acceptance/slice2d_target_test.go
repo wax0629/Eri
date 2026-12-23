@@ -179,7 +179,6 @@ func TestA4_SyntheticMsgAnd2D(t *testing.T) {
 			llm.Enqueue(
 				harness.ScriptStep{ToolCalls: []harness.MockToolCall{{ID: "call_missing_blob", Name: "read", Args: map[string]any{"path": "blob://" + act65537.ID}}}},
 				harness.ScriptStep{Text: "Blocked by missing local blob: cannot proceed."},
-				harness.ScriptStep{Text: "Confirmed local blob missing."},
 			)
 			_, missActs := srv.SendAndWaitRun(t, sessID, "read missing local blob", 20*time.Second)
 			if len(missActs) != 1 || !missActs[0].ResultIsError ||
@@ -217,7 +216,6 @@ func TestA4_SyntheticMsgAnd2D(t *testing.T) {
 				{ID: "call_fork_deny", Name: "read", Args: map[string]any{"path": "blob://" + postForkActs[0].ID}},
 			}},
 			harness.ScriptStep{Text: "Blocked by denied post-fork blob: cannot proceed."},
-			harness.ScriptStep{Text: "Confirmed post-fork blob denied."},
 		)
 		_, forkBlobActs := srv.SendAndWaitRun(t, forked.ID, "verify fork blob authorization", 20*time.Second)
 		if len(forkBlobActs) != 2 {

@@ -271,7 +271,7 @@ func TestAcceptance_A5_Slice2EKnowledge(t *testing.T) {
 
 		l1B1, actsB1 := runToolTurn(t, srv, llm, sessB1, "read project A notes from project B", 1400, []harness.MockToolCall{
 			mkCall("call_mem_cross_proj", "read", jsonObj{"path": "memory://project/notes.md"}),
-		}, "Blocked: notes.md not found in project B.", "Confirmed project B isolation.")
+		}, "Blocked: notes.md not found in project B.")
 		if !actsB1[0].ResultIsError || actsB1[0].ResultMetadata["error_code"] != "not_found" || strings.Contains(actsB1[0].ResultContent, "PROJ_A_NOTES_V1_CANARY") {
 			t.Errorf("project B cross-project read must fail with not_found and zero leak: %+v", actsB1[0])
 		}
@@ -399,7 +399,7 @@ func TestAcceptance_A5_Slice2EKnowledge(t *testing.T) {
 			mkCall("call_sec_w_auth", "write", jsonObj{"path": "memory://global/tool-auth.md", "content": "key=" + literalProviderKey}),
 			mkCall("call_sec_e_ghp", "edit", jsonObj{"path": "memory://global/env-guide.md", "old_text": "# Env Notes", "new_text": "gh=" + ghpSecret}),
 			mkCall("call_sec_e_auth", "edit", jsonObj{"path": "memory://global/tool-target.md", "old_text": "SAFE_TOOL_BASELINE_2E", "new_text": "key=" + literalProviderKey}),
-		}, "Blocked by secret detection.", "Confirmed secret writes rejected.")
+		}, "Blocked by secret detection.")
 		for i, probe := range []string{ghpSecret, "MIIEvQIBADANBgkqhkiG9w0", literalProviderKey, ghpSecret, literalProviderKey} {
 			act := actsSec[i]
 			if !act.ResultIsError || act.ResultMetadata["error_code"] != "secret_detected" || strings.Contains(act.ResultContent+act.ErrorMessage+act.ResultSummary, probe) {
@@ -476,7 +476,7 @@ func TestAcceptance_A5_Slice2EKnowledge(t *testing.T) {
 			mkCall("call_conf_missing", "write", jsonObj{"path": "memory://global/prefs.md", "content": "MODEL_NO_VER\n"}),
 			mkCall("call_conf_stale", "write", jsonObj{"path": "memory://global/prefs.md", "content": "MODEL_STALE_VER\n", "expected_version": r1.Version}),
 			mkCall("call_conf_edit_stale", "edit", jsonObj{"path": "memory://global/prefs.md", "old_text": "V2_PREFS_CONTENT", "new_text": "MODEL_STALE_EDIT", "expected_version": r1.Version}),
-		}, "Blocked by version conflict.", "Confirmed version conflict rejected.")
+		}, "Blocked by version conflict.")
 		for i, act := range confActs {
 			if !act.ResultIsError || act.ResultMetadata["error_code"] != "version_conflict" || act.ResultMetadata["current_version"] != r2.Version {
 				t.Errorf("tool conflict[%d] want error_code=version_conflict current_version=%q, got %+v", i, r2.Version, act)
