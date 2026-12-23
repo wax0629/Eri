@@ -269,3 +269,53 @@ func TestSyntheticMessageMetadataHelpers(t *testing.T) {
 		}
 	})
 }
+
+func TestContextExhaustedErrorFormatting(t *testing.T) {
+	t.Parallel()
+
+	cases := []struct {
+		name string
+		err  *core.ContextExhaustedError
+		want string
+	}{
+		{
+			name: "exceeds_hard_limit",
+			err:  &core.ContextExhaustedError{Reason: "compacted context still exceeds hard model input limit", EstimatedTokens: 280000, HardLimitTokens: 272000, Suggestion: "use /handoff"},
+			want: "context_exhausted: compacted context still exceeds hard model input limit; estimated=280000 tokens > limit=272000 tokens; use /handoff",
+		},
+		{
+			name: "equals_hard_limit",
+			err:  &core.ContextExhaustedError{Reason: "compaction failed 2 consecutive times", EstimatedTokens: 7488, HardLimitTokens: 7488},
+			want: "context_exhausted: compaction failed 2 consecutive times; estimated=7488 tokens, limit=7488 tokens",
+		},
+		{
+			name: "below_hard_limit_consecutive_failure",
+			err:  &core.ContextExhaustedError{Reason: "compaction failed 2 consecutive times (no net savings)", EstimatedTokens: 6667, HardLimitTokens: 7488, Suggestion: "use /handoff"},
+			want: "context_exhausted: compaction failed 2 consecutive times (no net savings); estimated=6667 tokens, limit=7488 tokens; use /handoff",
+		},
+		{
+			name: "estimated_only",
+			err:  &core.ContextExhaustedError{Reason: "window exhausted", EstimatedTokens: 9000},
+			want: "context_exhausted: window exhausted; estimated=9000 tokens",
+		},
+		{
+			name: "empty_fields",
+			err:  &core.ContextExhaustedError{Reason: "  ", HardLimitTokens: 7488, Suggestion: "\t"},
+			want: "context_exhausted",
+		},
+		{name: "nil_receiver", err: nil, want: "context_exhausted"},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			got := tc.err.Error()
+			if got != tc.want {
+				t.Fatalf("Error() = %q, want %q", got, tc.want)
+			}
+			if !core.IsContextExhaustedMessage(got) || !errors.Is(tc.err, core.ErrContextExhausted) {
+				t.Fatalf("Error() %q failed sentinel/prefix check", got)
+			}
+		})
+	}
+}

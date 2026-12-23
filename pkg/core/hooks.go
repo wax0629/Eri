@@ -116,8 +116,10 @@ func (e *ContextExhaustedError) Error() string {
 		parts = append(parts, r)
 	}
 	switch {
-	case e.EstimatedTokens > 0 && e.HardLimitTokens > 0:
+	case e.EstimatedTokens > 0 && e.HardLimitTokens > 0 && e.EstimatedTokens > e.HardLimitTokens:
 		parts = append(parts, fmt.Sprintf("estimated=%d tokens > limit=%d tokens", e.EstimatedTokens, e.HardLimitTokens))
+	case e.EstimatedTokens > 0 && e.HardLimitTokens > 0:
+		parts = append(parts, fmt.Sprintf("estimated=%d tokens, limit=%d tokens", e.EstimatedTokens, e.HardLimitTokens))
 	case e.EstimatedTokens > 0:
 		parts = append(parts, fmt.Sprintf("estimated=%d tokens", e.EstimatedTokens))
 	}
