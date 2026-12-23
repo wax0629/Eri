@@ -22,8 +22,8 @@ import { AppShell } from '../AppShell';
 import { TopBar } from '../TopBar';
 import {
   describeWorkspaceCapsule,
-  WorkspaceBindingContent,
   WorkspaceHeaderCapsule,
+  WorkspacePopoverBody,
 } from '../WorkspaceControls';
 import { ActionSlotDispatcher, GenericActionCard, TurnActionsList } from '../dialogue/ActionBlocks';
 import { DialogueView } from '../dialogue/DialogueView';
@@ -471,7 +471,7 @@ describe('Core Shell workspace UI & missing directory guidance (#7 §2.3 / U2 / 
       },
       <WorkspaceHeaderCapsule />
     );
-    expect(scratchCapsuleHtml).toContain('草稿目录');
+    expect(scratchCapsuleHtml).toContain('无目录');
     expect(scratchCapsuleHtml).toContain('eri-capsule-neutral');
     expect(scratchCapsuleHtml).toContain('data-workspace-state="scratch"');
 
@@ -575,7 +575,7 @@ describe('Core Shell workspace UI & missing directory guidance (#7 §2.3 / U2 / 
     });
   });
 
-  it('renders WorkspaceBindingContent for bind/switch/unbind with zero permission switches', () => {
+  it('renders WorkspacePopoverBody for bind/switch/unbind with zero permission switches', () => {
     const project: Project = {
       id: 'prj_1',
       name: 'Eri Core',
@@ -601,7 +601,7 @@ describe('Core Shell workspace UI & missing directory guidance (#7 §2.3 / U2 / 
       },
     };
     const html = renderToStaticMarkup(
-      <WorkspaceBindingContent
+      <WorkspacePopoverBody
         scope="project"
         canSwitchScope
         onScopeChange={vi.fn()}

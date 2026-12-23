@@ -1,19 +1,14 @@
-import {
-  useEffect,
-  useRef,
-  useState,
-  type FormEvent,
-} from 'react';
-import * as Dialog from '@radix-ui/react-dialog';
+import { useEffect, useRef, useState, type FormEvent, type ReactNode } from 'react';
+import * as Popover from '@radix-ui/react-popover';
 import {
   AlertTriangle,
+  ChevronDown,
   Folder,
   FolderGit2,
   FolderOpen,
   GitBranch,
   Trash2,
   Unlink2,
-  X,
 } from 'lucide-react';
 import type { WorkspaceStatus } from '../api/types';
 import {
@@ -31,77 +26,117 @@ import {
 } from '../types/eri';
 
 export function formatCompactPath(path: string | null | undefined): string {
-  if (!path) return '未绑定目录';
+  if (!path) return '无目录';
   const normalized = path.replace(/\\/g, '/');
   const worktreeIdx = normalized.indexOf('.worktrees/');
-  if (worktreeIdx !== -1) {
-    return normalized.slice(worktreeIdx);
-  }
+  if (worktreeIdx !== -1) return normalized.slice(worktreeIdx);
   const parts = normalized.split('/').filter(Boolean);
-  if (parts.length <= 2) return normalized;
-  return `…/${parts.slice(-2).join('/')}`;
+  return parts.length <= 2 ? normalized : `…/${parts.slice(-2).join('/')}`;
+}
+
+function getPathBasename(path: string | null | undefined): string {
+  if (!path) return '';
+  const parts = path.replace(/\\/g, '/').split('/').filter(Boolean);
+  return parts[parts.length - 1] ?? path;
+}
+
+function formatWorktreeBranch(gitStatus?: GitStatus): string {
+  if (!gitStatus) return 'Worktree';
+  if (gitStatus.branch) return gitStatus.branch;
+  if (gitStatus.detached && gitStatus.head_sha) return `HEAD@${gitStatus.head_sha.slice(0, 7)}`;
+  return 'Worktree';
 }
 
 export interface WorkspaceCapsuleDescriptor {
   visible: boolean;
   label: string;
+  branchBadge?: string;
   tooltip: string;
   tone: 'neutral' | 'warning';
-  kind: 'session' | 'project' | 'scratch' | 'missing' | 'unbound';
+  kind: 'worktree' | 'session' | 'project' | 'scratch' | 'missing' | 'unbound';
+  worktreeState: 'none' | 'clean' | 'dirty' | 'missing';
+  clean: boolean;
+  dirtyCount: number;
   defaultScope: 'project' | 'session';
 }
 
 export function describeWorkspaceCapsule(params: {
   status?: WorkspaceStatus;
+  projectRootPath?: string;
+  gitStatus?: GitStatus;
+  sessionId?: string;
+  knownManaged?: boolean;
   hasLiveSession: boolean;
   hasProject: boolean;
 }): WorkspaceCapsuleDescriptor {
-  const { status, hasLiveSession, hasProject } = params;
-  if (!hasLiveSession && !hasProject) {
-    return {
-      visible: false,
-      label: '',
-      tooltip: '',
-      tone: 'neutral',
-      kind: 'unbound',
-      defaultScope: 'session',
-    };
-  }
+  const { status, projectRootPath, gitStatus, sessionId, knownManaged, hasLiveSession, hasProject } = params;
+  const base = {
+    visible: true,
+    tone: 'neutral' as const,
+    worktreeState: 'none' as const,
+    clean: true,
+    dirtyCount: 0,
+  };
 
   if (status?.blocking_reason === 'dedicated_workspace_missing') {
-    const path = status.root_path || status.binding?.root_path || '';
+    const missingPath = status.root_path || status.binding?.root_path || '';
+    const isManaged = Boolean(
+      sessionId && (knownManaged || isLikelyManagedWorktreePath(missingPath, sessionId))
+    );
     return {
-      visible: true,
-      label: '专用目录缺失',
-      tooltip: path
-        ? `会话专用目录缺失：${path}（已拒绝回退，点击重绑或解绑）`
-        : '会话专用目录缺失（点击重绑或解绑）',
+      ...base,
+      label: isManaged ? 'Worktree 缺失' : '专用目录缺失',
+      tooltip: isManaged
+        ? `托管 Worktree 目录缺失${missingPath ? `：${missingPath}` : ''}（已拒绝回退主仓库，点击清理或重绑）`
+        : `会话专用目录缺失${missingPath ? `：${missingPath}` : ''}（已拒绝回退，点击重绑或解绑）`,
       tone: 'warning',
       kind: 'missing',
+      worktreeState: isManaged ? 'missing' : 'none',
       defaultScope: 'session',
     };
   }
 
   if (status?.blocking_reason === 'workspace_missing') {
-    const path = status.root_path || status.binding?.root_path || '';
+    const missingPath = status.root_path || status.binding?.root_path || '';
     return {
-      visible: true,
+      ...base,
       label: '项目目录缺失',
-      tooltip: path
-        ? `项目默认目录缺失：${path}（点击重新绑定）`
-        : '项目默认目录缺失（点击重新绑定）',
+      tooltip: `项目默认目录缺失${missingPath ? `：${missingPath}` : ''}（点击重新绑定）`,
       tone: 'warning',
       kind: 'missing',
       defaultScope: 'project',
     };
   }
 
+  if (status?.source === 'session' && status.dir_ready && gitStatus?.managed_worktree) {
+    const branchBadge = formatWorktreeBranch(gitStatus);
+    const dirtyCount = gitStatus.entries?.length ?? 0;
+    const clean = Boolean(gitStatus.clean);
+    const fullPath = status.root_path || gitStatus.root_path;
+    const repoCandidate =
+      projectRootPath || (gitStatus.repo_root && gitStatus.repo_root !== fullPath ? gitStatus.repo_root : '');
+    const repoName = getPathBasename(repoCandidate);
+    const slugOfBranch = branchBadge.replace(/[^a-zA-Z0-9_-]+/g, '-');
+    const showDistinctRepo = Boolean(repoName && repoName !== branchBadge && repoName !== slugOfBranch);
+    const stateNote = clean ? '工作区干净' : dirtyCount > 0 ? `${dirtyCount} 处未提交改动` : '存在未提交改动';
+    return {
+      ...base,
+      label: showDistinctRepo ? repoName : branchBadge,
+      branchBadge: showDistinctRepo ? branchBadge : undefined,
+      tooltip: `托管 Worktree · ${branchBadge} · ${stateNote}${fullPath ? ` · ${fullPath}` : ''}`,
+      kind: 'worktree',
+      worktreeState: clean ? 'clean' : 'dirty',
+      clean,
+      dirtyCount,
+      defaultScope: 'session',
+    };
+  }
+
   if (status?.source === 'session') {
     return {
-      visible: true,
+      ...base,
       label: formatCompactPath(status.root_path),
       tooltip: `会话专用目录 · ${status.root_path}`,
-      tone: 'neutral',
       kind: 'session',
       defaultScope: 'session',
     };
@@ -109,10 +144,9 @@ export function describeWorkspaceCapsule(params: {
 
   if (status?.source === 'project') {
     return {
-      visible: true,
+      ...base,
       label: formatCompactPath(status.root_path),
       tooltip: `项目默认目录 · ${status.root_path}`,
-      tone: 'neutral',
       kind: 'project',
       defaultScope: hasLiveSession ? 'session' : 'project',
     };
@@ -120,125 +154,24 @@ export function describeWorkspaceCapsule(params: {
 
   if (status?.source === 'scratch') {
     return {
-      visible: true,
-      label: '草稿目录',
+      ...base,
+      label: '无目录',
       tooltip: status.root_path
-        ? `会话自动草稿目录 · ${status.root_path}（点击绑定本地目录）`
-        : '会话自动草稿目录（点击绑定本地目录）',
-      tone: 'neutral',
+        ? `未绑定本地目录（当前使用临时草稿目录：${status.root_path}）`
+        : '未绑定本地目录（点击绑定工作目录）',
       kind: 'scratch',
       defaultScope: hasProject ? 'project' : 'session',
     };
   }
 
   return {
-    visible: true,
-    label: hasProject ? '绑定目录' : '草稿目录',
-    tooltip: hasProject ? '点击绑定项目默认目录' : '点击绑定会话本地目录',
-    tone: 'neutral',
+    ...base,
+    label: '无目录',
+    tooltip: hasProject ? '未绑定目录，点击绑定项目或会话目录' : '未绑定本地目录',
     kind: 'unbound',
     defaultScope: hasProject ? 'project' : 'session',
   };
 }
-
-export interface WorktreeCapsuleDescriptor {
-  visible: boolean;
-  mode: 'none' | 'active' | 'missing';
-  label: string;
-  tooltip: string;
-  tone: 'neutral' | 'warning';
-  clean: boolean;
-  dirtyCount: number;
-}
-
-export function describeWorktreeCapsule(params: {
-  hasWorkspaceModule: boolean;
-  sessionId?: string;
-  status?: WorkspaceStatus;
-  gitStatus?: GitStatus;
-  knownManaged?: boolean;
-}): WorktreeCapsuleDescriptor {
-  const { hasWorkspaceModule, sessionId, status, gitStatus, knownManaged } = params;
-  if (!hasWorkspaceModule || !sessionId || !status) {
-    return {
-      visible: false,
-      mode: 'none',
-      label: '',
-      tooltip: '',
-      tone: 'neutral',
-      clean: true,
-      dirtyCount: 0,
-    };
-  }
-
-  if (status.blocking_reason === 'dedicated_workspace_missing') {
-    const missingPath = status.root_path || status.binding?.root_path || '';
-    const isManaged = Boolean(
-      knownManaged || isLikelyManagedWorktreePath(missingPath, sessionId)
-    );
-    if (!isManaged) {
-      return {
-        visible: false,
-        mode: 'none',
-        label: '',
-        tooltip: '',
-        tone: 'neutral',
-        clean: true,
-        dirtyCount: 0,
-      };
-    }
-    return {
-      visible: true,
-      mode: 'missing',
-      label: 'Worktree 缺失',
-      tooltip: missingPath
-        ? `托管 Worktree 目录缺失：${missingPath}（已拒绝回退主仓库，点击清理或重绑）`
-        : '托管 Worktree 目录缺失（已拒绝回退主仓库，点击清理或重绑）',
-      tone: 'warning',
-      clean: true,
-      dirtyCount: 0,
-    };
-  }
-
-  if (status.source === 'session' && status.dir_ready && gitStatus?.managed_worktree) {
-    const branchLabel =
-      gitStatus.branch ||
-      (gitStatus.detached && gitStatus.head_sha
-        ? `HEAD@${gitStatus.head_sha.slice(0, 7)}`
-        : 'Worktree');
-    const dirtyCount = gitStatus.entries?.length ?? 0;
-    const clean = Boolean(gitStatus.clean);
-    const fullPath = status.root_path || gitStatus.root_path;
-    const stateNote = clean
-      ? '工作区干净'
-      : dirtyCount > 0
-        ? `${dirtyCount} 处未提交改动`
-        : '存在未提交改动';
-    return {
-      visible: true,
-      mode: 'active',
-      label: branchLabel,
-      tooltip: fullPath
-        ? `托管 Worktree · ${branchLabel} · ${stateNote} · ${fullPath}（点击管理或移除）`
-        : `托管 Worktree · ${branchLabel} · ${stateNote}（点击管理或移除）`,
-      tone: 'neutral',
-      clean,
-      dirtyCount,
-    };
-  }
-
-  return {
-    visible: false,
-    mode: 'none',
-    label: '',
-    tooltip: '',
-    tone: 'neutral',
-    clean: true,
-    dirtyCount: 0,
-  };
-}
-
-const EMPTY_GIT_STATUSES: Record<string, GitStatus> = {};
 
 interface LocalGitStatusCache {
   sessionId: string;
@@ -251,251 +184,18 @@ function matchGitStatusForRoot(
   expectedRootPath: string | undefined
 ): GitStatus | undefined {
   if (!gitStatus) return undefined;
-  if (!expectedRootPath) return gitStatus;
-  return gitStatus.root_path === expectedRootPath ? gitStatus : undefined;
-}
-
-export function WorkspaceHeaderCapsule() {
-  const {
-    runtimeCapabilities,
-    activeSession,
-    draftProjectId,
-    projectWorkspaces,
-    sessionWorkspaces,
-    sessionGitStatuses,
-    isManagedWorktreeSession,
-    openWorkspaceBinding,
-  } = useWorkbench();
-
-  const gitStatuses = sessionGitStatuses ?? EMPTY_GIT_STATUSES;
-
-  const hasWorkspaceModule = Boolean(
-    runtimeCapabilities?.modules?.includes('pkg/modules/workspace')
-  );
-  if (!hasWorkspaceModule) return null;
-
-  const hasLiveSession = Boolean(activeSession.id);
-  const effectiveProjectId = hasLiveSession
-    ? activeSession.projectId
-    : draftProjectId || activeSession.projectId;
-  const effectiveStatus = hasLiveSession
-    ? (sessionWorkspaces?.[activeSession.id] ?? activeSession.workspaceStatus)
-    : effectiveProjectId
-      ? (projectWorkspaces?.[effectiveProjectId] ?? activeSession.workspaceStatus)
-      : undefined;
-
-  const worktreeDesc = describeWorktreeCapsule({
-    hasWorkspaceModule,
-    sessionId: hasLiveSession ? activeSession.id : undefined,
-    status: effectiveStatus,
-    gitStatus: hasLiveSession
-      ? matchGitStatusForRoot(gitStatuses[activeSession.id], effectiveStatus?.root_path || undefined)
-      : undefined,
-    knownManaged: hasLiveSession
-      ? Boolean(isManagedWorktreeSession?.(activeSession.id))
-      : false,
-  });
-  if (worktreeDesc.visible) return null;
-
-  const desc = describeWorkspaceCapsule({
-    status: effectiveStatus,
-    hasLiveSession,
-    hasProject: Boolean(effectiveProjectId),
-  });
-  if (!desc.visible) return null;
-
-  const Icon =
-    desc.kind === 'missing'
-      ? AlertTriangle
-      : desc.kind === 'session'
-        ? FolderGit2
-        : desc.kind === 'project'
-          ? FolderOpen
-          : Folder;
-
-  const handleOpen = () => {
-    openWorkspaceBinding?.({
-      scope: desc.defaultScope,
-      projectId: effectiveProjectId || undefined,
-      sessionId: hasLiveSession ? activeSession.id : undefined,
-    });
-  };
-
-  return (
-    <button
-      type="button"
-      onClick={handleOpen}
-      data-testid="workspace-header-capsule"
-      data-workspace-state={desc.kind}
-      className={`eri-pressable inline-flex h-6 items-center gap-1.5 rounded-md px-2 text-[12px] shrink-0 ${
-        desc.tone === 'warning' ? 'eri-capsule-warning' : 'eri-capsule-neutral'
-      }`}
-      title={desc.tooltip}
-      aria-label={`工作目录：${desc.label}`}
-    >
-      <Icon size={12} className="shrink-0" />
-      <span className="max-w-[190px] truncate leading-none">{desc.label}</span>
-    </button>
-  );
-}
-
-export function WorktreeHeaderCapsule({
-  gitStatusOverride,
-}: {
-  gitStatusOverride?: GitStatus;
-} = {}) {
-  const {
-    runtimeCapabilities,
-    activeSession,
-    sessionWorkspaces,
-    sessionGitStatuses,
-    workspaceRevision,
-    openWorkspaceBinding,
-    isManagedWorktreeSession,
-    refreshSessionWorktreeStatus,
-  } = useWorkbench();
-
-  const [localGitCache, setLocalGitCache] = useState<LocalGitStatusCache | undefined>(undefined);
-
-  const hasWorkspaceModule = Boolean(
-    runtimeCapabilities?.modules?.includes('pkg/modules/workspace')
-  );
-  const sessionId = activeSession.id || '';
-  const effectiveStatus = sessionId
-    ? (sessionWorkspaces?.[sessionId] ?? activeSession.workspaceStatus)
-    : undefined;
-  const shouldInspectDedicated = Boolean(
-    !gitStatusOverride &&
-      hasWorkspaceModule &&
-      sessionId &&
-      effectiveStatus?.source === 'session' &&
-      effectiveStatus.dir_ready
-  );
-  const inspectRootPath = effectiveStatus?.root_path ?? '';
-  const contextGitStatus = sessionId
-    ? matchGitStatusForRoot(sessionGitStatuses?.[sessionId], inspectRootPath || undefined)
-    : undefined;
-  const matchedLocalGitStatus =
-    localGitCache &&
-    localGitCache.sessionId === sessionId &&
-    localGitCache.rootPath === inspectRootPath
-      ? localGitCache.status
-      : undefined;
-  const skipLocalGitFetch = !refreshSessionWorktreeStatus && contextGitStatus !== undefined;
-
-  useEffect(() => {
-    if (!shouldInspectDedicated || !sessionId) {
-      if (!refreshSessionWorktreeStatus) setLocalGitCache(undefined);
-      return;
-    }
-    if (refreshSessionWorktreeStatus) {
-      void refreshSessionWorktreeStatus(sessionId);
-      return;
-    }
-    if (skipLocalGitFetch) {
-      return;
-    }
-    const ac = new AbortController();
-    worktreeApi
-      .getSessionGitStatus(sessionId, ac.signal)
-      .then((res) => {
-        if (!ac.signal.aborted) {
-          setLocalGitCache({ sessionId, rootPath: inspectRootPath, status: res });
-        }
-      })
-      .catch(() => {
-        if (!ac.signal.aborted) setLocalGitCache(undefined);
-      });
-    return () => {
-      ac.abort();
-    };
-  }, [
-    shouldInspectDedicated,
-    sessionId,
-    inspectRootPath,
-    workspaceRevision,
-    skipLocalGitFetch,
-    refreshSessionWorktreeStatus,
-  ]);
-
-  const resolvedGitStatus =
-    gitStatusOverride ??
-    (refreshSessionWorktreeStatus ? contextGitStatus : (contextGitStatus ?? matchedLocalGitStatus));
-  const knownManaged = Boolean(
-    gitStatusOverride?.managed_worktree ||
-      (sessionId && isManagedWorktreeSession?.(sessionId))
-  );
-
-  const desc = describeWorktreeCapsule({
-    hasWorkspaceModule,
-    sessionId,
-    status: effectiveStatus,
-    gitStatus: resolvedGitStatus,
-    knownManaged,
-  });
-
-  if (!desc.visible) return null;
-
-  const isMissing = desc.mode === 'missing';
-  const Icon = isMissing ? AlertTriangle : GitBranch;
-
-  const handleOpen = () => {
-    openWorkspaceBinding?.({
-      scope: 'session',
-      projectId: activeSession.projectId || undefined,
-      sessionId: sessionId || undefined,
-    });
-  };
-
-  return (
-    <button
-      type="button"
-      onClick={handleOpen}
-      data-testid="worktree-header-capsule"
-      data-worktree-state={isMissing ? 'missing' : desc.clean ? 'clean' : 'dirty'}
-      className={`eri-pressable inline-flex h-6 items-center gap-1.5 rounded-md px-2 text-[12px] shrink-0 ${
-        desc.tone === 'warning' ? 'eri-capsule-warning' : 'eri-capsule-neutral'
-      }`}
-      title={desc.tooltip}
-      aria-label={
-        isMissing
-          ? `托管 Worktree：${desc.label}`
-          : `托管 Worktree 分支：${desc.label}${desc.clean ? '' : '（有未提交改动）'}`
-      }
-    >
-      <Icon size={12} className="shrink-0" />
-      <span
-        className={`max-w-[180px] truncate leading-none ${isMissing ? '' : 'font-mono'}`}
-      >
-        {desc.label}
-      </span>
-      {!isMissing && !desc.clean && (
-        <span
-          data-testid="worktree-dirty-dot"
-          className="h-1.5 w-1.5 rounded-full shrink-0"
-          style={{ backgroundColor: 'var(--status-warning-text)' }}
-          aria-hidden="true"
-        />
-      )}
-    </button>
-  );
+  return !expectedRootPath || gitStatus.root_path === expectedRootPath ? gitStatus : undefined;
 }
 
 function describeEffectiveSummary(
   status?: WorkspaceStatus,
   gitStatus?: GitStatus,
   isManagedMissing = false
-): {
-  badge: string;
-  path: string;
-  isWarning: boolean;
-} {
-  if (!status) {
-    return { badge: '未绑定', path: '尚未加载工作目录状态', isWarning: false };
-  }
+): { badge: string; path: string; isWarning: boolean } {
+  if (!status) return { badge: '未绑定', path: '尚未绑定本机目录', isWarning: false };
   if (status.blocking_reason === 'dedicated_workspace_missing') {
     return {
-      badge: isManagedMissing ? 'Worktree 目录缺失' : '专用目录缺失',
+      badge: isManagedMissing ? 'Worktree 缺失' : '专用目录缺失',
       path: status.root_path || status.binding?.root_path || '目录不存在',
       isWarning: true,
     };
@@ -508,34 +208,54 @@ function describeEffectiveSummary(
     };
   }
   if (status.source === 'session') {
-    if (status.dir_ready && gitStatus?.managed_worktree) {
-      const branchLabel =
-        gitStatus.branch ||
-        (gitStatus.detached && gitStatus.head_sha
-          ? `HEAD@${gitStatus.head_sha.slice(0, 7)}`
-          : '');
-      return {
-        badge: branchLabel ? `托管 Worktree · ${branchLabel}` : '托管 Worktree',
-        path: status.root_path,
-        isWarning: false,
-      };
-    }
-    return { badge: '会话专用目录', path: status.root_path, isWarning: false };
+    const badge =
+      status.dir_ready && gitStatus?.managed_worktree
+        ? `Worktree · ${formatWorktreeBranch(gitStatus)}`
+        : '会话专用目录';
+    return { badge, path: status.root_path, isWarning: false };
   }
   if (status.source === 'project') {
     return { badge: '项目默认目录', path: status.root_path, isWarning: false };
   }
   if (status.source === 'scratch') {
     return {
-      badge: '会话草稿目录（scratch）',
-      path: status.root_path,
+      badge: '未绑定 · 草稿目录',
+      path: status.root_path || '对话内文件操作将自动使用本机草稿目录',
       isWarning: false,
     };
   }
-  return { badge: '未绑定目录', path: '当前未配置本机目录', isWarning: false };
+  return { badge: '未绑定', path: '当前未配置本机目录', isWarning: false };
 }
 
-export interface WorkspaceBindingContentProps {
+function InlineBanner({
+  tone,
+  role = 'alert',
+  testId,
+  children,
+}: {
+  tone: 'warning' | 'danger';
+  role?: 'alert' | 'status';
+  testId?: string;
+  children: ReactNode;
+}) {
+  const prefix = tone === 'warning' ? 'warning' : 'danger';
+  return (
+    <div
+      data-testid={testId}
+      role={role}
+      className="rounded-md px-2.5 py-1.5 text-[12px]"
+      style={{
+        backgroundColor: `var(--status-${prefix}-bg)`,
+        border: `1px solid var(--status-${prefix}-border)`,
+        color: `var(--status-${prefix}-text)`,
+      }}
+    >
+      {children}
+    </div>
+  );
+}
+
+export interface WorkspacePopoverBodyProps {
   scope: 'project' | 'session';
   canSwitchScope: boolean;
   onScopeChange: (scope: 'project' | 'session') => void;
@@ -561,7 +281,7 @@ export interface WorkspaceBindingContentProps {
   onUnbind: () => void;
 }
 
-export function WorkspaceBindingContent({
+export function WorkspacePopoverBody({
   scope,
   canSwitchScope,
   onScopeChange,
@@ -585,61 +305,32 @@ export function WorkspaceBindingContent({
   error,
   onSubmitBind,
   onUnbind,
-}: WorkspaceBindingContentProps) {
+}: WorkspacePopoverBodyProps) {
   const isProjectScope = scope === 'project';
-  const currentStatus = isProjectScope ? projectStatus : sessionStatus;
   const hasExplicitBinding = isProjectScope
     ? Boolean(projectStatus?.bound)
     : Boolean(sessionStatus?.dedicated && sessionStatus?.bound);
-  const currentBoundPath = isProjectScope
-    ? (projectStatus?.bound ? projectStatus.root_path : '')
-    : (sessionStatus?.dedicated && sessionStatus?.bound ? sessionStatus.root_path : '');
   const isCurrentMissing = isProjectScope
     ? projectStatus?.blocking_reason === 'workspace_missing'
     : sessionStatus?.blocking_reason === 'dedicated_workspace_missing';
 
   const isManagedWorktreeActive = Boolean(
-    !isProjectScope &&
-      session &&
-      sessionStatus?.source === 'session' &&
-      sessionStatus.dir_ready &&
-      sessionGitStatus?.managed_worktree
+    session && sessionStatus?.source === 'session' && sessionStatus.dir_ready && sessionGitStatus?.managed_worktree
   );
   const showManagedMissingSection = Boolean(
-    !isProjectScope &&
-      session &&
-      sessionStatus?.blocking_reason === 'dedicated_workspace_missing' &&
-      isManagedWorktreeMissing
+    session && sessionStatus?.blocking_reason === 'dedicated_workspace_missing' && isManagedWorktreeMissing
   );
   const canCreateManagedWorktree = Boolean(
-    !isProjectScope &&
-      session &&
-      project &&
-      !sessionStatus?.dedicated &&
-      projectStatus?.bound &&
-      projectStatus.dir_ready &&
-      onCreateWorktree
+    session && project && !sessionStatus?.dedicated && projectStatus?.bound && projectStatus.dir_ready && onCreateWorktree
   );
-  const activeWorktreeBranch =
-    sessionGitStatus?.branch ||
-    (sessionGitStatus?.detached && sessionGitStatus.head_sha
-      ? `HEAD@${sessionGitStatus.head_sha.slice(0, 7)}`
-      : 'Worktree');
-  const dirtyEntryCount = sessionGitStatus?.entries?.length ?? 0;
+  const showWorktreeSection =
+    isManagedWorktreeActive || showManagedMissingSection || canCreateManagedWorktree;
 
+  const activeWorktreeBranch = formatWorktreeBranch(sessionGitStatus);
+  const dirtyEntryCount = sessionGitStatus?.entries?.length ?? 0;
   const effectiveSummary = session
     ? describeEffectiveSummary(sessionStatus, sessionGitStatus, isManagedWorktreeMissing)
     : describeEffectiveSummary(projectStatus);
-
-  const handleSubmit = (e: FormEvent) => {
-    e.preventDefault();
-    onSubmitBind();
-  };
-
-  const handleCreateWorktreeSubmit = (e: FormEvent) => {
-    e.preventDefault();
-    onCreateWorktree?.();
-  };
 
   const anyBusy = busy || worktreeBusy;
   const removeBtnRef = useRef<HTMLButtonElement | null>(null);
@@ -656,358 +347,102 @@ export function WorkspaceBindingContent({
     }
     if (wasDirtyConfirm && !worktreeDirtyConfirm && restoreFocusToRemoveRef.current) {
       restoreFocusToRemoveRef.current = false;
-      if (isManagedWorktreeActive) {
-        removeBtnRef.current?.focus();
-      }
+      if (isManagedWorktreeActive) removeBtnRef.current?.focus();
     }
   }, [worktreeDirtyConfirm, isManagedWorktreeActive]);
 
-  const handleCancelForceClick = () => {
-    restoreFocusToRemoveRef.current = true;
-    onCancelWorktreeForce?.();
-  };
+  if (!project && !session) {
+    return (
+      <div className="px-3.5 py-3 text-[12px] leading-relaxed" style={{ color: 'var(--text-muted)' }}>
+        发送首条消息或选择项目后，即可在此绑定本机工作目录或创建 Git Worktree。
+      </div>
+    );
+  }
 
   return (
     <div className="flex flex-col">
-      {/* 当前生效目录概览（单行 1px 细线分隔，零卡片套娃） */}
       <div
-        className="px-5 py-3 eri-hairline-b space-y-1"
+        className="px-3.5 py-2.5 eri-hairline-b space-y-1"
         style={{ backgroundColor: 'var(--bg-panel)' }}
         data-testid="workspace-effective-summary"
       >
-        <div className="flex items-center justify-between gap-2 text-[12px]">
-          <span style={{ color: 'var(--text-muted)' }}>
-            {session ? `当前会话生效目录 · ${session.title}` : `项目默认目录 · ${project?.name ?? ''}`}
+        <div className="flex items-center justify-between gap-2 text-[11.5px]">
+          <span className="truncate" style={{ color: 'var(--text-muted)' }}>
+            {session ? session.title : `项目 · ${project?.name ?? ''}`}
           </span>
           <span
             className="font-medium shrink-0"
-            style={{
-              color: effectiveSummary.isWarning
-                ? 'var(--status-warning-text)'
-                : 'var(--text-secondary)',
-            }}
+            style={{ color: effectiveSummary.isWarning ? 'var(--status-warning-text)' : 'var(--text-secondary)' }}
           >
             {effectiveSummary.badge}
           </span>
         </div>
         <div
-          className="font-mono text-[12px] break-all"
-          style={{ color: 'var(--text-primary)' }}
+          className="font-mono text-[11.5px] break-all"
+          style={{ color: effectiveSummary.isWarning ? 'var(--status-warning-text)' : 'var(--text-primary)' }}
         >
           {effectiveSummary.path}
         </div>
       </div>
 
-      {/* 作用域切换（仅当会话归属项目时显示，保持纯净下划线 Tab） */}
-      {canSwitchScope && (
-        <div
-          className="flex h-9 items-center gap-5 px-5 eri-hairline-b"
-          role="tablist"
-          aria-label="目录绑定层级"
-        >
-          <button
-            type="button"
-            role="tab"
-            aria-selected={scope === 'session'}
-            onClick={() => onScopeChange('session')}
-            className="eri-pressable eri-tab-item relative inline-flex h-full items-center text-[12.5px]"
+      <form
+        onSubmit={(e: FormEvent) => {
+          e.preventDefault();
+          onSubmitBind();
+        }}
+        className={`px-3.5 py-3 space-y-2.5 ${showWorktreeSection ? 'eri-hairline-b' : ''}`}
+      >
+        <div className="flex items-center justify-between gap-2">
+          <label
+            htmlFor="eri-workspace-root-path"
+            className="text-[12px] font-medium"
+            style={{ color: 'var(--text-primary)' }}
           >
-            <span>会话专用目录</span>
-            {scope === 'session' && (
-              <span
-                className="absolute bottom-0 left-0 right-0 h-[1.5px] rounded-full"
-                style={{ backgroundColor: 'var(--text-primary)' }}
-              />
-            )}
-          </button>
-          <button
-            type="button"
-            role="tab"
-            aria-selected={scope === 'project'}
-            onClick={() => onScopeChange('project')}
-            className="eri-pressable eri-tab-item relative inline-flex h-full items-center text-[12.5px]"
-          >
-            <span>项目默认目录</span>
-            {scope === 'project' && (
-              <span
-                className="absolute bottom-0 left-0 right-0 h-[1.5px] rounded-full"
-                style={{ backgroundColor: 'var(--text-primary)' }}
-              />
-            )}
-          </button>
-        </div>
-      )}
+            {isProjectScope ? `项目目录${project ? ` · ${project.name}` : ''}` : '工作目录'}
+          </label>
 
-      {/* 托管 Git Worktree 区域（仅在会话专用目录 Tab 且满足条件时展示，单层 1px 细线分隔） */}
-      {isManagedWorktreeActive && (
-        <div
-          className="px-5 py-3.5 eri-hairline-b space-y-2.5"
-          data-testid="worktree-active-section"
-        >
-          <div className="flex items-center justify-between gap-2">
-            <div className="flex items-center gap-1.5 text-[13px] font-medium" style={{ color: 'var(--text-primary)' }}>
-              <GitBranch size={14} style={{ color: 'var(--text-secondary)' }} />
-              <span>托管 Git Worktree</span>
-            </div>
-            <span
-              data-testid="worktree-active-branch"
-              className="font-mono text-[12px] truncate max-w-[240px]"
-              style={{ color: 'var(--text-secondary)' }}
-              title={activeWorktreeBranch}
-            >
-              {activeWorktreeBranch}
-            </span>
-          </div>
-
-          <p
-            className="text-[12px] leading-relaxed"
-            style={{
-              color: sessionGitStatus?.clean ? 'var(--text-muted)' : 'var(--status-warning-text)',
-            }}
-          >
-            {sessionGitStatus?.clean
-              ? '当前工作树干净；移除后将自动清理并恢复至项目默认目录。'
-              : dirtyEntryCount > 0
-                ? `检测到 ${dirtyEntryCount} 项未提交或未跟踪改动；常规移除会被安全拦截。`
-                : '检测到未提交或未跟踪改动；常规移除会被安全拦截。'}
-          </p>
-
-          {worktreeDirtyConfirm ? (
+          {canSwitchScope && (
             <div
-              data-testid="worktree-dirty-confirm"
-              role="alert"
-              className="rounded-lg px-3 py-2.5 space-y-2.5 text-[12.5px]"
-              style={{
-                backgroundColor: 'var(--status-warning-bg)',
-                border: '1px solid var(--status-warning-border)',
-                color: 'var(--status-warning-text)',
-              }}
+              className="inline-flex items-center rounded-md p-0.5"
+              style={{ backgroundColor: 'var(--bg-subtle)' }}
+              role="tablist"
+              aria-label="目录绑定层级"
             >
-              <div className="flex items-start gap-2">
-                <AlertTriangle size={14} className="mt-0.5 shrink-0" />
-                <span className="min-w-0 break-words">
-                  该托管 Worktree 存在未提交或未跟踪改动，强制移除将永久丢弃这些变更且不可恢复。确认强制清理吗？
-                </span>
-              </div>
-              <div className="flex items-center justify-end gap-2">
+              {(
+                [
+                  { id: 'session', label: '会话专用目录' },
+                  { id: 'project', label: '项目默认目录' },
+                ] as const
+              ).map((tab) => (
                 <button
-                  ref={cancelForceBtnRef}
+                  key={tab.id}
                   type="button"
-                  data-testid="worktree-force-cancel-btn"
-                  disabled={anyBusy}
-                  onClick={handleCancelForceClick}
-                  className="eri-pressable inline-flex h-7 items-center rounded-md px-2.5 text-[12px] text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+                  role="tab"
+                  aria-selected={scope === tab.id}
+                  onClick={() => onScopeChange(tab.id)}
+                  className="eri-pressable eri-segment-btn rounded px-2 py-0.5 text-[11.5px] font-medium"
                 >
-                  <span className="leading-none">取消</span>
+                  {tab.label}
                 </button>
-                <button
-                  type="button"
-                  data-testid="worktree-force-remove-btn"
-                  disabled={anyBusy}
-                  onClick={() => onRemoveWorktree?.(true)}
-                  className="eri-pressable eri-btn-danger-soft inline-flex h-7 items-center gap-1.5 rounded-md px-2.5 text-[12px] font-medium"
-                >
-                  <Trash2 size={12} />
-                  <span className="leading-none">
-                    {worktreeBusy ? '强制移除中...' : '确认强制移除'}
-                  </span>
-                </button>
-              </div>
-            </div>
-          ) : (
-            <div className="flex items-center justify-between gap-2">
-              <button
-                ref={removeBtnRef}
-                type="button"
-                data-testid="worktree-remove-btn"
-                disabled={anyBusy}
-                onClick={() => onRemoveWorktree?.(false)}
-                className="eri-pressable eri-text-action-danger inline-flex h-8 items-center gap-1.5 rounded-lg px-2.5 text-[12.5px]"
-              >
-                <Trash2 size={14} />
-                <span className="leading-none">
-                  {worktreeBusy ? '移除中...' : '移除 Worktree'}
-                </span>
-              </button>
+              ))}
             </div>
           )}
-
-          {worktreeError && !worktreeDirtyConfirm && (
-            <div
-              data-testid="worktree-error"
-              role="alert"
-              className="rounded-lg px-3 py-2 text-[12.5px]"
-              style={{
-                backgroundColor: 'var(--status-danger-bg)',
-                border: '1px solid var(--status-danger-border)',
-                color: 'var(--status-danger-text)',
-              }}
-            >
-              {worktreeError}
-            </div>
-          )}
-        </div>
-      )}
-
-      {showManagedMissingSection && (
-        <div
-          className="px-5 py-3.5 eri-hairline-b space-y-2.5"
-          data-testid="worktree-missing-section"
-        >
-          <div
-            data-testid="worktree-missing-warning"
-            className="flex items-start gap-2 rounded-lg px-3 py-2 text-[12.5px]"
-            style={{
-              backgroundColor: 'var(--status-warning-bg)',
-              border: '1px solid var(--status-warning-border)',
-              color: 'var(--status-warning-text)',
-            }}
-            role="status"
-          >
-            <AlertTriangle size={14} className="mt-0.5 shrink-0" />
-            <span className="min-w-0 break-words">
-              托管 Worktree 目录在本机缺失或已被外部删除，系统已拒绝静默回退到项目主仓库；请清理并解绑 Worktree，或在下方重新绑定有效目录。
-            </span>
-          </div>
-
-          {onRemoveWorktree && (
-            <div className="flex items-center gap-2">
-              <button
-                type="button"
-                data-testid="worktree-prune-remove-btn"
-                disabled={anyBusy}
-                onClick={() => onRemoveWorktree(false)}
-                className="eri-pressable eri-text-action-danger inline-flex h-8 items-center gap-1.5 rounded-lg px-2.5 text-[12.5px]"
-              >
-                <Trash2 size={14} />
-                <span className="leading-none">
-                  {worktreeBusy ? '清理中...' : '清理并解绑 Worktree'}
-                </span>
-              </button>
-            </div>
-          )}
-
-          {worktreeError && (
-            <div
-              data-testid="worktree-error"
-              role="alert"
-              className="rounded-lg px-3 py-2 text-[12.5px]"
-              style={{
-                backgroundColor: 'var(--status-danger-bg)',
-                border: '1px solid var(--status-danger-border)',
-                color: 'var(--status-danger-text)',
-              }}
-            >
-              {worktreeError}
-            </div>
-          )}
-        </div>
-      )}
-
-      {canCreateManagedWorktree && (
-        <form
-          onSubmit={handleCreateWorktreeSubmit}
-          className="px-5 py-3.5 eri-hairline-b space-y-2.5"
-          data-testid="worktree-create-section"
-        >
-          <div className="space-y-1">
-            <div className="flex items-center gap-1.5 text-[13px] font-medium" style={{ color: 'var(--text-primary)' }}>
-              <GitBranch size={14} style={{ color: 'var(--text-secondary)' }} />
-              <span>创建托管 Git Worktree</span>
-            </div>
-            <p className="text-[12px] leading-relaxed" style={{ color: 'var(--text-muted)' }}>
-              基于项目 Git 仓库为当前会话创建隔离分支与工作树，与主仓库互不干扰；分支名留空将由系统自动命名。
-            </p>
-          </div>
-
-          <div className="flex items-center gap-2">
-            <label htmlFor="eri-worktree-branch" className="sr-only">
-              Worktree 分支名（可选）
-            </label>
-            <input
-              id="eri-worktree-branch"
-              data-testid="worktree-branch-input"
-              type="text"
-              value={worktreeBranchDraft}
-              onChange={(e) => onWorktreeBranchDraftChange?.(e.target.value)}
-              placeholder="分支名（可选，留空自动生成）"
-              disabled={anyBusy}
-              autoComplete="off"
-              spellCheck={false}
-              className="eri-search-input h-8 flex-1 min-w-0 rounded-lg px-2.5 font-mono text-[12px] outline-none"
-            />
-            <button
-              type="submit"
-              data-testid="worktree-create-btn"
-              disabled={anyBusy}
-              className="eri-btn-primary inline-flex h-8 items-center gap-1.5 rounded-lg px-3 text-[12.5px] font-medium shrink-0"
-            >
-              <GitBranch size={14} />
-              <span className="leading-none">
-                {worktreeBusy ? '创建中...' : '创建 Worktree'}
-              </span>
-            </button>
-          </div>
-
-          {worktreeError && (
-            <div
-              data-testid="worktree-error"
-              role="alert"
-              className="rounded-lg px-3 py-2 text-[12.5px]"
-              style={{
-                backgroundColor: 'var(--status-danger-bg)',
-                border: '1px solid var(--status-danger-border)',
-                color: 'var(--status-danger-text)',
-              }}
-            >
-              {worktreeError}
-            </div>
-          )}
-        </form>
-      )}
-
-      {/* 绑定 / 切换 / 解绑表单 */}
-      <form onSubmit={handleSubmit} className="px-5 py-4 space-y-4">
-        <div className="space-y-1">
-          <div className="text-[13px] font-medium" style={{ color: 'var(--text-primary)' }}>
-            {isProjectScope
-              ? `项目默认目录${project ? ` · ${project.name}` : ''}`
-              : '手动绑定会话专用目录'}
-          </div>
-          <p className="text-[12px] leading-relaxed" style={{ color: 'var(--text-muted)' }}>
-            {isProjectScope
-              ? '该项目下未设置专用目录的会话将自动使用此路径；未绑定时自动走本机草稿目录（scratch）。'
-              : '仅对当前会话生效，优先于项目默认目录；若专用目录在磁盘缺失，系统不会静默回退。'}
-          </p>
         </div>
 
         {isCurrentMissing && !showManagedMissingSection && (
-          <div
-            className="flex items-start gap-2 rounded-lg px-3 py-2 text-[12.5px]"
-            style={{
-              backgroundColor: 'var(--status-warning-bg)',
-              border: '1px solid var(--status-warning-border)',
-              color: 'var(--status-warning-text)',
-            }}
-            role="status"
-          >
-            <AlertTriangle size={14} className="mt-0.5 shrink-0" />
-            <span className="min-w-0 break-words">
-              {isProjectScope
-                ? '已绑定的项目目录在磁盘缺失或不可访问，请重新输入有效路径，或解绑后改用草稿目录。'
-                : '会话专用目录在磁盘缺失或不可访问，系统已拒绝静默回退；请重绑到新路径，或解绑以恢复项目/草稿目录。'}
-            </span>
-          </div>
+          <InlineBanner tone="warning" role="status">
+            <div className="flex items-start gap-1.5">
+              <AlertTriangle size={12} className="mt-0.5 shrink-0" />
+              <span className="min-w-0 break-words">
+                {isProjectScope
+                  ? '项目目录在磁盘缺失，请重绑有效路径或解绑。'
+                  : '会话专用目录缺失（已拒绝静默回退），请重绑或解绑。'}
+              </span>
+            </div>
+          </InlineBanner>
         )}
 
-        <div className="space-y-1.5">
-          <label
-            htmlFor="eri-workspace-root-path"
-            className="block text-[12.5px] font-medium"
-            style={{ color: 'var(--text-secondary)' }}
-          >
-            本机绝对路径
-          </label>
+        <div className="flex items-center gap-1.5">
           <input
             id="eri-workspace-root-path"
             type="text"
@@ -1017,84 +452,233 @@ export function WorkspaceBindingContent({
             disabled={anyBusy}
             autoComplete="off"
             spellCheck={false}
-            className="eri-search-input h-9 w-full rounded-lg px-3 font-mono text-[12.5px] outline-none"
+            className="eri-search-input h-8 flex-1 min-w-0 rounded-md px-2.5 font-mono text-[12px] outline-none"
           />
-          {hasExplicitBinding && currentBoundPath && (
-            <div className="text-[11.5px] font-mono break-all" style={{ color: 'var(--text-muted)' }}>
-              当前绑定：{currentBoundPath}
-            </div>
-          )}
-          {!hasExplicitBinding && !isProjectScope && sessionStatus?.source === 'scratch' && (
-            <div className="text-[11.5px]" style={{ color: 'var(--text-muted)' }}>
-              当前会话正使用本机自动草稿目录，可随时绑定任意本机目录立即生效。
-            </div>
-          )}
-        </div>
-
-        {error && (
-          <div
-            role="alert"
-            className="rounded-lg px-3 py-2 text-[12.5px]"
-            style={{
-              backgroundColor: 'var(--status-danger-bg)',
-              border: '1px solid var(--status-danger-border)',
-              color: 'var(--status-danger-text)',
-            }}
-          >
-            {error}
-          </div>
-        )}
-
-        <div className="flex items-center justify-between gap-3 pt-1">
-          <div>
-            {hasExplicitBinding && (
-              <button
-                type="button"
-                disabled={anyBusy}
-                onClick={onUnbind}
-                className="eri-pressable eri-text-action-danger inline-flex h-8 items-center gap-1.5 rounded-lg px-2.5 text-[12.5px]"
-              >
-                <Unlink2 size={14} />
-                <span className="leading-none">
-                  {isProjectScope ? '解绑项目目录' : '解绑专用目录'}
-                </span>
-              </button>
-            )}
-          </div>
-
           <button
             type="submit"
             disabled={anyBusy || !pathDraft.trim()}
-            className="eri-btn-primary inline-flex h-8 items-center justify-center rounded-lg px-3.5 text-[12.5px] font-medium"
+            className="eri-btn-primary inline-flex h-8 shrink-0 items-center justify-center rounded-md px-2.5 text-[12px] font-medium"
           >
             <span className="leading-none">
               {busy ? '保存中...' : hasExplicitBinding ? '切换目录' : '绑定目录'}
             </span>
           </button>
         </div>
+
+        {error && <InlineBanner tone="danger">{error}</InlineBanner>}
+
+        {hasExplicitBinding && (
+          <div className="flex items-center justify-between gap-2 pt-0.5">
+            <span className="text-[11.5px]" style={{ color: 'var(--text-muted)' }}>
+              仅保存在本机，立即生效
+            </span>
+            <button
+              type="button"
+              disabled={anyBusy}
+              onClick={onUnbind}
+              className="eri-pressable eri-text-action-danger inline-flex h-6 items-center gap-1 rounded px-1.5 text-[11.5px]"
+            >
+              <Unlink2 size={12} />
+              <span className="leading-none">
+                {isProjectScope ? '解绑项目目录' : '解绑专用目录'}
+              </span>
+            </button>
+          </div>
+        )}
       </form>
 
-      <div
-        className="px-5 py-2.5 eri-hairline-t text-[11.5px]"
-        style={{ color: 'var(--text-muted)', backgroundColor: 'var(--bg-panel)' }}
-      >
-        目录绑定仅保存在本机，不随项目跨设备同步；绑定后立即生效。
-        {currentStatus?.source === 'project' && !isProjectScope && !hasExplicitBinding
-          ? ' 当前正沿用所属项目默认目录。'
-          : ''}
-      </div>
+      {isManagedWorktreeActive && (
+        <div className="px-3.5 py-3 space-y-2" data-testid="worktree-active-section">
+          <div className="flex items-center justify-between gap-2">
+            <div className="flex items-center gap-1.5 text-[12px] font-medium" style={{ color: 'var(--text-primary)' }}>
+              <GitBranch size={12} style={{ color: 'var(--text-secondary)' }} />
+              <span>Git Worktree</span>
+            </div>
+            <span
+              data-testid="worktree-active-branch"
+              className="font-mono text-[11.5px] truncate max-w-[200px]"
+              style={{ color: 'var(--text-secondary)' }}
+              title={activeWorktreeBranch}
+            >
+              {activeWorktreeBranch}
+            </span>
+          </div>
+
+          <div className="flex items-center justify-between gap-2">
+            <span
+              className="text-[11.5px]"
+              style={{ color: sessionGitStatus?.clean ? 'var(--text-muted)' : 'var(--status-warning-text)' }}
+            >
+              {sessionGitStatus?.clean
+                ? '工作区干净'
+                : dirtyEntryCount > 0
+                  ? `${dirtyEntryCount} 项未提交或未跟踪改动`
+                  : '存在未提交或未跟踪改动'}
+            </span>
+
+            {!worktreeDirtyConfirm && (
+              <button
+                ref={removeBtnRef}
+                type="button"
+                data-testid="worktree-remove-btn"
+                disabled={anyBusy}
+                onClick={() => onRemoveWorktree?.(false)}
+                className="eri-pressable eri-text-action-danger inline-flex h-6 items-center gap-1 rounded px-1.5 text-[11.5px] shrink-0"
+              >
+                <Trash2 size={12} />
+                <span className="leading-none">{worktreeBusy ? '移除中...' : '移除 Worktree'}</span>
+              </button>
+            )}
+          </div>
+
+          {worktreeDirtyConfirm && (
+            <InlineBanner tone="warning" testId="worktree-dirty-confirm">
+              <div className="space-y-2">
+                <div className="flex items-start gap-1.5">
+                  <AlertTriangle size={12} className="mt-0.5 shrink-0" />
+                  <span className="min-w-0 break-words">
+                    存在未提交或未跟踪改动，强制移除将永久丢弃这些变更。确认继续吗？
+                  </span>
+                </div>
+                <div className="flex items-center justify-end gap-1.5">
+                  <button
+                    ref={cancelForceBtnRef}
+                    type="button"
+                    data-testid="worktree-force-cancel-btn"
+                    disabled={anyBusy}
+                    onClick={() => {
+                      restoreFocusToRemoveRef.current = true;
+                      onCancelWorktreeForce?.();
+                    }}
+                    className="eri-pressable inline-flex h-6 items-center rounded px-2 text-[11.5px] text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+                  >
+                    <span className="leading-none">取消</span>
+                  </button>
+                  <button
+                    type="button"
+                    data-testid="worktree-force-remove-btn"
+                    disabled={anyBusy}
+                    onClick={() => onRemoveWorktree?.(true)}
+                    className="eri-pressable eri-btn-danger-soft inline-flex h-6 items-center gap-1 rounded px-2 text-[11.5px] font-medium"
+                  >
+                    <Trash2 size={12} />
+                    <span className="leading-none">{worktreeBusy ? '移除中...' : '确认强制移除'}</span>
+                  </button>
+                </div>
+              </div>
+            </InlineBanner>
+          )}
+
+          {worktreeError && !worktreeDirtyConfirm && (
+            <InlineBanner tone="danger" testId="worktree-error">
+              {worktreeError}
+            </InlineBanner>
+          )}
+        </div>
+      )}
+
+      {showManagedMissingSection && (
+        <div className="px-3.5 py-3 space-y-2" data-testid="worktree-missing-section">
+          <InlineBanner tone="warning" role="status" testId="worktree-missing-warning">
+            <div className="flex items-start gap-1.5">
+              <AlertTriangle size={12} className="mt-0.5 shrink-0" />
+              <span className="min-w-0 break-words">
+                托管 Worktree 目录已缺失，系统已拒绝静默回退到项目主仓库。
+              </span>
+            </div>
+          </InlineBanner>
+
+          {onRemoveWorktree && (
+            <button
+              type="button"
+              data-testid="worktree-prune-remove-btn"
+              disabled={anyBusy}
+              onClick={() => onRemoveWorktree(false)}
+              className="eri-pressable eri-text-action-danger inline-flex h-7 items-center gap-1.5 rounded-md px-2 text-[12px]"
+            >
+              <Trash2 size={12} />
+              <span className="leading-none">{worktreeBusy ? '清理中...' : '清理并解绑 Worktree'}</span>
+            </button>
+          )}
+
+          {worktreeError && (
+            <InlineBanner tone="danger" testId="worktree-error">
+              {worktreeError}
+            </InlineBanner>
+          )}
+        </div>
+      )}
+
+      {canCreateManagedWorktree && (
+        <form
+          onSubmit={(e: FormEvent) => {
+            e.preventDefault();
+            onCreateWorktree?.();
+          }}
+          className="px-3.5 py-3 space-y-2"
+          data-testid="worktree-create-section"
+        >
+          <div className="flex items-center gap-1.5 text-[12px] font-medium" style={{ color: 'var(--text-primary)' }}>
+            <GitBranch size={12} style={{ color: 'var(--text-secondary)' }} />
+            <span>Git Worktree 隔离</span>
+          </div>
+
+          <div className="flex items-center gap-1.5">
+            <label htmlFor="eri-worktree-branch" className="sr-only">
+              Worktree 分支名（可选）
+            </label>
+            <input
+              id="eri-worktree-branch"
+              data-testid="worktree-branch-input"
+              type="text"
+              value={worktreeBranchDraft}
+              onChange={(e) => onWorktreeBranchDraftChange?.(e.target.value)}
+              placeholder="分支名（留空自动生成）"
+              disabled={anyBusy}
+              autoComplete="off"
+              spellCheck={false}
+              className="eri-search-input h-8 flex-1 min-w-0 rounded-md px-2.5 font-mono text-[12px] outline-none"
+            />
+            <button
+              type="submit"
+              data-testid="worktree-create-btn"
+              disabled={anyBusy}
+              className="eri-pressable inline-flex h-8 shrink-0 items-center gap-1 rounded-md px-2.5 text-[12px] font-medium hover:bg-[var(--bg-hover)]"
+              style={{ border: '1px solid var(--border-default)', color: 'var(--text-primary)' }}
+            >
+              <GitBranch size={12} />
+              <span className="leading-none">{worktreeBusy ? '创建中...' : '新建 Worktree'}</span>
+            </button>
+          </div>
+
+          {worktreeError && (
+            <InlineBanner tone="danger" testId="worktree-error">
+              {worktreeError}
+            </InlineBanner>
+          )}
+        </form>
+      )}
     </div>
   );
 }
 
-export function WorkspaceBindingDialog() {
+export function WorkspaceHeaderCapsule({
+  gitStatusOverride,
+}: {
+  gitStatusOverride?: GitStatus;
+} = {}) {
   const {
+    runtimeCapabilities,
     projects,
     sessions,
     activeSession,
+    draftProjectId,
     projectWorkspaces,
     sessionWorkspaces,
+    sessionGitStatuses,
+    workspaceRevision,
     workspaceDialogTarget,
+    openWorkspaceBinding,
     closeWorkspaceBinding,
     bindProjectWorkspace,
     unbindProjectWorkspace,
@@ -1102,7 +686,6 @@ export function WorkspaceBindingDialog() {
     unbindSessionWorkspace,
     refreshSessionWorkspace,
     refreshActiveWorkspace,
-    sessionGitStatuses,
     isManagedWorktreeSession,
     refreshSessionWorktreeStatus,
     createSessionWorktree,
@@ -1110,23 +693,119 @@ export function WorkspaceBindingDialog() {
     notify,
   } = useWorkbench();
 
-  const open = Boolean(workspaceDialogTarget);
+  const hasWorkspaceModule = Boolean(
+    runtimeCapabilities?.modules?.includes('pkg/modules/workspace')
+  );
+
+  const [localTarget, setLocalTarget] = useState<WorkspaceBindingDialogTarget | null>(null);
+  const localNonceRef = useRef(0);
+  const isControlled = workspaceDialogTarget !== undefined;
+  const activeTarget: WorkspaceBindingDialogTarget | null = isControlled
+    ? workspaceDialogTarget
+    : localTarget;
+
+  const [localGitCache, setLocalGitCache] = useState<LocalGitStatusCache | undefined>(undefined);
   const contentRef = useRef<HTMLDivElement | null>(null);
 
-  const target: WorkspaceBindingDialogTarget | null = workspaceDialogTarget ?? null;
-  const rawSession = target?.sessionId
-    ? (sessions.find((s) => s.id === target.sessionId) ??
-      (activeSession.id === target.sessionId ? activeSession : undefined))
+  const resolveSessionGit = (sid: string, rootPath: string): GitStatus | undefined => {
+    if (!sid) return undefined;
+    const ctx = matchGitStatusForRoot(sessionGitStatuses?.[sid], rootPath || undefined);
+    if (refreshSessionWorktreeStatus) return ctx;
+    const cached =
+      localGitCache && localGitCache.sessionId === sid && localGitCache.rootPath === rootPath
+        ? localGitCache.status
+        : undefined;
+    return ctx ?? cached;
+  };
+
+  const hasLiveSession = Boolean(activeSession.id);
+  const activeSessionId = activeSession.id || '';
+  const effectiveProjectId = hasLiveSession
+    ? activeSession.projectId
+    : draftProjectId || activeSession.projectId;
+  const effectiveStatus = hasLiveSession
+    ? (sessionWorkspaces?.[activeSessionId] ?? activeSession.workspaceStatus)
+    : effectiveProjectId
+      ? (projectWorkspaces?.[effectiveProjectId] ?? activeSession.workspaceStatus)
+      : undefined;
+
+  const inspectRootPath = effectiveStatus?.root_path ?? '';
+  const shouldInspectDedicated = Boolean(
+    !gitStatusOverride &&
+      hasWorkspaceModule &&
+      activeSessionId &&
+      effectiveStatus?.source === 'session' &&
+      effectiveStatus.dir_ready
+  );
+  const skipLocalGitFetch =
+    !refreshSessionWorktreeStatus &&
+    matchGitStatusForRoot(sessionGitStatuses?.[activeSessionId], inspectRootPath || undefined) !== undefined;
+
+  useEffect(() => {
+    if (!shouldInspectDedicated || !activeSessionId) {
+      if (!refreshSessionWorktreeStatus) setLocalGitCache(undefined);
+      return;
+    }
+    if (refreshSessionWorktreeStatus) {
+      void refreshSessionWorktreeStatus(activeSessionId);
+      return;
+    }
+    if (skipLocalGitFetch) return;
+    const ac = new AbortController();
+    worktreeApi
+      .getSessionGitStatus(activeSessionId, ac.signal)
+      .then((res) => {
+        if (!ac.signal.aborted) {
+          setLocalGitCache({ sessionId: activeSessionId, rootPath: inspectRootPath, status: res });
+        }
+      })
+      .catch(() => {
+        if (!ac.signal.aborted) setLocalGitCache(undefined);
+      });
+    return () => ac.abort();
+  }, [
+    shouldInspectDedicated,
+    activeSessionId,
+    inspectRootPath,
+    workspaceRevision,
+    skipLocalGitFetch,
+    refreshSessionWorktreeStatus,
+  ]);
+
+  const activeGitStatus = gitStatusOverride ?? resolveSessionGit(activeSessionId, inspectRootPath);
+  const activeProjectRootPath = effectiveProjectId
+    ? (projectWorkspaces?.[effectiveProjectId]?.root_path ||
+      projects.find((p) => p.id === effectiveProjectId)?.workspaceStatus?.root_path ||
+      undefined)
     : undefined;
-  const projectId = target?.projectId || rawSession?.projectId || '';
-  const project = projectId ? projects.find((p) => p.id === projectId) : undefined;
-  const session =
-    rawSession && target?.projectId && rawSession.projectId !== target.projectId
+  const desc = describeWorkspaceCapsule({
+    status: effectiveStatus,
+    projectRootPath: activeProjectRootPath,
+    gitStatus: activeGitStatus,
+    sessionId: activeSessionId || undefined,
+    knownManaged: Boolean(
+      gitStatusOverride?.managed_worktree ||
+        (activeSessionId && isManagedWorktreeSession?.(activeSessionId))
+    ),
+    hasLiveSession,
+    hasProject: Boolean(effectiveProjectId),
+  });
+
+  const rawSession = activeTarget?.sessionId
+    ? (sessions.find((s) => s.id === activeTarget.sessionId) ??
+      (activeSession.id === activeTarget.sessionId ? activeSession : undefined))
+    : undefined;
+  const targetProjectId = activeTarget?.projectId || rawSession?.projectId || '';
+  const targetProject = targetProjectId ? projects.find((p) => p.id === targetProjectId) : undefined;
+  const targetSession =
+    rawSession && activeTarget?.projectId && rawSession.projectId !== activeTarget.projectId
       ? undefined
       : rawSession;
-  const canSwitchScope = Boolean(session && project && session.projectId === project.id);
+  const canSwitchScope = Boolean(
+    targetSession && targetProject && targetSession.projectId === targetProject.id
+  );
 
-  const [scope, setScope] = useState<'project' | 'session'>('project');
+  const [scope, setScope] = useState<'project' | 'session'>('session');
   const [pathDraft, setPathDraft] = useState('');
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -1134,87 +813,67 @@ export function WorkspaceBindingDialog() {
   const [worktreeBusy, setWorktreeBusy] = useState(false);
   const [worktreeError, setWorktreeError] = useState<string | null>(null);
   const [worktreeDirtyConfirm, setWorktreeDirtyConfirm] = useState(false);
-  const [localSessionGitCache, setLocalSessionGitCache] = useState<LocalGitStatusCache | undefined>(
-    undefined
-  );
 
-  const projectStatus = project ? projectWorkspaces?.[project.id] ?? project.workspaceStatus : undefined;
-  const sessionStatus = session ? sessionWorkspaces?.[session.id] ?? session.workspaceStatus : undefined;
-  const sessionRootPath = sessionStatus?.root_path ?? '';
-  const contextSessionGitStatus = session
-    ? matchGitStatusForRoot(sessionGitStatuses?.[session.id], sessionRootPath || undefined)
+  const targetProjectStatus = targetProject
+    ? (projectWorkspaces?.[targetProject.id] ?? targetProject.workspaceStatus)
     : undefined;
-  const matchedLocalSessionGitStatus =
-    session &&
-    localSessionGitCache &&
-    localSessionGitCache.sessionId === session.id &&
-    localSessionGitCache.rootPath === sessionRootPath
-      ? localSessionGitCache.status
-      : undefined;
-  const sessionGitStatus = session
-    ? (refreshSessionWorktreeStatus
-        ? contextSessionGitStatus
-        : (contextSessionGitStatus ?? matchedLocalSessionGitStatus))
+  const targetSessionStatus = targetSession
+    ? (sessionWorkspaces?.[targetSession.id] ?? targetSession.workspaceStatus)
     : undefined;
-  const isManagedWorktreeMissing = Boolean(
-    session &&
-      sessionStatus?.blocking_reason === 'dedicated_workspace_missing' &&
-      (isManagedWorktreeSession?.(session.id) ||
+  const targetSessionGitStatus = targetSession
+    ? resolveSessionGit(targetSession.id, targetSessionStatus?.root_path ?? '')
+    : undefined;
+  const isTargetManagedMissing = Boolean(
+    targetSession &&
+      targetSessionStatus?.blocking_reason === 'dedicated_workspace_missing' &&
+      (isManagedWorktreeSession?.(targetSession.id) ||
         isLikelyManagedWorktreePath(
-          sessionStatus.root_path || sessionStatus.binding?.root_path,
-          session.id
+          targetSessionStatus.root_path || targetSessionStatus.binding?.root_path,
+          targetSession.id
         ))
   );
 
   const latestInitRef = useRef({
-    target,
-    project,
-    session,
-    projectStatus,
-    sessionStatus,
+    target: activeTarget,
+    project: targetProject,
+    session: targetSession,
+    projectStatus: targetProjectStatus,
+    sessionStatus: targetSessionStatus,
     sessionGitStatuses,
     refreshSessionWorkspace,
     refreshSessionWorktreeStatus,
     refreshActiveWorkspace,
   });
   latestInitRef.current = {
-    target,
-    project,
-    session,
-    projectStatus,
-    sessionStatus,
+    target: activeTarget,
+    project: targetProject,
+    session: targetSession,
+    projectStatus: targetProjectStatus,
+    sessionStatus: targetSessionStatus,
     sessionGitStatuses,
     refreshSessionWorkspace,
     refreshSessionWorktreeStatus,
     refreshActiveWorkspace,
   };
 
-  const initKey = target
-    ? `${target.openNonce ?? 'open'}:${target.scope}:${target.projectId ?? ''}:${target.sessionId ?? ''}`
+  const initKey = activeTarget
+    ? `${activeTarget.openNonce ?? 'open'}:${activeTarget.scope}:${activeTarget.projectId ?? ''}:${activeTarget.sessionId ?? ''}`
     : null;
-  const dialogSessionTokenRef = useRef(0);
+  const popoverSessionTokenRef = useRef(0);
   const scopeRef = useRef(scope);
   scopeRef.current = scope;
 
+  // Only re-seed draft/scope when popover opens or retargets so SSE frames never clobber user input.
   useEffect(() => {
-    dialogSessionTokenRef.current += 1;
+    popoverSessionTokenRef.current += 1;
     if (!initKey) return;
-    const {
-      target: latestTarget,
-      project: latestProject,
-      session: latestSession,
-      projectStatus: latestProjectStatus,
-      sessionStatus: latestSessionStatus,
-      sessionGitStatuses: latestSessionGitStatuses,
-      refreshSessionWorkspace: latestRefreshSessionWorkspace,
-      refreshSessionWorktreeStatus: latestRefreshWorktree,
-      refreshActiveWorkspace: latestRefreshActive,
-    } = latestInitRef.current;
-    if (!latestTarget) return;
+    const latest = latestInitRef.current;
+    if (!latest.target) return;
+
     const initialScope: 'project' | 'session' =
-      latestTarget.scope === 'project' && latestProject
+      latest.target.scope === 'project' && latest.project
         ? 'project'
-        : latestSession
+        : latest.session
           ? 'session'
           : 'project';
     setScope(initialScope);
@@ -1224,132 +883,127 @@ export function WorkspaceBindingDialog() {
     setWorktreeError(null);
     setWorktreeDirtyConfirm(false);
     setWorktreeBusy(false);
-    const seedPath =
+    setPathDraft(
       initialScope === 'project'
-        ? (latestProjectStatus?.bound ? latestProjectStatus.root_path : '')
-        : (latestSessionStatus?.dedicated && latestSessionStatus?.bound
-            ? latestSessionStatus.root_path
-            : '');
-    setPathDraft(seedPath);
+        ? (latest.projectStatus?.bound ? latest.projectStatus.root_path : '')
+        : (latest.sessionStatus?.dedicated && latest.sessionStatus?.bound ? latest.sessionStatus.root_path : '')
+    );
 
     let canceled = false;
+    const ac = new AbortController();
     const refreshOnOpen = async () => {
-      if (!latestSession) return;
-      const refreshedStatus = latestRefreshSessionWorkspace
-        ? await latestRefreshSessionWorkspace(latestSession.id)
-        : await latestRefreshActive?.();
+      if (!latest.session) return;
+      const refreshed = latest.refreshSessionWorkspace
+        ? await latest.refreshSessionWorkspace(latest.session.id)
+        : await latest.refreshActiveWorkspace?.();
       if (canceled) return;
-      const nextStatus = refreshedStatus ?? latestSessionStatus;
+      const nextStatus = refreshed ?? latest.sessionStatus;
       if (nextStatus?.source === 'session' && nextStatus.dir_ready) {
-        if (latestRefreshWorktree) {
-          await latestRefreshWorktree(latestSession.id);
+        if (latest.refreshSessionWorktreeStatus) {
+          await latest.refreshSessionWorktreeStatus(latest.session.id);
         } else if (
-          matchGitStatusForRoot(
-            latestSessionGitStatuses?.[latestSession.id],
-            nextStatus.root_path || undefined
-          ) === undefined
+          matchGitStatusForRoot(latest.sessionGitStatuses?.[latest.session.id], nextStatus.root_path || undefined) === undefined
         ) {
           try {
-            const git = await worktreeApi.getSessionGitStatus(latestSession.id);
-            if (!canceled) {
-              setLocalSessionGitCache({
-                sessionId: latestSession.id,
-                rootPath: nextStatus.root_path || '',
-                status: git,
-              });
+            const git = await worktreeApi.getSessionGitStatus(latest.session.id, ac.signal);
+            if (!canceled && !ac.signal.aborted) {
+              setLocalGitCache({ sessionId: latest.session.id, rootPath: nextStatus.root_path || '', status: git });
             }
           } catch {
-            if (!canceled) setLocalSessionGitCache(undefined);
+            if (!canceled && !ac.signal.aborted) setLocalGitCache(undefined);
           }
         }
-      } else if (!latestRefreshWorktree) {
-        setLocalSessionGitCache(undefined);
+      } else if (!latest.refreshSessionWorktreeStatus) {
+        setLocalGitCache(undefined);
       }
     };
     void refreshOnOpen();
     return () => {
       canceled = true;
+      ac.abort();
     };
   }, [initKey]);
+
+  if (!hasWorkspaceModule) return null;
+
+  const closePopover = () => {
+    setLocalTarget(null);
+    closeWorkspaceBinding?.();
+  };
+
+  const handleOpenChange = (nextOpen: boolean) => {
+    if (!nextOpen) {
+      closePopover();
+      return;
+    }
+    const nextTarget: WorkspaceBindingDialogTarget = {
+      scope: desc.defaultScope,
+      projectId: effectiveProjectId || undefined,
+      sessionId: hasLiveSession ? activeSessionId : undefined,
+    };
+    if (isControlled && openWorkspaceBinding) {
+      openWorkspaceBinding(nextTarget);
+    } else {
+      setLocalTarget({ ...nextTarget, openNonce: ++localNonceRef.current });
+      openWorkspaceBinding?.(nextTarget);
+    }
+  };
 
   const handleScopeChange = (next: 'project' | 'session') => {
     setScope(next);
     setError(null);
     setWorktreeError(null);
     setWorktreeDirtyConfirm(false);
-    const seedPath =
+    setPathDraft(
       next === 'project'
-        ? (projectStatus?.bound ? projectStatus.root_path : '')
-        : (sessionStatus?.dedicated && sessionStatus?.bound ? sessionStatus.root_path : '');
-    setPathDraft(seedPath);
+        ? (targetProjectStatus?.bound ? targetProjectStatus.root_path : '')
+        : (targetSessionStatus?.dedicated && targetSessionStatus?.bound ? targetSessionStatus.root_path : '')
+    );
   };
 
   const handleCreateWorktree = async () => {
-    if (!session || worktreeBusy || busy) return;
-    const opToken = dialogSessionTokenRef.current;
+    if (!targetSession || worktreeBusy || busy) return;
+    const opToken = popoverSessionTokenRef.current;
     setWorktreeBusy(true);
     setWorktreeError(null);
     setWorktreeDirtyConfirm(false);
     const branch = worktreeBranchDraft.trim() || undefined;
     try {
       if (createSessionWorktree) {
-        const res = await createSessionWorktree(session.id, branch ? { branch } : {});
-        if (dialogSessionTokenRef.current !== opToken) return;
+        const res = await createSessionWorktree(targetSession.id, branch ? { branch } : {});
+        if (popoverSessionTokenRef.current !== opToken) return;
         if (!res.ok) {
           setWorktreeError(res.error ?? '创建托管 Worktree 失败');
           return;
         }
-        setWorktreeBranchDraft('');
-        closeWorkspaceBinding?.();
-        return;
+      } else {
+        const info = await worktreeApi.createSessionWorktree(targetSession.id, branch ? { branch } : {});
+        if (popoverSessionTokenRef.current !== opToken) return;
+        await refreshActiveWorkspace?.();
+        if (popoverSessionTokenRef.current !== opToken) return;
+        notify(`已创建托管 Worktree（${info.branch}）`);
       }
-      const info = await worktreeApi.createSessionWorktree(session.id, branch ? { branch } : {});
-      if (dialogSessionTokenRef.current !== opToken) return;
-      setLocalSessionGitCache({
-        sessionId: session.id,
-        rootPath: info.path,
-        status: {
-          session_id: session.id,
-          is_git_repo: true,
-          root_path: info.path,
-          repo_root: info.repo_root || info.path,
-          branch: info.branch,
-          head_sha: info.head_sha,
-          detached: false,
-          is_worktree: true,
-          managed_worktree: true,
-          ahead: 0,
-          behind: 0,
-          clean: true,
-          entries: [],
-        },
-      });
-      await refreshActiveWorkspace?.();
-      if (dialogSessionTokenRef.current !== opToken) return;
-      notify(`已创建托管 Worktree（${info.branch}）`);
       setWorktreeBranchDraft('');
-      closeWorkspaceBinding?.();
+      closePopover();
     } catch (err) {
-      if (dialogSessionTokenRef.current !== opToken) return;
+      if (popoverSessionTokenRef.current !== opToken) return;
       const msg = formatWorktreeError(err, '创建托管 Worktree 失败');
       setWorktreeError(msg);
       notify(msg);
     } finally {
-      if (dialogSessionTokenRef.current === opToken) {
-        setWorktreeBusy(false);
-      }
+      if (popoverSessionTokenRef.current === opToken) setWorktreeBusy(false);
     }
   };
 
   const handleRemoveWorktree = async (force = false) => {
-    if (!session || worktreeBusy || busy) return;
-    const opToken = dialogSessionTokenRef.current;
+    if (!targetSession || worktreeBusy || busy) return;
+    const opToken = popoverSessionTokenRef.current;
     setWorktreeBusy(true);
     setWorktreeError(null);
     try {
       if (removeSessionWorktree) {
-        const res = await removeSessionWorktree(session.id, { force });
-        if (dialogSessionTokenRef.current !== opToken) return;
+        const res = await removeSessionWorktree(targetSession.id, { force });
+        if (popoverSessionTokenRef.current !== opToken) return;
         if (!res.ok) {
           if (res.dirty) {
             setWorktreeDirtyConfirm(true);
@@ -1359,28 +1013,19 @@ export function WorkspaceBindingDialog() {
           setWorktreeError(res.error ?? '移除托管 Worktree 失败');
           return;
         }
-        setWorktreeDirtyConfirm(false);
-        setWorktreeBranchDraft('');
-        if (scopeRef.current === 'session') {
-          setPathDraft('');
-        }
-        return;
+      } else {
+        await worktreeApi.removeSessionWorktree(targetSession.id, { force });
+        if (popoverSessionTokenRef.current !== opToken) return;
+        setLocalGitCache(undefined);
+        await refreshActiveWorkspace?.();
+        if (popoverSessionTokenRef.current !== opToken) return;
+        notify(force ? '已强制移除托管 Worktree 并恢复默认目录' : '已移除托管 Worktree 并恢复默认目录');
       }
-      await worktreeApi.removeSessionWorktree(session.id, { force });
-      if (dialogSessionTokenRef.current !== opToken) return;
-      setLocalSessionGitCache(undefined);
       setWorktreeDirtyConfirm(false);
       setWorktreeBranchDraft('');
-      if (scopeRef.current === 'session') {
-        setPathDraft('');
-      }
-      await refreshActiveWorkspace?.();
-      if (dialogSessionTokenRef.current !== opToken) return;
-      notify(
-        force ? '已强制移除托管 Worktree 并恢复默认目录' : '已移除托管 Worktree 并恢复默认目录'
-      );
+      if (scopeRef.current === 'session') setPathDraft('');
     } catch (err) {
-      if (dialogSessionTokenRef.current !== opToken) return;
+      if (popoverSessionTokenRef.current !== opToken) return;
       if (isWorktreeErrorCode(err, 'worktree_dirty')) {
         setWorktreeDirtyConfirm(true);
         return;
@@ -1390,164 +1035,185 @@ export function WorkspaceBindingDialog() {
       setWorktreeError(msg);
       notify(msg);
     } finally {
-      if (dialogSessionTokenRef.current === opToken) {
-        setWorktreeBusy(false);
-      }
+      if (popoverSessionTokenRef.current === opToken) setWorktreeBusy(false);
     }
   };
 
   const handleSubmitBind = async () => {
     const trimmed = pathDraft.trim();
     if (!trimmed || busy || worktreeBusy) return;
-    const opToken = dialogSessionTokenRef.current;
+    const opToken = popoverSessionTokenRef.current;
     setBusy(true);
     setError(null);
     try {
-      if (scope === 'project' && project && bindProjectWorkspace) {
-        const res = await bindProjectWorkspace(project.id, trimmed);
-        if (dialogSessionTokenRef.current !== opToken) return;
-        if (res.error) {
-          setError(res.error);
-          return;
-        }
-        closeWorkspaceBinding?.();
+      const res =
+        scope === 'project' && targetProject && bindProjectWorkspace
+          ? await bindProjectWorkspace(targetProject.id, trimmed)
+          : scope === 'session' && targetSession && bindSessionWorkspace
+            ? await bindSessionWorkspace(targetSession.id, trimmed)
+            : null;
+      if (!res || popoverSessionTokenRef.current !== opToken) return;
+      if (res.error) {
+        setError(res.error);
         return;
       }
-      if (scope === 'session' && session && bindSessionWorkspace) {
-        const res = await bindSessionWorkspace(session.id, trimmed);
-        if (dialogSessionTokenRef.current !== opToken) return;
-        if (res.error) {
-          setError(res.error);
-          return;
-        }
-        closeWorkspaceBinding?.();
-      }
+      closePopover();
     } finally {
-      if (dialogSessionTokenRef.current === opToken) {
-        setBusy(false);
-      }
+      if (popoverSessionTokenRef.current === opToken) setBusy(false);
     }
   };
 
   const handleUnbind = async () => {
     if (busy || worktreeBusy) return;
-    const opToken = dialogSessionTokenRef.current;
+    const opToken = popoverSessionTokenRef.current;
     const targetScope = scope;
     setBusy(true);
     setError(null);
     try {
-      if (targetScope === 'project' && project && unbindProjectWorkspace) {
-        const res = await unbindProjectWorkspace(project.id);
-        if (dialogSessionTokenRef.current !== opToken) return;
-        if (!res.ok && res.error) {
-          setError(res.error);
-          return;
-        }
-        if (scopeRef.current === 'project') {
-          setPathDraft('');
-        }
+      const res =
+        targetScope === 'project' && targetProject && unbindProjectWorkspace
+          ? await unbindProjectWorkspace(targetProject.id)
+          : targetScope === 'session' && targetSession && unbindSessionWorkspace
+            ? await unbindSessionWorkspace(targetSession.id)
+            : null;
+      if (!res || popoverSessionTokenRef.current !== opToken) return;
+      if (!res.ok && res.error) {
+        setError(res.error);
         return;
       }
-      if (targetScope === 'session' && session && unbindSessionWorkspace) {
-        const res = await unbindSessionWorkspace(session.id);
-        if (dialogSessionTokenRef.current !== opToken) return;
-        if (!res.ok && res.error) {
-          setError(res.error);
-          return;
-        }
+      if (targetScope === 'session') {
         setWorktreeDirtyConfirm(false);
         setWorktreeError(null);
-        if (scopeRef.current === 'session') {
-          setPathDraft('');
-        }
       }
+      if (scopeRef.current === targetScope) setPathDraft('');
     } finally {
-      if (dialogSessionTokenRef.current === opToken) {
-        setBusy(false);
-      }
+      if (popoverSessionTokenRef.current === opToken) setBusy(false);
     }
   };
 
+  const Icon =
+    desc.kind === 'missing'
+      ? AlertTriangle
+      : desc.kind === 'worktree'
+        ? GitBranch
+        : desc.kind === 'session'
+          ? FolderGit2
+          : desc.kind === 'project'
+            ? FolderOpen
+            : Folder;
+  const isUnboundVisual = desc.kind === 'scratch' || desc.kind === 'unbound';
+
   return (
-    <Dialog.Root
-      open={open}
-      onOpenChange={(next) => {
-        if (!next) closeWorkspaceBinding?.();
-      }}
-    >
-      <Dialog.Portal>
-        <Dialog.Overlay
-          className="eri-dialog-overlay fixed inset-0 z-40"
-          style={{ backgroundColor: 'var(--bg-overlay)' }}
-        />
-        <Dialog.Content
+    <Popover.Root open={Boolean(activeTarget)} onOpenChange={handleOpenChange}>
+      <Popover.Trigger asChild>
+        <button
+          type="button"
+          data-testid="workspace-header-capsule"
+          data-workspace-state={desc.kind}
+          data-worktree-state={desc.worktreeState}
+          className={`eri-pressable inline-flex h-6 items-center gap-1.5 rounded-md px-2 text-[12px] shrink-0 ${
+            desc.tone === 'warning' ? 'eri-capsule-warning' : 'eri-capsule-neutral'
+          }`}
+          title={desc.tooltip}
+          aria-label={
+            desc.branchBadge
+              ? `工作目录：${desc.label}，分支 ${desc.branchBadge}${desc.clean ? '' : '（有未提交改动）'}`
+              : `工作目录：${desc.label}`
+          }
+        >
+          <Icon size={12} className="shrink-0" />
+          <span
+            className={`${desc.branchBadge ? 'max-w-[110px]' : 'max-w-[190px]'} truncate leading-none ${
+              desc.kind === 'project' ||
+              desc.kind === 'session' ||
+              (desc.kind === 'worktree' && !desc.branchBadge)
+                ? 'font-mono text-[11.5px]'
+                : ''
+            }`}
+            style={
+              isUnboundVisual
+                ? { color: 'var(--text-muted)' }
+                : desc.tone === 'neutral'
+                  ? { color: 'var(--text-primary)' }
+                  : undefined
+            }
+          >
+            {desc.label}
+          </span>
+
+          {desc.branchBadge && (
+            <>
+              <span style={{ color: 'var(--text-faint)' }} aria-hidden="true">
+                ·
+              </span>
+              <span
+                data-testid="workspace-branch-badge"
+                className="font-mono text-[11.5px] max-w-[130px] truncate leading-none"
+                style={{ color: 'var(--text-secondary)' }}
+              >
+                {desc.branchBadge}
+              </span>
+            </>
+          )}
+
+          {desc.worktreeState === 'dirty' && (
+            <span
+              data-testid="worktree-dirty-dot"
+              className="h-1.5 w-1.5 rounded-full shrink-0"
+              style={{ backgroundColor: 'var(--status-warning-text)' }}
+              aria-hidden="true"
+            />
+          )}
+
+          <ChevronDown
+            size={12}
+            className="eri-chevron eri-chevron-flip shrink-0"
+            style={{ color: desc.tone === 'warning' ? 'currentColor' : 'var(--text-muted)' }}
+          />
+        </button>
+      </Popover.Trigger>
+
+      <Popover.Portal>
+        <Popover.Content
           ref={contentRef}
           tabIndex={-1}
+          align="start"
+          sideOffset={6}
+          collisionPadding={12}
           onOpenAutoFocus={(e) => {
             e.preventDefault();
             contentRef.current?.focus();
           }}
-          className="eri-dialog-content fixed left-1/2 top-1/2 z-50 flex max-h-[88vh] w-[520px] max-w-[92vw] -translate-x-1/2 -translate-y-1/2 flex-col overflow-hidden rounded-xl focus:outline-none"
-          style={{
-            backgroundColor: 'var(--bg-elevated)',
-            border: '1px solid var(--border-default)',
-            boxShadow: 'var(--shadow-popover)',
-          }}
+          className="eri-popover-surface w-[368px] max-w-[92vw] max-h-[82vh] overflow-y-auto focus:outline-none"
+          aria-label="工作目录与 Worktree"
         >
-          <div className="flex shrink-0 items-center justify-between px-5 py-3 eri-hairline-b">
-            <div className="flex items-center gap-2">
-              <FolderOpen size={16} style={{ color: 'var(--text-secondary)' }} />
-              <Dialog.Title
-                className="text-[14px] font-medium tracking-[-0.012em]"
-                style={{ color: 'var(--text-primary)' }}
-              >
-                工作目录管理
-              </Dialog.Title>
-              <Dialog.Description className="sr-only">
-                查看、绑定、切换或解绑项目默认目录、会话专用目录与托管 Git Worktree
-              </Dialog.Description>
-            </div>
-            <Dialog.Close asChild>
-              <button
-                type="button"
-                className="eri-pressable-icon inline-flex h-7 w-7 items-center justify-center rounded-md hover:bg-[var(--bg-hover)]"
-                style={{ color: 'var(--text-muted)' }}
-                aria-label="关闭工作目录管理"
-              >
-                <X size={16} />
-              </button>
-            </Dialog.Close>
-          </div>
-
-          <div className="min-h-0 flex-1 overflow-y-auto">
-            <WorkspaceBindingContent
-              scope={scope}
-              canSwitchScope={canSwitchScope}
-              onScopeChange={handleScopeChange}
-              project={project}
-              session={session}
-              projectStatus={projectStatus}
-              sessionStatus={sessionStatus}
-              sessionGitStatus={sessionGitStatus}
-              isManagedWorktreeMissing={isManagedWorktreeMissing}
-              worktreeBranchDraft={worktreeBranchDraft}
-              onWorktreeBranchDraftChange={setWorktreeBranchDraft}
-              worktreeBusy={worktreeBusy}
-              worktreeError={worktreeError}
-              worktreeDirtyConfirm={worktreeDirtyConfirm}
-              onCreateWorktree={() => void handleCreateWorktree()}
-              onRemoveWorktree={(force) => void handleRemoveWorktree(Boolean(force))}
-              onCancelWorktreeForce={() => setWorktreeDirtyConfirm(false)}
-              pathDraft={pathDraft}
-              onPathDraftChange={setPathDraft}
-              busy={busy}
-              error={error}
-              onSubmitBind={() => void handleSubmitBind()}
-              onUnbind={() => void handleUnbind()}
-            />
-          </div>
-        </Dialog.Content>
-      </Dialog.Portal>
-    </Dialog.Root>
+          <WorkspacePopoverBody
+            scope={scope}
+            canSwitchScope={canSwitchScope}
+            onScopeChange={handleScopeChange}
+            project={targetProject}
+            session={targetSession}
+            projectStatus={targetProjectStatus}
+            sessionStatus={targetSessionStatus}
+            sessionGitStatus={targetSessionGitStatus}
+            isManagedWorktreeMissing={isTargetManagedMissing}
+            worktreeBranchDraft={worktreeBranchDraft}
+            onWorktreeBranchDraftChange={setWorktreeBranchDraft}
+            worktreeBusy={worktreeBusy}
+            worktreeError={worktreeError}
+            worktreeDirtyConfirm={worktreeDirtyConfirm}
+            onCreateWorktree={() => void handleCreateWorktree()}
+            onRemoveWorktree={(force) => void handleRemoveWorktree(Boolean(force))}
+            onCancelWorktreeForce={() => setWorktreeDirtyConfirm(false)}
+            pathDraft={pathDraft}
+            onPathDraftChange={setPathDraft}
+            busy={busy}
+            error={error}
+            onSubmitBind={() => void handleSubmitBind()}
+            onUnbind={() => void handleUnbind()}
+          />
+        </Popover.Content>
+      </Popover.Portal>
+    </Popover.Root>
   );
 }

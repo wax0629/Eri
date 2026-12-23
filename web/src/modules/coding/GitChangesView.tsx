@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import { File as PierreFile, MultiFileDiff } from '@pierre/diffs/react';
 import type { FileContents } from '@pierre/diffs';
 import {
@@ -83,6 +83,56 @@ function getGitBadgeColor(badge: string): string {
   }
 }
 
+function GitNotice({
+  testId,
+  dataAttrs,
+  icon,
+  title,
+  path,
+  pathTitle,
+  description,
+  actions,
+}: {
+  testId: string;
+  dataAttrs?: Record<string, string>;
+  icon?: ReactNode;
+  title?: string;
+  path?: string;
+  pathTitle?: string;
+  description: string;
+  actions?: ReactNode;
+}) {
+  return (
+    <div
+      data-testid={testId}
+      {...dataAttrs}
+      className="flex flex-1 flex-col items-center justify-center gap-3 px-6 text-center"
+    >
+      {icon}
+      <div className="space-y-1 max-w-[300px]">
+        {title && (
+          <div className="text-[13px] font-medium" style={{ color: 'var(--text-primary)' }}>
+            {title}
+          </div>
+        )}
+        {path && (
+          <div
+            className="font-mono text-[11.5px] break-all"
+            style={{ color: 'var(--text-muted)' }}
+            title={pathTitle}
+          >
+            {path}
+          </div>
+        )}
+        <p className="text-[12px] leading-relaxed" style={{ color: 'var(--text-muted)' }}>
+          {description}
+        </p>
+      </div>
+      {actions}
+    </div>
+  );
+}
+
 export function GitChangesView({
   browseTarget,
   theme,
@@ -144,7 +194,6 @@ export function GitChangesView({
   const isStatusFailureCurrent = statusFailure?.fetchKey === statusFetchKey;
   const status = isStatusForCurrentScope ? statusState.data : null;
 
-  /* 1. 拉取当前生效工作区的只读 Git 状态（绝不在 missing / unbound 态回退主仓） */
   const statusReqSeqRef = useRef(0);
   useEffect(() => {
     const reqSeq = ++statusReqSeqRef.current;
@@ -196,23 +245,12 @@ export function GitChangesView({
           }
           return;
         }
-        if (code === 'not_git_repo') {
+        if (code === 'not_git_repo' || code === 'git_unavailable') {
           setStatusState(null);
           setDiffState(null);
           setStatusLoading(false);
           setStatusFailure({
-            kind: 'not_git_repo',
-            message: formatGitErrorMessage(err, '读取 Git 状态失败'),
-            fetchKey: statusFetchKey,
-          });
-          return;
-        }
-        if (code === 'git_unavailable') {
-          setStatusState(null);
-          setDiffState(null);
-          setStatusLoading(false);
-          setStatusFailure({
-            kind: 'git_unavailable',
+            kind: code,
             message: formatGitErrorMessage(err, '读取 Git 状态失败'),
             fetchKey: statusFetchKey,
           });
@@ -236,7 +274,6 @@ export function GitChangesView({
     () => (status?.is_git_repo ? buildGitChangeGroups(status.entries ?? []) : []),
     [status],
   );
-
   const allItems = useMemo(() => groups.flatMap((group) => group.items), [groups]);
 
   const activeItem = useMemo(() => {
@@ -259,7 +296,6 @@ export function GitChangesView({
     diffState.itemKey === activeItemKey;
   const activeDiff = isDiffForActiveItem ? diffState.data : null;
 
-  /* 2. 按需拉取当前选中文件的只读 Diff（区分 staged=true/false，等待当前批次状态就绪防止竞态） */
   const diffReqSeqRef = useRef(0);
   const diffStateRef = useRef(diffState);
   diffStateRef.current = diffState;
@@ -282,9 +318,8 @@ export function GitChangesView({
         setDiffError(null);
         return;
       }
-      // If status refresh is still in flight, wait for it before fetching diff.
-      // If status refresh settled with a transient error, keep any already-loaded diff
-      // for the active item, but still allow fetching diffs when the user clicks another item.
+      // Wait while status refresh is in flight; on transient status error keep cached diff
+      // for the active item while allowing clicks on other items to fetch fresh diffs.
       const hasCachedDiffForActiveItem =
         diffStateRef.current !== null &&
         diffStateRef.current.scopeKey === statusScopeKey &&
@@ -448,7 +483,6 @@ export function GitChangesView({
     setManualRefreshNonce((n) => n + 1);
   };
 
-  /* 场景 A：专用 Worktree 或项目目录在磁盘缺失（严格守住 #5 §3.2 #3，绝不静默回退主仓） */
   if (
     browseTarget.kind === 'missing' ||
     statusFailure?.kind === 'dedicated_workspace_missing' ||
@@ -461,192 +495,158 @@ export function GitChangesView({
     const missingRootPath = browseTarget.kind === 'missing' ? browseTarget.rootPath : targetRootPath;
 
     return (
-      <div
-        data-testid="git-missing-workspace"
-        data-missing-reason={
-          isDedicatedMissing ? 'dedicated_workspace_missing' : 'workspace_missing'
+      <GitNotice
+        testId="git-missing-workspace"
+        dataAttrs={{
+          'data-missing-reason': isDedicatedMissing
+            ? 'dedicated_workspace_missing'
+            : 'workspace_missing',
+        }}
+        icon={<AlertTriangle size={16} style={{ color: 'var(--status-warning-text)' }} />}
+        title={isDedicatedMissing ? '会话专用目录在磁盘缺失' : '项目默认目录在磁盘缺失'}
+        path={missingRootPath || undefined}
+        description={
+          isDedicatedMissing
+            ? '已拒绝静默回退至项目主仓或默认目录，请重新绑定或解绑会话专用目录。'
+            : '请重新绑定有效的本机目录，或解绑后改用会话草稿目录。'
         }
-        className="flex flex-1 flex-col items-center justify-center gap-3 px-6 text-center"
-      >
-        <AlertTriangle size={16} style={{ color: 'var(--status-warning-text)' }} />
-        <div className="space-y-1 max-w-[300px]">
-          <div className="text-[13px] font-medium" style={{ color: 'var(--text-primary)' }}>
-            {isDedicatedMissing ? '会话专用目录在磁盘缺失' : '项目默认目录在磁盘缺失'}
-          </div>
-          {missingRootPath && (
-            <div
-              className="font-mono text-[11.5px] break-all"
-              style={{ color: 'var(--text-muted)' }}
+        actions={
+          onOpenBindDialog && (
+            <button
+              type="button"
+              onClick={() => onOpenBindDialog(isDedicatedMissing ? 'session' : 'project')}
+              className="eri-btn-primary inline-flex h-8 items-center rounded-lg px-3 text-[12.5px] font-medium"
             >
-              {missingRootPath}
-            </div>
-          )}
-          <p className="text-[12px] leading-relaxed" style={{ color: 'var(--text-muted)' }}>
-            {isDedicatedMissing
-              ? '已拒绝静默回退至项目主仓或默认目录，请重新绑定或解绑会话专用目录。'
-              : '请重新绑定有效的本机目录，或解绑后改用会话草稿目录。'}
-          </p>
-        </div>
-        {onOpenBindDialog && (
-          <button
-            type="button"
-            onClick={() => onOpenBindDialog(isDedicatedMissing ? 'session' : 'project')}
-            className="eri-btn-primary inline-flex h-8 items-center rounded-lg px-3 text-[12.5px] font-medium"
-          >
-            <span className="leading-none">
-              {isDedicatedMissing ? '重绑或解绑目录' : '重新绑定目录'}
-            </span>
-          </button>
-        )}
-      </div>
+              <span className="leading-none">
+                {isDedicatedMissing ? '重绑或解绑目录' : '重新绑定目录'}
+              </span>
+            </button>
+          )
+        }
+      />
     );
   }
 
-  /* 场景 B：尚未绑定目录 / 草稿会话尚未创建 */
   if (browseTarget.kind === 'unbound') {
     return (
-      <div
-        data-testid="git-unbound-workspace"
-        className="flex flex-1 flex-col items-center justify-center gap-3 px-6 text-center"
-      >
-        <Folder size={16} style={{ color: 'var(--text-muted)' }} />
-        <div className="space-y-1 max-w-[300px]">
-          <div className="text-[13px] font-medium" style={{ color: 'var(--text-primary)' }}>
-            {browseTarget.projectId ? '当前项目尚未绑定默认目录' : '当前会话尚未创建'}
-          </div>
-          <p className="text-[12px] leading-relaxed" style={{ color: 'var(--text-muted)' }}>
-            {browseTarget.projectId
-              ? '绑定包含 Git 仓库的本机目录后，可在此查看分支状态与文件 Diff。'
-              : '发送首条消息并绑定本地 Git 仓库后，可在此查看只读变更与 Diff。'}
-          </p>
-        </div>
-        {browseTarget.projectId && onOpenBindDialog && (
-          <button
-            type="button"
-            onClick={() => onOpenBindDialog('project')}
-            className="eri-btn-primary inline-flex h-8 items-center rounded-lg px-3 text-[12.5px] font-medium"
-          >
-            <span className="leading-none">绑定项目目录</span>
-          </button>
-        )}
-      </div>
+      <GitNotice
+        testId="git-unbound-workspace"
+        icon={<Folder size={16} style={{ color: 'var(--text-muted)' }} />}
+        title={browseTarget.projectId ? '当前项目尚未绑定默认目录' : '当前会话尚未创建'}
+        description={
+          browseTarget.projectId
+            ? '绑定包含 Git 仓库的本机目录后，可在此查看分支状态与文件 Diff。'
+            : '发送首条消息并绑定本地 Git 仓库后，可在此查看只读变更与 Diff。'
+        }
+        actions={
+          browseTarget.projectId &&
+          onOpenBindDialog && (
+            <button
+              type="button"
+              onClick={() => onOpenBindDialog('project')}
+              className="eri-btn-primary inline-flex h-8 items-center rounded-lg px-3 text-[12.5px] font-medium"
+            >
+              <span className="leading-none">绑定项目目录</span>
+            </button>
+          )
+        }
+      />
     );
   }
 
-  /* 场景 C：本机无可用 git（503 git_unavailable） */
   if (statusFailure?.kind === 'git_unavailable') {
     return (
-      <div
-        data-testid="git-unavailable"
-        className="flex flex-1 flex-col items-center justify-center gap-3 px-6 text-center"
-      >
-        <AlertTriangle size={16} style={{ color: 'var(--status-warning-text)' }} />
-        <div className="space-y-1 max-w-[300px]">
-          <div className="text-[13px] font-medium" style={{ color: 'var(--text-primary)' }}>
-            本机未检测到可用 git
-          </div>
-          <p className="text-[12px] leading-relaxed" style={{ color: 'var(--text-muted)' }}>
-            请确认系统 PATH 中已安装 git，然后点击重试。
-          </p>
-        </div>
-        <button
-          type="button"
-          onClick={triggerManualRefresh}
-          className="eri-text-action-accent inline-flex items-center gap-1.5 text-[12px] font-medium"
-        >
-          <RefreshCw size={12} />
-          <span className="leading-none">重新检测</span>
-        </button>
-      </div>
+      <GitNotice
+        testId="git-unavailable"
+        icon={<AlertTriangle size={16} style={{ color: 'var(--status-warning-text)' }} />}
+        title="本机未检测到可用 git"
+        description="请确认系统 PATH 中已安装 git，然后点击重试。"
+        actions={
+          <button
+            type="button"
+            onClick={triggerManualRefresh}
+            className="eri-text-action-accent inline-flex items-center gap-1.5 text-[12px] font-medium"
+          >
+            <RefreshCw size={12} />
+            <span className="leading-none">重新检测</span>
+          </button>
+        }
+      />
     );
   }
 
-  /* 场景 D：首次加载中 */
   if (statusLoading && !status && !statusFailure) {
     return <PanelEmpty>正在读取 Git 状态...</PanelEmpty>;
   }
 
-  /* 场景 E：当前目录非 Git 仓库（200 is_git_repo=false 或 422 not_git_repo）或处于 scratch 草稿目录 */
   if (statusFailure?.kind === 'not_git_repo' || (status && !status.is_git_repo)) {
     const isScratch = targetSource === 'scratch';
     const displayPath = status?.root_path || targetRootPath;
 
     return (
-      <div
-        data-testid="git-not-repo"
-        data-git-reason={isScratch ? 'scratch' : 'not_git_repo'}
-        className="flex flex-1 flex-col items-center justify-center gap-3 px-6 text-center"
-      >
-        {isScratch ? (
-          <Folder size={16} style={{ color: 'var(--text-muted)' }} />
-        ) : (
-          <GitBranch size={16} style={{ color: 'var(--text-muted)' }} />
-        )}
-        <div className="space-y-1 max-w-[300px]">
-          <div className="text-[13px] font-medium" style={{ color: 'var(--text-primary)' }}>
-            {isScratch ? '当前处于会话草稿目录（scratch）' : '当前目录不是 Git 仓库'}
-          </div>
-          {!isScratch && displayPath && (
-            <div
-              className="font-mono text-[11.5px] truncate"
-              style={{ color: 'var(--text-muted)' }}
-              title={displayPath}
-            >
-              {formatCompactPath(displayPath)}
-            </div>
-          )}
-          <p className="text-[12px] leading-relaxed" style={{ color: 'var(--text-muted)' }}>
-            {isScratch
-              ? '草稿目录默认未关联 Git 仓库；绑定项目目录或本地仓库后可查看只读变更与 Diff。'
-              : '仅对包含 .git 仓库的工作目录展示分支状态与只读 Diff 预览。'}
-          </p>
-        </div>
-        <div className="flex items-center gap-3">
-          {isScratch && onOpenBindDialog && (
+      <GitNotice
+        testId="git-not-repo"
+        dataAttrs={{ 'data-git-reason': isScratch ? 'scratch' : 'not_git_repo' }}
+        icon={
+          isScratch ? (
+            <Folder size={16} style={{ color: 'var(--text-muted)' }} />
+          ) : (
+            <GitBranch size={16} style={{ color: 'var(--text-muted)' }} />
+          )
+        }
+        title={isScratch ? '当前处于会话草稿目录（scratch）' : '当前目录不是 Git 仓库'}
+        path={!isScratch && displayPath ? formatCompactPath(displayPath) : undefined}
+        pathTitle={displayPath || undefined}
+        description={
+          isScratch
+            ? '草稿目录默认未关联 Git 仓库；绑定项目目录或本地仓库后可查看只读变更与 Diff。'
+            : '仅对包含 .git 仓库的工作目录展示分支状态与只读 Diff 预览。'
+        }
+        actions={
+          <div className="flex items-center gap-3">
+            {isScratch && onOpenBindDialog && (
+              <button
+                type="button"
+                onClick={() =>
+                  onOpenBindDialog(browseTarget.projectId ? 'project' : 'session')
+                }
+                className="eri-btn-primary inline-flex h-8 items-center rounded-lg px-3 text-[12.5px] font-medium"
+              >
+                <span className="leading-none">
+                  {browseTarget.projectId ? '绑定项目目录' : '绑定本地目录'}
+                </span>
+              </button>
+            )}
             <button
               type="button"
-              onClick={() =>
-                onOpenBindDialog(browseTarget.projectId ? 'project' : 'session')
-              }
-              className="eri-btn-primary inline-flex h-8 items-center rounded-lg px-3 text-[12.5px] font-medium"
+              onClick={triggerManualRefresh}
+              className="eri-text-action inline-flex items-center gap-1 text-[12px]"
             >
-              <span className="leading-none">
-                {browseTarget.projectId ? '绑定项目目录' : '绑定本地目录'}
-              </span>
+              <RefreshCw size={12} />
+              <span className="leading-none">刷新</span>
             </button>
-          )}
-          <button
-            type="button"
-            onClick={triggerManualRefresh}
-            className="eri-text-action inline-flex items-center gap-1 text-[12px]"
-          >
-            <RefreshCw size={12} />
-            <span className="leading-none">刷新</span>
-          </button>
-        </div>
-      </div>
+          </div>
+        }
+      />
     );
   }
 
-  /* 场景 F：其他接口异常 */
   if (statusFailure && !status) {
     return (
-      <div
-        data-testid="git-status-error"
-        className="flex flex-1 flex-col items-center justify-center gap-3 px-6 text-center"
-      >
-        <p className="text-[12.5px] max-w-[300px]" style={{ color: 'var(--text-muted)' }}>
-          {statusFailure.message}
-        </p>
-        <button
-          type="button"
-          onClick={triggerManualRefresh}
-          className="eri-text-action-accent inline-flex items-center gap-1 text-[12px] font-medium"
-        >
-          <RefreshCw size={12} />
-          <span className="leading-none">重试</span>
-        </button>
-      </div>
+      <GitNotice
+        testId="git-status-error"
+        description={statusFailure.message}
+        actions={
+          <button
+            type="button"
+            onClick={triggerManualRefresh}
+            className="eri-text-action-accent inline-flex items-center gap-1 text-[12px] font-medium"
+          >
+            <RefreshCw size={12} />
+            <span className="leading-none">重试</span>
+          </button>
+        }
+      />
     );
   }
 
@@ -660,22 +660,14 @@ export function GitChangesView({
   const totalChanges = allItems.length;
 
   return (
-    <div
-      data-testid="git-changes-view"
-      className="flex flex-1 min-h-0 flex-col overflow-hidden"
-    >
-      {/* Git 状态头部：当前分支名 + HEAD 简短 SHA + ahead/behind 概要 + 手动刷新 */}
+    <div data-testid="git-changes-view" className="flex flex-1 min-h-0 flex-col overflow-hidden">
       <div
         data-testid="git-status-header"
-        className="flex items-center justify-between gap-2 px-3 py-1.5 shrink-0 eri-hairline-b"
+        className="flex h-8 items-center justify-between gap-2 px-3 shrink-0 eri-hairline-b"
         style={{ backgroundColor: 'var(--bg-panel)' }}
       >
         <div className="flex items-center gap-2 min-w-0">
-          <GitBranch
-            size={12}
-            className="shrink-0"
-            style={{ color: 'var(--text-secondary)' }}
-          />
+          <GitBranch size={12} className="shrink-0" style={{ color: 'var(--text-secondary)' }} />
           <span
             data-testid="git-branch-name"
             className="font-mono text-[12px] font-medium truncate"
@@ -744,14 +736,12 @@ export function GitChangesView({
         </div>
       )}
 
-      {/* 工作区干净空态 */}
       {groups.length === 0 ? (
         <div data-testid="git-clean-state" className="flex flex-1 min-h-0">
           <PanelEmpty>工作区干净，暂无未提交变更</PanelEmpty>
         </div>
       ) : (
         <>
-          {/* 分组变更文件列表：Staged / Unstaged / Untracked */}
           <div
             data-testid="git-change-list"
             className="flex max-h-[204px] flex-col shrink-0 overflow-y-auto eri-hairline-b"
@@ -798,6 +788,7 @@ export function GitChangesView({
                       const tooltip = item.oldPath
                         ? `${item.oldPath} → ${item.path} (${item.badgeLabel})`
                         : `${item.path} (${item.badgeLabel})`;
+
                       return (
                         <button
                           key={item.key}
@@ -848,12 +839,11 @@ export function GitChangesView({
             })}
           </div>
 
-          {/* 选中文件的 Diff / 新文件预览区 */}
           {activeItem && (
             <div className="flex flex-1 min-h-0 flex-col overflow-hidden">
               <div
                 data-testid="git-diff-subheader"
-                className="flex items-center justify-between gap-2 px-3 py-1.5 shrink-0 eri-hairline-b"
+                className="flex h-8 items-center justify-between gap-2 px-3 shrink-0 eri-hairline-b"
                 style={{ backgroundColor: 'var(--bg-panel)' }}
               >
                 <div
@@ -864,10 +854,7 @@ export function GitChangesView({
                       : activeItem.path
                   }
                 >
-                  <span
-                    className="shrink-0 text-[11px]"
-                    style={{ color: 'var(--text-muted)' }}
-                  >
+                  <span className="shrink-0 text-[11px]" style={{ color: 'var(--text-muted)' }}>
                     {activeItem.group === 'staged'
                       ? 'Staged'
                       : activeItem.group === 'untracked'

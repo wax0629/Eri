@@ -9,7 +9,7 @@ import {
 } from 'lucide-react';
 import { useWorkbench } from '../types/eri';
 import { SidebarViewControls } from './packs/PackManager';
-import { WorkspaceHeaderCapsule, WorktreeHeaderCapsule } from './WorkspaceControls';
+import { WorkspaceHeaderCapsule } from './WorkspaceControls';
 
 interface TopBarProps {
   leftCollapsed: boolean;
@@ -158,7 +158,6 @@ export function TopBar({
         )}
 
         <WorkspaceHeaderCapsule />
-        <WorktreeHeaderCapsule />
 
         {sessionHeaderNodes.length > 0 && (
           <div className="flex items-center gap-2 shrink-0">

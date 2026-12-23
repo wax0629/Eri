@@ -12,6 +12,7 @@ import {
   Archive,
   ChevronRight,
   FolderOpen,
+  FolderPlus,
   MoreHorizontal,
   Pencil,
   Plus,
@@ -29,6 +30,52 @@ export interface LeftNavProps {
 }
 
 const UNASSIGNED_GROUP_KEY = '__unassigned__';
+
+interface InlineRenameInputProps {
+  value: string;
+  onChange: (value: string) => void;
+  onCommit: () => void;
+  onCancel: () => void;
+  ariaLabel: string;
+  placeholder?: string;
+  wrapperClassName: string;
+  inputClassName: string;
+}
+
+function InlineRenameInput({
+  value,
+  onChange,
+  onCommit,
+  onCancel,
+  ariaLabel,
+  placeholder,
+  wrapperClassName,
+  inputClassName,
+}: InlineRenameInputProps) {
+  return (
+    <div className={wrapperClassName}>
+      <input
+        type="text"
+        autoFocus
+        value={value}
+        onChange={(e) => onChange(e.target.value)}
+        onBlur={onCommit}
+        onKeyDown={(e: KeyboardEvent<HTMLInputElement>) => {
+          if (e.key === 'Enter' && !e.nativeEvent.isComposing) {
+            e.preventDefault();
+            onCommit();
+          } else if (e.key === 'Escape') {
+            e.preventDefault();
+            onCancel();
+          }
+        }}
+        placeholder={placeholder}
+        aria-label={ariaLabel}
+        className={`eri-search-input w-full focus:outline-none ${inputClassName}`}
+      />
+    </div>
+  );
+}
 
 export function LeftNav({
   collapsedProjects: controlledCollapsed,
@@ -74,7 +121,6 @@ export function LeftNav({
   const [busyAction, setBusyAction] = useState(false);
 
   const scrollContainerRef = useRef<HTMLDivElement | null>(null);
-
   const collapsedProjects = controlledCollapsed ?? localCollapsed;
   const animatedProjects = isOverlay ? {} : (controlledAnimated ?? localAnimated);
 
@@ -170,7 +216,7 @@ export function LeftNav({
       return (
         <span
           className="inline-block h-1.5 w-1.5 rounded-full shrink-0"
-          style={{ backgroundColor: 'var(--text-faint)' }}
+          style={{ backgroundColor: 'var(--text-muted)' }}
           title="会话后台队列已暂停"
         />
       );
@@ -185,26 +231,16 @@ export function LeftNav({
 
     if (isRenaming) {
       return (
-        <div key={session.id} className="pl-[32px] pr-[10px] py-[3px]">
-          <input
-            type="text"
-            autoFocus
-            value={renameSessionDraft}
-            onChange={(e) => setRenameSessionDraft(e.target.value)}
-            onBlur={() => void handleRenameSessionSubmit(session)}
-            onKeyDown={(e: KeyboardEvent<HTMLInputElement>) => {
-              if (e.key === 'Enter' && !e.nativeEvent.isComposing) {
-                e.preventDefault();
-                void handleRenameSessionSubmit(session);
-              } else if (e.key === 'Escape') {
-                e.preventDefault();
-                setRenamingSessionId(null);
-              }
-            }}
-            aria-label="重命名会话"
-            className="eri-search-input w-full rounded-md px-2 py-0.5 text-[13px] leading-snug focus:outline-none"
-          />
-        </div>
+        <InlineRenameInput
+          key={session.id}
+          value={renameSessionDraft}
+          onChange={setRenameSessionDraft}
+          onCommit={() => void handleRenameSessionSubmit(session)}
+          onCancel={() => setRenamingSessionId(null)}
+          ariaLabel="重命名会话"
+          wrapperClassName="pl-[32px] pr-[10px] py-[3px]"
+          inputClassName="rounded-md px-2 py-0.5 text-[13px] leading-snug"
+        />
       );
     }
 
@@ -229,9 +265,11 @@ export function LeftNav({
           >
             {session.title}
           </span>
-          <span className="flex items-center gap-1.5 shrink-0 group-hover:opacity-0 group-focus-within:opacity-0">
-            {dot}
-          </span>
+          {dot && (
+            <span className="flex items-center shrink-0 group-hover:opacity-0 group-focus-within:opacity-0">
+              {dot}
+            </span>
+          )}
         </button>
 
         {!isOverlay && (
@@ -298,7 +336,6 @@ export function LeftNav({
 
   const brandMarkSrc =
     theme === 'dark' ? '/brand/svg/eri-icon-macos.svg' : '/brand/svg/eri-mark.svg';
-
   const unassignedCollapsed = Boolean(collapsedProjects[UNASSIGNED_GROUP_KEY]);
 
   return (
@@ -307,31 +344,42 @@ export function LeftNav({
       style={{ backgroundColor: 'var(--bg-app)' }}
       aria-label="项目与会话导航"
     >
-      {/* 左上角纯肖像标识（72px × 72px，舒展顶部呼吸空间让下方操作区视觉平衡） */}
-      <div className="flex items-center px-[16px] pt-[24px] pb-[22px]">
+      <div className="flex items-center px-[16px] pt-[16px] pb-[12px]">
         <img
           src={brandMarkSrc}
           alt="Eri"
-          width={72}
-          height={72}
-          className="w-[72px] h-[72px] object-contain bg-transparent shrink-0"
+          width={48}
+          height={48}
+          className="w-[48px] h-[48px] object-contain bg-transparent shrink-0"
           draggable={false}
         />
       </div>
 
-      {/* 顶部单一主操作：新建会话（1px 边框 + 9px 内边距严格对齐 x=22px 图标轴线与 x=44px 文本轴线） */}
-      <div className="px-[12px] pb-[14px]">
+      {/* 1px border + px-[9px] aligns the icon at x=22px and label at x=44px */}
+      <div className="flex items-center gap-1.5 px-[12px] pb-[12px]">
         <button
           type="button"
           onClick={() => handleStartDraftSession('')}
-          className="eri-pressable eri-btn-new-chat flex h-9 w-full items-center gap-[8px] rounded-lg px-[9px] text-[13px] font-medium"
+          className="eri-pressable eri-btn-new-chat flex h-8 flex-1 min-w-0 items-center gap-[8px] rounded-lg px-[9px] text-[13px] font-medium"
         >
           <Plus size={14} className="shrink-0" style={{ color: 'var(--text-secondary)' }} />
-          <span className="leading-none">新建会话</span>
+          <span className="truncate leading-none">新建会话</span>
         </button>
+
+        {!isOverlay && createProject && (
+          <button
+            type="button"
+            onClick={() => setCreatingProject(true)}
+            className="eri-pressable-icon inline-flex h-8 w-8 shrink-0 items-center justify-center rounded-lg hover:bg-[var(--bg-hover)]"
+            style={{ color: 'var(--text-muted)' }}
+            title="新建项目"
+            aria-label="新建项目"
+          >
+            <FolderPlus size={14} />
+          </button>
+        )}
       </div>
 
-      {/* 单行纯净项目与会话树（项目文本 x=44px，会话文本严格对齐 x=44px，0.0px 偏差） */}
       <div
         ref={scrollContainerRef}
         onScroll={(e) => {
@@ -339,247 +387,196 @@ export function LeftNav({
             scrollTopRef.current = e.currentTarget.scrollTop;
           }
         }}
-        className="flex-1 overflow-y-auto px-[12px] py-1 space-y-3"
+        className="flex-1 overflow-y-auto px-[12px] py-1 space-y-3.5"
       >
-        <div className="space-y-1">
-          <div className="flex items-center justify-between pl-[10px] pr-[4px] py-[2px]">
-            <span
-              className="text-[11.5px] font-medium"
-              style={{ color: 'var(--text-muted)' }}
-            >
-              项目
-            </span>
-            {!isOverlay && createProject && (
-              <button
-                type="button"
-                onClick={() => setCreatingProject(true)}
-                className="eri-pressable-icon inline-flex h-6 w-6 items-center justify-center rounded-md hover:bg-[var(--bg-hover)]"
-                style={{ color: 'var(--text-muted)' }}
-                title="新建项目"
-                aria-label="新建项目"
-              >
-                <Plus size={14} />
-              </button>
-            )}
-          </div>
+        {!isOverlay && creatingProject && (
+          <InlineRenameInput
+            value={newProjectName}
+            onChange={setNewProjectName}
+            onCommit={() => void handleCreateProjectSubmit()}
+            onCancel={() => {
+              setCreatingProject(false);
+              setNewProjectName('');
+            }}
+            ariaLabel="新项目名称"
+            placeholder="输入项目名称，回车创建..."
+            wrapperClassName="px-[2px] pb-1"
+            inputClassName="rounded-lg px-2.5 py-1.5 text-[12.5px]"
+          />
+        )}
 
-          {!isOverlay && creatingProject && (
-            <div className="px-[2px] pb-1">
-              <input
-                type="text"
-                autoFocus
-                value={newProjectName}
-                onChange={(e) => setNewProjectName(e.target.value)}
-                onBlur={() => void handleCreateProjectSubmit()}
-                onKeyDown={(e: KeyboardEvent<HTMLInputElement>) => {
-                  if (e.key === 'Enter' && !e.nativeEvent.isComposing) {
-                    e.preventDefault();
-                    void handleCreateProjectSubmit();
-                  } else if (e.key === 'Escape') {
-                    e.preventDefault();
-                    setCreatingProject(false);
-                    setNewProjectName('');
-                  }
-                }}
-                placeholder="输入项目名称，回车创建..."
-                aria-label="新项目名称"
-                className="eri-search-input w-full rounded-lg px-2.5 py-1.5 text-[12.5px] focus:outline-none"
-              />
-            </div>
-          )}
+        {projects.map((project) => {
+          const isCollapsed = !!collapsedProjects[project.id];
+          const projectSessions = sessions.filter((s) => s.projectId === project.id);
+          const isRenaming = !isOverlay && renamingProjectId === project.id;
+          const projectWs = projectWorkspaces?.[project.id] ?? project.workspaceStatus;
+          const isProjectDirMissing = projectWs?.blocking_reason === 'workspace_missing';
 
-          {projects.length > 0 && (
-            <div className="space-y-3">
-              {projects.map((project) => {
-                const isCollapsed = !!collapsedProjects[project.id];
-                const projectSessions = sessions.filter((s) => s.projectId === project.id);
-                const isRenaming = !isOverlay && renamingProjectId === project.id;
-                const projectWs = projectWorkspaces?.[project.id] ?? project.workspaceStatus;
-                const isProjectDirMissing = projectWs?.blocking_reason === 'workspace_missing';
-
-                return (
-                  <div key={project.id} className="space-y-0.5">
-                    {isRenaming ? (
-                      <div className="pl-[32px] pr-[10px] py-[3px]">
-                        <input
-                          type="text"
-                          autoFocus
-                          value={renameProjectDraft}
-                          onChange={(e) => setRenameProjectDraft(e.target.value)}
-                          onBlur={() => void handleRenameProjectSubmit(project.id)}
-                          onKeyDown={(e: KeyboardEvent<HTMLInputElement>) => {
-                            if (e.key === 'Enter' && !e.nativeEvent.isComposing) {
-                              e.preventDefault();
-                              void handleRenameProjectSubmit(project.id);
-                            } else if (e.key === 'Escape') {
-                              e.preventDefault();
-                              setRenamingProjectId(null);
-                            }
-                          }}
-                          aria-label="重命名项目"
-                          className="eri-search-input w-full rounded-md px-2 py-0.5 text-[12.5px] focus:outline-none"
-                        />
-                      </div>
-                    ) : (
-                      <div className="group relative flex items-center rounded-lg hover:bg-[var(--bg-hover)]">
-                        <button
-                          type="button"
-                          onClick={() => toggleProject(project.id)}
-                          aria-expanded={!isCollapsed}
-                          className="eri-pressable flex min-w-0 flex-1 items-center gap-[8px] rounded-lg px-[10px] py-[6px] text-left group-hover:pr-[56px] group-focus-within:pr-[56px]"
-                        >
-                          <ChevronRight
-                            size={14}
-                            className="eri-chevron shrink-0"
-                            style={{
-                              color: 'var(--text-muted)',
-                              transform: isCollapsed ? 'rotate(0deg)' : 'rotate(90deg)',
-                            }}
-                          />
-                          <span
-                            className="truncate text-[12.5px] font-medium tracking-[0.005em] flex-1"
-                            style={{ color: 'var(--text-muted)' }}
-                            title={
-                              projectWs?.bound && projectWs.root_path
-                                ? `${project.name} · ${projectWs.root_path}`
-                                : project.name
-                            }
-                          >
-                            {project.name}
-                          </span>
-                          {isProjectDirMissing && (
-                            <AlertTriangle
-                              size={12}
-                              className="shrink-0 group-hover:opacity-0 group-focus-within:opacity-0"
-                              style={{ color: 'var(--status-warning-text)' }}
-                              aria-label="项目目录在磁盘缺失"
-                            />
-                          )}
-                        </button>
-
-                        {!isOverlay && (
-                          <div className="absolute right-[4px] top-1/2 flex -translate-y-1/2 items-center gap-0.5 opacity-0 transition-opacity group-hover:opacity-100 group-focus-within:opacity-100">
-                            <button
-                              type="button"
-                              onClick={() => handleStartDraftSession(project.id)}
-                              className="eri-pressable-icon inline-flex h-6 w-6 items-center justify-center rounded-md hover:bg-[var(--bg-subtle)]"
-                              style={{ color: 'var(--text-muted)' }}
-                              title={`在「${project.name}」中新建会话`}
-                              aria-label={`在 ${project.name} 中新建会话`}
-                            >
-                              <Plus size={14} />
-                            </button>
-
-                            <DropdownMenu.Root>
-                              <DropdownMenu.Trigger asChild>
-                                <button
-                                  type="button"
-                                  className="eri-pressable-icon inline-flex h-6 w-6 items-center justify-center rounded-md hover:bg-[var(--bg-subtle)]"
-                                  style={{ color: 'var(--text-muted)' }}
-                                  aria-label={`项目操作：${project.name}`}
-                                  title="项目操作"
-                                >
-                                  <MoreHorizontal size={14} />
-                                </button>
-                              </DropdownMenu.Trigger>
-
-                              <DropdownMenu.Portal>
-                                <DropdownMenu.Content
-                                  align="end"
-                                  sideOffset={4}
-                                  className="eri-popover-surface w-[132px] p-1 focus:outline-none"
-                                >
-                                  <DropdownMenu.Item
-                                    onSelect={() => handleStartDraftSession(project.id)}
-                                    className="flex cursor-pointer items-center gap-2 rounded-md px-2.5 py-1.5 text-[12.5px] outline-none hover:bg-[var(--bg-hover)] focus:bg-[var(--bg-hover)]"
-                                  >
-                                    <Plus size={14} style={{ color: 'var(--text-muted)' }} />
-                                    <span>新建会话</span>
-                                  </DropdownMenu.Item>
-
-                                  {hasWorkspaceModule && openWorkspaceBinding && (
-                                    <DropdownMenu.Item
-                                      onSelect={() =>
-                                        openWorkspaceBinding({
-                                          scope: 'project',
-                                          projectId: project.id,
-                                        })
-                                      }
-                                      className="flex cursor-pointer items-center gap-2 rounded-md px-2.5 py-1.5 text-[12.5px] outline-none hover:bg-[var(--bg-hover)] focus:bg-[var(--bg-hover)]"
-                                    >
-                                      <FolderOpen
-                                        size={14}
-                                        style={{ color: 'var(--text-muted)' }}
-                                      />
-                                      <span>工作目录</span>
-                                    </DropdownMenu.Item>
-                                  )}
-
-                                  {renameProject && (
-                                    <DropdownMenu.Item
-                                      onSelect={() => {
-                                        setRenamingProjectId(project.id);
-                                        setRenameProjectDraft(project.name);
-                                      }}
-                                      className="flex cursor-pointer items-center gap-2 rounded-md px-2.5 py-1.5 text-[12.5px] outline-none hover:bg-[var(--bg-hover)] focus:bg-[var(--bg-hover)]"
-                                    >
-                                      <Pencil size={14} style={{ color: 'var(--text-muted)' }} />
-                                      <span>重命名</span>
-                                    </DropdownMenu.Item>
-                                  )}
-
-                                  {deleteProject && (
-                                    <DropdownMenu.Item
-                                      onSelect={() => void deleteProject(project.id)}
-                                      className="flex cursor-pointer items-center gap-2 rounded-md px-2.5 py-1.5 text-[12.5px] outline-none hover:bg-[var(--bg-hover)] focus:bg-[var(--bg-hover)]"
-                                      style={{ color: 'var(--status-danger-text)' }}
-                                    >
-                                      <Trash2 size={14} />
-                                      <span>删除</span>
-                                    </DropdownMenu.Item>
-                                  )}
-                                </DropdownMenu.Content>
-                              </DropdownMenu.Portal>
-                            </DropdownMenu.Root>
-                          </div>
-                        )}
-                      </div>
+          return (
+            <div key={project.id} className="space-y-0.5">
+              {isRenaming ? (
+                <InlineRenameInput
+                  value={renameProjectDraft}
+                  onChange={setRenameProjectDraft}
+                  onCommit={() => void handleRenameProjectSubmit(project.id)}
+                  onCancel={() => setRenamingProjectId(null)}
+                  ariaLabel="重命名项目"
+                  wrapperClassName="pl-[32px] pr-[10px] py-[3px]"
+                  inputClassName="rounded-md px-2 py-0.5 text-[12.5px]"
+                />
+              ) : (
+                <div className="group relative flex items-center rounded-md hover:bg-[var(--bg-hover)]">
+                  <button
+                    type="button"
+                    onClick={() => toggleProject(project.id)}
+                    aria-expanded={!isCollapsed}
+                    className="eri-pressable flex min-w-0 flex-1 items-center gap-[8px] rounded-md px-[10px] py-[5px] text-left group-hover:pr-[56px] group-focus-within:pr-[56px]"
+                  >
+                    <ChevronRight
+                      size={14}
+                      className="eri-chevron shrink-0"
+                      style={{
+                        color: 'var(--text-muted)',
+                        transform: isCollapsed ? 'rotate(0deg)' : 'rotate(90deg)',
+                      }}
+                    />
+                    <span
+                      className="truncate text-[12.5px] font-medium tracking-[0.005em] flex-1"
+                      style={{ color: 'var(--text-muted)' }}
+                      title={
+                        projectWs?.bound && projectWs.root_path
+                          ? `${project.name} · ${projectWs.root_path}`
+                          : project.name
+                      }
+                    >
+                      {project.name}
+                    </span>
+                    {isProjectDirMissing && (
+                      <AlertTriangle
+                        size={12}
+                        className="shrink-0 group-hover:opacity-0 group-focus-within:opacity-0"
+                        style={{ color: 'var(--status-warning-text)' }}
+                        aria-label="项目目录在磁盘缺失"
+                      />
                     )}
+                  </button>
 
-                    {!isCollapsed && (
-                      <div
-                        className={`${
-                          animatedProjects[project.id] ? 'eri-disclosure-enter ' : ''
-                        }space-y-0.5 pt-0.5`}
+                  {!isOverlay && (
+                    <div className="absolute right-[4px] top-1/2 flex -translate-y-1/2 items-center gap-0.5 opacity-0 transition-opacity group-hover:opacity-100 group-focus-within:opacity-100">
+                      <button
+                        type="button"
+                        onClick={() => handleStartDraftSession(project.id)}
+                        className="eri-pressable-icon inline-flex h-6 w-6 items-center justify-center rounded-md hover:bg-[var(--bg-subtle)]"
+                        style={{ color: 'var(--text-muted)' }}
+                        title={`在「${project.name}」中新建会话`}
+                        aria-label={`在 ${project.name} 中新建会话`}
                       >
-                        {projectSessions.length === 0 ? (
-                          <div
-                            className="pl-[32px] pr-[10px] py-[4px] text-[12px]"
-                            style={{ color: 'var(--text-muted)' }}
-                          >
-                            暂无会话
-                          </div>
-                        ) : (
-                          projectSessions.map(renderSessionRow)
-                        )}
-                      </div>
-                    )}
-                  </div>
-                );
-              })}
-            </div>
-          )}
-        </div>
+                        <Plus size={14} />
+                      </button>
 
-        {/* 未归属项目的独立会话分组（保持相同 x=22px / x=44px 轴线） */}
+                      <DropdownMenu.Root>
+                        <DropdownMenu.Trigger asChild>
+                          <button
+                            type="button"
+                            className="eri-pressable-icon inline-flex h-6 w-6 items-center justify-center rounded-md hover:bg-[var(--bg-subtle)]"
+                            style={{ color: 'var(--text-muted)' }}
+                            aria-label={`项目操作：${project.name}`}
+                            title="项目操作"
+                          >
+                            <MoreHorizontal size={14} />
+                          </button>
+                        </DropdownMenu.Trigger>
+
+                        <DropdownMenu.Portal>
+                          <DropdownMenu.Content
+                            align="end"
+                            sideOffset={4}
+                            className="eri-popover-surface w-[132px] p-1 focus:outline-none"
+                          >
+                            <DropdownMenu.Item
+                              onSelect={() => handleStartDraftSession(project.id)}
+                              className="flex cursor-pointer items-center gap-2 rounded-md px-2.5 py-1.5 text-[12.5px] outline-none hover:bg-[var(--bg-hover)] focus:bg-[var(--bg-hover)]"
+                            >
+                              <Plus size={14} style={{ color: 'var(--text-muted)' }} />
+                              <span>新建会话</span>
+                            </DropdownMenu.Item>
+
+                            {hasWorkspaceModule && openWorkspaceBinding && (
+                              <DropdownMenu.Item
+                                onSelect={() =>
+                                  openWorkspaceBinding({
+                                    scope: 'project',
+                                    projectId: project.id,
+                                  })
+                                }
+                                className="flex cursor-pointer items-center gap-2 rounded-md px-2.5 py-1.5 text-[12.5px] outline-none hover:bg-[var(--bg-hover)] focus:bg-[var(--bg-hover)]"
+                              >
+                                <FolderOpen size={14} style={{ color: 'var(--text-muted)' }} />
+                                <span>工作目录</span>
+                              </DropdownMenu.Item>
+                            )}
+
+                            {renameProject && (
+                              <DropdownMenu.Item
+                                onSelect={() => {
+                                  setRenamingProjectId(project.id);
+                                  setRenameProjectDraft(project.name);
+                                }}
+                                className="flex cursor-pointer items-center gap-2 rounded-md px-2.5 py-1.5 text-[12.5px] outline-none hover:bg-[var(--bg-hover)] focus:bg-[var(--bg-hover)]"
+                              >
+                                <Pencil size={14} style={{ color: 'var(--text-muted)' }} />
+                                <span>重命名</span>
+                              </DropdownMenu.Item>
+                            )}
+
+                            {deleteProject && (
+                              <DropdownMenu.Item
+                                onSelect={() => void deleteProject(project.id)}
+                                className="flex cursor-pointer items-center gap-2 rounded-md px-2.5 py-1.5 text-[12.5px] outline-none hover:bg-[var(--bg-hover)] focus:bg-[var(--bg-hover)]"
+                                style={{ color: 'var(--status-danger-text)' }}
+                              >
+                                <Trash2 size={14} />
+                                <span>删除</span>
+                              </DropdownMenu.Item>
+                            )}
+                          </DropdownMenu.Content>
+                        </DropdownMenu.Portal>
+                      </DropdownMenu.Root>
+                    </div>
+                  )}
+                </div>
+              )}
+
+              {!isCollapsed && (
+                <div
+                  className={`${
+                    animatedProjects[project.id] ? 'eri-disclosure-enter ' : ''
+                  }space-y-0.5 pt-0.5`}
+                >
+                  {projectSessions.length === 0 ? (
+                    <div
+                      className="pl-[32px] pr-[10px] py-[4px] text-[12px]"
+                      style={{ color: 'var(--text-muted)' }}
+                    >
+                      暂无会话
+                    </div>
+                  ) : (
+                    projectSessions.map(renderSessionRow)
+                  )}
+                </div>
+              )}
+            </div>
+          );
+        })}
+
         {unassignedSessions.length > 0 && (
           <div className="space-y-0.5">
-            <div className="group relative flex items-center rounded-lg hover:bg-[var(--bg-hover)]">
+            <div className="group relative flex items-center rounded-md hover:bg-[var(--bg-hover)]">
               <button
                 type="button"
                 onClick={() => toggleProject(UNASSIGNED_GROUP_KEY)}
                 aria-expanded={!unassignedCollapsed}
-                className="eri-pressable flex min-w-0 flex-1 items-center gap-[8px] rounded-lg px-[10px] py-[6px] text-left group-hover:pr-[32px] group-focus-within:pr-[32px]"
+                className="eri-pressable flex min-w-0 flex-1 items-center gap-[8px] rounded-md px-[10px] py-[5px] text-left group-hover:pr-[32px] group-focus-within:pr-[32px]"
               >
                 <ChevronRight
                   size={14}
@@ -626,16 +623,12 @@ export function LeftNav({
         )}
 
         {projects.length === 0 && unassignedSessions.length === 0 && !creatingProject && (
-          <div
-            className="px-[10px] py-1 text-[12.5px]"
-            style={{ color: 'var(--text-muted)' }}
-          >
+          <div className="px-[10px] py-1 text-[12.5px]" style={{ color: 'var(--text-muted)' }}>
             暂无会话
           </div>
         )}
       </div>
 
-      {/* 底部工作台设置（共享同一 x=22px 图标轴线与 x=44px 文本轴线） */}
       <div className="px-[12px] py-[10px] eri-hairline-t flex items-center">
         <button
           type="button"

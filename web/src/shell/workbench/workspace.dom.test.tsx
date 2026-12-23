@@ -12,7 +12,7 @@ import {
   type WorkbenchStateContextValue,
 } from '../../types/eri';
 import { WorkbenchProvider } from '../../App';
-import { WorkspaceBindingDialog, WorkspaceHeaderCapsule } from '../WorkspaceControls';
+import { WorkspaceHeaderCapsule } from '../WorkspaceControls';
 import { ActionSlotDispatcher } from '../dialogue/ActionBlocks';
 import { DEFAULT_SIDEBAR_PREFS, EMPTY_DRAFT_SESSION, EMPTY_GROUPED_MODELS } from './defaults';
 import { WorkbenchController } from './controller';
@@ -466,12 +466,7 @@ describe('WorkspaceBindingDialog mounted interactions via real WorkbenchProvider
     const ctxRef: { current: WorkbenchStateContextValue | null } = { current: null };
     function ContextBridge() {
       ctxRef.current = useWorkbench();
-      return (
-        <>
-          <WorkspaceHeaderCapsule />
-          <WorkspaceBindingDialog />
-        </>
-      );
+      return <WorkspaceHeaderCapsule />;
     }
 
     await act(async () => {
