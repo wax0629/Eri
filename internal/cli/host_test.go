@@ -1852,15 +1852,81 @@ func TestHostRuntimeReliabilityAdaptersConfigAndTaskWakeupBridge(t *testing.T) {
 	}); err == nil {
 		t.Fatal("NewHostRuntimeWithOptions(invalid CompletionConfig) expected error")
 	}
+	optInReplay := model.NewReplayProvider([]model.ReplayTurn{
+		{Events: []model.StreamEvent{
+			{Type: model.StreamEventToolUseStart, ToolUseID: "tc_optin_miss", ToolName: "read"},
+			{Type: model.StreamEventToolUseEnd, ToolUseID: "tc_optin_miss", ToolName: "read", ToolInput: json.RawMessage(`{"path":"missing-for-optin.txt"}`)},
+			{Type: model.StreamEventDone, StopReason: model.StopReasonToolUse},
+		}},
+		{Events: []model.StreamEvent{
+			{Type: model.StreamEventTextDelta, Delta: "All done."},
+			{Type: model.StreamEventDone, StopReason: model.StopReasonStop},
+		}},
+		{Events: []model.StreamEvent{
+			{Type: model.StreamEventTextDelta, Delta: "Blocked by missing file."},
+			{Type: model.StreamEventDone, StopReason: model.StopReasonStop},
+		}},
+	})
 	optInHost, err := NewHostRuntimeWithOptions(filepath.Join(t.TempDir(), "optin-comp"), HostOptions{
 		EnableCompletion: true,
-	})
+	}, core.WithProvider("replay", optInReplay), core.WithPollInterval(10*time.Millisecond))
 	if err != nil {
 		t.Fatalf("NewHostRuntimeWithOptions(EnableCompletion: true): %v", err)
 	}
 	if optInHost.Completion == nil {
 		_ = optInHost.Close()
 		t.Fatal("HostOptions.EnableCompletion=true must wire non-nil Completion")
+	}
+	if err := optInHost.Runtime.Start(ctx); err != nil {
+		_ = optInHost.Close()
+		t.Fatalf("optInHost.Start: %v", err)
+	}
+	optInSess, err := optInHost.Store.CreateSession(ctx, store.Session{Title: "optin-comp-sess", ActiveModel: "replay/r1"})
+	if err != nil {
+		_ = optInHost.Close()
+		t.Fatal(err)
+	}
+	optInEv, _, err := optInHost.Runtime.SendUserMessage(ctx, core.SendUserMessageRequest{
+		IdempotencyKey: "req-optin-comp",
+		SessionID:      optInSess.ID,
+		Text:           "read missing file",
+	})
+	if err != nil {
+		_ = optInHost.Close()
+		t.Fatal(err)
+	}
+	var optInRunID string
+	for deadline := time.Now().Add(5 * time.Second); time.Now().Before(deadline); time.Sleep(10 * time.Millisecond) {
+		if optInRunID == "" {
+			if curEv, gErr := optInHost.Store.GetEventByID(ctx, optInEv.ID); gErr == nil {
+				optInRunID = curEv.RunID
+			}
+		}
+		if optInRunID != "" {
+			if curRun, gErr := optInHost.Store.GetRun(ctx, optInRunID); gErr == nil && curRun.Status.IsTerminal() {
+				if curRun.Status != store.RunStatusCompleted {
+					_ = optInHost.Close()
+					t.Fatalf("opt-in completion run status=%s err=%s", curRun.Status, curRun.ErrorMessage)
+				}
+				break
+			}
+		}
+	}
+	optInMsgs, err := optInHost.Store.ListMessages(ctx, optInSess.ID)
+	if err != nil {
+		_ = optInHost.Close()
+		t.Fatal(err)
+	}
+	hasCompCheck := false
+	for _, m := range optInMsgs {
+		if m.Role == model.RoleUser && core.MessageSource(m.Metadata) == core.MessageSourceCompletionCheck {
+			hasCompCheck = true
+			break
+		}
+	}
+	if len(optInReplay.Calls()) != 3 || !hasCompCheck {
+		_ = optInHost.Close()
+		t.Fatalf("opt-in CompletionChecker did not trigger follow-up: calls=%d hasCompCheck=%v", len(optInReplay.Calls()), hasCompCheck)
 	}
 	if err := optInHost.Close(); err != nil {
 		t.Fatalf("optInHost.Close: %v", err)
