@@ -2229,4 +2229,350 @@ describe('WorkbenchController live integration', () => {
     expect(pass5[1]).not.toBe(pass4[1]);
     expect(pass5[1].modelLabel).toBe('Claude Sonnet 4.5 (Updated)');
   });
+
+  it('reads latest active session after resync session list resolves so mid-resync switches route followups to /steer and deletions avoid 404', async () => {
+    const emptyUsage: DTO.UsageSummary = {
+      tokens: {
+        uncached_input_tokens: 0,
+        cache_read_tokens: 0,
+        cache_write_tokens: 0,
+        output_tokens: 0,
+        reasoning_tokens: 0,
+      },
+      cost: { status: 'unknown', cost_usd: null },
+      known_cost_usd: 0,
+      unknown_cost_count: 0,
+      main_cache_read_tokens: 0,
+      main_cache_input_tokens: 0,
+      main_cache_hit_rate: null,
+      call_count: 0,
+    };
+    const sessA = makeSession({ id: 'ses_a', title: '会话 A', updated_at: '2026-04-01T10:01:00Z' });
+    const sessB = makeSession({ id: 'ses_b', title: '会话 B', updated_at: '2026-04-01T10:00:00Z' });
+    const runningRunB: DTO.Run = {
+      id: 'run_b_live',
+      session_id: 'ses_b',
+      parent_run_id: '',
+      tool_profile: 'default',
+      status: 'running',
+      current_step: 1,
+      epoch: 1,
+      stop_reason: '',
+      error_message: '',
+      usage_total: emptyUsage,
+      started_at: '2026-04-01T10:01:30Z',
+      finished_at: null,
+      created_at: '2026-04-01T10:01:30Z',
+      updated_at: '2026-04-01T10:01:30Z',
+      metadata: {},
+    };
+    const msgB: DTO.Message = {
+      id: 'msg_b_1',
+      session_id: 'ses_b',
+      seq: 1,
+      step_no: 0,
+      role: 'user',
+      content: [{ type: 'text', text: '正在执行的长任务' }],
+      usage: null,
+      cost: { status: 'unknown', cost_usd: null },
+      created_at: '2026-04-01T10:01:29Z',
+      metadata: {},
+    };
+
+    let releaseResyncSessions!: () => void;
+    const resyncSessionsGate = new Promise<void>((resolve) => {
+      releaseResyncSessions = resolve;
+    });
+    let releaseDeleteResyncSessions!: () => void;
+    const deleteResyncSessionsGate = new Promise<void>((resolve) => {
+      releaseDeleteResyncSessions = resolve;
+    });
+
+    let sessionsCall = 0;
+    let deletedA = false;
+    const postedUrls: string[] = [];
+    const requestedSessionHistoryUrls: string[] = [];
+
+    const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      const method = init?.method ?? 'GET';
+
+      if (url === '/api/capabilities') return jsonRes(CAPS, { seq: 5 });
+      if (url === '/api/models') return jsonRes(MODELS, { seq: 5 });
+      if (method === 'GET' && url.startsWith('/api/projects')) return jsonRes(pageBody([]), { seq: 5 });
+      if (method === 'GET' && url.startsWith('/api/sessions?')) {
+        sessionsCall += 1;
+        if (sessionsCall === 2) {
+          await resyncSessionsGate;
+        } else if (sessionsCall === 3) {
+          await deleteResyncSessionsGate;
+        }
+        return jsonRes(pageBody(deletedA ? [sessB] : [sessA, sessB]), { seq: 5 + sessionsCall });
+      }
+      if (url.startsWith('/api/sessions/ses_a/messages') || url.startsWith('/api/sessions/ses_a/runs')) {
+        requestedSessionHistoryUrls.push(url);
+        if (deletedA) {
+          return jsonRes({ error: { code: 'not_found', message: 'deleted' } }, { status: 404, seq: 9 });
+        }
+        return jsonRes(pageBody([]), { seq: 5 });
+      }
+      if (url.startsWith('/api/sessions/ses_b/messages')) {
+        requestedSessionHistoryUrls.push(url);
+        return jsonRes(pageBody([msgB]), { seq: 7 });
+      }
+      if (url.startsWith('/api/sessions/ses_b/runs')) {
+        requestedSessionHistoryUrls.push(url);
+        return jsonRes(pageBody([runningRunB]), { seq: 7 });
+      }
+      if (url === '/api/runs/run_b_live/actions') {
+        return jsonRes({ run_id: 'run_b_live', actions: [] }, { seq: 7 });
+      }
+      if (method === 'DELETE' && url === '/api/sessions/ses_a') {
+        deletedA = true;
+        return new Response(null, { status: 204 });
+      }
+      if (method === 'GET' && url === '/api/inbox/evt_steer_b') {
+        return jsonRes(
+          {
+            event_id: 'evt_steer_b',
+            idempotency_key: 'k',
+            session_id: 'ses_b',
+            run_id: 'run_b_live',
+            type: 'steer',
+            status: 'claimed',
+            created_at: '2026-04-01T10:01:31Z',
+            claimed_at: '2026-04-01T10:01:32Z',
+            discarded_at: null,
+          },
+          { seq: 9 }
+        );
+      }
+      if (method === 'POST' && (url.endsWith('/steer') || url.endsWith('/messages'))) {
+        postedUrls.push(url);
+        return jsonRes(
+          {
+            event_id: 'evt_steer_b',
+            idempotency_key: 'k',
+            session_id: 'ses_b',
+            run_id: 'run_b_live',
+            disposition: 'merged_active_run',
+            duplicate: false,
+            event_status: 'pending',
+          },
+          { status: 202, seq: 8 }
+        );
+      }
+      throw new Error(`Unexpected: ${method} ${url}`);
+    });
+    vi.stubGlobal('fetch', fetchMock);
+
+    const controller = new WorkbenchController();
+    stop = controller.start();
+    const es1 = await waitForSSE(0);
+    expect(controller.getSnapshot().activeSessionId).toBe('ses_a');
+
+    // Trigger resync while on A; keep GET /api/sessions pending
+    es1.emit('resync_required', 0, {
+      resync: {
+        reason: 'cursor_evicted',
+        requested_after_seq: 5,
+        latest_seq: 7,
+        oldest_buffered_seq: 7,
+        current_instance_id: defaultInstance,
+      },
+    });
+    await new Promise((r) => setTimeout(r, 0));
+
+    // User switches to running session B while resync session list is in flight
+    controller.selectSession('ses_b');
+    await vi.waitFor(() => {
+      expect(controller.getSnapshot().activeSessionId).toBe('ses_b');
+      expect(controller.getSnapshot().isRunActive).toBe(true);
+      expect(controller.getSnapshot().activeMessages.map((m) => m.id)).toEqual(['msg_b_1']);
+    });
+
+    requestedSessionHistoryUrls.length = 0;
+    releaseResyncSessions();
+    const es2 = await waitForSSE(1);
+
+    // Resync must load B directly (not stale A), keep B running, and route followup to /steer
+    expect(requestedSessionHistoryUrls.some((u) => u.includes('/ses_a/'))).toBe(false);
+    expect(controller.getSnapshot().activeSessionId).toBe('ses_b');
+    expect(controller.getSnapshot().isRunActive).toBe(true);
+    expect(controller.getSnapshot().activeMessages.map((m) => m.id)).toEqual(['msg_b_1']);
+
+    await controller.sendUserMessage('补充要求');
+    expect(postedUrls).toEqual(['/api/sessions/ses_b/steer']);
+
+    // Switch back to A, trigger resync, then delete A before GET /api/sessions resolves
+    controller.selectSession('ses_a');
+    await new Promise((r) => setTimeout(r, 0));
+    es2.emit('resync_required', 0, {
+      resync: {
+        reason: 'cursor_evicted',
+        requested_after_seq: 8,
+        latest_seq: 9,
+        oldest_buffered_seq: 9,
+        current_instance_id: defaultInstance,
+      },
+    });
+    await new Promise((r) => setTimeout(r, 0));
+
+    requestedSessionHistoryUrls.length = 0;
+    await controller.deleteSession('ses_a');
+    releaseDeleteResyncSessions();
+    await waitForSSE(2);
+
+    // Must not request deleted session A's history or fail resync with 404
+    expect(requestedSessionHistoryUrls.some((u) => u.includes('/ses_a/'))).toBe(false);
+    expect(controller.getSnapshot().runtimeConnected).toBe(true);
+    expect(controller.getSnapshot().activeSessionId).toBe('ses_b');
+  });
+
+  it('reconciles late POST /steer 202 responses that arrive during resync so already-claimed steers never linger', async () => {
+    const emptyUsage: DTO.UsageSummary = {
+      tokens: {
+        uncached_input_tokens: 0,
+        cache_read_tokens: 0,
+        cache_write_tokens: 0,
+        output_tokens: 0,
+        reasoning_tokens: 0,
+      },
+      cost: { status: 'unknown', cost_usd: null },
+      known_cost_usd: 0,
+      unknown_cost_count: 0,
+      main_cache_read_tokens: 0,
+      main_cache_input_tokens: 0,
+      main_cache_hit_rate: null,
+      call_count: 0,
+    };
+    const sess = makeSession({ id: 'ses_steer_late', title: '迟到插话会话' });
+    const runningRun: DTO.Run = {
+      id: 'run_live',
+      session_id: sess.id,
+      parent_run_id: '',
+      tool_profile: 'default',
+      status: 'running',
+      current_step: 1,
+      epoch: 1,
+      stop_reason: '',
+      error_message: '',
+      usage_total: emptyUsage,
+      started_at: '2026-04-01T10:00:00Z',
+      finished_at: null,
+      created_at: '2026-04-01T10:00:00Z',
+      updated_at: '2026-04-01T10:00:00Z',
+      metadata: {},
+    };
+
+    let releaseLateSteer!: () => void;
+    const lateSteerGate = new Promise<void>((resolve) => {
+      releaseLateSteer = resolve;
+    });
+    let releaseResyncSessions!: () => void;
+    const resyncSessionsGate = new Promise<void>((resolve) => {
+      releaseResyncSessions = resolve;
+    });
+
+    let sessionsCalls = 0;
+    let inboxQueries = 0;
+    let runCompleted = false;
+
+    const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      const method = init?.method ?? 'GET';
+
+      if (url === '/api/capabilities') return jsonRes(CAPS, { seq: runCompleted ? 20 : 1 });
+      if (url === '/api/models') return jsonRes(MODELS, { seq: runCompleted ? 20 : 1 });
+      if (method === 'GET' && url.startsWith('/api/projects')) return jsonRes(pageBody([]), { seq: 1 });
+      if (method === 'GET' && url.startsWith('/api/sessions?')) {
+        sessionsCalls += 1;
+        if (sessionsCalls === 2) {
+          await resyncSessionsGate;
+        }
+        return jsonRes(pageBody([sess]), { seq: runCompleted ? 20 : 1 });
+      }
+      if (url.startsWith(`/api/sessions/${sess.id}/messages`)) {
+        return jsonRes(pageBody([]), { seq: runCompleted ? 20 : 1 });
+      }
+      if (url.startsWith(`/api/sessions/${sess.id}/runs`)) {
+        return jsonRes(
+          pageBody([{ ...runningRun, status: runCompleted ? 'completed' : 'running' }]),
+          { seq: runCompleted ? 20 : 1 }
+        );
+      }
+      if (url === '/api/runs/run_live/actions') {
+        return jsonRes({ run_id: 'run_live', actions: [] }, { seq: runCompleted ? 20 : 1 });
+      }
+      if (method === 'POST' && url === `/api/sessions/${sess.id}/steer`) {
+        await lateSteerGate;
+        return jsonRes(
+          {
+            event_id: 'evt_late_claimed',
+            idempotency_key: 'k_late',
+            session_id: sess.id,
+            run_id: 'run_live',
+            disposition: 'merged_active_run',
+            duplicate: false,
+            event_status: 'pending',
+          },
+          { status: 202, seq: 10 }
+        );
+      }
+      if (method === 'GET' && url === '/api/inbox/evt_late_claimed') {
+        inboxQueries += 1;
+        return jsonRes(
+          {
+            event_id: 'evt_late_claimed',
+            idempotency_key: 'k_late',
+            session_id: sess.id,
+            run_id: 'run_live',
+            type: 'steer',
+            status: 'claimed',
+            created_at: '2026-04-01T10:00:05Z',
+            claimed_at: '2026-04-01T10:00:06Z',
+            discarded_at: null,
+          },
+          { seq: 20 }
+        );
+      }
+      throw new Error(`Unexpected: ${method} ${url}`);
+    });
+    vi.stubGlobal('fetch', fetchMock);
+
+    const controller = new WorkbenchController();
+    stop = controller.start();
+    const es1 = await waitForSSE(0);
+    expect(controller.getSnapshot().isRunActive).toBe(true);
+
+    // Start POST /steer (response delayed)
+    const steerPromise = controller.sendUserMessage('迟到的插话');
+    await new Promise((r) => setTimeout(r, 0));
+
+    // Backend claims steer and completes run, then resync_required triggers before POST /steer resolves
+    runCompleted = true;
+    es1.emit('resync_required', 0, {
+      resync: {
+        reason: 'cursor_evicted',
+        requested_after_seq: 1,
+        latest_seq: 20,
+        oldest_buffered_seq: 20,
+        current_instance_id: defaultInstance,
+      },
+    });
+    await new Promise((r) => setTimeout(r, 0));
+
+    // Late 202 pending response arrives mid-resync -> adds evt_late_claimed to trackedSteers
+    releaseLateSteer();
+    await steerPromise;
+    expect(controller.getSnapshot().queuedSteers.map((s) => s.id)).toEqual(['evt_late_claimed']);
+
+    // Resync finishes -> must query /api/inbox/evt_late_claimed and clear already-claimed steer
+    releaseResyncSessions();
+    await waitForSSE(1);
+    await new Promise((r) => setTimeout(r, 0));
+
+    expect(inboxQueries).toBe(1);
+    expect(controller.getSnapshot().queuedSteers).toEqual([]);
+  });
 });

@@ -1,28 +1,23 @@
 import {
   api,
   ApiError,
-  pageWithFallback,
+  formatApiError,
+  isApiErrorStatus,
   type ApiClient,
-  type SnapshotClient,
 } from '../../api/client';
-import {
-  formatWorktreeError,
-  getWorktreeErrorCode,
-  isWorktreeErrorCode,
-  worktreeApi,
-  type CreateWorktreeRequest,
-  type GitStatus,
-  type WorktreeApi,
-  type WorktreeInfo,
-} from '../../api/worktree';
 import {
   startEvents,
   stepKey,
   type EriEvent,
-  type EventSnapshot,
   type EventState,
 } from '../../api/sync';
 import type * as DTO from '../../api/types';
+import {
+  worktreeApi,
+  type CreateWorktreeRequest,
+  type GitStatus,
+  type WorktreeApi,
+} from '../../api/worktree';
 import type {
   Message,
   ModelOption,
@@ -31,77 +26,68 @@ import type {
   Session,
   WorkspaceMutationResult,
   WorkspaceUnbindResult,
+  WorktreeCreateResult,
+  WorktreeRemoveResult,
 } from '../../types/eri';
+import {
+  buildDialogueMessages,
+  type DialogueMessageCache,
+} from './dialogueAdapter';
+import { EMPTY_DRAFT_SESSION, EMPTY_GROUPED_MODELS } from './defaults';
 import {
   adaptGroupedModels,
   adaptProject,
   adaptSessionsAndRuntime,
-  buildDialogueMessages,
   deriveSessionWorkspaceFields,
-  formatApiError,
   mergeLiveAction,
   mergeLiveRun,
   mergeLiveSession,
   resolveModelLabel,
-  type DialogueMessageCache,
   type LiveAction,
   type LiveMessage,
   type LiveRun,
   type LiveSession,
   type StepMeta,
-} from './adapters';
-import { EMPTY_DRAFT_SESSION, EMPTY_GROUPED_MODELS } from './defaults';
+} from './liveAdapters';
+import { MessagingDomain } from './messagingDomain';
+import {
+  fetchActionsForRuns,
+  fetchAllPages,
+  hasWorkspaceModuleCapability,
+  loadCoreSnapshot,
+  type CoreSnapshot,
+  type SessionHydration,
+} from './snapshotLoader';
+import { StreamFrameScheduler } from './streamScheduler';
 import {
   alignThinkingLevelForModel,
   findModelThinkingCapability,
   getThinkingLevelLabel,
 } from './thinking';
+import { WorkspaceDomain } from './workspaceDomain';
 
-const PAGE_LIMIT = 200;
+export type { WorktreeCreateResult, WorktreeRemoveResult };
 
-async function fetchAllPages<T>(
-  load: (query: DTO.PageQuery) => Promise<DTO.Page<T>>
-): Promise<T[]> {
-  const items: T[] = [];
-  const seenMarkers = new Set<string>();
-  let marker: string | undefined;
-  while (true) {
-    const page = await pageWithFallback(load, { marker, limit: PAGE_LIMIT });
-    if (page.restarted) {
-      items.length = 0;
-      seenMarkers.clear();
-    }
-    items.push(...page.items);
-    if (!page.has_more || !page.next_marker) break;
-    if (seenMarkers.has(page.next_marker)) {
-      throw new Error('分页游标重复，已中止历史加载');
-    }
-    seenMarkers.add(page.next_marker);
-    marker = page.next_marker;
-  }
-  return items;
-}
+type PendingProjectMutation =
+  | { type: 'upsert'; project: DTO.Project; epoch: number }
+  | { type: 'delete'; epoch: number };
 
-function isAmbiguousSubmitError(error: unknown): boolean {
-  if (!(error instanceof ApiError)) return true;
-  return (
-    error.status === 0 ||
-    error.status === 502 ||
-    error.status === 503 ||
-    error.status === 504
-  );
-}
-
-let keyCounter = 0;
-function createIdempotencyKey(prefix: string): string {
-  const randomUuid =
-    typeof globalThis.crypto !== 'undefined' &&
-    typeof globalThis.crypto.randomUUID === 'function'
-      ? globalThis.crypto.randomUUID()
-      : `${Date.now().toString(36)}-${(++keyCounter).toString(36)}-${Math.random()
-          .toString(36)
-          .slice(2, 10)}`;
-  return `${prefix}-${randomUuid}`;
+function detachSessionFromProject(sess: LiveSession): DTO.Session {
+  return {
+    id: sess.id,
+    project_id: '',
+    parent_session_id: sess.parent_session_id ?? '',
+    forked_up_to_seq: sess.forked_up_to_seq ?? 0,
+    title: sess.title ?? '',
+    active_model: sess.active_model ?? '',
+    thinking_level: sess.thinking_level ?? '',
+    paused: Boolean(sess.paused),
+    archived_at: sess.archived_at ?? null,
+    version: sess.version ?? 1,
+    metadata: sess.metadata ?? {},
+    created_at: sess.created_at ?? '',
+    updated_at: sess.updated_at ?? '',
+  };
 }
 
 function isSameSessionSnapshot(a: Session, b: Session): boolean {
@@ -114,70 +100,6 @@ function isSameSessionSnapshot(a: Session, b: Session): boolean {
     if (!Object.is(a[key], b[key])) return false;
   }
   return true;
-}
-
-function deriveInitialTitle(text: string): string {
-  const firstLine = text.split(/\r?\n/, 1)[0]?.trim() ?? '';
-  if (!firstLine) return '';
-  return firstLine.length > 36 ? `${firstLine.slice(0, 36)}…` : firstLine;
-}
-
-interface CoreSnapshot extends EventSnapshot {
-  capabilities: DTO.RuntimeCapabilities;
-  models: DTO.GroupedModels;
-  projects: DTO.Project[];
-  projectWorkspaces: Record<string, DTO.WorkspaceStatus>;
-  sessionWorkspaces: Record<string, DTO.WorkspaceStatus>;
-  loadedSessionId: string;
-  checkedInboxIds: string[];
-  selectionEpochAtStart: number;
-  projectEpochAtStart: number;
-  workspaceEpochAtStart: number;
-}
-
-type PendingProjectMutation =
-  | { type: 'upsert'; project: DTO.Project; epoch: number }
-  | { type: 'delete'; epoch: number };
-
-interface PendingRetrySubmission {
-  text: string;
-  mode: 'send' | 'steer';
-  idempotencyKey: string;
-  thinkingLevel?: DTO.ThinkingLevel | '';
-}
-
-interface SessionHydration {
-  messages: DTO.Message[];
-  runs: DTO.Run[];
-  actions: DTO.Action[];
-}
-
-export interface WorktreeCreateResult {
-  ok: boolean;
-  info?: WorktreeInfo;
-  status?: DTO.WorkspaceStatus | null;
-  error?: string;
-  code?: string;
-}
-
-export interface WorktreeRemoveResult {
-  ok: boolean;
-  dirty?: boolean;
-  error?: string;
-  code?: string;
-}
-
-const controllerByRefreshRef = new WeakMap<
-  () => Promise<DTO.WorkspaceStatus | null>,
-  WorkbenchController
->();
-
-export function getWorktreeController(
-  refreshActiveWorkspace?: () => Promise<DTO.WorkspaceStatus | null>
-): WorkbenchController | null {
-  return refreshActiveWorkspace
-    ? (controllerByRefreshRef.get(refreshActiveWorkspace) ?? null)
-    : null;
 }
 
 export interface WorkbenchLiveSnapshot {
@@ -215,9 +137,11 @@ export interface WorkbenchControllerOptions {
 
 export class WorkbenchController {
   private readonly client: ApiClient;
-  private readonly worktreeClient: WorktreeApi;
   private readonly subscribeEvents: typeof startEvents;
   private readonly onNotify?: (message: string) => void;
+  private readonly workspace: WorkspaceDomain;
+  private readonly messaging: MessagingDomain;
+  private readonly streamScheduler: StreamFrameScheduler;
 
   private readonly listeners = new Set<() => void>();
   private stopStream: (() => void) | null = null;
@@ -238,17 +162,7 @@ export class WorkbenchController {
   private sessionMutations = new Map<string, DTO.Session>();
   private deletedSessionIds = new Set<string>();
   private pendingProjectMutations = new Map<string, PendingProjectMutation>();
-  private pendingRetrySubmission = new Map<string, PendingRetrySubmission>();
-  private projectWorkspaces = new Map<string, DTO.WorkspaceStatus>();
-  private sessionWorkspaces = new Map<string, DTO.WorkspaceStatus>();
-  private sessionGitStatuses = new Map<string, GitStatus>();
-  private managedWorktreeSessions = new Set<string>();
-  private gitStatusRequestSeq = new Map<string, number>();
-  private seenMutatedActionIds = new Set<string>();
-  private workspaceRevision = 0;
-  private workspaceMutationEpoch = 0;
   private stepMeta: Record<string, StepMeta> = {};
-  private trackedSteers = new Map<string, QueuedSteer[]>();
 
   private activeSessionId = '';
   private draftProjectId = '';
@@ -264,19 +178,47 @@ export class WorkbenchController {
   private dialogueMessageCache = new Map<string, DialogueMessageCache>();
   private cachedActiveRawMessages: LiveMessage[] = [];
   private cachedAllActions: LiveAction[] = [];
-  private streamEmitFrameId: number | null = null;
-  private streamEmitPending = false;
-  private streamEmitToken = 0;
 
   private cachedSnapshot: WorkbenchLiveSnapshot;
 
   constructor(options: WorkbenchControllerOptions = {}) {
     this.client = options.client ?? api;
-    this.worktreeClient = options.worktreeClient ?? worktreeApi;
     this.subscribeEvents = options.subscribeEvents ?? startEvents;
     this.onNotify = options.onNotify;
+
+    this.streamScheduler = new StreamFrameScheduler(() => this.emitStreamDrafts());
+
+    this.workspace = new WorkspaceDomain({
+      client: this.client,
+      worktreeClient: options.worktreeClient ?? worktreeApi,
+      hasWorkspaceModule: () => this.hasWorkspaceModule(),
+      isSessionDeleted: (sid) => this.deletedSessionIds.has(sid),
+      getMergedSessions: () => this.collectMergedSessions(),
+      getActiveSessionId: () => this.activeSessionId,
+      getDraftProjectId: () => this.draftProjectId,
+      emit: () => this.emit(),
+      notify: (msg) => this.notify(msg),
+    });
+
+    this.messaging = new MessagingDomain({
+      client: this.client,
+      getEventState: () => this.eventState,
+      getActiveSessionId: () => this.cachedSnapshot.activeSessionId,
+      getDraftProjectId: () => this.cachedSnapshot.draftProjectId,
+      getDraftModelId: () => this.draftModelId,
+      getDraftThinkingLevel: () => this.draftThinkingLevel,
+      getModels: () => this.cachedSnapshot.models,
+      getRunStateBySession: () => this.cachedSnapshot.runStateBySession,
+      getInboxPausedBySession: () => this.cachedSnapshot.inboxPausedBySession,
+      getActiveRunId: (sid) => this.activeRunIdBySession[sid],
+      getMergedSessions: () => this.collectMergedSessions(),
+      createSession: (opts) => this.createSession(opts),
+      patchSessionWithRetry: (sid, patch) => this.patchSessionWithRetry(sid, patch),
+      emit: () => this.emit(),
+      notify: (msg) => this.notify(msg),
+    });
+
     this.cachedSnapshot = this.computeSnapshot();
-    controllerByRefreshRef.set(this.refreshActiveWorkspace, this);
   }
 
   subscribe = (listener: () => void): (() => void) => {
@@ -301,52 +243,7 @@ export class WorkbenchController {
     return cache;
   }
 
-  private cancelScheduledStreamEmit() {
-    this.streamEmitToken += 1;
-    if (this.streamEmitFrameId !== null) {
-      if (typeof globalThis.cancelAnimationFrame === 'function') {
-        globalThis.cancelAnimationFrame(this.streamEmitFrameId);
-      }
-      this.streamEmitFrameId = null;
-    }
-    this.streamEmitPending = false;
-  }
-
-  private flushPendingStreamEmit() {
-    if (!this.streamEmitPending && this.streamEmitFrameId === null) {
-      return;
-    }
-    this.emitStreamDrafts();
-  }
-
-  private scheduleStreamEmit() {
-    if (typeof globalThis.requestAnimationFrame !== 'function') {
-      this.emitStreamDrafts();
-      return;
-    }
-    this.streamEmitPending = true;
-    if (this.streamEmitFrameId !== null) {
-      return;
-    }
-    const token = ++this.streamEmitToken;
-    const frameId = globalThis.requestAnimationFrame(() => {
-      if (token !== this.streamEmitToken) {
-        return;
-      }
-      this.streamEmitFrameId = null;
-      if (!this.streamEmitPending) {
-        return;
-      }
-      this.streamEmitPending = false;
-      this.emitStreamDrafts();
-    });
-    if (token === this.streamEmitToken && this.streamEmitPending) {
-      this.streamEmitFrameId = frameId;
-    }
-  }
-
   private emitStreamDrafts() {
-    this.cancelScheduledStreamEmit();
     const prev = this.cachedSnapshot;
     const resolvedActiveId = prev.activeSessionId;
     if (!resolvedActiveId) {
@@ -375,7 +272,7 @@ export class WorkbenchController {
   }
 
   private emit() {
-    this.cancelScheduledStreamEmit();
+    this.streamScheduler.cancel();
     this.cachedSnapshot = this.computeSnapshot();
     for (const listener of this.listeners) {
       listener();
@@ -384,9 +281,17 @@ export class WorkbenchController {
 
   start(): () => void {
     this.stopStream?.();
-    this.flushPendingStreamEmit();
+    this.streamScheduler.flushIfPending();
     this.stopStream = this.subscribeEvents<CoreSnapshot>({
-      load: (snapApi) => this.loadSnapshot(snapApi),
+      load: (snapApi) =>
+        loadCoreSnapshot(snapApi, {
+          getActiveSessionId: () => this.activeSessionId,
+          getExplicitDraft: () => this.explicitDraft,
+          getTrackedInboxIds: () => this.messaging.getTrackedInboxIds(),
+          selectionEpoch: this.selectionEpoch,
+          projectMutationEpoch: this.projectMutationEpoch,
+          workspaceMutationEpoch: this.workspace.getMutationEpoch(),
+        }),
       onSnapshot: (state, snap) => this.handleSnapshot(state, snap),
       onChange: (state, event) => this.handleEvent(state, event),
       onError: () => {
@@ -398,145 +303,12 @@ export class WorkbenchController {
     return () => {
       this.stopStream?.();
       this.stopStream = null;
-      this.flushPendingStreamEmit();
+      this.streamScheduler.flushIfPending();
     };
   }
 
   private hasWorkspaceModule(caps: DTO.RuntimeCapabilities | null = this.capabilities): boolean {
-    return Boolean(caps?.modules?.includes('pkg/modules/workspace'));
-  }
-
-  private async loadSnapshot(snapApi: SnapshotClient): Promise<CoreSnapshot> {
-    const selectionEpochAtStart = this.selectionEpoch;
-    const projectEpochAtStart = this.projectMutationEpoch;
-    const workspaceEpochAtStart = this.workspaceMutationEpoch;
-    const [capabilities, models, projects, sessions] = await Promise.all([
-      snapApi.capabilities(),
-      snapApi.getModels(),
-      fetchAllPages((q) => snapApi.listProjects(q)),
-      fetchAllPages((q) => snapApi.listSessions({ ...q, include_archived: false })),
-    ]);
-
-    const preferredId = this.activeSessionId;
-    const loadedSessionId = this.explicitDraft
-      ? ''
-      : preferredId && sessions.some((s) => s.id === preferredId && !s.archived_at)
-        ? preferredId
-        : (sessions[0]?.id ?? '');
-
-    let messages: DTO.Message[] = [];
-    let runs: DTO.Run[] = [];
-    let actions: DTO.Action[] = [];
-
-    if (loadedSessionId) {
-      const [loadedMessages, loadedRuns] = await Promise.all([
-        fetchAllPages((q) => snapApi.listMessages(loadedSessionId, q)),
-        fetchAllPages((q) => snapApi.listRuns(loadedSessionId, q)),
-      ]);
-      messages = loadedMessages;
-      runs = loadedRuns;
-      actions = await this.fetchActionsForRuns(snapApi, runs, messages);
-    }
-
-    const projectWorkspaces: Record<string, DTO.WorkspaceStatus> = {};
-    const sessionWorkspaces: Record<string, DTO.WorkspaceStatus> = {};
-    if (this.hasWorkspaceModule(capabilities)) {
-      const [projWsEntries, sessWs] = await Promise.all([
-        Promise.all(
-          projects.map(async (p) => {
-            try {
-              const status = await snapApi.getProjectWorkspace(p.id);
-              return [p.id, status] as const;
-            } catch (err) {
-              if (err instanceof ApiError && err.status === 404) return null;
-              throw err;
-            }
-          })
-        ),
-        loadedSessionId
-          ? snapApi.getSessionWorkspace(loadedSessionId).catch((err) => {
-              if (err instanceof ApiError && err.status === 404) return null;
-              throw err;
-            })
-          : Promise.resolve(null),
-      ]);
-      for (const entry of projWsEntries) {
-        if (entry) projectWorkspaces[entry[0]] = entry[1];
-      }
-      if (loadedSessionId && sessWs) {
-        sessionWorkspaces[loadedSessionId] = sessWs;
-      }
-    }
-
-    const trackedIds: string[] = [];
-    for (const list of this.trackedSteers.values()) {
-      for (const steer of list) {
-        trackedIds.push(steer.id);
-      }
-    }
-
-    const inbox: DTO.InboxEvent[] = [];
-    if (trackedIds.length > 0) {
-      const results = await Promise.all(
-        trackedIds.map(async (eventId) => {
-          try {
-            return await snapApi.getInboxEvent(eventId);
-          } catch (err) {
-            if (err instanceof ApiError && err.status === 404) return null;
-            throw err;
-          }
-        })
-      );
-      for (const ev of results) {
-        if (ev) inbox.push(ev);
-      }
-    }
-
-    return {
-      capabilities,
-      models,
-      projects,
-      projectWorkspaces,
-      sessionWorkspaces,
-      sessions,
-      messages,
-      runs,
-      actions,
-      inbox,
-      loadedSessionId,
-      checkedInboxIds: trackedIds,
-      selectionEpochAtStart,
-      projectEpochAtStart,
-      workspaceEpochAtStart,
-    };
-  }
-
-  private async fetchActionsForRuns(
-    clientLike: Pick<SnapshotClient, 'listActions'>,
-    runs: DTO.Run[],
-    messages: DTO.Message[]
-  ): Promise<DTO.Action[]> {
-    const runIds = new Set<string>();
-    for (const r of runs) {
-      if (r.id) runIds.add(r.id);
-    }
-    for (const m of messages) {
-      if (m.run_id) runIds.add(m.run_id);
-    }
-    if (runIds.size === 0) return [];
-
-    const chunks = await Promise.all(
-      [...runIds].map(async (runId) => {
-        try {
-          const res = await clientLike.listActions(runId);
-          return res.actions ?? [];
-        } catch (err) {
-          if (err instanceof ApiError && err.status === 404) return [];
-          throw err;
-        }
-      })
-    );
-    return chunks.flat();
+    return hasWorkspaceModuleCapability(caps);
   }
 
   private handleSnapshot(state: EventState, snap: CoreSnapshot) {
@@ -548,7 +320,6 @@ export class WorkbenchController {
     this.resyncing = false;
     this.groupedModels = snap.models;
 
-    // Reconcile projects with any mutations confirmed after this snapshot began loading.
     const nextProjectMap = new Map<string, DTO.Project>();
     for (const p of snap.projects) {
       nextProjectMap.set(p.id, p);
@@ -566,35 +337,23 @@ export class WorkbenchController {
         nextProjectMap.set(pid, mut.project);
       }
     }
+    const prevInstanceId = this.eventState?.cursor.instance_id;
+    const prevHydratedBySession = new Map(this.hydratedBySession);
+    const prevHydratedSessionIds = new Set(this.hydratedSessionIds);
+
     this.rawProjects = [...nextProjectMap.values()];
     this.eventState = state;
 
-    if (this.hasWorkspaceModule(snap.capabilities)) {
-      if (this.workspaceMutationEpoch === snap.workspaceEpochAtStart) {
-        this.projectWorkspaces = new Map(
-          Object.entries(snap.projectWorkspaces).filter(([pid]) => nextProjectMap.has(pid))
-        );
-        this.sessionWorkspaces = new Map(Object.entries(snap.sessionWorkspaces));
-      } else {
-        for (const [pid, st] of Object.entries(snap.projectWorkspaces)) {
-          if (nextProjectMap.has(pid) && !this.projectWorkspaces.has(pid)) {
-            this.projectWorkspaces.set(pid, st);
-          }
-        }
-        for (const [sid, st] of Object.entries(snap.sessionWorkspaces)) {
-          if (!this.sessionWorkspaces.has(sid)) {
-            this.sessionWorkspaces.set(sid, st);
-          }
-        }
-      }
-    } else {
-      this.projectWorkspaces.clear();
-      this.sessionWorkspaces.clear();
-      this.sessionGitStatuses.clear();
-      this.managedWorktreeSessions.clear();
-      this.gitStatusRequestSeq.clear();
-    }
-    this.seenMutatedActionIds.clear();
+    const validProjectIds = new Set(nextProjectMap.keys());
+    const validSessionIds = new Set(state.sessions.keys());
+    this.workspace.reconcileSnapshot(
+      this.hasWorkspaceModule(snap.capabilities),
+      validProjectIds,
+      validSessionIds,
+      snap.projectWorkspaces,
+      snap.sessionWorkspaces,
+      snap.workspaceEpochAtStart
+    );
 
     this.hydratedBySession.clear();
     this.hydratedSessionIds.clear();
@@ -607,83 +366,18 @@ export class WorkbenchController {
     if (deletedProjectIdsAfterStart.size > 0) {
       for (const [id, sess] of state.sessions.entries()) {
         if (sess.project_id && deletedProjectIdsAfterStart.has(sess.project_id)) {
-          this.sessionMutations.set(id, {
-            id: sess.id,
-            project_id: '',
-            parent_session_id: sess.parent_session_id ?? '',
-            forked_up_to_seq: sess.forked_up_to_seq ?? 0,
-            title: sess.title ?? '',
-            active_model: sess.active_model ?? '',
-            thinking_level: sess.thinking_level ?? '',
-            paused: Boolean(sess.paused),
-            archived_at: sess.archived_at ?? null,
-            version: sess.version ?? 1,
-            metadata: sess.metadata ?? {},
-            created_at: sess.created_at ?? '',
-            updated_at: sess.updated_at ?? '',
-          });
+          this.sessionMutations.set(id, detachSessionFromProject(sess));
         }
       }
     }
     this.deletedSessionIds.clear();
     this.stepMeta = {};
 
-    const validSessionIds = new Set(state.sessions.keys());
-    if (this.hasWorkspaceModule(snap.capabilities)) {
-      for (const sid of [...this.sessionGitStatuses.keys()]) {
-        const ws = this.sessionWorkspaces.get(sid);
-        if (
-          !validSessionIds.has(sid) ||
-          (ws &&
-            (ws.source !== 'session' ||
-              !ws.dir_ready ||
-              ws.blocking_reason === 'dedicated_workspace_missing'))
-        ) {
-          this.sessionGitStatuses.delete(sid);
-          this.bumpGitStatusRequestSeq(sid);
-        }
-      }
-      for (const sid of [...this.managedWorktreeSessions]) {
-        const ws = this.sessionWorkspaces.get(sid);
-        if (
-          !validSessionIds.has(sid) ||
-          (ws && ws.source !== 'session' && ws.blocking_reason !== 'dedicated_workspace_missing')
-        ) {
-          this.managedWorktreeSessions.delete(sid);
-        }
-      }
-      for (const sid of [...this.gitStatusRequestSeq.keys()]) {
-        if (!validSessionIds.has(sid)) {
-          this.gitStatusRequestSeq.delete(sid);
-        }
-      }
-    }
-    const checkedSet = new Set(snap.checkedInboxIds);
-    for (const [sid, steers] of this.trackedSteers.entries()) {
-      if (!validSessionIds.has(sid)) {
-        this.trackedSteers.delete(sid);
-        continue;
-      }
-      const next = steers
-        .filter((st) => {
-          const live = state.inbox.get(st.id);
-          if (live) return live.status === 'pending';
-          // If it was queried during snapshot and returned 404, drop it.
-          return !checkedSet.has(st.id);
-        })
-        .map((st): QueuedSteer => {
-          const live = state.inbox.get(st.id);
-          return live
-            ? {
-                ...st,
-                runId: live.run_id || undefined,
-                status: st.status === 'canceling' ? 'canceling' : 'pending',
-              }
-            : st;
-        });
-      if (next.length > 0) this.trackedSteers.set(sid, next);
-      else this.trackedSteers.delete(sid);
-    }
+    const uncheckedSteerIds = this.messaging.reconcileSnapshot(
+      state,
+      validSessionIds,
+      snap.checkedInboxIds
+    );
 
     if (this.draftProjectId && !nextProjectMap.has(this.draftProjectId)) {
       this.draftProjectId = '';
@@ -704,6 +398,17 @@ export class WorkbenchController {
     ) {
       this.activeSessionId = currentSelection;
       if (!this.hydratedSessionIds.has(currentSelection)) {
+        // Keep same-instance hydrated state while re-hydrating so active running sessions don't flicker to idle.
+        if (
+          prevInstanceId &&
+          prevInstanceId === state.cursor.instance_id &&
+          prevHydratedSessionIds.has(currentSelection)
+        ) {
+          const retained = prevHydratedBySession.get(currentSelection);
+          if (retained) {
+            this.hydratedBySession.set(currentSelection, retained);
+          }
+        }
         sessionToHydrate = currentSelection;
         this.sessionLoading = true;
       }
@@ -732,6 +437,9 @@ export class WorkbenchController {
     if (sessionToHydrate) {
       void this.hydrateSession(sessionToHydrate);
     }
+    if (uncheckedSteerIds.length > 0) {
+      void this.messaging.verifyUncheckedSteers(uncheckedSteerIds);
+    }
   }
 
   private handleEvent(state: EventState, event: EriEvent) {
@@ -749,10 +457,10 @@ export class WorkbenchController {
         return;
       }
       if (event.stream.type === 'error') {
-        this.emitStreamDrafts();
+        this.streamScheduler.flushNow();
         return;
       }
-      this.scheduleStreamEmit();
+      this.streamScheduler.schedule();
       return;
     }
 
@@ -779,82 +487,32 @@ export class WorkbenchController {
             delete this.stepMeta[key];
           }
         }
-        if (event.data.status === 'aborted' || event.data.status === 'failed') {
-          const current = this.trackedSteers.get(event.session_id);
-          if (current) {
-            const next = current.filter(
-              (st) => st.runId !== event.run_id || st.status === 'expediting'
-            );
-            if (next.length > 0) this.trackedSteers.set(event.session_id, next);
-            else this.trackedSteers.delete(event.session_id);
-          }
-        }
+        this.messaging.handleRunFinished(event.session_id, event.run_id, event.data.status);
         break;
       }
       case 'inbox.updated': {
         const { event_id, session_id, status, run_id } = event.data;
-        const current = this.trackedSteers.get(session_id);
-        if (current) {
-          if (status !== 'pending') {
-            const next = current.filter((st) => st.id !== event_id);
-            if (next.length > 0) this.trackedSteers.set(session_id, next);
-            else this.trackedSteers.delete(session_id);
-          } else {
-            const next = current.map((st) =>
-              st.id === event_id
-                ? {
-                    ...st,
-                    runId: (run_id ?? event.run_id) || undefined,
-                  }
-                : st
-            );
-            this.trackedSteers.set(session_id, next);
-          }
-        }
+        this.messaging.handleInboxUpdated(event_id, session_id, status, run_id ?? event.run_id);
         break;
       }
       case 'action.updated': {
-        const isFileEditTool =
-          event.data.tool_name === 'write' || event.data.tool_name === 'edit';
-        const isWorkspaceMutatingTool = isFileEditTool || event.data.tool_name === 'bash';
-        if (
-          event.data.state === 'ACCEPTED' &&
-          !event.data.error_message &&
-          isWorkspaceMutatingTool &&
-          !this.seenMutatedActionIds.has(event.data.action_id)
-        ) {
-          this.seenMutatedActionIds.add(event.data.action_id);
-          this.workspaceRevision += 1;
-          const existingWs = this.sessionWorkspaces.get(event.session_id);
-          if (isFileEditTool && existingWs && existingWs.source === 'scratch' && !existingWs.dir_ready) {
-            this.sessionWorkspaces.set(event.session_id, { ...existingWs, dir_ready: true });
-          }
-        }
+        this.workspace.handleActionUpdated(
+          event.session_id,
+          event.data.action_id,
+          event.data.tool_name,
+          event.data.state,
+          event.data.error_message
+        );
         break;
       }
       case 'session.updated': {
         const sid = event.data.session_id;
         if (event.data.action === 'deleted') {
-          this.deletedSessionIds.add(sid);
-          this.sessionMutations.delete(sid);
-          this.sessionWorkspaces.delete(sid);
-          this.sessionGitStatuses.delete(sid);
-          this.managedWorktreeSessions.delete(sid);
-          this.gitStatusRequestSeq.delete(sid);
-          this.hydratedBySession.delete(sid);
-          this.hydratedSessionIds.delete(sid);
-          this.hydratingSessionIds.delete(sid);
-          this.dialogueMessageCache.delete(sid);
-          this.trackedSteers.delete(sid);
-          this.pendingRetrySubmission.delete(sid);
-          if (this.activeSessionId === sid) {
-            this.selectFallbackSession();
-          }
+          this.cleanupDeletedSession(sid);
         } else {
           this.deletedSessionIds.delete(sid);
           if ('archived_at' in event.data && event.data.archived_at) {
-            this.trackedSteers.delete(sid);
-            this.pendingRetrySubmission.delete(sid);
+            this.messaging.clearSession(sid);
             if (this.activeSessionId === sid) {
               this.selectFallbackSession();
             }
@@ -865,6 +523,20 @@ export class WorkbenchController {
     }
 
     this.emit();
+  }
+
+  private cleanupDeletedSession(sessionId: string): void {
+    this.deletedSessionIds.add(sessionId);
+    this.sessionMutations.delete(sessionId);
+    this.workspace.handleSessionDeleted(sessionId);
+    this.hydratedBySession.delete(sessionId);
+    this.hydratedSessionIds.delete(sessionId);
+    this.hydratingSessionIds.delete(sessionId);
+    this.dialogueMessageCache.delete(sessionId);
+    this.messaging.clearSession(sessionId);
+    if (this.activeSessionId === sessionId) {
+      this.selectFallbackSession();
+    }
   }
 
   private selectFallbackSession() {
@@ -948,7 +620,7 @@ export class WorkbenchController {
   private computeSnapshot(): WorkbenchLiveSnapshot {
     const models = adaptGroupedModels(this.groupedModels);
     const projects = this.rawProjects.map((p) =>
-      adaptProject(p, this.projectWorkspaces.get(p.id))
+      adaptProject(p, this.workspace.getProjectWorkspace(p.id))
     );
 
     const mergedSessions = this.collectMergedSessions();
@@ -961,7 +633,7 @@ export class WorkbenchController {
         mergedRuns,
         mergedActions,
         this.deletedSessionIds,
-        this.sessionWorkspaces
+        this.workspace.getSessionWorkspacesMap()
       );
     this.activeRunIdBySession = activeRunIdBySession;
 
@@ -975,7 +647,7 @@ export class WorkbenchController {
         : '';
 
     const draftWorkspaceFields = resolvedDraftProjectId
-      ? deriveSessionWorkspaceFields(this.projectWorkspaces.get(resolvedDraftProjectId))
+      ? deriveSessionWorkspaceFields(this.workspace.getProjectWorkspace(resolvedDraftProjectId))
       : undefined;
 
     const prevActiveSession = (this.cachedSnapshot as WorkbenchLiveSnapshot | undefined)
@@ -1026,19 +698,8 @@ export class WorkbenchController {
     const isRunActive = Boolean(
       resolvedActiveId && runStateBySession[resolvedActiveId] === 'running'
     );
-    const queuedSteers = resolvedActiveId
-      ? [...(this.trackedSteers.get(resolvedActiveId) ?? [])]
-      : [];
-
-    const projectWorkspaces: Record<string, DTO.WorkspaceStatus> = Object.fromEntries(
-      this.projectWorkspaces.entries()
-    );
-    const sessionWorkspaces: Record<string, DTO.WorkspaceStatus> = Object.fromEntries(
-      this.sessionWorkspaces.entries()
-    );
-    const sessionGitStatuses: Record<string, GitStatus> = Object.fromEntries(
-      this.sessionGitStatuses.entries()
-    );
+    const queuedSteers = this.messaging.getQueuedSteers(resolvedActiveId);
+    const workspaceRecords = this.workspace.getSnapshotRecords();
 
     return {
       runtimeCapabilities: this.capabilities,
@@ -1053,10 +714,7 @@ export class WorkbenchController {
       activeSessionId: resolvedActiveId,
       activeSession,
       draftProjectId: resolvedActiveId ? '' : resolvedDraftProjectId,
-      projectWorkspaces,
-      sessionWorkspaces,
-      sessionGitStatuses,
-      workspaceRevision: this.workspaceRevision,
+      ...workspaceRecords,
       messagesBySession,
       activeMessages,
       runStateBySession,
@@ -1114,11 +772,8 @@ export class WorkbenchController {
     }
     this.explicitDraft = false;
     if (sessionId === this.activeSessionId) {
-      this.flushPendingStreamEmit();
-      if (
-        this.hydratedSessionIds.has(sessionId) ||
-        this.hydratingSessionIds.has(sessionId)
-      ) {
+      this.streamScheduler.flushIfPending();
+      if (this.hydratedSessionIds.has(sessionId) || this.hydratingSessionIds.has(sessionId)) {
         return;
       }
       this.sessionLoading = true;
@@ -1136,8 +791,8 @@ export class WorkbenchController {
     }
     this.sessionLoading = false;
     this.emit();
-    if (this.hasWorkspaceModule() && !this.sessionWorkspaces.has(sessionId)) {
-      void this.refreshSessionWorkspace(sessionId);
+    if (this.hasWorkspaceModule() && !this.workspace.hasSessionWorkspace(sessionId)) {
+      void this.workspace.refreshSessionWorkspace(sessionId);
     }
   };
 
@@ -1156,14 +811,14 @@ export class WorkbenchController {
             })
           : Promise.resolve(null),
       ]);
-      const actions = await this.fetchActionsForRuns(this.client, runs, messages);
+      const actions = await fetchActionsForRuns(this.client, runs, messages);
       if (startSnapshotEpoch !== this.snapshotEpoch || this.deletedSessionIds.has(sessionId)) {
         return;
       }
       this.hydratedBySession.set(sessionId, { messages, runs, actions });
       this.hydratedSessionIds.add(sessionId);
       if (sessionWs) {
-        this.sessionWorkspaces.set(sessionId, sessionWs);
+        this.workspace.setSessionWorkspace(sessionId, sessionWs);
       }
       if (token === this.hydrateToken || this.activeSessionId === sessionId) {
         this.sessionLoading = false;
@@ -1199,7 +854,7 @@ export class WorkbenchController {
       this.pendingProjectMutations.set(created.id, { type: 'upsert', project: created, epoch });
       this.rawProjects = [...this.rawProjects.filter((p) => p.id !== created.id), created];
       if (this.hasWorkspaceModule()) {
-        this.projectWorkspaces.set(created.id, {
+        this.workspace.setProjectWorkspace(created.id, {
           project_id: created.id,
           bound: false,
           source: '',
@@ -1212,7 +867,7 @@ export class WorkbenchController {
       }
       this.emit();
       this.notify(`已创建项目「${created.name}」`);
-      return adaptProject(created, this.projectWorkspaces.get(created.id));
+      return adaptProject(created, this.workspace.getProjectWorkspace(created.id));
     } catch (error) {
       this.notify(formatApiError(error, '创建项目失败'));
       return null;
@@ -1229,7 +884,7 @@ export class WorkbenchController {
       this.rawProjects = this.rawProjects.map((p) => (p.id === projectId ? updated : p));
       this.emit();
       this.notify(`已重命名项目为「${updated.name}」`);
-      return adaptProject(updated, this.projectWorkspaces.get(projectId));
+      return adaptProject(updated, this.workspace.getProjectWorkspace(projectId));
     } catch (error) {
       this.notify(formatApiError(error, '重命名项目失败'));
       return null;
@@ -1242,37 +897,22 @@ export class WorkbenchController {
       const epoch = ++this.projectMutationEpoch;
       this.pendingProjectMutations.set(projectId, { type: 'delete', epoch });
       this.rawProjects = this.rawProjects.filter((p) => p.id !== projectId);
-      this.projectWorkspaces.delete(projectId);
+      this.workspace.deleteProjectWorkspace(projectId);
       if (this.draftProjectId === projectId) {
         this.draftProjectId = '';
       }
-      // Backend unbinds sessions from deleted project (ON DELETE SET NULL).
       const affectedSessionIds: string[] = [];
       for (const [id, sess] of this.collectMergedSessions().entries()) {
         if (sess.project_id === projectId) {
           affectedSessionIds.push(id);
-          this.sessionMutations.set(id, {
-            id: sess.id,
-            project_id: '',
-            parent_session_id: sess.parent_session_id ?? '',
-            forked_up_to_seq: sess.forked_up_to_seq ?? 0,
-            title: sess.title ?? '',
-            active_model: sess.active_model ?? '',
-            thinking_level: sess.thinking_level ?? '',
-            paused: Boolean(sess.paused),
-            archived_at: sess.archived_at ?? null,
-            version: sess.version ?? 1,
-            metadata: sess.metadata ?? {},
-            created_at: sess.created_at ?? '',
-            updated_at: sess.updated_at ?? '',
-          });
+          this.sessionMutations.set(id, detachSessionFromProject(sess));
         }
       }
       this.emit();
       if (this.hasWorkspaceModule()) {
         for (const sid of affectedSessionIds) {
-          if (sid === this.activeSessionId || this.sessionWorkspaces.has(sid)) {
-            void this.refreshSessionWorkspace(sid);
+          if (sid === this.activeSessionId || this.workspace.hasSessionWorkspace(sid)) {
+            void this.workspace.refreshSessionWorkspace(sid);
           }
         }
       }
@@ -1315,7 +955,7 @@ export class WorkbenchController {
       this.sessionLoading = false;
       this.emit();
       if (this.hasWorkspaceModule()) {
-        void this.refreshSessionWorkspace(created.id);
+        void this.workspace.refreshSessionWorkspace(created.id);
       }
       return this.cachedSnapshot.sessions.find((s) => s.id === created.id) ?? null;
     } catch (error) {
@@ -1339,7 +979,9 @@ export class WorkbenchController {
       version = fetched.version;
     }
 
-    const resolvePatch = (sess: Partial<DTO.Session> | undefined): Omit<DTO.SessionPatch, 'version'> =>
+    const resolvePatch = (
+      sess: Partial<DTO.Session> | undefined
+    ): Omit<DTO.SessionPatch, 'version'> =>
       typeof patchOrBuilder === 'function' ? patchOrBuilder(sess) : patchOrBuilder;
 
     try {
@@ -1351,7 +993,7 @@ export class WorkbenchController {
       this.emit();
       return updated;
     } catch (error) {
-      if (error instanceof ApiError && error.status === 409 && error.code === 'conflict') {
+      if (isApiErrorStatus(error, 409, 'conflict')) {
         const latest = await this.client.getSession(sessionId);
         this.sessionMutations.set(sessionId, latest);
         this.emit();
@@ -1384,8 +1026,7 @@ export class WorkbenchController {
     if (!sessionId) return false;
     try {
       await this.patchSessionWithRetry(sessionId, { archived: true });
-      this.trackedSteers.delete(sessionId);
-      this.pendingRetrySubmission.delete(sessionId);
+      this.messaging.clearSession(sessionId);
       if (this.activeSessionId === sessionId) {
         this.selectionEpoch += 1;
         this.selectFallbackSession();
@@ -1403,22 +1044,10 @@ export class WorkbenchController {
     if (!sessionId) return false;
     try {
       await this.client.deleteSession(sessionId);
-      this.deletedSessionIds.add(sessionId);
-      this.sessionMutations.delete(sessionId);
-      this.sessionWorkspaces.delete(sessionId);
-      this.sessionGitStatuses.delete(sessionId);
-      this.managedWorktreeSessions.delete(sessionId);
-      this.gitStatusRequestSeq.delete(sessionId);
-      this.hydratedBySession.delete(sessionId);
-      this.hydratedSessionIds.delete(sessionId);
-      this.hydratingSessionIds.delete(sessionId);
-      this.dialogueMessageCache.delete(sessionId);
-      this.trackedSteers.delete(sessionId);
-      this.pendingRetrySubmission.delete(sessionId);
       if (this.activeSessionId === sessionId) {
         this.selectionEpoch += 1;
-        this.selectFallbackSession();
       }
+      this.cleanupDeletedSession(sessionId);
       this.emit();
       this.notify('已永久删除会话');
       return true;
@@ -1491,7 +1120,8 @@ export class WorkbenchController {
       this.notify(`已切换至 ${label} ${levelDesc}`);
       return;
     }
-    const sameModelInitially = this.collectMergedSessions().get(sessionId)?.active_model === modelId;
+    const sameModelInitially =
+      this.collectMergedSessions().get(sessionId)?.active_model === modelId;
     try {
       await this.patchSessionWithRetry(sessionId, (latest) =>
         latest?.active_model === modelId
@@ -1524,257 +1154,19 @@ export class WorkbenchController {
     }
   };
 
-  sendUserMessage = async (
+  sendUserMessage = (
     content: string,
     mode: 'send' | 'steer' = 'send',
     options?: { thinkingLevel?: DTO.ThinkingLevel | '' }
-  ): Promise<boolean> => {
-    const trimmed = content.trim();
-    if (!trimmed) return false;
+  ): Promise<boolean> => this.messaging.sendUserMessage(content, mode, options);
 
-    let sid = this.cachedSnapshot.activeSessionId;
-    if (!sid) {
-      const created = await this.createSession({
-        projectId: this.cachedSnapshot.draftProjectId || undefined,
-        title: deriveInitialTitle(trimmed),
-        modelId: this.draftModelId || this.cachedSnapshot.models[0]?.id || undefined,
-        thinkingLevel: this.draftThinkingLevel || undefined,
-      });
-      if (!created) return false;
-      sid = created.id;
-    } else {
-      // If a blank session was created before any model existed and models were added later,
-      // persist the fallback selected model onto the session before sending.
-      const existing = this.collectMergedSessions().get(sid);
-      const fallbackModel = this.draftModelId || this.cachedSnapshot.models[0]?.id || '';
-      if (existing && !existing.active_model && fallbackModel) {
-        try {
-          await this.patchSessionWithRetry(sid, { active_model: fallbackModel });
-        } catch (error) {
-          this.notify(formatApiError(error, '绑定会话模型失败'));
-          return false;
-        }
-      }
-    }
+  cancelQueuedSteer = (eventId: string): Promise<string | null> =>
+    this.messaging.cancelQueuedSteer(eventId);
 
-    const isRunning = this.cachedSnapshot.runStateBySession[sid] === 'running';
-    const savedRetry = this.pendingRetrySubmission.get(sid);
-    let effectiveMode: 'send' | 'steer';
-    let idempotencyKey: string;
-    let effectiveThinkingLevel = options?.thinkingLevel;
-    if (
-      savedRetry &&
-      savedRetry.text === trimmed &&
-      savedRetry.thinkingLevel === options?.thinkingLevel
-    ) {
-      effectiveMode = savedRetry.mode;
-      idempotencyKey = savedRetry.idempotencyKey;
-      effectiveThinkingLevel = savedRetry.thinkingLevel;
-    } else {
-      this.pendingRetrySubmission.delete(sid);
-      effectiveMode = mode === 'steer' || isRunning ? 'steer' : 'send';
-      idempotencyKey = createIdempotencyKey(effectiveMode === 'steer' ? 'web-steer' : 'web-msg');
-    }
+  expediteQueuedSteer = (eventId: string): Promise<void> =>
+    this.messaging.expediteQueuedSteer(eventId);
 
-    const inputPayload: DTO.UserInput = {
-      text: trimmed,
-      idempotency_key: idempotencyKey,
-      ...(effectiveThinkingLevel !== undefined ? { thinking_level: effectiveThinkingLevel } : {}),
-    };
-
-    if (effectiveMode === 'steer') {
-      try {
-        const res = await this.client.steer(sid, inputPayload);
-        this.pendingRetrySubmission.delete(sid);
-        const liveInbox = this.eventState?.inbox.get(res.event_id);
-        const alreadyFinalized =
-          res.event_status !== 'pending' ||
-          (liveInbox !== undefined && liveInbox.status !== 'pending');
-        if (!alreadyFinalized) {
-          const prev = this.trackedSteers.get(sid) ?? [];
-          if (!prev.some((st) => st.id === res.event_id)) {
-            this.trackedSteers.set(sid, [
-              ...prev,
-              {
-                id: res.event_id,
-                sessionId: sid,
-                content: trimmed,
-                createdAt: '待并入',
-                runId: res.run_id || undefined,
-                status: 'pending',
-              },
-            ]);
-            this.emit();
-          }
-        }
-        return true;
-      } catch (error) {
-        if (isAmbiguousSubmitError(error)) {
-          this.pendingRetrySubmission.set(sid, {
-            text: trimmed,
-            mode: effectiveMode,
-            idempotencyKey,
-            thinkingLevel: effectiveThinkingLevel,
-          });
-        } else {
-          this.pendingRetrySubmission.delete(sid);
-        }
-        this.notify(formatApiError(error, '发送 Steer 插话失败'));
-        return false;
-      }
-    }
-
-    try {
-      await this.client.sendMessage(sid, inputPayload);
-      this.pendingRetrySubmission.delete(sid);
-      if (this.cachedSnapshot.inboxPausedBySession[sid]) {
-        this.notify('消息已加入待执行队列，恢复会话队列后将自动处理');
-      }
-      return true;
-    } catch (error) {
-      if (isAmbiguousSubmitError(error)) {
-        this.pendingRetrySubmission.set(sid, {
-          text: trimmed,
-          mode: effectiveMode,
-          idempotencyKey,
-          thinkingLevel: effectiveThinkingLevel,
-        });
-      } else {
-        this.pendingRetrySubmission.delete(sid);
-      }
-      this.notify(formatApiError(error, '发送消息失败'));
-      return false;
-    }
-  };
-
-  private findTrackedSteer(eventId: string): { sid: string; steer: QueuedSteer } | null {
-    for (const [sid, list] of this.trackedSteers.entries()) {
-      const found = list.find((s) => s.id === eventId);
-      if (found) return { sid, steer: found };
-    }
-    return null;
-  }
-
-  private updateTrackedSteerStatus(
-    sid: string,
-    eventId: string,
-    status: QueuedSteer['status']
-  ) {
-    const list = this.trackedSteers.get(sid);
-    if (!list) return;
-    this.trackedSteers.set(
-      sid,
-      list.map((st) => (st.id === eventId ? { ...st, status } : st))
-    );
-    this.emit();
-  }
-
-  private removeTrackedSteer(sid: string, eventId: string) {
-    const list = this.trackedSteers.get(sid);
-    if (!list) return;
-    const next = list.filter((st) => st.id !== eventId);
-    if (next.length > 0) this.trackedSteers.set(sid, next);
-    else this.trackedSteers.delete(sid);
-    this.emit();
-  }
-
-  cancelQueuedSteer = async (eventId: string): Promise<string | null> => {
-    const match = this.findTrackedSteer(eventId);
-    if (!match) return null;
-    const { sid, steer } = match;
-    if (steer.status === 'canceling') return null;
-
-    this.updateTrackedSteerStatus(sid, eventId, 'canceling');
-    try {
-      const res = await this.client.cancelInboxEvent(eventId);
-      this.removeTrackedSteer(sid, eventId);
-      if (res.canceled) {
-        this.notify('已撤回插话并回填至输入框');
-        return steer.content;
-      }
-      this.notify('该插话已失效');
-      return null;
-    } catch (error) {
-      if (error instanceof ApiError && error.status === 409 && error.code === 'invalid_transition') {
-        this.removeTrackedSteer(sid, eventId);
-        this.notify('该插话已被下一步采纳，无法撤回');
-        return null;
-      }
-      this.updateTrackedSteerStatus(sid, eventId, 'pending');
-      this.notify(formatApiError(error, '撤回 Steer 失败'));
-      return null;
-    }
-  };
-
-  expediteQueuedSteer = async (eventId: string): Promise<void> => {
-    const match = this.findTrackedSteer(eventId);
-    if (!match) return;
-    const { sid, steer } = match;
-    if (steer.status === 'expediting' || steer.status === 'canceling') return;
-
-    this.updateTrackedSteerStatus(sid, eventId, 'expediting');
-    try {
-      const res = await this.client.expediteInboxEvent(eventId);
-      if (res.disposition === 'already_claimed') {
-        this.removeTrackedSteer(sid, eventId);
-        this.notify('该插话已被当前步骤采纳');
-      } else {
-        // Release the in-flight lock so users can still cancel while the event remains pending.
-        // Do not re-insert if SSE already removed it on claimed/canceled.
-        const current = this.trackedSteers.get(sid);
-        if (current?.some((st) => st.id === eventId)) {
-          this.trackedSteers.set(
-            sid,
-            current.map((st) =>
-              st.id === eventId
-                ? {
-                    ...st,
-                    runId: undefined,
-                    status: 'pending',
-                  }
-                : st
-            )
-          );
-          this.emit();
-        }
-        if (res.disposition === 'expedited') {
-          this.notify('已中断当前步骤，正立即切入执行此插话');
-        } else {
-          this.notify('已优先排队，等待调度执行');
-        }
-      }
-    } catch (error) {
-      if (error instanceof ApiError && error.status === 409 && error.code === 'invalid_transition') {
-        this.removeTrackedSteer(sid, eventId);
-        this.notify('该插话已失效或原运行正在结束');
-        return;
-      }
-      this.updateTrackedSteerStatus(sid, eventId, 'pending');
-      if (error instanceof ApiError && error.status === 409 && error.code === 'conflict') {
-        this.notify('会话已暂停或归档，请先恢复后再立即切入');
-        return;
-      }
-      this.notify(formatApiError(error, '立即切入 Steer 失败'));
-    }
-  };
-
-  abortActiveRun = async (): Promise<void> => {
-    const sid = this.cachedSnapshot.activeSessionId;
-    if (!sid) return;
-    const runId = this.activeRunIdBySession[sid];
-    try {
-      const res = runId
-        ? await this.client.abortRun(runId)
-        : await this.client.abortSession(sid);
-      if (res.aborted) {
-        this.notify('已发送停止请求，正在收敛当前运行');
-      } else {
-        this.notify('当前没有正在执行的步骤');
-      }
-    } catch (error) {
-      this.notify(formatApiError(error, '停止当前运行失败'));
-    }
-  };
+  abortActiveRun = (): Promise<void> => this.messaging.abortActiveRun();
 
   forkSessionAtMessage = async (message: Message): Promise<Session | null> => {
     const sid = this.cachedSnapshot.activeSessionId;
@@ -1805,7 +1197,7 @@ export class WorkbenchController {
       this.notify('已从此处 Fork 出新会话');
       return this.cachedSnapshot.sessions.find((s) => s.id === forked.id) ?? null;
     } catch (error) {
-      if (error instanceof ApiError && error.status === 409 && error.code === 'conflict') {
+      if (isApiErrorStatus(error, 409, 'conflict')) {
         this.notify('当前步骤尚未完成工具调用，暂不可从此位置 Fork');
         return null;
       }
@@ -1822,334 +1214,46 @@ export class WorkbenchController {
     return this.forkSessionAtMessage(match);
   };
 
-  refreshProjectWorkspace = async (projectId: string): Promise<DTO.WorkspaceStatus | null> => {
-    if (!projectId || !this.hasWorkspaceModule()) return null;
-    try {
-      const status = await this.client.getProjectWorkspace(projectId);
-      this.projectWorkspaces.set(projectId, status);
-      this.emit();
-      return status;
-    } catch (error) {
-      if (error instanceof ApiError && error.status === 404) {
-        this.projectWorkspaces.delete(projectId);
-        this.emit();
-        return null;
-      }
-      return null;
-    }
-  };
+  refreshProjectWorkspace = (projectId: string): Promise<DTO.WorkspaceStatus | null> =>
+    this.workspace.refreshProjectWorkspace(projectId);
 
-  refreshSessionWorkspace = async (sessionId: string): Promise<DTO.WorkspaceStatus | null> => {
-    if (!sessionId || !this.hasWorkspaceModule()) return null;
-    try {
-      const status = await this.client.getSessionWorkspace(sessionId);
-      if (this.deletedSessionIds.has(sessionId)) return null;
-      const prev = this.sessionWorkspaces.get(sessionId);
-      const changed =
-        !prev ||
-        prev.root_path !== status.root_path ||
-        prev.source !== status.source ||
-        prev.dedicated !== status.dedicated ||
-        prev.dir_ready !== status.dir_ready ||
-        prev.blocking_reason !== status.blocking_reason;
-      this.sessionWorkspaces.set(sessionId, status);
-      const rootChanged = Boolean(prev && prev.root_path !== status.root_path);
-      if (
-        rootChanged ||
-        status.source !== 'session' ||
-        !status.dir_ready ||
-        status.blocking_reason === 'dedicated_workspace_missing'
-      ) {
-        this.sessionGitStatuses.delete(sessionId);
-        this.bumpGitStatusRequestSeq(sessionId);
-        if (
-          rootChanged ||
-          (status.source !== 'session' && status.blocking_reason !== 'dedicated_workspace_missing')
-        ) {
-          this.managedWorktreeSessions.delete(sessionId);
-        }
-      }
-      if (changed && prev) {
-        this.workspaceRevision += 1;
-      }
-      this.emit();
-      return status;
-    } catch (error) {
-      if (error instanceof ApiError && error.status === 404) {
-        this.sessionWorkspaces.delete(sessionId);
-        this.sessionGitStatuses.delete(sessionId);
-        this.managedWorktreeSessions.delete(sessionId);
-        this.bumpGitStatusRequestSeq(sessionId);
-        this.emit();
-        return null;
-      }
-      return null;
-    }
-  };
+  refreshSessionWorkspace = (sessionId: string): Promise<DTO.WorkspaceStatus | null> =>
+    this.workspace.refreshSessionWorkspace(sessionId);
 
-  refreshActiveWorkspace = async (): Promise<DTO.WorkspaceStatus | null> => {
-    if (!this.hasWorkspaceModule()) return null;
-    const sid = this.activeSessionId;
-    const active = sid ? this.collectMergedSessions().get(sid) : undefined;
-    const pid = active?.project_id || this.draftProjectId;
-    const [projectStatus, sessionStatus] = await Promise.all([
-      pid ? this.refreshProjectWorkspace(pid) : Promise.resolve(null),
-      sid ? this.refreshSessionWorkspace(sid) : Promise.resolve(null),
-    ]);
-    return sid ? sessionStatus : projectStatus;
-  };
+  refreshActiveWorkspace = (): Promise<DTO.WorkspaceStatus | null> =>
+    this.workspace.refreshActiveWorkspace();
 
-  private async refreshSessionsInProject(projectId: string): Promise<void> {
-    if (!this.hasWorkspaceModule()) return;
-    const targets = new Set<string>();
-    const merged = this.collectMergedSessions();
-    for (const [sid, sess] of merged.entries()) {
-      if (sess.project_id === projectId && (sid === this.activeSessionId || this.sessionWorkspaces.has(sid))) {
-        targets.add(sid);
-      }
-    }
-    if (targets.size === 0) return;
-    await Promise.all([...targets].map((sid) => this.refreshSessionWorkspace(sid)));
-  }
-
-  bindProjectWorkspace = async (
+  bindProjectWorkspace = (
     projectId: string,
     rootPath: string
-  ): Promise<WorkspaceMutationResult> => {
-    const trimmed = rootPath.trim();
-    if (!projectId) return { status: null, error: '请选择有效项目' };
-    if (!trimmed) return { status: null, error: '请输入本机已存在的绝对目录路径' };
-    try {
-      const status = await this.client.bindProjectWorkspace(projectId, { root_path: trimmed });
-      this.workspaceMutationEpoch += 1;
-      this.projectWorkspaces.set(projectId, status);
-      this.workspaceRevision += 1;
-      this.emit();
-      await this.refreshSessionsInProject(projectId);
-      this.notify('已绑定项目默认目录');
-      return { status };
-    } catch (error) {
-      const message = formatApiError(error, '绑定项目目录失败');
-      this.notify(message);
-      return { status: null, error: message };
-    }
-  };
+  ): Promise<WorkspaceMutationResult> =>
+    this.workspace.bindProjectWorkspace(projectId, rootPath);
 
-  unbindProjectWorkspace = async (projectId: string): Promise<WorkspaceUnbindResult> => {
-    if (!projectId) return { ok: false, error: '请选择有效项目' };
-    try {
-      await this.client.unbindProjectWorkspace(projectId);
-      this.workspaceMutationEpoch += 1;
-      const latest = await this.refreshProjectWorkspace(projectId);
-      if (!latest) {
-        this.projectWorkspaces.set(projectId, {
-          project_id: projectId,
-          bound: false,
-          source: '',
-          root_path: '',
-          dir_ready: false,
-          dedicated: false,
-          blocking_reason: 'workspace_unbound',
-          binding: null,
-        });
-      }
-      this.workspaceRevision += 1;
-      this.emit();
-      await this.refreshSessionsInProject(projectId);
-      this.notify('已解绑项目默认目录');
-      return { ok: true };
-    } catch (error) {
-      const message = formatApiError(error, '解绑项目目录失败');
-      this.notify(message);
-      return { ok: false, error: message };
-    }
-  };
+  unbindProjectWorkspace = (projectId: string): Promise<WorkspaceUnbindResult> =>
+    this.workspace.unbindProjectWorkspace(projectId);
 
-  bindSessionWorkspace = async (
+  bindSessionWorkspace = (
     sessionId: string,
     rootPath: string
-  ): Promise<WorkspaceMutationResult> => {
-    const trimmed = rootPath.trim();
-    if (!sessionId) return { status: null, error: '请先创建或选择会话' };
-    if (!trimmed) return { status: null, error: '请输入本机已存在的绝对目录路径' };
-    try {
-      const status = await this.client.bindSessionWorkspace(sessionId, { root_path: trimmed });
-      this.workspaceMutationEpoch += 1;
-      this.sessionWorkspaces.set(sessionId, status);
-      this.sessionGitStatuses.delete(sessionId);
-      this.managedWorktreeSessions.delete(sessionId);
-      this.bumpGitStatusRequestSeq(sessionId);
-      this.workspaceRevision += 1;
-      this.emit();
-      this.notify('已绑定会话专用目录');
-      return { status };
-    } catch (error) {
-      const message = formatApiError(error, '绑定会话专用目录失败');
-      this.notify(message);
-      return { status: null, error: message };
-    }
-  };
+  ): Promise<WorkspaceMutationResult> =>
+    this.workspace.bindSessionWorkspace(sessionId, rootPath);
 
-  unbindSessionWorkspace = async (sessionId: string): Promise<WorkspaceUnbindResult> => {
-    if (!sessionId) return { ok: false, error: '请先创建或选择会话' };
-    try {
-      await this.client.unbindSessionWorkspace(sessionId);
-      this.workspaceMutationEpoch += 1;
-      this.sessionGitStatuses.delete(sessionId);
-      this.managedWorktreeSessions.delete(sessionId);
-      this.bumpGitStatusRequestSeq(sessionId);
-      await this.refreshSessionWorkspace(sessionId);
-      this.workspaceRevision += 1;
-      this.emit();
-      this.notify('已解绑会话专用目录');
-      return { ok: true };
-    } catch (error) {
-      const message = formatApiError(error, '解绑会话专用目录失败');
-      this.notify(message);
-      return { ok: false, error: message };
-    }
-  };
+  unbindSessionWorkspace = (sessionId: string): Promise<WorkspaceUnbindResult> =>
+    this.workspace.unbindSessionWorkspace(sessionId);
 
-  private bumpGitStatusRequestSeq(sessionId: string): number {
-    const next = (this.gitStatusRequestSeq.get(sessionId) ?? 0) + 1;
-    this.gitStatusRequestSeq.set(sessionId, next);
-    return next;
-  }
+  isManagedWorktreeSession = (sessionId: string): boolean =>
+    this.workspace.isManagedWorktreeSession(sessionId);
 
-  isManagedWorktreeSession = (sessionId: string): boolean => {
-    if (!sessionId) return false;
-    return (
-      Boolean(this.sessionGitStatuses.get(sessionId)?.managed_worktree) ||
-      this.managedWorktreeSessions.has(sessionId)
-    );
-  };
+  refreshSessionWorktreeStatus = (sessionId: string): Promise<GitStatus | null> =>
+    this.workspace.refreshSessionWorktreeStatus(sessionId);
 
-  refreshSessionWorktreeStatus = async (sessionId: string): Promise<GitStatus | null> => {
-    if (!sessionId || !this.hasWorkspaceModule()) return null;
-    const reqSeq = this.bumpGitStatusRequestSeq(sessionId);
-    try {
-      const status = await this.worktreeClient.getSessionGitStatus(sessionId);
-      if (this.deletedSessionIds.has(sessionId) || this.gitStatusRequestSeq.get(sessionId) !== reqSeq) {
-        return null;
-      }
-      this.sessionGitStatuses.set(sessionId, status);
-      if (status.managed_worktree) {
-        this.managedWorktreeSessions.add(sessionId);
-      } else if (this.sessionWorkspaces.get(sessionId)?.blocking_reason !== 'dedicated_workspace_missing') {
-        this.managedWorktreeSessions.delete(sessionId);
-      }
-      this.emit();
-      return status;
-    } catch (error) {
-      if (this.deletedSessionIds.has(sessionId) || this.gitStatusRequestSeq.get(sessionId) !== reqSeq) {
-        return null;
-      }
-      if (isWorktreeErrorCode(error, 'dedicated_workspace_missing')) {
-        this.sessionGitStatuses.delete(sessionId);
-        await this.refreshSessionWorkspace(sessionId);
-        return null;
-      }
-      if (
-        isWorktreeErrorCode(error, 'workspace_missing') ||
-        isWorktreeErrorCode(error, 'workspace_unbound') ||
-        isWorktreeErrorCode(error, 'git_unavailable') ||
-        (error instanceof ApiError && error.status === 404)
-      ) {
-        if (this.sessionGitStatuses.delete(sessionId)) {
-          this.emit();
-        }
-        return null;
-      }
-      return null;
-    }
-  };
-
-  createSessionWorktree = async (
+  createSessionWorktree = (
     sessionId: string,
     input: CreateWorktreeRequest = {}
-  ): Promise<WorktreeCreateResult> => {
-    if (!sessionId) return { ok: false, error: '请先创建或选择会话' };
-    try {
-      const info = await this.worktreeClient.createSessionWorktree(sessionId, input);
-      if (this.deletedSessionIds.has(sessionId)) {
-        return { ok: false, error: '会话已删除' };
-      }
-      this.workspaceMutationEpoch += 1;
-      this.workspaceRevision += 1;
-      this.bumpGitStatusRequestSeq(sessionId);
-      this.managedWorktreeSessions.add(sessionId);
-      this.sessionWorkspaces.set(sessionId, {
-        session_id: sessionId,
-        bound: true,
-        source: 'session',
-        root_path: info.path,
-        dir_ready: true,
-        dedicated: true,
-        blocking_reason: '',
-        binding: info.binding,
-      });
-      this.sessionGitStatuses.set(sessionId, {
-        session_id: sessionId,
-        is_git_repo: true,
-        root_path: info.path,
-        repo_root: info.repo_root || info.path,
-        branch: info.branch,
-        head_sha: info.head_sha,
-        detached: false,
-        is_worktree: true,
-        managed_worktree: true,
-        ahead: 0,
-        behind: 0,
-        clean: true,
-        entries: [],
-      });
-      this.emit();
-      const refreshed = await this.refreshSessionWorkspace(sessionId);
-      await this.refreshSessionWorktreeStatus(sessionId);
-      this.notify(`已创建托管 Worktree（${info.branch}）`);
-      return {
-        ok: true,
-        info,
-        status: refreshed ?? this.sessionWorkspaces.get(sessionId) ?? null,
-      };
-    } catch (error) {
-      const code = getWorktreeErrorCode(error) ?? undefined;
-      const message = formatWorktreeError(error, '创建托管 Worktree 失败');
-      this.notify(message);
-      return { ok: false, error: message, code };
-    }
-  };
+  ): Promise<WorktreeCreateResult> => this.workspace.createSessionWorktree(sessionId, input);
 
-  removeSessionWorktree = async (
+  removeSessionWorktree = (
     sessionId: string,
     options: { force?: boolean } = {}
-  ): Promise<WorktreeRemoveResult> => {
-    if (!sessionId) return { ok: false, error: '请先创建或选择会话' };
-    try {
-      await this.worktreeClient.removeSessionWorktree(sessionId, options);
-      this.workspaceMutationEpoch += 1;
-      this.workspaceRevision += 1;
-      this.bumpGitStatusRequestSeq(sessionId);
-      this.sessionGitStatuses.delete(sessionId);
-      this.managedWorktreeSessions.delete(sessionId);
-      await this.refreshSessionWorkspace(sessionId);
-      this.emit();
-      this.notify(
-        options.force
-          ? '已强制移除托管 Worktree 并恢复默认目录'
-          : '已移除托管 Worktree 并恢复默认目录'
-      );
-      return { ok: true };
-    } catch (error) {
-      const code = getWorktreeErrorCode(error) ?? undefined;
-      const dirty = isWorktreeErrorCode(error, 'worktree_dirty');
-      const message = formatWorktreeError(error, '移除托管 Worktree 失败');
-      if (dirty) {
-        void this.refreshSessionWorktreeStatus(sessionId);
-        return { ok: false, dirty: true, code: 'worktree_dirty', error: message };
-      }
-      this.notify(message);
-      return { ok: false, dirty: false, code, error: message };
-    }
-  };
+  ): Promise<WorktreeRemoveResult> => this.workspace.removeSessionWorktree(sessionId, options);
 }

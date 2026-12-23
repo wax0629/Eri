@@ -1,4 +1,10 @@
-import { ApiError, request } from './transport';
+import {
+  buildQueryString,
+  encodePathSegment,
+  getApiErrorCode,
+  isApiErrorCode,
+  request,
+} from './transport';
 
 export interface GitStatusEntry {
   path: string;
@@ -68,31 +74,11 @@ export type GitApiErrorCode =
   | 'runtime_closed';
 
 export function getGitApiErrorCode(error: unknown): string | null {
-  if (error instanceof ApiError) {
-    return String(error.code);
-  }
-  return null;
+  return getApiErrorCode(error);
 }
 
 export function isGitApiErrorCode(error: unknown, code: GitApiErrorCode): boolean {
-  return getGitApiErrorCode(error) === code;
-}
-
-function segment(id: string): string {
-  if (!id || id === '.' || id === '..') {
-    throw new TypeError('Invalid path segment');
-  }
-  return encodeURIComponent(id);
-}
-
-function query(params: Record<string, string | boolean | undefined> = {}): string {
-  const search = new URLSearchParams();
-  for (const [key, value] of Object.entries(params)) {
-    if (value !== undefined && value !== '') {
-      search.set(key, String(value));
-    }
-  }
-  return search.size ? `?${search.toString()}` : '';
+  return isApiErrorCode(error, code);
 }
 
 export function getProjectGitStatus(
@@ -102,7 +88,10 @@ export function getProjectGitStatus(
 ): Promise<GitStatus> {
   return request<GitStatus>(
     'GET',
-    `/api/projects/${segment(projectId)}/git/status${query({ session_id: params?.session_id })}`,
+    `/api/projects/${encodePathSegment(projectId)}/git/status${buildQueryString(
+      { session_id: params?.session_id },
+      { omitEmpty: true },
+    )}`,
     undefined,
     signal,
   );
@@ -114,7 +103,7 @@ export function getSessionGitStatus(
 ): Promise<GitStatus> {
   return request<GitStatus>(
     'GET',
-    `/api/sessions/${segment(sessionId)}/git/status`,
+    `/api/sessions/${encodePathSegment(sessionId)}/git/status`,
     undefined,
     signal,
   );
@@ -127,11 +116,14 @@ export function getProjectGitDiff(
 ): Promise<GitDiff> {
   return request<GitDiff>(
     'GET',
-    `/api/projects/${segment(projectId)}/git/diff${query({
-      path: params.path,
-      staged: params.staged,
-      session_id: params.session_id,
-    })}`,
+    `/api/projects/${encodePathSegment(projectId)}/git/diff${buildQueryString(
+      {
+        path: params.path,
+        staged: params.staged,
+        session_id: params.session_id,
+      },
+      { omitEmpty: true },
+    )}`,
     undefined,
     signal,
   );
@@ -144,10 +136,13 @@ export function getSessionGitDiff(
 ): Promise<GitDiff> {
   return request<GitDiff>(
     'GET',
-    `/api/sessions/${segment(sessionId)}/git/diff${query({
-      path: params.path,
-      staged: params.staged,
-    })}`,
+    `/api/sessions/${encodePathSegment(sessionId)}/git/diff${buildQueryString(
+      {
+        path: params.path,
+        staged: params.staged,
+      },
+      { omitEmpty: true },
+    )}`,
     undefined,
     signal,
   );

@@ -1,30 +1,18 @@
 import type { Cursor, Page, PageQuery } from './types';
+import { ApiError, StaleSnapshotError } from './errors';
 
-export type ApiErrorCode =
-  | 'invalid_input' | 'forbidden' | 'not_found' | 'method_not_allowed'
-  | 'conflict' | 'stale_epoch' | 'invalid_transition' | 'request_too_large'
-  | 'unsupported_media_type' | 'auth_not_configured' | 'workspace_unbound'
-  | 'workspace_missing' | 'dedicated_workspace_missing' | 'file_too_large'
-  | 'rate_limited' | 'upstream_error' | 'runtime_closed' | 'internal_error' | 'http_error';
-
-export class ApiError extends Error {
-  constructor(
-    readonly status: number,
-    readonly code: ApiErrorCode,
-    message: string,
-    readonly details?: Record<string, unknown>,
-  ) {
-    super(message);
-    this.name = 'ApiError';
-  }
-}
-
-export class StaleSnapshotError extends Error {
-  constructor() {
-    super('Server instance changed during snapshot');
-    this.name = 'StaleSnapshotError';
-  }
-}
+export {
+  ApiError,
+  formatApiError,
+  getApiErrorCode,
+  isApiError,
+  isApiErrorCode,
+  isApiErrorStatus,
+  StaleSnapshotError,
+  type ApiErrorCode,
+  type ApiErrorMessageMap,
+  type ApiErrorMessageResolver,
+} from './errors';
 
 // Request order disambiguates a late first sighting of an old instance.
 // Remember retired IDs too, including responses from overlapping requests.
@@ -35,6 +23,27 @@ const retired = new Set<string>();
 
 export function latestSnapshot(): Cursor | undefined {
   return latest;
+}
+
+export function encodePathSegment(id: string): string {
+  if (!id || id === '.' || id === '..') {
+    throw new TypeError('Invalid path segment');
+  }
+  return encodeURIComponent(id);
+}
+
+export function buildQueryString(
+  params: object = {},
+  options?: { omitEmpty?: boolean },
+): string {
+  const search = new URLSearchParams();
+  const omitEmpty = Boolean(options?.omitEmpty);
+  for (const [key, value] of Object.entries(params)) {
+    if (value === undefined || value === null) continue;
+    if (omitEmpty && value === '') continue;
+    search.set(key, String(value));
+  }
+  return search.size ? '?' + search.toString() : '';
 }
 
 function sample(headers: Headers, order: number): Cursor | undefined {
@@ -70,7 +79,10 @@ export async function request<T>(
   const headers = new Headers({ Accept: 'application/json' });
   if (method !== 'GET') headers.set('Content-Type', 'application/json');
   const response = await fetch(path, {
-    method, headers, signal, body: body === undefined ? undefined : JSON.stringify(body),
+    method,
+    headers,
+    signal,
+    body: body === undefined ? undefined : JSON.stringify(body),
   });
   signal?.throwIfAborted();
   const isApi = path.startsWith('/api/');
@@ -78,8 +90,12 @@ export async function request<T>(
   if (!response.ok) {
     const envelope = await response.json().catch(() => null);
     const error = envelope?.error;
-    throw new ApiError(response.status, error?.code ?? 'http_error',
-      error?.message ?? `HTTP ${response.status}`, error?.details);
+    throw new ApiError(
+      response.status,
+      error?.code ?? 'http_error',
+      error?.message ?? `HTTP ${response.status}`,
+      error?.details,
+    );
   }
   const result = response.status === 204 ? undefined : await response.json();
   signal?.throwIfAborted();
@@ -101,10 +117,17 @@ export async function pageWithFallback<T, Q extends PageQuery>(
   query: Q,
 ): Promise<Page<T> & { restarted: boolean }> {
   try {
-    return { ...await load(query), restarted: false };
+    return { ...(await load(query)), restarted: false };
   } catch (error) {
-    if (!query.marker || !(error instanceof ApiError) || error.status !== 400 ||
-        error.code !== 'invalid_input' || error.details?.field !== 'marker') throw error;
-    return { ...await load({ ...query, marker: undefined }), restarted: true };
+    if (
+      !query.marker ||
+      !(error instanceof ApiError) ||
+      error.status !== 400 ||
+      error.code !== 'invalid_input' ||
+      error.details?.field !== 'marker'
+    ) {
+      throw error;
+    }
+    return { ...(await load({ ...query, marker: undefined })), restarted: true };
   }
 }

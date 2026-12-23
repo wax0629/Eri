@@ -6,6 +6,7 @@ import type {
   ThinkingMap,
   WorkspaceStatus,
 } from '../api/client';
+import type { CreateWorktreeRequest, GitStatus, WorktreeInfo } from '../api/worktree';
 
 /* ============================================================================
  * Eri 4-Layer Architecture Contracts
@@ -56,6 +57,21 @@ export interface WorkspaceMutationResult {
 export interface WorkspaceUnbindResult {
   ok: boolean;
   error?: string;
+}
+
+export interface WorktreeCreateResult {
+  ok: boolean;
+  info?: WorktreeInfo;
+  status?: WorkspaceStatus | null;
+  error?: string;
+  code?: string;
+}
+
+export interface WorktreeRemoveResult {
+  ok: boolean;
+  dirty?: boolean;
+  error?: string;
+  code?: string;
 }
 
 export type ActionState = 'pending' | 'running' | 'ACCEPTED' | 'BLOCKED' | 'UNKNOWN';
@@ -564,12 +580,24 @@ export interface WorkbenchStateContextValue {
   refreshModels?: () => Promise<void>;
   projectWorkspaces?: Record<string, WorkspaceStatus>;
   sessionWorkspaces?: Record<string, WorkspaceStatus>;
+  sessionGitStatuses?: Record<string, GitStatus>;
   workspaceRevision?: number;
   bindProjectWorkspace?: (projectId: string, rootPath: string) => Promise<WorkspaceMutationResult>;
   unbindProjectWorkspace?: (projectId: string) => Promise<WorkspaceUnbindResult>;
   bindSessionWorkspace?: (sessionId: string, rootPath: string) => Promise<WorkspaceMutationResult>;
   unbindSessionWorkspace?: (sessionId: string) => Promise<WorkspaceUnbindResult>;
+  refreshSessionWorkspace?: (sessionId: string) => Promise<WorkspaceStatus | null>;
   refreshActiveWorkspace?: () => Promise<WorkspaceStatus | null>;
+  isManagedWorktreeSession?: (sessionId: string) => boolean;
+  refreshSessionWorktreeStatus?: (sessionId: string) => Promise<GitStatus | null>;
+  createSessionWorktree?: (
+    sessionId: string,
+    input?: CreateWorktreeRequest
+  ) => Promise<WorktreeCreateResult>;
+  removeSessionWorktree?: (
+    sessionId: string,
+    options?: { force?: boolean }
+  ) => Promise<WorktreeRemoveResult>;
   workspaceDialogTarget?: WorkspaceBindingDialogTarget | null;
   openWorkspaceBinding?: (target?: WorkspaceBindingDialogTarget) => void;
   closeWorkspaceBinding?: () => void;
