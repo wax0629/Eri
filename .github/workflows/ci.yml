@@ -167,7 +167,7 @@ jobs:
           EVAL_BIN="${RUNNER_TEMP:-/tmp}/eri-eval"
           BASE_WT=""
           TEST_JSON="$(mktemp "${RUNNER_TEMP:-/tmp}/eval-test.XXXXXX.json")"
-          trap 'rm -f "$TEST_JSON"; [ -n "$BASE_WT" ] && (git worktree remove --force "$BASE_WT" 2>/dev/null || rm -rf "$BASE_WT")' EXIT
+          trap 'rm -f "$TEST_JSON" "$EVAL_BIN"; [ -n "$BASE_WT" ] && (git worktree remove --force "$BASE_WT" 2>/dev/null || rm -rf "$BASE_WT")' EXIT
 
           commit_has_acceptance() {
             local sha="$1" entry tree_file
@@ -215,12 +215,8 @@ jobs:
               ;;
             main_self)
               if ! worktree_has_acceptance; then
-                if git rev-parse --verify HEAD~1 >/dev/null 2>&1 && commit_has_acceptance HEAD~1; then
-                  echo "::error::evals/acceptance existed on HEAD~1; main must not empty the acceptance suite."
-                  exit 1
-                fi
-                echo "No Go acceptance tests found in evals/acceptance; skipping."
-                exit 0
+                echo "::error::evals/acceptance is missing or empty on main; required black-box acceptance suite must exist."
+                exit 1
               fi
               CGO_ENABLED=0 go build -o "$EVAL_BIN" ./cmd/eri
               ;;
@@ -236,10 +232,14 @@ jobs:
           set -e
 
           python3 - "$TEST_JSON" "$TEST_RC" <<'PY'
-          import json, sys
+          import json, os, sys
 
           path, rc = sys.argv[1], int(sys.argv[2])
-          passed = []
+          mode = os.environ.get("EVAL_MODE", "main_self")
+          order = []
+          results = {}
+          outputs = {}
+          pkg_outputs = []
           with open(path, "r", encoding="utf-8") as f:
               for line in f:
                   line = line.strip()
@@ -249,17 +249,427 @@ jobs:
                       ev = json.loads(line)
                   except json.JSONDecodeError:
                       print(line)
+                      pkg_outputs.append(line)
                       continue
-                  if "Output" in ev:
-                      sys.stdout.write(ev["Output"])
+                  out = ev.get("Output")
+                  if out:
+                      sys.stdout.write(out)
+                  pkg = ev.get("Package", "")
                   test_name = ev.get("Test", "")
-                  if ev.get("Action") == "pass" and test_name and "/" not in test_name:
-                      passed.append(test_name)
+                  if test_name:
+                      top_name = test_name.split("/", 1)[0]
+                      top_key = (pkg, top_name)
+                      if out:
+                          outputs.setdefault(top_key, []).append(out.rstrip("\n"))
+                      if "/" not in test_name:
+                          action = ev.get("Action", "")
+                          if action == "run" and top_key not in results:
+                              order.append(top_key)
+                              results[top_key] = {"name": test_name, "status": "incomplete", "elapsed": None}
+                          elif action in ("pass", "fail", "skip"):
+                              if top_key not in results:
+                                  order.append(top_key)
+                              results[top_key] = {"name": test_name, "status": action, "elapsed": ev.get("Elapsed")}
+                  elif out:
+                      pkg_outputs.append(out.rstrip("\n"))
+
+          passed = [k for k in order if results[k]["status"] == "pass"]
+          failed = [k for k in order if results[k]["status"] in ("fail", "incomplete")]
+          skipped = [k for k in order if results[k]["status"] == "skip"]
+          total_elapsed = sum(results[k]["elapsed"] or 0.0 for k in order)
+
+          summary_path = os.environ.get("GITHUB_STEP_SUMMARY", "")
+          if summary_path:
+              icons = {"pass": "✅ pass", "fail": "❌ fail", "skip": "⏭️ skip", "incomplete": "❌ incomplete"}
+              lines = [
+                  "### Go Black-Box Acceptance (`evals/acceptance`)",
+                  "",
+                  f"- **Mode**: `{mode}` | **Exit**: `{rc}` | **Passed**: {len(passed)} | **Failed**: {len(failed)} | **Skipped**: {len(skipped)} | **Total**: {total_elapsed:.2f}s",
+                  "",
+                  "| Test | Status | Duration |",
+                  "| --- | --- | ---: |",
+              ]
+              if order:
+                  for k in order:
+                      r = results[k]
+                      safe_name = r["name"].replace("|", "\\|").replace("\n", " ")
+                      dur = f"{r['elapsed']:.2f}s" if isinstance(r["elapsed"], (int, float)) else "-"
+                      lines.append(f"| `{safe_name}` | {icons[r['status']]} | {dur} |")
+              else:
+                  lines.append("| *(no top-level tests reported)* | ❌ fail | - |")
+              lines.append("")
+              if failed or (rc != 0 and pkg_outputs):
+                  lines.append("<details>")
+                  lines.append("<summary>❌ Failure details</summary>")
+                  lines.append("")
+                  for k in failed:
+                      tail = "\n".join(outputs.get(k, [])[-60:]).replace("```", "'''")
+                      lines.append(f"**`{results[k]['name']}`**")
+                      lines.append("")
+                      lines.append("```text")
+                      lines.append(tail or "(no test output captured)")
+                      lines.append("```")
+                      lines.append("")
+                  if not failed and pkg_outputs:
+                      tail = "\n".join(pkg_outputs[-60:]).replace("```", "'''")
+                      lines.append("```text")
+                      lines.append(tail)
+                      lines.append("```")
+                      lines.append("")
+                  lines.append("</details>")
+                  lines.append("")
+              with open(summary_path, "a", encoding="utf-8") as sf:
+                  sf.write("\n".join(lines) + "\n")
 
           if rc != 0:
               sys.exit(rc)
+          if failed:
+              print(f"::error::Black-box acceptance reported {len(failed)} failed/incomplete test(s).", file=sys.stderr)
+              sys.exit(1)
           if not passed:
               print("::error::Black-box acceptance passed zero Test* cases ([no test files] or all skipped). At least one required test must pass.", file=sys.stderr)
               sys.exit(1)
           print(f"Black-box acceptance verified: {len(passed)} required test(s) passed.")
           PY
+
+  eval-web:
+    name: Web Black-Box Acceptance (1440x900)
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Enforce Eval write-protection (Hard Lock 2)
+        id: guard
+        if: github.event_name == 'pull_request'
+        shell: bash
+        env:
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          set -euo pipefail
+          ACTUAL_BASE=$(git rev-parse --verify HEAD^1)
+          ACTUAL_HEAD=$(git rev-parse --verify HEAD^2)
+          if [ "$ACTUAL_HEAD" != "$HEAD_SHA" ]; then
+            echo "::error::Expected PR merge commit with HEAD^2=${HEAD_SHA}, got ${ACTUAL_HEAD}."
+            exit 1
+          fi
+          echo "base_sha=${ACTUAL_BASE}" >> "$GITHUB_OUTPUT"
+          echo "head_sha=${ACTUAL_HEAD}" >> "$GITHUB_OUTPUT"
+
+          DIFF_FILE="$(mktemp "${RUNNER_TEMP:-/tmp}/eval-web-diff.XXXXXX")"
+          trap 'rm -f "$DIFF_FILE"' EXIT
+          git diff --no-renames --name-only -z "${ACTUAL_BASE}...${ACTUAL_HEAD}" > "$DIFF_FILE"
+
+          TOUCHED_EVALS=0
+          TOUCHED_NON_EVALS=0
+          while IFS= read -r -d '' path; do
+            case "$path" in
+              evals/*) TOUCHED_EVALS=1 ;;
+              *) TOUCHED_NON_EVALS=1 ;;
+            esac
+          done < "$DIFF_FILE"
+
+          if [ "$TOUCHED_EVALS" -eq 1 ] && [ "$TOUCHED_NON_EVALS" -eq 1 ]; then
+            echo "::error::Hard Lock 2 violated: PRs touching evals/** must not modify any file outside evals/**. Split into a pure evals/ PR."
+            exit 1
+          fi
+
+          if [ "$TOUCHED_EVALS" -eq 1 ]; then
+            echo "mode=pr_evals_against_base_bin" >> "$GITHUB_OUTPUT"
+            echo "Eval Web Guard: pure evals/ PR detected (verifying PR evals/web against actual base ${ACTUAL_BASE} embedweb binary)."
+          else
+            echo "mode=base_evals_against_pr_bin" >> "$GITHUB_OUTPUT"
+            echo "Eval Web Guard: non-evals PR detected (Hard Lock 1: verifying PR embedweb binary against sealed base ${ACTUAL_BASE} evals/web)."
+          fi
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: web/package-lock.json
+      - name: Prepare sealed evals/web & build embedweb binary (Hard Lock 1)
+        id: prep
+        shell: bash
+        env:
+          EVAL_MODE: ${{ steps.guard.outputs.mode || 'main_self' }}
+          BASE_SHA: ${{ steps.guard.outputs.base_sha }}
+        run: |
+          set -euo pipefail
+          EVAL_BIN="${RUNNER_TEMP:-/tmp}/eri-eval-web"
+          BASE_WT=""
+          HANDED_OFF=0
+          trap 'if [ "$HANDED_OFF" -ne 1 ]; then rm -f "$EVAL_BIN"; fi; [ -n "$BASE_WT" ] && (git worktree remove --force "$BASE_WT" 2>/dev/null || rm -rf "$BASE_WT")' EXIT
+
+          commit_has_web_evals() {
+            local sha="$1" entry tree_file
+            tree_file="$(mktemp "${RUNNER_TEMP:-/tmp}/eval-web-tree.XXXXXX")"
+            if ! git ls-tree -r --name-only -z "$sha" -- evals/web/tests > "$tree_file"; then
+              rm -f "$tree_file"
+              echo "::error::Failed to inspect ${sha} evals/web/tests." >&2
+              exit 1
+            fi
+            while IFS= read -r -d '' entry; do
+              case "$entry" in *.spec.ts) rm -f "$tree_file"; return 0 ;; esac
+            done < "$tree_file"
+            rm -f "$tree_file"
+            return 1
+          }
+
+          worktree_has_web_evals() {
+            [ -f evals/web/package.json ] && [ -f evals/web/package-lock.json ] && [ -d evals/web/tests ] && [ -n "$(find evals/web/tests -name '*.spec.ts' -print -quit)" ]
+          }
+
+          build_embedweb_bin() {
+            npm --prefix web ci
+            npm --prefix web run build
+            CGO_ENABLED=0 go build -tags embedweb -o "$EVAL_BIN" ./cmd/eri
+          }
+
+          case "$EVAL_MODE" in
+            base_evals_against_pr_bin)
+              if ! commit_has_web_evals "${BASE_SHA}"; then
+                echo "No web acceptance tests found in actual base (${BASE_SHA}) evals/web/tests; skipping."
+                echo "run_eval=false" >> "$GITHUB_OUTPUT"
+                exit 0
+              fi
+              # Build PR embedweb binary BEFORE restoring sealed evals/ so PR build scripts cannot tamper with evals/.
+              build_embedweb_bin
+              rm -rf evals
+              git checkout "${BASE_SHA}" -- evals
+              if ! worktree_has_web_evals; then
+                echo "::error::Actual base (${BASE_SHA}) has evals/web/tests/*.spec.ts but is missing evals/web/package.json or package-lock.json."
+                exit 1
+              fi
+              ;;
+            pr_evals_against_base_bin)
+              if ! worktree_has_web_evals; then
+                if commit_has_web_evals "${BASE_SHA}"; then
+                  echo "::error::evals/web already exists on base (${BASE_SHA}); PR must not empty or break the web acceptance suite."
+                  exit 1
+                fi
+                echo "No web acceptance tests found in base or PR evals/web; skipping."
+                echo "run_eval=false" >> "$GITHUB_OUTPUT"
+                exit 0
+              fi
+              BASE_WT="$(mktemp -d "${RUNNER_TEMP:-/tmp}/eri-base-web.XXXXXX")"
+              git worktree add --detach "$BASE_WT" "${BASE_SHA}"
+              (
+                cd "$BASE_WT"
+                build_embedweb_bin
+              )
+              ;;
+            main_self)
+              if ! worktree_has_web_evals; then
+                echo "::error::evals/web is missing or empty on main; required 1440x900 web acceptance suite must exist."
+                exit 1
+              fi
+              build_embedweb_bin
+              ;;
+            *)
+              echo "::error::Unknown EVAL_MODE: ${EVAL_MODE}"
+              exit 1
+              ;;
+          esac
+
+          HANDED_OFF=1
+          echo "run_eval=true" >> "$GITHUB_OUTPUT"
+          echo "eval_bin=${EVAL_BIN}" >> "$GITHUB_OUTPUT"
+      - name: Cache Playwright browsers
+        if: steps.prep.outputs.run_eval == 'true'
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/ms-playwright
+          key: playwright-${{ runner.os }}-${{ hashFiles('evals/web/package-lock.json') }}
+      - name: Install evals/web dependencies & Chromium
+        if: steps.prep.outputs.run_eval == 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+          npm --prefix evals/web ci
+          npx --prefix evals/web playwright install --with-deps chromium
+      - name: Run web black-box acceptance (1440x900)
+        if: steps.prep.outputs.run_eval == 'true'
+        shell: bash
+        env:
+          EVAL_MODE: ${{ steps.guard.outputs.mode || 'main_self' }}
+          EVAL_BIN: ${{ steps.prep.outputs.eval_bin }}
+        run: |
+          set -euo pipefail
+          PW_JSON="$(mktemp "${RUNNER_TEMP:-/tmp}/eval-web.XXXXXX.json")"
+          trap 'rm -f "$PW_JSON" "$EVAL_BIN"' EXIT
+          rm -rf evals/web/test-results
+
+          set +e
+          (
+            cd evals/web
+            ERI_EVAL_BIN="$EVAL_BIN" \
+            ERI_EVAL_TARGET="" \
+            PLAYWRIGHT_JSON_OUTPUT_NAME="$PW_JSON" \
+            ./node_modules/.bin/playwright test --reporter=list,json
+          )
+          PW_RC=$?
+          set -e
+
+          python3 - "$PW_JSON" "$PW_RC" <<'PY'
+          import html, json, os, re, sys
+
+          path, rc = sys.argv[1], int(sys.argv[2])
+          mode = os.environ.get("EVAL_MODE", "main_self")
+          summary_path = os.environ.get("GITHUB_STEP_SUMMARY", "")
+          ansi_re = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
+
+          def clean_text(raw):
+              return ansi_re.sub("", raw or "").strip().replace("```", "'''")
+
+          def escape_md_inline(raw):
+              s = " ".join((raw or "").splitlines()).strip()
+              s = html.escape(s, quote=False)
+              for ch in ("|", "`", "*", "_", "~"):
+                  s = s.replace(ch, "\\" + ch)
+              return s
+
+          def write_summary(lines):
+              if summary_path:
+                  with open(summary_path, "a", encoding="utf-8") as sf:
+                      sf.write("\n".join(lines) + "\n")
+
+          try:
+              with open(path, "r", encoding="utf-8") as f:
+                  data = json.load(f)
+          except (OSError, json.JSONDecodeError) as exc:
+              write_summary([
+                  "### Web Black-Box Acceptance (`evals/web`, 1440x900)",
+                  "",
+                  f"- **Mode**: `{mode}` | **Exit**: `{rc}` | **Error**: Playwright JSON report unavailable (`{exc}`)",
+                  "",
+              ])
+              print(f"::error::Failed to parse Playwright JSON report ({path}): {exc}", file=sys.stderr)
+              sys.exit(rc if rc != 0 else 1)
+
+          rows = []
+          failures = []
+
+          def extract_errors(results):
+              msgs = []
+              for r in results:
+                  errs = r.get("errors") or ([] if not r.get("error") else [r["error"]])
+                  for e in errs:
+                      msg = clean_text(e.get("message") or e.get("value") or "")
+                      stack = clean_text(e.get("stack") or "")
+                      text = msg if msg else stack
+                      if text and text not in msgs:
+                          msgs.append(text)
+              return msgs
+
+          def walk(suites):
+              for suite in suites or []:
+                  for spec in suite.get("specs") or []:
+                      title = spec.get("title") or "(untitled)"
+                      for t in spec.get("tests") or []:
+                          results = t.get("results") or []
+                          last_status = results[-1].get("status", "") if results else ""
+                          t_status = t.get("status", "")
+                          dur_ms = sum((r.get("duration") or 0) for r in results)
+                          proj = t.get("projectName") or ""
+                          display_title = f"[{proj}] {title}" if proj else title
+                          if t_status == "skipped" or last_status == "skipped":
+                              bucket, label = "skipped", "⏭️ skipped"
+                          elif t_status == "flaky" and last_status == "passed":
+                              bucket, label = "passed", "⚠️ flaky"
+                          elif t_status == "expected" and last_status == "passed":
+                              bucket, label = "passed", "✅ passed"
+                          else:
+                              bucket, label = "failed", f"❌ {last_status or t_status or 'failed'}"
+                              failures.append((display_title, extract_errors(results)))
+                          rows.append((display_title, bucket, label, dur_ms))
+                  walk(suite.get("suites"))
+
+          walk(data.get("suites"))
+          top_errors = data.get("errors") or []
+          passed = sum(1 for _, b, _, _ in rows if b == "passed")
+          failed = sum(1 for _, b, _, _ in rows if b == "failed")
+          skipped = sum(1 for _, b, _, _ in rows if b == "skipped")
+          total_ms = (data.get("stats") or {}).get("duration")
+          if not isinstance(total_ms, (int, float)):
+              total_ms = sum(d for _, _, _, d in rows)
+
+          def fmt_dur(ms):
+              return f"{ms / 1000:.2f}s" if ms >= 1000 else f"{int(round(ms))}ms"
+
+          lines = [
+              "### Web Black-Box Acceptance (`evals/web`, 1440x900)",
+              "",
+              f"- **Mode**: `{mode}` | **Exit**: `{rc}` | **Passed**: {passed} | **Failed**: {failed} | **Skipped**: {skipped} | **Total**: {fmt_dur(total_ms)}",
+          ]
+          if failed > 0 or top_errors or rc != 0:
+              lines.append("- **Failure artifacts**: See `eval-web-failures` in this run's Artifacts for 1440x900 screenshots & traces.")
+          if top_errors:
+              lines.append(f"- **Top-level Playwright errors**: {len(top_errors)}")
+          lines.extend([
+              "",
+              "| Test | Status | Duration |",
+              "| --- | --- | ---: |",
+          ])
+          if rows:
+              for title, _, label, dur_ms in rows:
+                  lines.append(f"| {escape_md_inline(title)} | {label} | {fmt_dur(dur_ms)} |")
+          else:
+              lines.append("| *(no Playwright tests reported)* | ❌ fail | - |")
+          lines.append("")
+
+          if failures or top_errors:
+              lines.append("<details>")
+              lines.append("<summary>❌ Failure details</summary>")
+              lines.append("")
+              for title, msgs in failures:
+                  body = "\n\n".join(msgs) if msgs else "(no error message captured)"
+                  body_lines = body.splitlines()[:60]
+                  lines.append(f"**{escape_md_inline(title)}**")
+                  lines.append("")
+                  lines.append("```text")
+                  lines.extend(body_lines)
+                  lines.append("```")
+                  lines.append("")
+              for idx, err in enumerate(top_errors, 1):
+                  msg = clean_text(err.get("message") or err.get("stack") or str(err))
+                  lines.append(f"**Top-level error #{idx}**")
+                  lines.append("")
+                  lines.append("```text")
+                  lines.extend(msg.splitlines()[:60])
+                  lines.append("```")
+                  lines.append("")
+              lines.append("</details>")
+              lines.append("")
+
+          write_summary(lines)
+
+          if rc != 0:
+              sys.exit(rc)
+          if top_errors:
+              print(f"::error::Web black-box acceptance reported {len(top_errors)} top-level Playwright error(s).", file=sys.stderr)
+              sys.exit(1)
+          if failed > 0:
+              print(f"::error::Web black-box acceptance had {failed} failed test(s).", file=sys.stderr)
+              sys.exit(1)
+          if passed == 0:
+              print("::error::Web black-box acceptance passed zero required tests (all skipped or empty). At least one required test must pass.", file=sys.stderr)
+              sys.exit(1)
+          print(f"Web black-box acceptance verified: {passed} required test(s) passed ({skipped} skipped).")
+          PY
+      - name: Upload failure screenshots & traces
+        if: failure() && steps.prep.outputs.run_eval == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: eval-web-failures
+          path: evals/web/test-results/
+          retention-days: 14
+          if-no-files-found: ignore
+      - name: Clean up temporary eval binary
+        if: always() && steps.prep.outputs.eval_bin != ''
+        shell: bash
+        env:
+          EVAL_BIN: ${{ steps.prep.outputs.eval_bin }}
+        run: rm -f "$EVAL_BIN"

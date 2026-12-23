@@ -159,7 +159,7 @@ tasks:
         fi
 
   eval:acceptance:
-    desc: 运行离线 $0 黑盒验收题（-tags eval，支持 TARGET=2d 加跑目标切片题）
+    desc: 运行离线 $0 黑盒验收题（-tags eval，支持 TARGET=2d 或 ERI_EVAL_TARGET=2d 加跑目标切片题）
     vars:
       TARGET: '{{.TARGET | default ""}}'
     cmds:
@@ -178,16 +178,87 @@ tasks:
           printf '==> [eval:acceptance] 尚未发现 evals/acceptance 考题，跳过执行（待纯 evals/ 考卷 PR 落地）\n'
           exit 0
         fi
-        if [ -n '{{.TARGET}}' ]; then
-          printf '==> [eval:acceptance] 运行 required + target:%s 离线黑盒验收 (-tags eval, CGO_ENABLED=0)...\n' '{{.TARGET}}'
+        EFFECTIVE_TARGET='{{.TARGET}}'
+        if [ -z "$EFFECTIVE_TARGET" ]; then
+          EFFECTIVE_TARGET="${ERI_EVAL_TARGET:-}"
+        fi
+        if [ -n "$EFFECTIVE_TARGET" ]; then
+          printf '==> [eval:acceptance] 运行 required + target:%s 离线黑盒验收 (-tags eval, CGO_ENABLED=0)...\n' "$EFFECTIVE_TARGET"
         else
           printf '==> [eval:acceptance] 运行 required 离线黑盒验收 (-tags eval, CGO_ENABLED=0)...\n'
         fi
-        if ! CGO_ENABLED=0 ERI_EVAL_TARGET='{{.TARGET}}' go test -tags eval -count=1 -v ./evals/acceptance/...; then
+        if ! CGO_ENABLED=0 ERI_EVAL_TARGET="$EFFECTIVE_TARGET" go test -tags eval -count=1 -v ./evals/acceptance/...; then
           printf '\n✖ [eval:acceptance] 离线黑盒验收未通过（详见上方 FAIL 用例）\n' >&2
-          printf '  HINT: 单跑失败用例：CGO_ENABLED=0 ERI_EVAL_TARGET=%s go test -tags eval -count=1 -v -run <TestName> ./evals/acceptance/...\n\n' '{{.TARGET}}' >&2
+          printf '  HINT: 单跑失败用例：CGO_ENABLED=0 ERI_EVAL_TARGET=%s go test -tags eval -count=1 -v -run <TestName> ./evals/acceptance/...\n\n' "$EFFECTIVE_TARGET" >&2
           exit 1
         fi
+
+  eval:web:deps:
+    desc: 安装 Web 黑盒验收依赖（已安装 @playwright/test 时自动跳过）
+    status:
+      - test ! -f evals/web/package.json || test -d evals/web/node_modules/@playwright/test
+    cmds:
+      - |
+        if ! command -v npm >/dev/null 2>&1; then
+          printf '\n✖ [eval:web:deps] 未找到 npm，无法安装 Web 黑盒验收依赖\n' >&2
+          printf '  HINT: 安装 Node.js 22+，或仅跑 Go 黑盒验收：task eval:acceptance\n\n' >&2
+          exit 1
+        fi
+        printf '==> [eval:web:deps] 检测到缺少 evals/web 依赖，执行 npm ci...\n'
+        if ! npm --prefix evals/web ci; then
+          printf '\n✖ [eval:web:deps] Web 黑盒验收依赖安装失败\n' >&2
+          printf '  HINT: 检查网络/npm 源后重试：npm --prefix evals/web ci\n\n' >&2
+          exit 1
+        fi
+
+  eval:web:
+    desc: 运行 1440x900 Web 黑盒验收（默认 required W1-W3，支持 TARGET/ERI_EVAL_TARGET 与 ERI_EVAL_BIN）
+    deps: [eval:web:deps]
+    vars:
+      TARGET: '{{.TARGET | default ""}}'
+    cmds:
+      - |
+        has_spec_files() {
+          for entry in "$1"/*; do
+            if [ -f "$entry" ]; then
+              case "$entry" in *.spec.ts) return 0 ;; esac
+            elif [ -d "$entry" ] && [ ! -L "$entry" ]; then
+              has_spec_files "$entry" && return 0
+            fi
+          done
+          return 1
+        }
+        if [ ! -f evals/web/package.json ] || [ ! -d evals/web/tests ] || ! has_spec_files evals/web/tests; then
+          printf '==> [eval:web] 尚未发现 evals/web 考题，跳过执行\n'
+          exit 0
+        fi
+        if ! node -e "const fs=require('node:fs'); const {chromium}=require('./evals/web/node_modules/@playwright/test'); const p=chromium.executablePath(); process.exit(p && fs.existsSync(p) ? 0 : 1);" >/dev/null 2>&1; then
+          printf '\n✖ [eval:web] 未检测到 Playwright Chromium 浏览器，已跳过编译提前中止\n' >&2
+          if [ "$(uname -s)" = "Linux" ]; then
+            printf '  HINT: 请先安装浏览器及系统依赖：npx --prefix evals/web playwright install --with-deps chromium\n\n' >&2
+          else
+            printf '  HINT: 请先安装浏览器：npx --prefix evals/web playwright install chromium\n\n' >&2
+          fi
+          exit 1
+        fi
+        BIN_ARG='{{.ERI_EVAL_BIN | default ""}}'
+        if [ -n "$BIN_ARG" ]; then
+          export ERI_EVAL_BIN="$BIN_ARG"
+        fi
+        EFFECTIVE_TARGET='{{.TARGET}}'
+        if [ -z "$EFFECTIVE_TARGET" ]; then
+          EFFECTIVE_TARGET="${ERI_EVAL_TARGET:-}"
+        fi
+        if [ -n "$EFFECTIVE_TARGET" ]; then
+          printf '==> [eval:web] 运行 required + target:%s 1440x900 Web 黑盒验收...\n' "$EFFECTIVE_TARGET"
+        else
+          printf '==> [eval:web] 运行 required (W1-W3) 1440x900 Web 黑盒验收...\n'
+        fi
+        if ! ERI_EVAL_TARGET="$EFFECTIVE_TARGET" npm --prefix evals/web run test -- {{.CLI_ARGS}}; then
+          printf '\n✖ [eval:web] Web 黑盒验收未通过（详见上方失败用例，失败截图与 Trace 见 evals/web/test-results/）\n' >&2
+          exit 1
+        fi
+        printf '✓ [eval:web] Web 黑盒验收通过\n'
 
   eval:agent:
     desc: 按需运行真模型 Agent Eval（-tags eval_agent，支持 -- --model/--k/--case/--budget）
