@@ -575,7 +575,7 @@ describe('Core Shell workspace UI & missing directory guidance (#7 §2.3 / U2 / 
     });
   });
 
-  it('renders WorkspacePopoverBody for bind/switch/unbind with zero permission switches', () => {
+  it('renders WorkspacePopoverBody cleanly across bound, edit, missing, and worktree states', () => {
     const project: Project = {
       id: 'prj_1',
       name: 'Eri Core',
@@ -600,13 +600,42 @@ describe('Core Shell workspace UI & missing directory guidance (#7 §2.3 / U2 / 
         updated_at: '2026-12-15T10:00:00Z',
       },
     };
-    const html = renderToStaticMarkup(
+    const session = { ...EMPTY_DRAFT_SESSION, id: 'ses_1', projectId: 'prj_1', title: '调试' };
+
+    const boundHtml = renderToStaticMarkup(
       <WorkspacePopoverBody
-        scope="project"
-        canSwitchScope
-        onScopeChange={vi.fn()}
+        editScope="project"
+        editingPath={false}
+        onToggleEditingPath={vi.fn()}
         project={project}
-        session={{ ...EMPTY_DRAFT_SESSION, id: 'ses_1', projectId: 'prj_1', title: '调试' }}
+        session={session}
+        projectStatus={projectStatus}
+        sessionStatus={{ ...projectStatus, session_id: 'ses_1' }}
+        onCreateWorktree={vi.fn()}
+        pathDraft="/abs/repo"
+        onPathDraftChange={vi.fn()}
+        busy={false}
+        error={null}
+        onSubmitBind={vi.fn()}
+        onUnbind={vi.fn()}
+      />
+    );
+    expect(boundHtml).toContain('更改');
+    expect(boundHtml).toContain('Git Worktree 隔离');
+    expect(boundHtml).not.toContain('eri-workspace-root-path');
+    expect(boundHtml).not.toContain('解绑项目目录');
+    expect(boundHtml).not.toContain('会话专用目录');
+    expect(boundHtml).not.toContain('role="tablist"');
+    expect(boundHtml).not.toContain('role="switch"');
+    expect(boundHtml).not.toContain('type="checkbox"');
+
+    const editHtml = renderToStaticMarkup(
+      <WorkspacePopoverBody
+        editScope="project"
+        editingPath
+        onToggleEditingPath={vi.fn()}
+        project={project}
+        session={session}
         projectStatus={projectStatus}
         sessionStatus={{ ...projectStatus, session_id: 'ses_1' }}
         pathDraft="/abs/repo"
@@ -617,12 +646,76 @@ describe('Core Shell workspace UI & missing directory guidance (#7 §2.3 / U2 / 
         onUnbind={vi.fn()}
       />
     );
-    expect(html).toContain('切换目录');
-    expect(html).toContain('解绑项目目录');
-    expect(html).toContain('会话专用目录');
-    expect(html).toContain('项目默认目录');
-    expect(html).not.toContain('role="switch"');
-    expect(html).not.toContain('type="checkbox"');
+    expect(editHtml).toContain('收起');
+    expect(editHtml).toContain('保存目录');
+    expect(editHtml).not.toContain('解绑项目目录');
+
+    const missingHtml = renderToStaticMarkup(
+      <WorkspacePopoverBody
+        editScope="project"
+        editingPath={false}
+        onToggleEditingPath={vi.fn()}
+        project={project}
+        session={session}
+        projectStatus={{ ...projectStatus, dir_ready: false, blocking_reason: 'workspace_missing' }}
+        sessionStatus={{ ...projectStatus, session_id: 'ses_1', dir_ready: false, blocking_reason: 'workspace_missing' }}
+        pathDraft="/abs/repo"
+        onPathDraftChange={vi.fn()}
+        busy={false}
+        error={null}
+        onSubmitBind={vi.fn()}
+        onUnbind={vi.fn()}
+      />
+    );
+    expect(missingHtml).toContain('重新绑定');
+    expect(missingHtml).toContain('解绑项目目录');
+
+    const worktreeHtml = renderToStaticMarkup(
+      <WorkspacePopoverBody
+        editScope="project"
+        editingPath={false}
+        onToggleEditingPath={vi.fn()}
+        project={project}
+        session={session}
+        projectStatus={projectStatus}
+        sessionStatus={{
+          session_id: 'ses_1',
+          bound: true,
+          source: 'session',
+          root_path: '/tmp/eri/worktrees/ses_1/feat-x',
+          dir_ready: true,
+          dedicated: true,
+          blocking_reason: '',
+          binding: null,
+        }}
+        sessionGitStatus={{
+          session_id: 'ses_1',
+          is_git_repo: true,
+          root_path: '/tmp/eri/worktrees/ses_1/feat-x',
+          repo_root: '/abs/repo',
+          branch: 'feat/x',
+          head_sha: 'abc1234',
+          detached: false,
+          is_worktree: true,
+          managed_worktree: true,
+          ahead: 0,
+          behind: 0,
+          clean: true,
+          entries: [],
+        }}
+        onRemoveWorktree={vi.fn()}
+        pathDraft=""
+        onPathDraftChange={vi.fn()}
+        busy={false}
+        error={null}
+        onSubmitBind={vi.fn()}
+        onUnbind={vi.fn()}
+      />
+    );
+    expect(worktreeHtml).toContain('移除 Worktree');
+    expect(worktreeHtml).not.toContain('解绑专用目录');
+    expect(worktreeHtml).not.toContain('workspace-edit-path-toggle');
+    expect(worktreeHtml).not.toContain('eri-workspace-root-path');
   });
 });
 

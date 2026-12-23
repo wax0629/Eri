@@ -496,7 +496,6 @@ describe('WorkspaceBindingDialog mounted interactions via real WorkbenchProvider
       await flushMicrotasks();
     });
 
-    // Part 2 (P0-1): Click top-bar capsule for active session ses_A (defaults to 'session' scope)
     const capsule = container.querySelector('[data-testid="workspace-header-capsule"]') as HTMLButtonElement;
     expect(capsule).toBeTruthy();
     await act(async () => {
@@ -504,20 +503,20 @@ describe('WorkspaceBindingDialog mounted interactions via real WorkbenchProvider
       await flushMicrotasks();
     });
 
-    // Switch to 「项目默认目录」 Tab
-    const tabs = Array.from(document.body.querySelectorAll('[role="tab"]')) as HTMLButtonElement[];
-    const projectTab = tabs.find((t) => t.textContent?.includes('项目默认目录'));
-    const sessionTab = tabs.find((t) => t.textContent?.includes('会话专用目录'));
-    expect(projectTab).toBeTruthy();
-    expect(sessionTab?.getAttribute('aria-selected')).toBe('true');
+    expect(document.body.querySelector('[role="tablist"]')).toBeNull();
+    expect(document.body.querySelector('#eri-workspace-root-path')).toBeNull();
+    expect(document.body.textContent).not.toContain('解绑项目目录');
+
+    const editToggle = document.body.querySelector(
+      '[data-testid="workspace-edit-path-toggle"]'
+    ) as HTMLButtonElement;
+    expect(editToggle).toBeTruthy();
 
     await act(async () => {
-      projectTab!.click();
+      editToggle.click();
       await flushMicrotasks();
     });
-    expect(projectTab!.getAttribute('aria-selected')).toBe('true');
 
-    // Type a new path into the input
     const input = document.body.querySelector('#eri-workspace-root-path') as HTMLInputElement;
     expect(input).toBeTruthy();
     await act(async () => {
@@ -526,7 +525,6 @@ describe('WorkspaceBindingDialog mounted interactions via real WorkbenchProvider
     });
     expect(input.value).toBe('/Users/dev/new-path');
 
-    // Push 3 SSE run.stream text_delta frames while dialog is open -> every frame triggers controller.emit()
     const es = FakeEventSource.instances[FakeEventSource.instances.length - 1];
     expect(es).toBeTruthy();
     await act(async () => {
@@ -545,28 +543,111 @@ describe('WorkspaceBindingDialog mounted interactions via real WorkbenchProvider
       await flushMicrotasks();
     });
 
-    // Draft and active tab must remain intact across SSE frames
     expect((document.body.querySelector('#eri-workspace-root-path') as HTMLInputElement).value).toBe(
       '/Users/dev/new-path'
     );
-    expect(projectTab!.getAttribute('aria-selected')).toBe('true');
+    expect(
+      document.body.querySelector('[data-testid="workspace-edit-path-toggle"]')?.textContent
+    ).toContain('收起');
+  });
 
-    // Click 「解绑项目目录」 -> triggers refreshProjectWorkspace + emit(); tab must NOT jump back to session
-    const unbindBtn = Array.from(document.body.querySelectorAll('button')).find((b) =>
-      b.textContent?.includes('解绑项目目录')
-    ) as HTMLButtonElement;
-    expect(unbindBtn).toBeTruthy();
+  it('refreshes project workspace status on popover open so restored disk directory unlocks worktree creation', async () => {
+    const instanceId = `eb_ws_refresh_${++domInstanceCounter}`;
+    let diskReady = false;
+
+    const makeProjectStatus = (): DTO.WorkspaceStatus => ({
+      project_id: 'prj_A',
+      bound: true,
+      source: 'project',
+      root_path: '/Users/dev/proj-a',
+      dir_ready: diskReady,
+      dedicated: false,
+      blocking_reason: diskReady ? '' : 'workspace_missing',
+      binding: {
+        scope: 'project',
+        scope_id: 'prj_A',
+        project_id: 'prj_A',
+        root_path: '/Users/dev/proj-a',
+        created_at: '2026-12-15T10:00:00Z',
+        updated_at: '2026-12-15T10:00:00Z',
+      },
+    });
+
+    const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
+      const url = new URL(String(input), 'http://127.0.0.1:8080');
+      if (url.pathname === '/api/capabilities') {
+        return jsonResponse(
+          { version: '0.1.0', webui_embedded: false, modules: ['core', 'pkg/modules/workspace'], packs: [] },
+          { instanceId, seq: 1 }
+        );
+      }
+      if (url.pathname === '/api/models') return jsonResponse(EMPTY_GROUPED_MODELS, { instanceId, seq: 1 });
+      if (url.pathname === '/api/projects') {
+        return jsonResponse(
+          pageBody([
+            { id: 'prj_A', name: '项目 A', repo_ref: '', metadata: {}, created_at: '2026-12-15T10:00:00Z', updated_at: '2026-12-15T10:00:00Z' },
+          ]),
+          { instanceId, seq: 1 }
+        );
+      }
+      if (url.pathname === '/api/sessions') {
+        return jsonResponse(
+          pageBody([
+            {
+              id: 'ses_A',
+              project_id: 'prj_A',
+              parent_session_id: '',
+              forked_up_to_seq: 0,
+              title: '会话 A',
+              active_model: 'anthropic/claude-sonnet-4-5',
+              thinking_level: '',
+              paused: false,
+              archived_at: null,
+              version: 1,
+              metadata: {},
+              created_at: '2026-12-15T10:00:00Z',
+              updated_at: '2026-12-15T10:00:00Z',
+            },
+          ]),
+          { instanceId, seq: 1 }
+        );
+      }
+      if (url.pathname === '/api/projects/prj_A/workspace') {
+        return jsonResponse(makeProjectStatus(), { instanceId, seq: 1 });
+      }
+      if (url.pathname === '/api/sessions/ses_A/workspace') {
+        return jsonResponse({ ...makeProjectStatus(), session_id: 'ses_A' }, { instanceId, seq: 1 });
+      }
+      if (url.pathname === '/api/sessions/ses_A/messages') return jsonResponse(pageBody([]), { instanceId, seq: 1 });
+      if (url.pathname === '/api/sessions/ses_A/runs') return jsonResponse(pageBody([]), { instanceId, seq: 1 });
+      if (url.pathname === '/api/sessions/ses_A/inbox') return jsonResponse(pageBody([]), { instanceId, seq: 1 });
+      return jsonResponse({ error: { code: 'not_found', message: url.pathname } }, { status: 404, instanceId, seq: 1 });
+    });
+
+    vi.stubGlobal('fetch', fetchMock);
+    vi.stubGlobal('EventSource', FakeEventSource);
 
     await act(async () => {
-      unbindBtn.click();
+      root.render(
+        <WorkbenchProvider>
+          <WorkspaceHeaderCapsule />
+        </WorkbenchProvider>
+      );
       await flushMicrotasks(14);
     });
 
-    const refreshedProjectTab = Array.from(document.body.querySelectorAll('[role="tab"]')).find((t) =>
-      t.textContent?.includes('项目默认目录')
-    );
-    expect(refreshedProjectTab?.getAttribute('aria-selected')).toBe('true');
-    expect((document.body.querySelector('#eri-workspace-root-path') as HTMLInputElement).value).toBe('');
+    const capsule = container.querySelector('[data-testid="workspace-header-capsule"]') as HTMLButtonElement;
+    expect(capsule.getAttribute('data-workspace-state')).toBe('missing');
+
+    diskReady = true;
+    await act(async () => {
+      capsule.click();
+      await flushMicrotasks(14);
+    });
+
+    expect(capsule.getAttribute('data-workspace-state')).toBe('project');
+    expect(document.body.querySelector('[data-testid="worktree-create-section"]')).toBeTruthy();
+    expect(document.body.textContent).not.toContain('解绑项目目录');
   });
 });
 

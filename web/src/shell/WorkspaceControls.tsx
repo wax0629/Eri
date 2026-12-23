@@ -66,10 +66,10 @@ export function describeWorkspaceCapsule(params: {
   gitStatus?: GitStatus;
   sessionId?: string;
   knownManaged?: boolean;
-  hasLiveSession: boolean;
+  hasLiveSession?: boolean;
   hasProject: boolean;
 }): WorkspaceCapsuleDescriptor {
-  const { status, projectRootPath, gitStatus, sessionId, knownManaged, hasLiveSession, hasProject } = params;
+  const { status, projectRootPath, gitStatus, sessionId, knownManaged, hasProject } = params;
   const base = {
     visible: true,
     tone: 'neutral' as const,
@@ -148,7 +148,7 @@ export function describeWorkspaceCapsule(params: {
       label: formatCompactPath(status.root_path),
       tooltip: `项目默认目录 · ${status.root_path}`,
       kind: 'project',
-      defaultScope: hasLiveSession ? 'session' : 'project',
+      defaultScope: 'project',
     };
   }
 
@@ -167,7 +167,7 @@ export function describeWorkspaceCapsule(params: {
   return {
     ...base,
     label: '无目录',
-    tooltip: hasProject ? '未绑定目录，点击绑定项目或会话目录' : '未绑定本地目录',
+    tooltip: hasProject ? '未绑定目录，点击绑定项目目录' : '未绑定本地目录',
     kind: 'unbound',
     defaultScope: hasProject ? 'project' : 'session',
   };
@@ -256,9 +256,9 @@ function InlineBanner({
 }
 
 export interface WorkspacePopoverBodyProps {
-  scope: 'project' | 'session';
-  canSwitchScope: boolean;
-  onScopeChange: (scope: 'project' | 'session') => void;
+  editScope: 'project' | 'session';
+  editingPath: boolean;
+  onToggleEditingPath: (editing: boolean) => void;
   project?: Project;
   session?: Session;
   projectStatus?: WorkspaceStatus;
@@ -282,9 +282,9 @@ export interface WorkspacePopoverBodyProps {
 }
 
 export function WorkspacePopoverBody({
-  scope,
-  canSwitchScope,
-  onScopeChange,
+  editScope,
+  editingPath,
+  onToggleEditingPath,
   project,
   session,
   projectStatus,
@@ -306,7 +306,7 @@ export function WorkspacePopoverBody({
   onSubmitBind,
   onUnbind,
 }: WorkspacePopoverBodyProps) {
-  const isProjectScope = scope === 'project';
+  const isProjectScope = editScope === 'project';
   const hasExplicitBinding = isProjectScope
     ? Boolean(projectStatus?.bound)
     : Boolean(sessionStatus?.dedicated && sessionStatus?.bound);
@@ -325,6 +325,11 @@ export function WorkspacePopoverBody({
   );
   const showWorktreeSection =
     isManagedWorktreeActive || showManagedMissingSection || canCreateManagedWorktree;
+
+  const canEditPath = !isManagedWorktreeActive && !showManagedMissingSection;
+  const showPathForm = canEditPath && (!hasExplicitBinding || isCurrentMissing || editingPath);
+  const showChangeToggle = canEditPath && hasExplicitBinding && !isCurrentMissing;
+  const showRecoveryUnbind = hasExplicitBinding && isCurrentMissing;
 
   const activeWorktreeBranch = formatWorktreeBranch(sessionGitStatus);
   const dirtyEntryCount = sessionGitStatus?.entries?.length ?? 0;
@@ -362,20 +367,33 @@ export function WorkspacePopoverBody({
   return (
     <div className="flex flex-col">
       <div
-        className="px-3.5 py-2.5 eri-hairline-b space-y-1"
+        className={`px-3.5 py-2.5 ${showPathForm || showWorktreeSection ? 'eri-hairline-b' : ''} space-y-1`}
         style={{ backgroundColor: 'var(--bg-panel)' }}
         data-testid="workspace-effective-summary"
       >
         <div className="flex items-center justify-between gap-2 text-[11.5px]">
-          <span className="truncate" style={{ color: 'var(--text-muted)' }}>
+          <span className="truncate min-w-0" style={{ color: 'var(--text-muted)' }}>
             {session ? session.title : `项目 · ${project?.name ?? ''}`}
           </span>
-          <span
-            className="font-medium shrink-0"
-            style={{ color: effectiveSummary.isWarning ? 'var(--status-warning-text)' : 'var(--text-secondary)' }}
-          >
-            {effectiveSummary.badge}
-          </span>
+          <div className="flex items-center gap-1.5 shrink-0">
+            <span
+              className="font-medium whitespace-nowrap"
+              style={{ color: effectiveSummary.isWarning ? 'var(--status-warning-text)' : 'var(--text-secondary)' }}
+            >
+              {effectiveSummary.badge}
+            </span>
+            {showChangeToggle && (
+              <button
+                type="button"
+                data-testid="workspace-edit-path-toggle"
+                disabled={anyBusy}
+                onClick={() => onToggleEditingPath(!editingPath)}
+                className="eri-pressable inline-flex h-6 items-center rounded px-1.5 text-[11.5px] whitespace-nowrap text-[var(--text-muted)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+              >
+                {editingPath ? '收起' : '更改'}
+              </button>
+            )}
+          </div>
         </div>
         <div
           className="font-mono text-[11.5px] break-all"
@@ -385,107 +403,96 @@ export function WorkspacePopoverBody({
         </div>
       </div>
 
-      <form
-        onSubmit={(e: FormEvent) => {
-          e.preventDefault();
-          onSubmitBind();
-        }}
-        className={`px-3.5 py-3 space-y-2.5 ${showWorktreeSection ? 'eri-hairline-b' : ''}`}
-      >
-        <div className="flex items-center justify-between gap-2">
+      {showPathForm && (
+        <form
+          onSubmit={(e: FormEvent) => {
+            e.preventDefault();
+            onSubmitBind();
+          }}
+          className={`px-3.5 py-3 space-y-2.5 ${showWorktreeSection ? 'eri-hairline-b' : ''}`}
+        >
           <label
             htmlFor="eri-workspace-root-path"
-            className="text-[12px] font-medium"
+            className="block truncate text-[12px] font-medium"
             style={{ color: 'var(--text-primary)' }}
           >
-            {isProjectScope ? `项目目录${project ? ` · ${project.name}` : ''}` : '工作目录'}
+            {isProjectScope
+              ? isCurrentMissing
+                ? '重新绑定项目目录'
+                : editingPath
+                  ? '更改项目目录'
+                  : '绑定项目目录'
+              : isCurrentMissing
+                ? '重新绑定专用目录'
+                : editingPath
+                  ? '更改工作目录'
+                  : '绑定工作目录'}
           </label>
 
-          {canSwitchScope && (
-            <div
-              className="inline-flex items-center rounded-md p-0.5"
-              style={{ backgroundColor: 'var(--bg-subtle)' }}
-              role="tablist"
-              aria-label="目录绑定层级"
-            >
-              {(
-                [
-                  { id: 'session', label: '会话专用目录' },
-                  { id: 'project', label: '项目默认目录' },
-                ] as const
-              ).map((tab) => (
-                <button
-                  key={tab.id}
-                  type="button"
-                  role="tab"
-                  aria-selected={scope === tab.id}
-                  onClick={() => onScopeChange(tab.id)}
-                  className="eri-pressable eri-segment-btn rounded px-2 py-0.5 text-[11.5px] font-medium"
-                >
-                  {tab.label}
-                </button>
-              ))}
-            </div>
+          {isCurrentMissing && (
+            <InlineBanner tone="warning" role="status">
+              <div className="flex items-start gap-1.5">
+                <AlertTriangle size={12} className="mt-0.5 shrink-0" />
+                <span className="min-w-0 break-words">
+                  {isProjectScope
+                    ? '项目目录在磁盘缺失，请重新绑定有效路径或解绑恢复。'
+                    : '会话专用目录缺失（已拒绝静默回退），请重新绑定或解绑恢复。'}
+                </span>
+              </div>
+            </InlineBanner>
           )}
-        </div>
 
-        {isCurrentMissing && !showManagedMissingSection && (
-          <InlineBanner tone="warning" role="status">
-            <div className="flex items-start gap-1.5">
-              <AlertTriangle size={12} className="mt-0.5 shrink-0" />
-              <span className="min-w-0 break-words">
-                {isProjectScope
-                  ? '项目目录在磁盘缺失，请重绑有效路径或解绑。'
-                  : '会话专用目录缺失（已拒绝静默回退），请重绑或解绑。'}
-              </span>
-            </div>
-          </InlineBanner>
-        )}
-
-        <div className="flex items-center gap-1.5">
-          <input
-            id="eri-workspace-root-path"
-            type="text"
-            value={pathDraft}
-            onChange={(e) => onPathDraftChange(e.target.value)}
-            placeholder="/Users/you/projects/demo"
-            disabled={anyBusy}
-            autoComplete="off"
-            spellCheck={false}
-            className="eri-search-input h-8 flex-1 min-w-0 rounded-md px-2.5 font-mono text-[12px] outline-none"
-          />
-          <button
-            type="submit"
-            disabled={anyBusy || !pathDraft.trim()}
-            className="eri-btn-primary inline-flex h-8 shrink-0 items-center justify-center rounded-md px-2.5 text-[12px] font-medium"
-          >
-            <span className="leading-none">
-              {busy ? '保存中...' : hasExplicitBinding ? '切换目录' : '绑定目录'}
-            </span>
-          </button>
-        </div>
-
-        {error && <InlineBanner tone="danger">{error}</InlineBanner>}
-
-        {hasExplicitBinding && (
-          <div className="flex items-center justify-between gap-2 pt-0.5">
-            <span className="text-[11.5px]" style={{ color: 'var(--text-muted)' }}>
-              仅保存在本机，立即生效
-            </span>
-            <button
-              type="button"
+          <div className="flex items-center gap-1.5">
+            <input
+              id="eri-workspace-root-path"
+              type="text"
+              value={pathDraft}
+              onChange={(e) => onPathDraftChange(e.target.value)}
+              placeholder="/Users/you/projects/demo"
               disabled={anyBusy}
-              onClick={onUnbind}
-              className="eri-pressable eri-text-action-danger inline-flex h-6 items-center gap-1 rounded px-1.5 text-[11.5px]"
+              autoComplete="off"
+              spellCheck={false}
+              className="eri-search-input h-8 flex-1 min-w-0 rounded-md px-2.5 font-mono text-[12px] outline-none"
+            />
+            <button
+              type="submit"
+              disabled={anyBusy || !pathDraft.trim()}
+              className="eri-btn-primary inline-flex h-8 shrink-0 items-center justify-center rounded-md px-2.5 text-[12px] font-medium"
             >
-              <Unlink2 size={12} />
               <span className="leading-none">
-                {isProjectScope ? '解绑项目目录' : '解绑专用目录'}
+                {busy
+                  ? '保存中...'
+                  : isCurrentMissing
+                    ? '重新绑定'
+                    : hasExplicitBinding
+                      ? '保存目录'
+                      : '绑定目录'}
               </span>
             </button>
           </div>
-        )}
-      </form>
+
+          {error && <InlineBanner tone="danger">{error}</InlineBanner>}
+
+          {showRecoveryUnbind && (
+            <div className="flex items-center justify-between gap-2 pt-0.5">
+              <span className="text-[11.5px]" style={{ color: 'var(--text-muted)' }}>
+                目录已丢失，可先解绑恢复操作
+              </span>
+              <button
+                type="button"
+                disabled={anyBusy}
+                onClick={onUnbind}
+                className="eri-pressable eri-text-action-danger inline-flex h-6 shrink-0 items-center gap-1 rounded px-1.5 text-[11.5px] whitespace-nowrap"
+              >
+                <Unlink2 size={12} />
+                <span className="leading-none">
+                  {isProjectScope ? '解绑项目目录' : '解绑专用目录'}
+                </span>
+              </button>
+            </div>
+          )}
+        </form>
+      )}
 
       {isManagedWorktreeActive && (
         <div className="px-3.5 py-3 space-y-2" data-testid="worktree-active-section">
@@ -801,11 +808,8 @@ export function WorkspaceHeaderCapsule({
     rawSession && activeTarget?.projectId && rawSession.projectId !== activeTarget.projectId
       ? undefined
       : rawSession;
-  const canSwitchScope = Boolean(
-    targetSession && targetProject && targetSession.projectId === targetProject.id
-  );
 
-  const [scope, setScope] = useState<'project' | 'session'>('session');
+  const [editingPath, setEditingPath] = useState(false);
   const [pathDraft, setPathDraft] = useState('');
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -832,10 +836,27 @@ export function WorkspaceHeaderCapsule({
           targetSession.id
         ))
   );
+  const isTargetManagedWorktreeActive = Boolean(
+    targetSession &&
+      targetSessionStatus?.source === 'session' &&
+      targetSessionStatus.dir_ready &&
+      targetSessionGitStatus?.managed_worktree
+  );
+  const isTargetManualDedicated = Boolean(
+    targetSession &&
+      targetSessionStatus?.dedicated &&
+      !isTargetManagedWorktreeActive &&
+      !isTargetManagedMissing
+  );
+  const editScope: 'project' | 'session' = isTargetManualDedicated
+    ? 'session'
+    : targetProject
+      ? 'project'
+      : 'session';
 
   const latestInitRef = useRef({
     target: activeTarget,
-    project: targetProject,
+    editScope,
     session: targetSession,
     projectStatus: targetProjectStatus,
     sessionStatus: targetSessionStatus,
@@ -846,7 +867,7 @@ export function WorkspaceHeaderCapsule({
   });
   latestInitRef.current = {
     target: activeTarget,
-    project: targetProject,
+    editScope,
     session: targetSession,
     projectStatus: targetProjectStatus,
     sessionStatus: targetSessionStatus,
@@ -860,23 +881,15 @@ export function WorkspaceHeaderCapsule({
     ? `${activeTarget.openNonce ?? 'open'}:${activeTarget.scope}:${activeTarget.projectId ?? ''}:${activeTarget.sessionId ?? ''}`
     : null;
   const popoverSessionTokenRef = useRef(0);
-  const scopeRef = useRef(scope);
-  scopeRef.current = scope;
 
-  // Only re-seed draft/scope when popover opens or retargets so SSE frames never clobber user input.
+  // Only re-seed draft/edit state when popover opens or retargets so SSE frames never clobber user input.
   useEffect(() => {
     popoverSessionTokenRef.current += 1;
     if (!initKey) return;
     const latest = latestInitRef.current;
     if (!latest.target) return;
 
-    const initialScope: 'project' | 'session' =
-      latest.target.scope === 'project' && latest.project
-        ? 'project'
-        : latest.session
-          ? 'session'
-          : 'project';
-    setScope(initialScope);
+    setEditingPath(false);
     setError(null);
     setBusy(false);
     setWorktreeBranchDraft('');
@@ -884,7 +897,7 @@ export function WorkspaceHeaderCapsule({
     setWorktreeDirtyConfirm(false);
     setWorktreeBusy(false);
     setPathDraft(
-      initialScope === 'project'
+      latest.editScope === 'project'
         ? (latest.projectStatus?.bound ? latest.projectStatus.root_path : '')
         : (latest.sessionStatus?.dedicated && latest.sessionStatus?.bound ? latest.sessionStatus.root_path : '')
     );
@@ -892,11 +905,12 @@ export function WorkspaceHeaderCapsule({
     let canceled = false;
     const ac = new AbortController();
     const refreshOnOpen = async () => {
-      if (!latest.session) return;
-      const refreshed = latest.refreshSessionWorkspace
-        ? await latest.refreshSessionWorkspace(latest.session.id)
-        : await latest.refreshActiveWorkspace?.();
-      if (canceled) return;
+      const refreshed = latest.refreshActiveWorkspace
+        ? await latest.refreshActiveWorkspace()
+        : latest.session && latest.refreshSessionWorkspace
+          ? await latest.refreshSessionWorkspace(latest.session.id)
+          : null;
+      if (canceled || !latest.session) return;
       const nextStatus = refreshed ?? latest.sessionStatus;
       if (nextStatus?.source === 'session' && nextStatus.dir_ready) {
         if (latest.refreshSessionWorktreeStatus) {
@@ -949,16 +963,16 @@ export function WorkspaceHeaderCapsule({
     }
   };
 
-  const handleScopeChange = (next: 'project' | 'session') => {
-    setScope(next);
+  const handleToggleEditingPath = (nextEditing: boolean) => {
+    setEditingPath(nextEditing);
     setError(null);
-    setWorktreeError(null);
-    setWorktreeDirtyConfirm(false);
-    setPathDraft(
-      next === 'project'
-        ? (targetProjectStatus?.bound ? targetProjectStatus.root_path : '')
-        : (targetSessionStatus?.dedicated && targetSessionStatus?.bound ? targetSessionStatus.root_path : '')
-    );
+    if (nextEditing) {
+      setPathDraft(
+        editScope === 'project'
+          ? (targetProjectStatus?.bound ? targetProjectStatus.root_path : '')
+          : (targetSessionStatus?.dedicated && targetSessionStatus?.bound ? targetSessionStatus.root_path : '')
+      );
+    }
   };
 
   const handleCreateWorktree = async () => {
@@ -1023,7 +1037,7 @@ export function WorkspaceHeaderCapsule({
       }
       setWorktreeDirtyConfirm(false);
       setWorktreeBranchDraft('');
-      if (scopeRef.current === 'session') setPathDraft('');
+      setEditingPath(false);
     } catch (err) {
       if (popoverSessionTokenRef.current !== opToken) return;
       if (isWorktreeErrorCode(err, 'worktree_dirty')) {
@@ -1043,13 +1057,14 @@ export function WorkspaceHeaderCapsule({
     const trimmed = pathDraft.trim();
     if (!trimmed || busy || worktreeBusy) return;
     const opToken = popoverSessionTokenRef.current;
+    const targetScope = editScope;
     setBusy(true);
     setError(null);
     try {
       const res =
-        scope === 'project' && targetProject && bindProjectWorkspace
+        targetScope === 'project' && targetProject && bindProjectWorkspace
           ? await bindProjectWorkspace(targetProject.id, trimmed)
-          : scope === 'session' && targetSession && bindSessionWorkspace
+          : targetScope === 'session' && targetSession && bindSessionWorkspace
             ? await bindSessionWorkspace(targetSession.id, trimmed)
             : null;
       if (!res || popoverSessionTokenRef.current !== opToken) return;
@@ -1066,7 +1081,7 @@ export function WorkspaceHeaderCapsule({
   const handleUnbind = async () => {
     if (busy || worktreeBusy) return;
     const opToken = popoverSessionTokenRef.current;
-    const targetScope = scope;
+    const targetScope = editScope;
     setBusy(true);
     setError(null);
     try {
@@ -1085,7 +1100,8 @@ export function WorkspaceHeaderCapsule({
         setWorktreeDirtyConfirm(false);
         setWorktreeError(null);
       }
-      if (scopeRef.current === targetScope) setPathDraft('');
+      setEditingPath(false);
+      setPathDraft('');
     } finally {
       if (popoverSessionTokenRef.current === opToken) setBusy(false);
     }
@@ -1188,9 +1204,9 @@ export function WorkspaceHeaderCapsule({
           aria-label="工作目录与 Worktree"
         >
           <WorkspacePopoverBody
-            scope={scope}
-            canSwitchScope={canSwitchScope}
-            onScopeChange={handleScopeChange}
+            editScope={editScope}
+            editingPath={editingPath}
+            onToggleEditingPath={handleToggleEditingPath}
             project={targetProject}
             session={targetSession}
             projectStatus={targetProjectStatus}
