@@ -14,7 +14,6 @@ export default defineConfig({
     headless: true,
     viewport: { width: 1440, height: 900 },
     deviceScaleFactor: 1,
-    reducedMotion: 'reduce',
     trace: 'retain-on-failure',
     screenshot: 'only-on-failure',
   },
