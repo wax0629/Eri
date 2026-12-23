@@ -338,14 +338,13 @@ export function WorktreeHeaderCapsule({
     refreshSessionWorktreeStatus,
   } = useWorkbench();
 
-  const gitStatuses = sessionGitStatuses ?? EMPTY_GIT_STATUSES;
-  const hasManagedWorktree = Boolean(refreshSessionWorktreeStatus);
   const [localGitStatus, setLocalGitStatus] = useState<GitStatus | undefined>(undefined);
 
   const hasWorkspaceModule = Boolean(
     runtimeCapabilities?.modules?.includes('pkg/modules/workspace')
   );
   const sessionId = activeSession.id || '';
+  const contextGitStatus = sessionId ? sessionGitStatuses?.[sessionId] : undefined;
   const effectiveStatus = sessionId
     ? (sessionWorkspaces?.[sessionId] ?? activeSession.workspaceStatus)
     : undefined;
@@ -357,14 +356,18 @@ export function WorktreeHeaderCapsule({
       effectiveStatus.dir_ready
   );
   const inspectRootPath = effectiveStatus?.root_path ?? '';
+  const skipLocalGitFetch = !refreshSessionWorktreeStatus && contextGitStatus !== undefined;
 
   useEffect(() => {
     if (!shouldInspectDedicated || !sessionId) {
-      if (!hasManagedWorktree) setLocalGitStatus(undefined);
+      if (!refreshSessionWorktreeStatus) setLocalGitStatus(undefined);
       return;
     }
     if (refreshSessionWorktreeStatus) {
       void refreshSessionWorktreeStatus(sessionId);
+      return;
+    }
+    if (skipLocalGitFetch) {
       return;
     }
     const ac = new AbortController();
@@ -384,12 +387,13 @@ export function WorktreeHeaderCapsule({
     sessionId,
     inspectRootPath,
     workspaceRevision,
-    hasManagedWorktree,
+    skipLocalGitFetch,
     refreshSessionWorktreeStatus,
   ]);
 
   const resolvedGitStatus =
-    gitStatusOverride ?? (hasManagedWorktree ? gitStatuses[sessionId] : localGitStatus);
+    gitStatusOverride ??
+    (refreshSessionWorktreeStatus ? contextGitStatus : (contextGitStatus ?? localGitStatus));
   const knownManaged = Boolean(
     gitStatusOverride?.managed_worktree ||
       (sessionId && isManagedWorktreeSession?.(sessionId))
@@ -1079,9 +1083,6 @@ export function WorkspaceBindingDialog() {
     notify,
   } = useWorkbench();
 
-  const gitStatuses = sessionGitStatuses ?? EMPTY_GIT_STATUSES;
-  const hasManagedWorktree = Boolean(refreshSessionWorktreeStatus);
-
   const open = Boolean(workspaceDialogTarget);
   const contentRef = useRef<HTMLDivElement | null>(null);
 
@@ -1112,8 +1113,11 @@ export function WorkspaceBindingDialog() {
 
   const projectStatus = project ? projectWorkspaces?.[project.id] ?? project.workspaceStatus : undefined;
   const sessionStatus = session ? sessionWorkspaces?.[session.id] ?? session.workspaceStatus : undefined;
+  const contextSessionGitStatus = session ? sessionGitStatuses?.[session.id] : undefined;
   const sessionGitStatus = session
-    ? (hasManagedWorktree ? gitStatuses[session.id] : localSessionGitStatus)
+    ? (refreshSessionWorktreeStatus
+        ? contextSessionGitStatus
+        : (contextSessionGitStatus ?? localSessionGitStatus))
     : undefined;
   const isManagedWorktreeMissing = Boolean(
     session &&
@@ -1131,6 +1135,7 @@ export function WorkspaceBindingDialog() {
     session,
     projectStatus,
     sessionStatus,
+    sessionGitStatuses,
     refreshSessionWorkspace,
     refreshSessionWorktreeStatus,
     refreshActiveWorkspace,
@@ -1141,6 +1146,7 @@ export function WorkspaceBindingDialog() {
     session,
     projectStatus,
     sessionStatus,
+    sessionGitStatuses,
     refreshSessionWorkspace,
     refreshSessionWorktreeStatus,
     refreshActiveWorkspace,
@@ -1162,6 +1168,7 @@ export function WorkspaceBindingDialog() {
       session: latestSession,
       projectStatus: latestProjectStatus,
       sessionStatus: latestSessionStatus,
+      sessionGitStatuses: latestSessionGitStatuses,
       refreshSessionWorkspace: latestRefreshSessionWorkspace,
       refreshSessionWorktreeStatus: latestRefreshWorktree,
       refreshActiveWorkspace: latestRefreshActive,
@@ -1199,7 +1206,7 @@ export function WorkspaceBindingDialog() {
       if (nextStatus?.source === 'session' && nextStatus.dir_ready) {
         if (latestRefreshWorktree) {
           await latestRefreshWorktree(latestSession.id);
-        } else {
+        } else if (latestSessionGitStatuses?.[latestSession.id] === undefined) {
           try {
             const git = await worktreeApi.getSessionGitStatus(latestSession.id);
             if (!canceled) setLocalSessionGitStatus(git);

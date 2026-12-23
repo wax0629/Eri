@@ -5,7 +5,7 @@
 ## 1. 令牌与 Tailwind v4 边界
 
 - **`html` 保持 `16px` 根字号**：正文 `14px` 与 `line-height: 1.65` 写在 `body, #root`，严禁修改 `html { font-size }`，确保所有 Tailwind `rem` 尺寸落到精确整数像素。
-- **官方 `@theme` 圆角比例尺与 `--eri-` 私有前缀**：在 `web/src/styles/index.css` 中通过 Tailwind v4 官方 `@theme` 锁定原型柔和圆角（`--radius-xs: 4px`、`--radius-sm: 6px`、`--radius-md: 10px`、`--radius-lg: 14px`），严禁在 `:root` 中手动覆写 `--radius-*` 造成主题层冲突或循环引用；其余组件私有变量统一使用 `--eri-` 前缀。
+- **官方 `@theme` 圆角比例尺与 `--eri-` 私有前缀**：在 `web/src/styles/index.css` 中通过 Tailwind v4 官方 `@theme` 锁定原型柔和圆角单调阶梯（`--radius-xs: 4px`、`--radius-sm: 6px`、`--radius-md: 10px`、`--radius-lg: 14px`、`--radius-xl: 16px`、`--radius-2xl: 18px`），确保外层容器圆角不小于内层控件，严禁在 `:root` 中手动覆写 `--radius-*` 造成主题层冲突或循环引用；其余组件私有变量统一使用 `--eri-` 前缀。
 - **冷感克制表面**：浅色冷瓷白 × 雾银灰、深色曜石黑 × 冷石墨，用 `1px` 细线分区；严禁 `backdrop-filter` / `backdrop-blur` 毛玻璃、霓虹渐变、卡片套卡片、超过 `1px` 的彩色粗左边框或 `uppercase` 英文装饰眉标。
 
 ## 2. 桌面级微交互与样式优先级

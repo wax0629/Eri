@@ -50,6 +50,10 @@ describe('api/errors and transport helpers', () => {
     expect(isApiErrorStatus(err, 409, 'worktree_dirty')).toBe(true);
     expect(isApiErrorStatus(err, 409, 'conflict')).toBe(false);
     expect(isApiErrorStatus(err, 422, 'worktree_dirty')).toBe(false);
+
+    const exhaustedErr = new ApiError(422, 'context_exhausted', 'context window full');
+    expect(isApiErrorStatus(exhaustedErr, 422, 'context_exhausted')).toBe(true);
+    expect(isApiErrorCode(exhaustedErr, 'context_exhausted')).toBe(true);
   });
 
   it('formats standard and overridden API errors with safe fallback', () => {
