@@ -52,16 +52,20 @@ export function resolveOrBuildBinary(): { binPath: string; tempDir: string | nul
     }
     throw new Error(`ERI_EVAL_BIN=${override} is not an accessible binary file`);
   }
-  const distIndex = path.join(root, 'internal', 'webui', 'dist', 'index.html');
-  if (!fs.existsSync(distIndex) || process.env.ERI_EVAL_REBUILD_WEB === '1') {
-    if (!fs.existsSync(path.join(root, 'web', 'node_modules'))) execFileSync('npm', ['--prefix', 'web', 'ci'], { cwd: root, stdio: 'inherit' });
-    execFileSync('npm', ['--prefix', 'web', 'run', 'build'], { cwd: root, stdio: 'inherit' });
+  if (!fs.existsSync(path.join(root, 'web', 'node_modules'))) {
+    execFileSync('npm', ['--prefix', 'web', 'ci'], { cwd: root, stdio: 'inherit' });
   }
+  execFileSync('npm', ['--prefix', 'web', 'run', 'build'], { cwd: root, stdio: 'inherit' });
   const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'eri-web-eval-bin-'));
   const binPath = path.join(tempDir, process.platform === 'win32' ? 'eri.exe' : 'eri');
-  execFileSync('go', ['build', '-tags', 'embedweb', '-o', binPath, './cmd/eri'], {
-    cwd: root, env: { ...process.env, CGO_ENABLED: '0' }, stdio: 'inherit',
-  });
+  try {
+    execFileSync('go', ['build', '-tags', 'embedweb', '-o', binPath, './cmd/eri'], {
+      cwd: root, env: { ...process.env, CGO_ENABLED: '0' }, stdio: 'inherit',
+    });
+  } catch (err) {
+    fs.rmSync(tempDir, { recursive: true, force: true });
+    throw err;
+  }
   return { binPath, tempDir };
 }
 
