@@ -1074,4 +1074,160 @@ describe('Managed Git Worktree end-to-end UI flows (Issue #174)', () => {
     expect(wtCapsule?.textContent).toContain('feat/ctx');
     expect(fetchSpy).not.toHaveBeenCalled();
   });
+
+  it('ignores stale context git snapshot and re-queries when root_path changes without refreshSessionWorktreeStatus', async () => {
+    const plainDirStatus: DTO.WorkspaceStatus = {
+      session_id: 'ses_switch',
+      bound: true,
+      source: 'session',
+      root_path: '/tmp/plain-dedicated',
+      dir_ready: true,
+      dedicated: true,
+      blocking_reason: '',
+      binding: {
+        scope: 'session',
+        scope_id: 'ses_switch',
+        session_id: 'ses_switch',
+        root_path: '/tmp/plain-dedicated',
+        created_at: '2026-12-23T00:05:00Z',
+        updated_at: '2026-12-23T00:05:00Z',
+      },
+    };
+    const staleWorktreeGit: GitStatus = {
+      session_id: 'ses_switch',
+      is_git_repo: true,
+      root_path: '/tmp/eri/worktrees/ses_switch/feat-old',
+      repo_root: '/tmp/repo',
+      branch: 'feat/old',
+      head_sha: 'abc1234',
+      detached: false,
+      is_worktree: true,
+      managed_worktree: true,
+      ahead: 0,
+      behind: 0,
+      clean: true,
+      entries: [],
+    };
+    const freshPlainGit: GitStatus = {
+      session_id: 'ses_switch',
+      is_git_repo: false,
+      root_path: '/tmp/plain-dedicated',
+      detached: false,
+      is_worktree: false,
+      managed_worktree: false,
+      ahead: 0,
+      behind: 0,
+      clean: true,
+      entries: [],
+    };
+
+    const fetchSpy = vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url === '/api/sessions/ses_switch/git/status') {
+        return jsonResponse(freshPlainGit, { instanceId: 'eb_wt_stale_ctx', seq: 2 });
+      }
+      throw new Error(`Unexpected fetch: ${url}`);
+    });
+    vi.stubGlobal('fetch', fetchSpy);
+
+    const activeSession = {
+      id: 'ses_switch',
+      projectId: 'prj_1',
+      title: 'Switched Session',
+      updatedAt: '10:05',
+      modelId: 'openai/gpt-5',
+      status: 'idle' as const,
+      bindingMode: 'bound_repo' as const,
+      localDir: plainDirStatus.root_path,
+      worktreePath: plainDirStatus.root_path,
+      workspaceStatus: plainDirStatus,
+      activeRunId: '',
+    };
+
+    const ctx: WorkbenchStateContextValue = {
+      theme: 'light',
+      setTheme: vi.fn(),
+      toggleTheme: vi.fn(),
+      models: [],
+      groupedModels: EMPTY_GROUPED_MODELS,
+      projects: [],
+      sessions: [activeSession],
+      activeSessionId: activeSession.id,
+      activeSession,
+      selectSession: vi.fn(),
+      setSessionModel: vi.fn(),
+      inboxPausedBySession: {},
+      toggleSessionPause: vi.fn(),
+      messagesBySession: {},
+      activeMessages: [],
+      isRunActive: false,
+      isRunPaused: false,
+      runStateBySession: {},
+      queuedSteers: [],
+      cancelQueuedSteer: vi.fn(),
+      flushQueuedSteerNow: vi.fn(),
+      abortActiveRun: vi.fn(),
+      resumeActiveRun: vi.fn(),
+      sendUserMessage: vi.fn(),
+      resolveUnknownAction: vi.fn(),
+      forkSessionFromStep: vi.fn(),
+      packs: [],
+      enabledPacks: { coding: true, inspector: true, automation: true },
+      togglePack: vi.fn(),
+      applyPackPreset: vi.fn(),
+      sidebarPrefs: DEFAULT_SIDEBAR_PREFS,
+      setSidebarViewVisible: vi.fn(),
+      moveSidebarView: vi.fn(),
+      rightSidebarCollapsed: true,
+      setRightSidebarCollapsed: vi.fn(),
+      activeSidebarTabId: null,
+      setActiveSidebarTabId: vi.fn(),
+      focusedDiffActionId: null,
+      focusedFilePath: null,
+      inspectActionInFiles: vi.fn(),
+      activeStageMode: 'dialogue',
+      setActiveStageMode: vi.fn(),
+      runtimeCapabilities: {
+        version: 'test',
+        webui_embedded: false,
+        modules: ['pkg/modules/workspace'],
+        packs: [],
+      },
+      runtimeConnected: true,
+      settingsOpen: false,
+      settingsInitialTab: 'models',
+      openSettings: vi.fn(),
+      closeSettings: vi.fn(),
+      toastMessage: null,
+      notify: vi.fn(),
+      sessionWorkspaces: { [activeSession.id]: plainDirStatus },
+      sessionGitStatuses: { [activeSession.id]: staleWorktreeGit },
+      workspaceDialogTarget: {
+        scope: 'session',
+        sessionId: activeSession.id,
+        openNonce: 1,
+      },
+    };
+
+    await act(async () => {
+      root.render(
+        <WorkbenchStateContext.Provider value={ctx}>
+          <WorkspaceHeaderCapsule />
+          <WorktreeHeaderCapsule />
+          <WorkspaceBindingDialog />
+        </WorkbenchStateContext.Provider>
+      );
+      await flushMicrotasks(12);
+    });
+
+    expect(fetchSpy).toHaveBeenCalledWith(
+      '/api/sessions/ses_switch/git/status',
+      expect.anything()
+    );
+    expect(container.querySelector('[data-testid="worktree-header-capsule"]')).toBeNull();
+    const wsCapsule = container.querySelector('[data-testid="workspace-header-capsule"]');
+    expect(wsCapsule).toBeTruthy();
+    expect(wsCapsule?.textContent).not.toContain('feat/old');
+    expect(document.body.querySelector('[data-testid="worktree-remove-btn"]')).toBeNull();
+  });
 });

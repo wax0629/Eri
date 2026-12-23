@@ -85,6 +85,14 @@ const DEFAULT_API_ERROR_MESSAGES: ApiErrorMessageMap = {
   conflict: (error) => error.message || '数据版本已变更，请重试',
 };
 
+function lookupErrorMessage(
+  map: ApiErrorMessageMap | undefined,
+  code: string,
+): ApiErrorMessageResolver | undefined {
+  if (!map || !Object.hasOwn(map, code)) return undefined;
+  return map[code];
+}
+
 export function formatApiError(
   error: unknown,
   fallback: string,
@@ -92,14 +100,14 @@ export function formatApiError(
 ): string {
   if (error instanceof ApiError) {
     const code = String(error.code);
-    const override = overrides?.[code];
+    const override = lookupErrorMessage(overrides, code);
     if (override !== undefined) {
       return typeof override === 'function' ? override(error, fallback) : override;
     }
     if (code === 'forbidden' && error.details?.reason === 'path_escape') {
       return '目标路径超出当前工作区根目录范围';
     }
-    const defaultMsg = DEFAULT_API_ERROR_MESSAGES[code];
+    const defaultMsg = lookupErrorMessage(DEFAULT_API_ERROR_MESSAGES, code);
     if (defaultMsg !== undefined) {
       return typeof defaultMsg === 'function' ? defaultMsg(error, fallback) : defaultMsg;
     }

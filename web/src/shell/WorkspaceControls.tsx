@@ -240,6 +240,21 @@ export function describeWorktreeCapsule(params: {
 
 const EMPTY_GIT_STATUSES: Record<string, GitStatus> = {};
 
+interface LocalGitStatusCache {
+  sessionId: string;
+  rootPath: string;
+  status: GitStatus;
+}
+
+function matchGitStatusForRoot(
+  gitStatus: GitStatus | undefined,
+  expectedRootPath: string | undefined
+): GitStatus | undefined {
+  if (!gitStatus) return undefined;
+  if (!expectedRootPath) return gitStatus;
+  return gitStatus.root_path === expectedRootPath ? gitStatus : undefined;
+}
+
 export function WorkspaceHeaderCapsule() {
   const {
     runtimeCapabilities,
@@ -273,7 +288,9 @@ export function WorkspaceHeaderCapsule() {
     hasWorkspaceModule,
     sessionId: hasLiveSession ? activeSession.id : undefined,
     status: effectiveStatus,
-    gitStatus: hasLiveSession ? gitStatuses[activeSession.id] : undefined,
+    gitStatus: hasLiveSession
+      ? matchGitStatusForRoot(gitStatuses[activeSession.id], effectiveStatus?.root_path || undefined)
+      : undefined,
     knownManaged: hasLiveSession
       ? Boolean(isManagedWorktreeSession?.(activeSession.id))
       : false,
@@ -338,13 +355,12 @@ export function WorktreeHeaderCapsule({
     refreshSessionWorktreeStatus,
   } = useWorkbench();
 
-  const [localGitStatus, setLocalGitStatus] = useState<GitStatus | undefined>(undefined);
+  const [localGitCache, setLocalGitCache] = useState<LocalGitStatusCache | undefined>(undefined);
 
   const hasWorkspaceModule = Boolean(
     runtimeCapabilities?.modules?.includes('pkg/modules/workspace')
   );
   const sessionId = activeSession.id || '';
-  const contextGitStatus = sessionId ? sessionGitStatuses?.[sessionId] : undefined;
   const effectiveStatus = sessionId
     ? (sessionWorkspaces?.[sessionId] ?? activeSession.workspaceStatus)
     : undefined;
@@ -356,11 +372,20 @@ export function WorktreeHeaderCapsule({
       effectiveStatus.dir_ready
   );
   const inspectRootPath = effectiveStatus?.root_path ?? '';
+  const contextGitStatus = sessionId
+    ? matchGitStatusForRoot(sessionGitStatuses?.[sessionId], inspectRootPath || undefined)
+    : undefined;
+  const matchedLocalGitStatus =
+    localGitCache &&
+    localGitCache.sessionId === sessionId &&
+    localGitCache.rootPath === inspectRootPath
+      ? localGitCache.status
+      : undefined;
   const skipLocalGitFetch = !refreshSessionWorktreeStatus && contextGitStatus !== undefined;
 
   useEffect(() => {
     if (!shouldInspectDedicated || !sessionId) {
-      if (!refreshSessionWorktreeStatus) setLocalGitStatus(undefined);
+      if (!refreshSessionWorktreeStatus) setLocalGitCache(undefined);
       return;
     }
     if (refreshSessionWorktreeStatus) {
@@ -374,10 +399,12 @@ export function WorktreeHeaderCapsule({
     worktreeApi
       .getSessionGitStatus(sessionId, ac.signal)
       .then((res) => {
-        if (!ac.signal.aborted) setLocalGitStatus(res);
+        if (!ac.signal.aborted) {
+          setLocalGitCache({ sessionId, rootPath: inspectRootPath, status: res });
+        }
       })
       .catch(() => {
-        if (!ac.signal.aborted) setLocalGitStatus(undefined);
+        if (!ac.signal.aborted) setLocalGitCache(undefined);
       });
     return () => {
       ac.abort();
@@ -393,7 +420,7 @@ export function WorktreeHeaderCapsule({
 
   const resolvedGitStatus =
     gitStatusOverride ??
-    (refreshSessionWorktreeStatus ? contextGitStatus : (contextGitStatus ?? localGitStatus));
+    (refreshSessionWorktreeStatus ? contextGitStatus : (contextGitStatus ?? matchedLocalGitStatus));
   const knownManaged = Boolean(
     gitStatusOverride?.managed_worktree ||
       (sessionId && isManagedWorktreeSession?.(sessionId))
@@ -1107,17 +1134,27 @@ export function WorkspaceBindingDialog() {
   const [worktreeBusy, setWorktreeBusy] = useState(false);
   const [worktreeError, setWorktreeError] = useState<string | null>(null);
   const [worktreeDirtyConfirm, setWorktreeDirtyConfirm] = useState(false);
-  const [localSessionGitStatus, setLocalSessionGitStatus] = useState<GitStatus | undefined>(
+  const [localSessionGitCache, setLocalSessionGitCache] = useState<LocalGitStatusCache | undefined>(
     undefined
   );
 
   const projectStatus = project ? projectWorkspaces?.[project.id] ?? project.workspaceStatus : undefined;
   const sessionStatus = session ? sessionWorkspaces?.[session.id] ?? session.workspaceStatus : undefined;
-  const contextSessionGitStatus = session ? sessionGitStatuses?.[session.id] : undefined;
+  const sessionRootPath = sessionStatus?.root_path ?? '';
+  const contextSessionGitStatus = session
+    ? matchGitStatusForRoot(sessionGitStatuses?.[session.id], sessionRootPath || undefined)
+    : undefined;
+  const matchedLocalSessionGitStatus =
+    session &&
+    localSessionGitCache &&
+    localSessionGitCache.sessionId === session.id &&
+    localSessionGitCache.rootPath === sessionRootPath
+      ? localSessionGitCache.status
+      : undefined;
   const sessionGitStatus = session
     ? (refreshSessionWorktreeStatus
         ? contextSessionGitStatus
-        : (contextSessionGitStatus ?? localSessionGitStatus))
+        : (contextSessionGitStatus ?? matchedLocalSessionGitStatus))
     : undefined;
   const isManagedWorktreeMissing = Boolean(
     session &&
@@ -1206,16 +1243,27 @@ export function WorkspaceBindingDialog() {
       if (nextStatus?.source === 'session' && nextStatus.dir_ready) {
         if (latestRefreshWorktree) {
           await latestRefreshWorktree(latestSession.id);
-        } else if (latestSessionGitStatuses?.[latestSession.id] === undefined) {
+        } else if (
+          matchGitStatusForRoot(
+            latestSessionGitStatuses?.[latestSession.id],
+            nextStatus.root_path || undefined
+          ) === undefined
+        ) {
           try {
             const git = await worktreeApi.getSessionGitStatus(latestSession.id);
-            if (!canceled) setLocalSessionGitStatus(git);
+            if (!canceled) {
+              setLocalSessionGitCache({
+                sessionId: latestSession.id,
+                rootPath: nextStatus.root_path || '',
+                status: git,
+              });
+            }
           } catch {
-            if (!canceled) setLocalSessionGitStatus(undefined);
+            if (!canceled) setLocalSessionGitCache(undefined);
           }
         }
       } else if (!latestRefreshWorktree) {
-        setLocalSessionGitStatus(undefined);
+        setLocalSessionGitCache(undefined);
       }
     };
     void refreshOnOpen();
@@ -1257,20 +1305,24 @@ export function WorkspaceBindingDialog() {
       }
       const info = await worktreeApi.createSessionWorktree(session.id, branch ? { branch } : {});
       if (dialogSessionTokenRef.current !== opToken) return;
-      setLocalSessionGitStatus({
-        session_id: session.id,
-        is_git_repo: true,
-        root_path: info.path,
-        repo_root: info.repo_root || info.path,
-        branch: info.branch,
-        head_sha: info.head_sha,
-        detached: false,
-        is_worktree: true,
-        managed_worktree: true,
-        ahead: 0,
-        behind: 0,
-        clean: true,
-        entries: [],
+      setLocalSessionGitCache({
+        sessionId: session.id,
+        rootPath: info.path,
+        status: {
+          session_id: session.id,
+          is_git_repo: true,
+          root_path: info.path,
+          repo_root: info.repo_root || info.path,
+          branch: info.branch,
+          head_sha: info.head_sha,
+          detached: false,
+          is_worktree: true,
+          managed_worktree: true,
+          ahead: 0,
+          behind: 0,
+          clean: true,
+          entries: [],
+        },
       });
       await refreshActiveWorkspace?.();
       if (dialogSessionTokenRef.current !== opToken) return;
@@ -1316,7 +1368,7 @@ export function WorkspaceBindingDialog() {
       }
       await worktreeApi.removeSessionWorktree(session.id, { force });
       if (dialogSessionTokenRef.current !== opToken) return;
-      setLocalSessionGitStatus(undefined);
+      setLocalSessionGitCache(undefined);
       setWorktreeDirtyConfirm(false);
       setWorktreeBranchDraft('');
       if (scopeRef.current === 'session') {

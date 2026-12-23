@@ -24,12 +24,12 @@ export interface CoreSnapshot extends EventSnapshot {
 }
 
 export interface CoreSnapshotContext {
-  activeSessionId: string;
-  explicitDraft: boolean;
+  getActiveSessionId: () => string;
+  getExplicitDraft: () => boolean;
+  getTrackedInboxIds: () => string[];
   selectionEpoch: number;
   projectMutationEpoch: number;
   workspaceMutationEpoch: number;
-  trackedInboxIds: string[];
 }
 
 export function hasWorkspaceModuleCapability(
@@ -100,8 +100,9 @@ export async function loadCoreSnapshot(
     fetchAllPages((q) => snapApi.listSessions({ ...q, include_archived: false })),
   ]);
 
-  const preferredId = ctx.activeSessionId;
-  const loadedSessionId = ctx.explicitDraft
+  // Read active selection after sessions resolve so mid-resync switches or deletions are reflected.
+  const preferredId = ctx.getActiveSessionId();
+  let loadedSessionId = ctx.getExplicitDraft()
     ? ''
     : preferredId && sessions.some((s) => s.id === preferredId && !s.archived_at)
       ? preferredId
@@ -112,13 +113,28 @@ export async function loadCoreSnapshot(
   let actions: DTO.Action[] = [];
 
   if (loadedSessionId) {
-    const [loadedMessages, loadedRuns] = await Promise.all([
-      fetchAllPages((q) => snapApi.listMessages(loadedSessionId, q)),
-      fetchAllPages((q) => snapApi.listRuns(loadedSessionId, q)),
-    ]);
-    messages = loadedMessages;
-    runs = loadedRuns;
-    actions = await fetchActionsForRuns(snapApi, runs, messages);
+    try {
+      const [loadedMessages, loadedRuns] = await Promise.all([
+        fetchAllPages((q) => snapApi.listMessages(loadedSessionId, q)),
+        fetchAllPages((q) => snapApi.listRuns(loadedSessionId, q)),
+      ]);
+      messages = loadedMessages;
+      runs = loadedRuns;
+      actions = await fetchActionsForRuns(snapApi, runs, messages);
+    } catch (err) {
+      if (
+        err instanceof ApiError &&
+        err.status === 404 &&
+        ctx.getActiveSessionId() !== loadedSessionId
+      ) {
+        loadedSessionId = '';
+        messages = [];
+        runs = [];
+        actions = [];
+      } else {
+        throw err;
+      }
+    }
   }
 
   const projectWorkspaces: Record<string, DTO.WorkspaceStatus> = {};
@@ -151,10 +167,15 @@ export async function loadCoreSnapshot(
     }
   }
 
+  // Collect tracked steer IDs right before querying inbox so late 202 receipts during resync are reconciled.
+  const checkedInboxSet = new Set<string>();
   const inbox: DTO.InboxEvent[] = [];
-  if (ctx.trackedInboxIds.length > 0) {
+  for (let round = 0; round < 3; round++) {
+    const pendingIds = ctx.getTrackedInboxIds().filter((id) => !checkedInboxSet.has(id));
+    if (pendingIds.length === 0) break;
+    for (const id of pendingIds) checkedInboxSet.add(id);
     const results = await Promise.all(
-      ctx.trackedInboxIds.map(async (eventId) => {
+      pendingIds.map(async (eventId) => {
         try {
           return await snapApi.getInboxEvent(eventId);
         } catch (err) {
@@ -180,7 +201,7 @@ export async function loadCoreSnapshot(
     actions,
     inbox,
     loadedSessionId,
-    checkedInboxIds: ctx.trackedInboxIds,
+    checkedInboxIds: [...checkedInboxSet],
     selectionEpochAtStart: ctx.selectionEpoch,
     projectEpochAtStart: ctx.projectMutationEpoch,
     workspaceEpochAtStart: ctx.workspaceMutationEpoch,

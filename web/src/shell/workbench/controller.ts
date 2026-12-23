@@ -285,12 +285,12 @@ export class WorkbenchController {
     this.stopStream = this.subscribeEvents<CoreSnapshot>({
       load: (snapApi) =>
         loadCoreSnapshot(snapApi, {
-          activeSessionId: this.activeSessionId,
-          explicitDraft: this.explicitDraft,
+          getActiveSessionId: () => this.activeSessionId,
+          getExplicitDraft: () => this.explicitDraft,
+          getTrackedInboxIds: () => this.messaging.getTrackedInboxIds(),
           selectionEpoch: this.selectionEpoch,
           projectMutationEpoch: this.projectMutationEpoch,
           workspaceMutationEpoch: this.workspace.getMutationEpoch(),
-          trackedInboxIds: this.messaging.getTrackedInboxIds(),
         }),
       onSnapshot: (state, snap) => this.handleSnapshot(state, snap),
       onChange: (state, event) => this.handleEvent(state, event),
@@ -337,6 +337,10 @@ export class WorkbenchController {
         nextProjectMap.set(pid, mut.project);
       }
     }
+    const prevInstanceId = this.eventState?.cursor.instance_id;
+    const prevHydratedBySession = new Map(this.hydratedBySession);
+    const prevHydratedSessionIds = new Set(this.hydratedSessionIds);
+
     this.rawProjects = [...nextProjectMap.values()];
     this.eventState = state;
 
@@ -369,7 +373,11 @@ export class WorkbenchController {
     this.deletedSessionIds.clear();
     this.stepMeta = {};
 
-    this.messaging.reconcileSnapshot(state, validSessionIds, snap.checkedInboxIds);
+    const uncheckedSteerIds = this.messaging.reconcileSnapshot(
+      state,
+      validSessionIds,
+      snap.checkedInboxIds
+    );
 
     if (this.draftProjectId && !nextProjectMap.has(this.draftProjectId)) {
       this.draftProjectId = '';
@@ -390,6 +398,17 @@ export class WorkbenchController {
     ) {
       this.activeSessionId = currentSelection;
       if (!this.hydratedSessionIds.has(currentSelection)) {
+        // Keep same-instance hydrated state while re-hydrating so active running sessions don't flicker to idle.
+        if (
+          prevInstanceId &&
+          prevInstanceId === state.cursor.instance_id &&
+          prevHydratedSessionIds.has(currentSelection)
+        ) {
+          const retained = prevHydratedBySession.get(currentSelection);
+          if (retained) {
+            this.hydratedBySession.set(currentSelection, retained);
+          }
+        }
         sessionToHydrate = currentSelection;
         this.sessionLoading = true;
       }
@@ -417,6 +436,9 @@ export class WorkbenchController {
     this.emit();
     if (sessionToHydrate) {
       void this.hydrateSession(sessionToHydrate);
+    }
+    if (uncheckedSteerIds.length > 0) {
+      void this.messaging.verifyUncheckedSteers(uncheckedSteerIds);
     }
   }
 

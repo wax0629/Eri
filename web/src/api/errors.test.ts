@@ -77,4 +77,16 @@ describe('api/errors and transport helpers', () => {
     expect(formatApiError(new Error('network down'), '请求失败')).toBe('请求失败：network down');
     expect(formatApiError(null, '请求失败')).toBe('请求失败');
   });
+
+  it('safely ignores Object.prototype keys when formatting unknown error codes', () => {
+    for (const protoKey of ['valueOf', 'toString', 'constructor', '__proto__']) {
+      const err = new ApiError(500, protoKey as never, 'server boom');
+      expect(formatApiError(err, '请求失败')).toBe('请求失败：server boom');
+      expect(formatApiError(err, '请求失败', { conflict: 'custom' })).toBe('请求失败：server boom');
+
+      const emptyMsgErr = new ApiError(500, protoKey as never, '');
+      expect(formatApiError(emptyMsgErr, '请求失败')).toBe('请求失败');
+      expect(formatApiError(emptyMsgErr, '请求失败', {})).toBe('请求失败');
+    }
+  });
 });

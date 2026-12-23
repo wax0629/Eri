@@ -94,8 +94,9 @@ export class MessagingDomain {
     state: EventState,
     validSessionIds: ReadonlySet<string>,
     checkedInboxIds: string[]
-  ): void {
+  ): string[] {
     const checkedSet = new Set(checkedInboxIds);
+    const uncheckedIds: string[] = [];
     for (const [sid, steers] of this.trackedSteers.entries()) {
       if (!validSessionIds.has(sid)) {
         this.trackedSteers.delete(sid);
@@ -105,7 +106,11 @@ export class MessagingDomain {
         .filter((st) => {
           const live = state.inbox.get(st.id);
           if (live) return live.status === 'pending';
-          return !checkedSet.has(st.id);
+          if (!checkedSet.has(st.id)) {
+            uncheckedIds.push(st.id);
+            return true;
+          }
+          return false;
         })
         .map((st): QueuedSteer => {
           const live = state.inbox.get(st.id);
@@ -119,6 +124,57 @@ export class MessagingDomain {
         });
       if (next.length > 0) this.trackedSteers.set(sid, next);
       else this.trackedSteers.delete(sid);
+    }
+    return uncheckedIds;
+  }
+
+  async verifyUncheckedSteers(eventIds: string[]): Promise<void> {
+    if (eventIds.length === 0) return;
+    let changed = false;
+    await Promise.all(
+      eventIds.map(async (eventId) => {
+        const match = this.findTrackedSteer(eventId);
+        if (!match) return;
+        try {
+          const ev = await this.host.client.getInboxEvent(eventId);
+          const latest = this.findTrackedSteer(eventId);
+          if (!latest) return;
+          if (ev.status !== 'pending') {
+            const list = this.trackedSteers.get(latest.sid);
+            if (list) {
+              const next = list.filter((st) => st.id !== eventId);
+              if (next.length > 0) this.trackedSteers.set(latest.sid, next);
+              else this.trackedSteers.delete(latest.sid);
+              changed = true;
+            }
+          } else if (ev.run_id && latest.steer.runId !== ev.run_id) {
+            const list = this.trackedSteers.get(latest.sid);
+            if (list) {
+              this.trackedSteers.set(
+                latest.sid,
+                list.map((st) => (st.id === eventId ? { ...st, runId: ev.run_id || undefined } : st))
+              );
+              changed = true;
+            }
+          }
+        } catch (err) {
+          if (err instanceof ApiError && err.status === 404) {
+            const latest = this.findTrackedSteer(eventId);
+            if (latest) {
+              const list = this.trackedSteers.get(latest.sid);
+              if (list) {
+                const next = list.filter((st) => st.id !== eventId);
+                if (next.length > 0) this.trackedSteers.set(latest.sid, next);
+                else this.trackedSteers.delete(latest.sid);
+                changed = true;
+              }
+            }
+          }
+        }
+      })
+    );
+    if (changed) {
+      this.host.emit();
     }
   }
 
