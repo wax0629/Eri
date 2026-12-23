@@ -162,6 +162,7 @@ func (s *Server) handlePutProjectWorkspace(w http.ResponseWriter, r *http.Reques
 		writeAPIError(w, err)
 		return
 	}
+	s.invalidateProjectKnowledge(r.Context(), projectID)
 	status, err := mgr.InspectProjectWorkspace(r.Context(), projectID)
 	if err != nil {
 		writeAPIError(w, err)
@@ -185,6 +186,7 @@ func (s *Server) handleDeleteProjectWorkspace(w http.ResponseWriter, r *http.Req
 		writeAPIError(w, err)
 		return
 	}
+	s.invalidateProjectKnowledge(r.Context(), projectID)
 	w.WriteHeader(http.StatusNoContent)
 }
 

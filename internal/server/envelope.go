@@ -263,28 +263,15 @@ func mapDomainError(err error) APIError {
 		if rule := strings.TrimSpace(secErr.Rule); rule != "" {
 			details = map[string]any{"rule": rule}
 		}
-		return APIError{
-			Status:  http.StatusUnprocessableEntity,
-			Code:    ErrCodeSecretDetected,
-			Message: "plaintext secret detected in memory content",
-			Details: details,
-		}
+		return APIError{Status: http.StatusUnprocessableEntity, Code: ErrCodeSecretDetected, Message: "plaintext secret detected in memory content", Details: details}
 	}
 	var kvcErr *knowledge.VersionConflictError
 	if errors.As(err, &kvcErr) && kvcErr != nil {
-		details := map[string]any{
-			"current_version": kvcErr.CurrentVersion,
-			"current_content": kvcErr.CurrentContent,
-		}
+		details := map[string]any{"current_version": kvcErr.CurrentVersion, "current_content": kvcErr.CurrentContent}
 		if kvcErr.ConflictDraftPath != "" {
 			details["conflict_draft_path"] = kvcErr.ConflictDraftPath
 		}
-		return APIError{
-			Status:  http.StatusConflict,
-			Code:    ErrCodeConflict,
-			Message: "memory file version conflict",
-			Details: details,
-		}
+		return APIError{Status: http.StatusConflict, Code: ErrCodeConflict, Message: "memory file version conflict", Details: details}
 	}
 	for _, r := range domainErrorRules {
 		if errors.Is(err, r.target) {

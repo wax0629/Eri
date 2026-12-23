@@ -1,6 +1,7 @@
 package server
 
 import (
+	"bytes"
 	"cmp"
 	"context"
 	"errors"
@@ -16,10 +17,10 @@ import (
 	"unicode"
 
 	"github.com/wax0629/eri/internal/builtin"
+	"github.com/wax0629/eri/pkg/core"
+	"github.com/wax0629/eri/pkg/core/store"
 	"github.com/wax0629/eri/pkg/modules/knowledge"
 )
-
-const maxAgentsMDInspectBytes int64 = 1 << 20
 
 // BuiltinSkillsFS exposes the embedded factory skills filesystem for host startup sync.
 func BuiltinSkillsFS() (fs.FS, error) { return builtin.SkillsFS() }
@@ -86,143 +87,118 @@ type (
 )
 
 func (s *Server) registerKnowledgeRoutes(mux *http.ServeMux) {
-	mux.HandleFunc("GET /api/memory", s.handleListMemory)
-	mux.HandleFunc("GET /api/memory/file", s.handleGetMemoryFile)
-	mux.HandleFunc("PUT /api/memory/file", s.handlePutMemoryFile)
-	mux.HandleFunc("DELETE /api/memory/file", s.handleDeleteMemoryFile)
-	mux.HandleFunc("GET /api/skills", s.handleGetSkills)
+	mux.HandleFunc("GET /api/memory", serveAPIJSON(s.listMemory))
+	mux.HandleFunc("GET /api/memory/file", serveAPIJSON(s.getMemoryFile))
+	mux.HandleFunc("PUT /api/memory/file", serveAPIJSON(s.putMemoryFile))
+	mux.HandleFunc("DELETE /api/memory/file", serveAPIJSON(s.deleteMemoryFile))
+	mux.HandleFunc("GET /api/skills", serveAPIJSON(s.getSkills))
 }
 
-func (s *Server) handleListMemory(w http.ResponseWriter, r *http.Request) {
-	_, scope, pid, err := s.parseMemoryScopeQuery(r)
-	if err != nil {
-		writeAPIError(w, err)
-		return
-	}
-	mem := s.knowledge.Memory()
-	listed, err := mem.List(r.Context(), knowledge.ListMemoryRequest{Scope: scope, ProjectID: pid})
-	if err != nil {
-		writeAPIError(w, err)
-		return
-	}
-	items := make([]memoryItemResponse, 0, len(listed.Items))
-	for _, it := range listed.Items {
-		file, rErr := mem.Read(r.Context(), knowledge.ReadMemoryRequest{Scope: scope, ProjectID: pid, RelPath: it.RelPath})
-		if errors.Is(rErr, knowledge.ErrNotFound) {
-			continue
-		}
-		if rErr != nil {
-			writeAPIError(w, rErr)
+func serveAPIJSON(fn func(http.ResponseWriter, *http.Request) (any, error)) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		payload, err := fn(w, r)
+		if err != nil {
+			writeAPIError(w, err)
 			return
 		}
-		items = append(items, memoryItemResponse{
-			Path: file.RelPath, Version: file.Version, SizeBytes: file.SizeBytes,
-			Lines: countTextLines(file.Content), UpdatedAt: file.UpdatedAt.UTC(), IsIndex: file.RelPath == "MEMORY.md",
-		})
+		if payload == nil {
+			w.WriteHeader(http.StatusNoContent)
+			return
+		}
+		writeJSON(w, http.StatusOK, payload)
 	}
-	writeJSON(w, http.StatusOK, listMemoryResponse{Scope: scope, ProjectID: pid, Items: items})
 }
 
-func (s *Server) handleGetMemoryFile(w http.ResponseWriter, r *http.Request) {
+func (s *Server) listMemory(_ http.ResponseWriter, r *http.Request) (any, error) {
+	_, scope, pid, err := s.parseMemoryScopeQuery(r)
+	if err != nil {
+		return nil, err
+	}
+	listed, err := s.knowledge.Memory().List(r.Context(), knowledge.ListMemoryRequest{Scope: scope, ProjectID: pid})
+	if err != nil {
+		return nil, err
+	}
+	items := make([]memoryItemResponse, len(listed.Items))
+	for i, it := range listed.Items {
+		items[i] = memoryItemResponse{Path: it.RelPath, Version: it.Version, SizeBytes: it.SizeBytes, Lines: it.Lines, UpdatedAt: it.UpdatedAt.UTC(), IsIndex: it.RelPath == "MEMORY.md"}
+	}
+	return listMemoryResponse{Scope: scope, ProjectID: pid, Items: items}, nil
+}
+
+func (s *Server) getMemoryFile(_ http.ResponseWriter, r *http.Request) (any, error) {
 	q, scope, pid, err := s.parseMemoryScopeQuery(r)
 	if err != nil {
-		writeAPIError(w, err)
-		return
+		return nil, err
 	}
-	relPath, err := requiredQueryValue(q, "path")
+	relPath, err := queryValue(q, "path", true, false)
 	if err != nil {
-		writeAPIError(w, err)
-		return
+		return nil, err
 	}
 	res, err := s.knowledge.Memory().Read(r.Context(), knowledge.ReadMemoryRequest{Scope: scope, ProjectID: pid, RelPath: relPath})
 	if err != nil {
-		writeAPIError(w, err)
-		return
+		return nil, err
 	}
-	writeJSON(w, http.StatusOK, memoryFileResponse{
-		Scope: res.Scope, ProjectID: res.ProjectID, Path: res.RelPath, Content: res.Content,
-		Version: res.Version, SizeBytes: res.SizeBytes, Lines: countTextLines(res.Content), UpdatedAt: res.UpdatedAt.UTC(),
-	})
+	lines := strings.Count(res.Content, "\n")
+	if res.Content != "" && !strings.HasSuffix(res.Content, "\n") {
+		lines++
+	}
+	return memoryFileResponse{Scope: res.Scope, ProjectID: res.ProjectID, Path: res.RelPath, Content: res.Content, Version: res.Version, SizeBytes: res.SizeBytes, Lines: lines, UpdatedAt: res.UpdatedAt.UTC()}, nil
 }
 
-func (s *Server) handlePutMemoryFile(w http.ResponseWriter, r *http.Request) {
+func (s *Server) putMemoryFile(w http.ResponseWriter, r *http.Request) (any, error) {
 	req, err := decodeJSONObject[putMemoryFileRequest](w, r)
 	if err != nil {
-		writeAPIError(w, err)
-		return
+		return nil, err
 	}
 	writeReq, err := s.validatePutMemoryRequest(r.Context(), req)
 	if err != nil {
-		writeAPIError(w, err)
-		return
+		return nil, err
 	}
 	res, err := s.knowledge.Memory().Write(r.Context(), writeReq)
 	if err != nil {
-		writeAPIError(w, err)
-		return
+		return nil, err
 	}
-	writeJSON(w, http.StatusOK, putMemoryFileResponse{
-		Scope: res.Scope, ProjectID: res.ProjectID, Path: res.RelPath,
-		Created: res.Created, Version: res.Version, BytesWritten: res.BytesWritten,
-	})
+	return putMemoryFileResponse{Scope: res.Scope, ProjectID: res.ProjectID, Path: res.RelPath, Created: res.Created, Version: res.Version, BytesWritten: res.BytesWritten}, nil
 }
 
-func (s *Server) handleDeleteMemoryFile(w http.ResponseWriter, r *http.Request) {
+func (s *Server) deleteMemoryFile(_ http.ResponseWriter, r *http.Request) (any, error) {
 	q, scope, pid, err := s.parseMemoryScopeQuery(r)
 	if err != nil {
-		writeAPIError(w, err)
-		return
+		return nil, err
 	}
-	relPath, err := requiredQueryValue(q, "path")
+	relPath, err := queryValue(q, "path", true, false)
 	if err != nil {
-		writeAPIError(w, err)
-		return
+		return nil, err
 	}
-	expected, err := requiredQueryValue(q, "expected_version")
+	expected, err := queryValue(q, "expected_version", true, false)
 	if err != nil || strings.TrimSpace(expected) == "" {
-		if err == nil {
-			err = invalidFieldError("expected_version", "expected_version query parameter is required")
-		}
-		writeAPIError(w, err)
-		return
+		return nil, cmp.Or(err, error(invalidFieldError("expected_version", "expected_version query parameter is required")))
 	}
-	if err := s.knowledge.Memory().Delete(r.Context(), knowledge.DeleteMemoryRequest{
-		Scope: scope, ProjectID: pid, RelPath: relPath, ExpectedVersion: expected,
-	}); err != nil {
-		writeAPIError(w, err)
-		return
-	}
-	w.WriteHeader(http.StatusNoContent)
+	return nil, s.knowledge.Memory().Delete(r.Context(), knowledge.DeleteMemoryRequest{Scope: scope, ProjectID: pid, RelPath: relPath, ExpectedVersion: expected})
 }
 
-func (s *Server) handleGetSkills(w http.ResponseWriter, r *http.Request) {
-	q, err := parseQueryValues(r)
+func (s *Server) getSkills(_ http.ResponseWriter, r *http.Request) (any, error) {
+	q, err := url.ParseQuery(r.URL.RawQuery)
 	if err != nil {
-		writeAPIError(w, err)
-		return
+		return nil, newAPIError(http.StatusBadRequest, ErrCodeInvalidInput, "invalid query string", nil)
 	}
-	sid, err := parseOptionalIDQueryParam(q, "session_id")
+	sid, err := queryValue(q, "session_id", false, true)
 	if err != nil {
-		writeAPIError(w, err)
-		return
+		return nil, err
 	}
-	pid, err := parseOptionalIDQueryParam(q, "project_id")
+	pid, err := queryValue(q, "project_id", false, true)
 	if err != nil {
-		writeAPIError(w, err)
-		return
+		return nil, err
 	}
 	if sid != "" && pid != "" {
-		writeAPIError(w, newAPIError(http.StatusBadRequest, ErrCodeInvalidInput, "specify either session_id or project_id, not both", nil))
-		return
+		return nil, newAPIError(http.StatusBadRequest, ErrCodeInvalidInput, "specify either session_id or project_id, not both", nil)
 	}
-	if err := s.verifySkillTargetExists(r.Context(), sid, pid); err != nil {
-		writeAPIError(w, err)
-		return
+	if err := s.verifyTargetExists(r.Context(), sid, pid); err != nil {
+		return nil, err
 	}
 	res, err := s.knowledge.ListSkills(r.Context(), knowledge.ListSkillsRequest{SessionID: sid, ProjectID: pid})
 	if err != nil {
-		writeAPIError(w, err)
-		return
+		return nil, err
 	}
 	items := make([]skillItemResponse, len(res.Items))
 	for i, it := range res.Items {
@@ -232,10 +208,10 @@ func (s *Server) handleGetSkills(w http.ResponseWriter, r *http.Request) {
 	if res.AgentsMD.Loaded && res.AgentsMD.Path != "" {
 		agents.Lines, agents.TotalLines = inspectAgentsMDLines(res.AgentsMD.Path, res.AgentsMD.Truncated)
 	}
-	writeJSON(w, http.StatusOK, listSkillsResponse{Items: items, AgentsMD: agents})
+	return listSkillsResponse{Items: items, AgentsMD: agents}, nil
 }
 
-func (s *Server) verifySkillTargetExists(ctx context.Context, sid, pid string) error {
+func (s *Server) verifyTargetExists(ctx context.Context, sid, pid string) error {
 	if sid == "" && pid == "" {
 		return nil
 	}
@@ -245,55 +221,36 @@ func (s *Server) verifySkillTargetExists(ctx context.Context, sid, pid string) e
 	}
 	if sid != "" {
 		_, err = st.GetSession(ctx, sid)
-		return err
+	} else {
+		_, err = st.GetProject(ctx, pid)
 	}
-	_, err = st.GetProject(ctx, pid)
 	return err
 }
 
-func parseQueryValues(r *http.Request) (url.Values, error) {
-	if r == nil || r.URL == nil || r.URL.RawQuery == "" {
-		return url.Values{}, nil
-	}
-	q, err := url.ParseQuery(r.URL.RawQuery)
-	if err != nil {
-		return nil, newAPIError(http.StatusBadRequest, ErrCodeInvalidInput, "invalid query string", nil)
-	}
-	return q, nil
-}
-
-func requiredQueryValue(q url.Values, name string) (string, error) {
+func queryValue(q url.Values, name string, required, idFormat bool) (string, error) {
 	val, ok, err := singleQueryValue(q, name)
 	if err != nil || !ok || val == "" {
-		if err == nil {
-			err = invalidFieldError(name, fmt.Sprintf("%s query parameter is required", name))
+		if err == nil && required {
+			err = invalidFieldError(name, name+" query parameter is required")
 		}
 		return "", err
 	}
-	return val, nil
-}
-
-func parseOptionalIDQueryParam(q url.Values, name string) (string, error) {
-	val, ok, err := singleQueryValue(q, name)
-	if err != nil || !ok || val == "" {
-		return "", err
-	}
-	if strings.IndexFunc(val, unicode.IsSpace) >= 0 || hasControlRune(val) {
-		return "", invalidFieldError(name, fmt.Sprintf("invalid %s format", name))
+	if idFormat && (strings.IndexFunc(val, unicode.IsSpace) >= 0 || hasControlRune(val)) {
+		return "", invalidFieldError(name, "invalid "+name+" format")
 	}
 	return val, nil
 }
 
 func (s *Server) parseMemoryScopeQuery(r *http.Request) (url.Values, knowledge.MemoryScope, string, error) {
-	q, err := parseQueryValues(r)
+	q, err := url.ParseQuery(r.URL.RawQuery)
+	if err != nil {
+		return nil, "", "", newAPIError(http.StatusBadRequest, ErrCodeInvalidInput, "invalid query string", nil)
+	}
+	rawScope, err := queryValue(q, "scope", true, false)
 	if err != nil {
 		return nil, "", "", err
 	}
-	rawScope, err := requiredQueryValue(q, "scope")
-	if err != nil {
-		return nil, "", "", err
-	}
-	pid, err := parseOptionalIDQueryParam(q, "project_id")
+	pid, err := queryValue(q, "project_id", false, true)
 	if err != nil {
 		return nil, "", "", err
 	}
@@ -302,8 +259,7 @@ func (s *Server) parseMemoryScopeQuery(r *http.Request) (url.Values, knowledge.M
 }
 
 func (s *Server) verifyMemoryScope(ctx context.Context, rawScope, projectID string) (knowledge.MemoryScope, string, error) {
-	scope := knowledge.MemoryScope(rawScope)
-	switch {
+	switch scope := knowledge.MemoryScope(rawScope); {
 	case !scope.IsValid():
 		return "", "", invalidFieldError("scope", "scope must be global or project")
 	case scope == knowledge.ScopeGlobal && projectID != "":
@@ -314,24 +270,18 @@ func (s *Server) verifyMemoryScope(ctx context.Context, rawScope, projectID stri
 		return "", "", invalidFieldError("project_id", "project_id is required when scope is project")
 	case strings.IndexFunc(projectID, unicode.IsSpace) >= 0 || hasControlRune(projectID):
 		return "", "", invalidFieldError("project_id", "invalid project_id format")
+	default:
+		return scope, projectID, s.verifyTargetExists(ctx, "", projectID)
 	}
-	if err := s.verifySkillTargetExists(ctx, "", projectID); err != nil {
-		return "", "", err
-	}
-	return scope, projectID, nil
 }
 
 func (s *Server) validatePutMemoryRequest(ctx context.Context, req putMemoryFileRequest) (knowledge.WriteMemoryRequest, error) {
 	for _, c := range []struct {
-		name string
-		null bool
-	}{
-		{"scope", req.Scope.null}, {"project_id", req.ProjectID.null}, {"path", req.Path.null},
-		{"content", req.Content.null}, {"expected_version", req.ExpectedVersion.null},
-		{"create_only", req.CreateOnly.null}, {"save_conflict_draft", req.SaveConflictDraft.null},
-	} {
-		if c.null {
-			return knowledge.WriteMemoryRequest{}, invalidFieldError(c.name, fmt.Sprintf("%s must not be null", c.name))
+		n string
+		v bool
+	}{{"scope", req.Scope.null}, {"project_id", req.ProjectID.null}, {"path", req.Path.null}, {"content", req.Content.null}, {"expected_version", req.ExpectedVersion.null}, {"create_only", req.CreateOnly.null}, {"save_conflict_draft", req.SaveConflictDraft.null}} {
+		if c.v {
+			return knowledge.WriteMemoryRequest{}, invalidFieldError(c.n, c.n+" must not be null")
 		}
 	}
 	switch {
@@ -345,25 +295,49 @@ func (s *Server) validatePutMemoryRequest(ctx context.Context, req putMemoryFile
 		return knowledge.WriteMemoryRequest{}, invalidFieldError("expected_version", "expected_version must not be whitespace-only")
 	}
 	scope, pid, err := s.verifyMemoryScope(ctx, req.Scope.value, req.ProjectID.value)
-	if err != nil {
-		return knowledge.WriteMemoryRequest{}, err
-	}
 	return knowledge.WriteMemoryRequest{
 		Scope: scope, ProjectID: pid, RelPath: req.Path.value, Content: req.Content.value,
-		ExpectedVersion: strings.TrimSpace(req.ExpectedVersion.value),
-		CreateOnly:      req.CreateOnly.value, SaveConflictDraft: req.SaveConflictDraft.value,
-	}, nil
+		ExpectedVersion: strings.TrimSpace(req.ExpectedVersion.value), CreateOnly: req.CreateOnly.value, SaveConflictDraft: req.SaveConflictDraft.value,
+	}, err
 }
 
-func countTextLines(content string) int {
-	if content == "" {
-		return 0
+func (s *Server) effectiveLayer1System(ctx context.Context, sess store.Session) (string, error) {
+	var parts []string
+	if base := strings.TrimSpace(s.runtime.SystemPrompt()); base != "" {
+		parts = append(parts, base)
 	}
-	n := strings.Count(content, "\n")
-	if !strings.HasSuffix(content, "\n") {
-		n++
+	if s.knowledge != nil {
+		contrib, err := s.knowledge.BuildContext(ctx, core.ContextHookInput{Session: sess})
+		if err != nil {
+			return "", err
+		}
+		for _, seg := range contrib.Layer1Segments {
+			if trimmed := strings.TrimSpace(seg); trimmed != "" {
+				parts = append(parts, trimmed)
+			}
+		}
 	}
-	return n
+	return strings.Join(parts, "\n\n"), nil
+}
+
+func (s *Server) invalidateProjectKnowledge(ctx context.Context, projectID string) {
+	st, err := s.sessionStore()
+	if s.knowledge == nil || projectID == "" || err != nil {
+		return
+	}
+	for marker := ""; ; {
+		page, err := st.ListSessionsPage(ctx, store.ListSessionsFilter{ProjectID: projectID, IncludeArchived: true}, store.PageParams{Marker: marker, Limit: 200})
+		if err != nil {
+			return
+		}
+		for _, sess := range page.Items {
+			s.knowledge.InvalidateSession(sess.ID)
+		}
+		if !page.HasMore || page.NextMarker == "" {
+			return
+		}
+		marker = page.NextMarker
+	}
 }
 
 func inspectAgentsMDLines(agentsPath string, truncated bool) (int, int) {
@@ -372,31 +346,49 @@ func inspectAgentsMDLines(agentsPath string, truncated bool) (int, int) {
 		return 0, 0
 	}
 	defer func() { _ = root.Close() }()
-	f, err := root.Open(filepath.Base(agentsPath))
+	base := filepath.Base(agentsPath)
+	if info, sErr := root.Stat(base); sErr != nil || !info.Mode().IsRegular() {
+		return 0, 0
+	}
+	f, err := root.Open(base)
 	if err != nil {
 		return 0, 0
 	}
 	defer func() { _ = f.Close() }()
-	raw, err := io.ReadAll(io.LimitReader(f, maxAgentsMDInspectBytes))
-	if err != nil {
+	prefix, err := io.ReadAll(io.LimitReader(f, knowledge.MaxAgentsMDBytes+4096))
+	if err != nil || len(prefix) == 0 {
 		return 0, 0
 	}
-	rawLines := strings.SplitAfter(string(raw), "\n")
-	if len(rawLines) > 0 && rawLines[len(rawLines)-1] == "" {
-		rawLines = rawLines[:len(rawLines)-1]
+	total, lastByte, buf := bytes.Count(prefix, []byte{'\n'}), prefix[len(prefix)-1], make([]byte, 32*1024)
+	for {
+		n, rErr := f.Read(buf)
+		if chunk := buf[:n]; len(chunk) > 0 {
+			total, lastByte = total+bytes.Count(chunk, []byte{'\n'}), chunk[len(chunk)-1]
+		}
+		if rErr != nil {
+			if !errors.Is(rErr, io.EOF) {
+				return 0, 0
+			}
+			break
+		}
 	}
-	total := len(rawLines)
+	if lastByte != '\n' {
+		total++
+	}
 	if !truncated {
 		return total, total
 	}
-	hintReserve := len(fmt.Sprintf("\n\n[Truncated AGENTS.md at limit (%d lines / 32 KiB). Use read(\"AGENTS.md\", offset=%d) to continue reading.]", knowledge.MaxAgentsMDLines, total+1))
-	budget, kept, used := max(0, knowledge.MaxAgentsMDBytes-hintReserve), 0, 0
-	for _, ln := range rawLines {
+	prefixLines := strings.SplitAfter(string(prefix), "\n")
+	if len(prefixLines) > 0 && prefixLines[len(prefixLines)-1] == "" {
+		prefixLines = prefixLines[:len(prefixLines)-1]
+	}
+	budget := max(0, knowledge.MaxAgentsMDBytes-len(fmt.Sprintf("\n\n[Truncated AGENTS.md at limit (%d lines / 32 KiB). Use read(\"AGENTS.md\", offset=%d) to continue reading.]", knowledge.MaxAgentsMDLines, len(prefixLines)+1)))
+	kept, used := 0, 0
+	for _, ln := range prefixLines {
 		if kept >= knowledge.MaxAgentsMDLines || used+len(ln) > budget {
 			break
 		}
-		used += len(ln)
-		kept++
+		used, kept = used+len(ln), kept+1
 	}
 	return kept, total
 }

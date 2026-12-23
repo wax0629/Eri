@@ -166,10 +166,14 @@ func (s *Server) compactSession(w http.ResponseWriter, r *http.Request) (any, er
 	if reg := s.runtime.Tools(); reg != nil {
 		toolDefs, _ = reg.FilterModelDefinitions(core.ToolProfileFull)
 	}
+	layer1System, err := s.effectiveLayer1System(r.Context(), sess)
+	if err != nil {
+		return nil, err
+	}
 	res, err := s.context.CompactSession(r.Context(), ctxmod.CompactSessionInput{
 		SessionID:    sess.ID,
 		Instructions: req.Instructions.value,
-		Layer1System: s.runtime.SystemPrompt(),
+		Layer1System: layer1System,
 		ModelSpec:    spec,
 		Provider:     prov,
 		Tools:        toolDefs,
