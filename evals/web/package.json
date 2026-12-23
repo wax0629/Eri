@@ -1,0 +1,16 @@
+{
+  "name": "eri-evals-web",
+  "private": true,
+  "version": "0.1.0",
+  "type": "module",
+  "scripts": {
+    "test": "playwright test",
+    "test:192": "ERI_EVAL_TARGET=192 playwright test",
+    "typecheck": "tsc --noEmit"
+  },
+  "devDependencies": {
+    "@playwright/test": "^1.52.0",
+    "@types/node": "^22.13.0",
+    "typescript": "~5.7.2"
+  }
+}
