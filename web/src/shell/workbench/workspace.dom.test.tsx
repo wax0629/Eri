@@ -646,7 +646,7 @@ describe('WorkspaceHeaderCapsule mounted interactions via real WorkbenchProvider
 
   it('pauses submit instead of redirecting to project scope when async refresh flips binding during editing', async () => {
     const instanceId = `eb_ws_drift_${++domInstanceCounter}`;
-    let sessionDedicated = true;
+    let sessionDedicatedMissing = true;
     let delaySessionGet = false;
     let resolveDelayedGet: ((res: Response) => void) | null = null;
     const putCalls: string[] = [];
@@ -669,20 +669,20 @@ describe('WorkspaceHeaderCapsule mounted interactions via real WorkbenchProvider
       },
     });
     const makeSessionStatus = (): DTO.WorkspaceStatus =>
-      sessionDedicated
+      sessionDedicatedMissing
         ? {
             session_id: 'ses_A',
             bound: true,
             source: 'session',
-            root_path: '/Users/dev/garden',
-            dir_ready: true,
+            root_path: '/Users/dev/missing-legacy-dir',
+            dir_ready: false,
             dedicated: true,
-            blocking_reason: '',
+            blocking_reason: 'dedicated_workspace_missing',
             binding: {
               scope: 'session',
               scope_id: 'ses_A',
               session_id: 'ses_A',
-              root_path: '/Users/dev/garden',
+              root_path: '/Users/dev/missing-legacy-dir',
               created_at: '2026-12-15T10:00:00Z',
               updated_at: '2026-12-15T10:00:00Z',
             },
@@ -745,26 +745,6 @@ describe('WorkspaceHeaderCapsule mounted interactions via real WorkbenchProvider
         }
         return jsonResponse(makeSessionStatus(), { instanceId, seq: 1 });
       }
-      if (url.pathname === '/api/sessions/ses_A/git/status') {
-        return jsonResponse(
-          {
-            session_id: 'ses_A',
-            is_git_repo: false,
-            root_path: '/Users/dev/garden',
-            repo_root: '',
-            branch: '',
-            head_sha: '',
-            detached: false,
-            is_worktree: false,
-            managed_worktree: false,
-            ahead: 0,
-            behind: 0,
-            clean: true,
-            entries: [],
-          },
-          { instanceId, seq: 1 }
-        );
-      }
       if (url.pathname === '/api/sessions/ses_A/messages') return jsonResponse(pageBody([]), { instanceId, seq: 1 });
       if (url.pathname === '/api/sessions/ses_A/runs') return jsonResponse(pageBody([]), { instanceId, seq: 1 });
       if (url.pathname === '/api/sessions/ses_A/inbox') return jsonResponse(pageBody([]), { instanceId, seq: 1 });
@@ -790,22 +770,14 @@ describe('WorkspaceHeaderCapsule mounted interactions via real WorkbenchProvider
       await flushMicrotasks(4);
     });
 
-    const editToggle = document.body.querySelector(
-      '[data-testid="workspace-edit-path-toggle"]'
-    ) as HTMLButtonElement;
-    expect(editToggle).toBeTruthy();
-    await act(async () => {
-      editToggle.click();
-      await flushMicrotasks();
-    });
-
     const input = document.body.querySelector('#eri-workspace-root-path') as HTMLInputElement;
+    expect(input).toBeTruthy();
     await act(async () => {
       setNativeInputValue(input, '/Users/dev/dedicated');
       await flushMicrotasks();
     });
 
-    sessionDedicated = false;
+    sessionDedicatedMissing = false;
     await act(async () => {
       resolveDelayedGet?.(jsonResponse(makeSessionStatus(), { instanceId, seq: 2 }));
       await flushMicrotasks(10);

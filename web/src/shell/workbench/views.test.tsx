@@ -279,7 +279,7 @@ describe('Core Shell UI invariants', () => {
     expect(html).toContain('恢复队列');
   });
 
-  it('renders 48x48 brand mark, omits redundant projects eyebrow, and preserves x=22px / x=44px axis classes in LeftNav', () => {
+  it('renders 48x48 brand mark, full-width new chat, projects eyebrow with right +, and preserves x=22px / x=44px axis classes in LeftNav', () => {
     const html = renderWithWorkbench(
       {
         projects: [
@@ -302,7 +302,9 @@ describe('Core Shell UI invariants', () => {
     expect(html).toContain('width="48"');
     expect(html).toContain('height="48"');
     expect(html).toContain('新建会话');
-    expect(html).not.toContain('>项目<');
+    expect(html).toContain('data-testid="left-nav-new-session-btn"');
+    expect(html).not.toContain('lucide-folder-plus');
+    expect(html).toContain('>项目<');
     expect(html).toContain('aria-label="新建项目"');
     expect(html).not.toContain('>新建项目<');
     expect(html).toContain('Eri Core');

@@ -10,6 +10,7 @@ import {
   Trash2,
   Unlink2,
 } from 'lucide-react';
+import { fsApi, type FsApi } from '../api/fs';
 import type { WorkspaceStatus } from '../api/types';
 import {
   formatWorktreeError,
@@ -24,6 +25,7 @@ import {
   type Session,
   type WorkspaceBindingDialogTarget,
 } from '../types/eri';
+import { LocalDirBrowser, resolveHostDirPath } from './LocalDirBrowser';
 
 export function formatCompactPath(path: string | null | undefined): string {
   if (!path) return '无目录';
@@ -276,10 +278,12 @@ export interface WorkspacePopoverBodyProps {
   onCancelWorktreeForce?: () => void;
   pathDraft: string;
   onPathDraftChange: (value: string) => void;
+  onClearMissingDraft?: () => void;
   busy: boolean;
   error: string | null;
   onSubmitBind: () => void;
   onUnbind: () => void;
+  fsClient?: FsApi;
 }
 
 export function WorkspacePopoverBody({
@@ -304,10 +308,12 @@ export function WorkspacePopoverBody({
   onCancelWorktreeForce,
   pathDraft,
   onPathDraftChange,
+  onClearMissingDraft,
   busy,
   error,
   onSubmitBind,
   onUnbind,
+  fsClient,
 }: WorkspacePopoverBodyProps) {
   const isProjectScope = editScope === 'project';
   const hasExplicitBinding = isProjectScope
@@ -323,17 +329,29 @@ export function WorkspacePopoverBody({
   const showManagedMissingSection = Boolean(
     session && sessionStatus?.blocking_reason === 'dedicated_workspace_missing' && isManagedWorktreeMissing
   );
+  const isLegacyManualDedicatedReady = Boolean(
+    session &&
+      sessionStatus?.dedicated &&
+      sessionStatus.dir_ready &&
+      !isManagedWorktreeActive &&
+      !showManagedMissingSection
+  );
   const canCreateManagedWorktree = Boolean(
     session && project && !sessionStatus?.dedicated && projectStatus?.bound && projectStatus.dir_ready && onCreateWorktree
   );
   const showWorktreeSection =
     isManagedWorktreeActive || showManagedMissingSection || canCreateManagedWorktree;
 
-  const canEditPath = !isManagedWorktreeActive && !showManagedMissingSection;
+  const canEditPath = isProjectScope
+    ? Boolean(project) && !isManagedWorktreeActive && !showManagedMissingSection && !isLegacyManualDedicatedReady
+    : Boolean(session) && isCurrentMissing && !showManagedMissingSection;
   const showPathForm =
     bindingDrifted || (canEditPath && (!hasExplicitBinding || isCurrentMissing || editingPath));
   const showChangeToggle = !bindingDrifted && canEditPath && hasExplicitBinding && !isCurrentMissing;
   const showRecoveryUnbind = !bindingDrifted && hasExplicitBinding && isCurrentMissing;
+  const showStandaloneNote = Boolean(
+    session && !project && !isManagedWorktreeActive && !showManagedMissingSection && !isCurrentMissing && !isLegacyManualDedicatedReady
+  );
 
   const activeWorktreeBranch = formatWorktreeBranch(sessionGitStatus);
   const dirtyEntryCount = sessionGitStatus?.entries?.length ?? 0;
@@ -462,29 +480,51 @@ export function WorkspacePopoverBody({
                 <AlertTriangle size={12} className="mt-0.5 shrink-0" />
                 <span className="min-w-0 break-words">
                   {isProjectScope
-                    ? '项目目录在磁盘缺失，请重新绑定有效路径或解绑恢复。'
-                    : '会话专用目录缺失（已拒绝静默回退），请重新绑定或解绑恢复。'}
+                    ? '项目目录已缺失，请在下方重新选择有效本机目录或解绑恢复。'
+                    : '会话专用目录缺失（已拒绝静默回退），请重新选择目录或解绑恢复。'}
                 </span>
               </div>
             </InlineBanner>
           )}
 
-          <div className="flex items-center gap-1.5">
-            <input
-              id="eri-workspace-root-path"
-              type="text"
-              value={pathDraft}
-              onChange={(e) => onPathDraftChange(e.target.value)}
-              placeholder="/Users/you/projects/demo"
-              disabled={anyBusy || bindingDrifted}
-              autoComplete="off"
-              spellCheck={false}
-              className="eri-search-input h-8 flex-1 min-w-0 rounded-md px-2.5 font-mono text-[12px] outline-none"
-            />
+          <LocalDirBrowser
+            inputId="eri-workspace-root-path"
+            initialPath={pathDraft || undefined}
+            selectedPath={pathDraft}
+            controlledPathInput={pathDraft}
+            onPathInputChange={onPathDraftChange}
+            onInitialFallback={onClearMissingDraft}
+            onSelect={(sel) => onPathDraftChange(sel.path)}
+            compact
+            disabled={anyBusy || bindingDrifted}
+            fsClient={fsClient}
+          />
+
+          {error && <InlineBanner tone="danger">{error}</InlineBanner>}
+
+          <div className="flex items-center justify-between gap-2 pt-0.5">
+            {showRecoveryUnbind ? (
+              <button
+                type="button"
+                disabled={anyBusy}
+                onClick={onUnbind}
+                className="eri-pressable eri-text-action-danger inline-flex h-7 shrink-0 items-center gap-1 rounded px-2 text-[11.5px] whitespace-nowrap"
+              >
+                <Unlink2 size={12} />
+                <span className="leading-none">
+                  {isProjectScope ? '解绑项目目录' : '解绑专用目录'}
+                </span>
+              </button>
+            ) : (
+              <span className="text-[11.5px]" style={{ color: 'var(--text-muted)' }}>
+                点选目录后点击确认生效
+              </span>
+            )}
+
             <button
               type="submit"
               disabled={anyBusy || bindingDrifted || !pathDraft.trim()}
-              className="eri-btn-primary inline-flex h-8 shrink-0 items-center justify-center rounded-md px-2.5 text-[12px] font-medium"
+              className="eri-btn-primary inline-flex h-8 shrink-0 items-center justify-center rounded-md px-3 text-[12px] font-medium"
             >
               <span className="leading-none">
                 {busy
@@ -497,28 +537,27 @@ export function WorkspacePopoverBody({
               </span>
             </button>
           </div>
-
-          {error && <InlineBanner tone="danger">{error}</InlineBanner>}
-
-          {showRecoveryUnbind && (
-            <div className="flex items-center justify-between gap-2 pt-0.5">
-              <span className="text-[11.5px]" style={{ color: 'var(--text-muted)' }}>
-                目录已丢失，可先解绑恢复操作
-              </span>
-              <button
-                type="button"
-                disabled={anyBusy}
-                onClick={onUnbind}
-                className="eri-pressable eri-text-action-danger inline-flex h-6 shrink-0 items-center gap-1 rounded px-1.5 text-[11.5px] whitespace-nowrap"
-              >
-                <Unlink2 size={12} />
-                <span className="leading-none">
-                  {isProjectScope ? '解绑项目目录' : '解绑专用目录'}
-                </span>
-              </button>
-            </div>
-          )}
         </form>
+      )}
+
+      {showStandaloneNote && (
+        <div
+          className="px-3.5 py-2.5 text-[12px] leading-relaxed eri-hairline-t"
+          style={{ color: 'var(--text-muted)' }}
+          data-testid="workspace-standalone-note"
+        >
+          当前为独立纯对话会话（临时草稿目录）。如需绑定本机目录或启用 Git Worktree，请从左栏「项目 +」新建项目或在空聊天页选择本地目录。
+        </div>
+      )}
+
+      {isLegacyManualDedicatedReady && (
+        <div
+          className="px-3.5 py-2.5 text-[12px] leading-relaxed eri-hairline-t"
+          style={{ color: 'var(--text-muted)' }}
+          data-testid="workspace-legacy-dedicated-note"
+        >
+          该会话使用外部绑定的专用目录。常规工作流请通过项目主目录与托管 Git Worktree 管理工作区。
+        </div>
       )}
 
       {isManagedWorktreeActive && (
@@ -698,8 +737,10 @@ export function WorkspacePopoverBody({
 
 export function WorkspaceHeaderCapsule({
   gitStatusOverride,
+  fsClient,
 }: {
   gitStatusOverride?: GitStatus;
+  fsClient?: FsApi;
 } = {}) {
   const {
     runtimeCapabilities,
@@ -707,6 +748,7 @@ export function WorkspaceHeaderCapsule({
     sessions,
     activeSession,
     draftProjectId,
+    draftWorkspaceTarget,
     projectWorkspaces,
     sessionWorkspaces,
     sessionGitStatuses,
@@ -757,11 +799,25 @@ export function WorkspaceHeaderCapsule({
   const effectiveProjectId = hasLiveSession
     ? activeSession.projectId
     : draftProjectId || activeSession.projectId;
+  const draftLocalDirStatus: WorkspaceStatus | undefined =
+    !hasLiveSession &&
+    draftWorkspaceTarget?.kind === 'local_dir' &&
+    draftWorkspaceTarget.localDirPath
+      ? {
+          bound: true,
+          source: 'project',
+          root_path: draftWorkspaceTarget.localDirPath,
+          dir_ready: true,
+          dedicated: false,
+          blocking_reason: '',
+          binding: null,
+        }
+      : undefined;
   const effectiveStatus = hasLiveSession
     ? (sessionWorkspaces?.[activeSessionId] ?? activeSession.workspaceStatus)
     : effectiveProjectId
       ? (projectWorkspaces?.[effectiveProjectId] ?? activeSession.workspaceStatus)
-      : undefined;
+      : draftLocalDirStatus;
 
   const inspectRootPath = effectiveStatus?.root_path ?? '';
   const shouldInspectDedicated = Boolean(
@@ -870,13 +926,19 @@ export function WorkspaceHeaderCapsule({
       targetSessionStatus.dir_ready &&
       targetSessionGitStatus?.managed_worktree
   );
-  const isTargetManualDedicated = Boolean(
+  const isTargetManualDedicatedMissing = Boolean(
+    targetSession &&
+      targetSessionStatus?.blocking_reason === 'dedicated_workspace_missing' &&
+      !isTargetManagedMissing
+  );
+  const isTargetLegacyManualDedicatedReady = Boolean(
     targetSession &&
       targetSessionStatus?.dedicated &&
+      targetSessionStatus.dir_ready &&
       !isTargetManagedWorktreeActive &&
       !isTargetManagedMissing
   );
-  const derivedEditScope: 'project' | 'session' = isTargetManualDedicated
+  const derivedEditScope: 'project' | 'session' = isTargetManualDedicatedMissing
     ? 'session'
     : targetProject
       ? 'project'
@@ -889,7 +951,20 @@ export function WorkspaceHeaderCapsule({
       (lockedFormTarget.scope !== derivedEditScope ||
         lockedFormTarget.targetId !== derivedTargetId ||
         isTargetManagedWorktreeActive ||
-        isTargetManagedMissing)
+        isTargetManagedMissing ||
+        isTargetLegacyManualDedicatedReady)
+  );
+  const popoverShowsBrowser = Boolean(
+    bindingDrifted ||
+      (editScope === 'project' &&
+        targetProject &&
+        !isTargetManagedWorktreeActive &&
+        !isTargetManagedMissing &&
+        !isTargetLegacyManualDedicatedReady &&
+        (!targetProjectStatus?.bound ||
+          targetProjectStatus.blocking_reason === 'workspace_missing' ||
+          editingPath)) ||
+      (editScope === 'session' && isTargetManualDedicatedMissing)
   );
 
   useEffect(() => {
@@ -1152,11 +1227,22 @@ export function WorkspaceHeaderCapsule({
     setBusy(true);
     setError(null);
     try {
+      let resolvedPath = trimmed;
+      if (trimmed === '~' || trimmed.startsWith('~/')) {
+        const resolved = await resolveHostDirPath(trimmed, null, fsClient ?? fsApi);
+        if (popoverSessionTokenRef.current !== opToken) return;
+        if (!resolved.ok) {
+          setError(resolved.error);
+          return;
+        }
+        resolvedPath = resolved.selection.path;
+        setPathDraft(resolvedPath);
+      }
       const res =
         targetScope === 'project' && bindProjectWorkspace
-          ? await bindProjectWorkspace(targetId, trimmed)
+          ? await bindProjectWorkspace(targetId, resolvedPath)
           : targetScope === 'session' && bindSessionWorkspace
-            ? await bindSessionWorkspace(targetId, trimmed)
+            ? await bindSessionWorkspace(targetId, resolvedPath)
             : null;
       if (!res || popoverSessionTokenRef.current !== opToken) return;
       if (res.error) {
@@ -1294,7 +1380,9 @@ export function WorkspaceHeaderCapsule({
             e.preventDefault();
             contentRef.current?.focus();
           }}
-          className="eri-popover-surface w-[368px] max-w-[92vw] max-h-[82vh] overflow-y-auto focus:outline-none"
+          className={`eri-popover-surface ${
+            popoverShowsBrowser ? 'w-[456px]' : 'w-[368px]'
+          } max-w-[92vw] max-h-[82vh] overflow-y-auto focus:outline-none`}
           aria-label="工作目录与 Worktree"
         >
           <WorkspacePopoverBody
@@ -1319,10 +1407,12 @@ export function WorkspaceHeaderCapsule({
             onCancelWorktreeForce={() => setWorktreeDirtyConfirm(false)}
             pathDraft={pathDraft}
             onPathDraftChange={handlePathDraftChange}
+            onClearMissingDraft={() => setPathDraft('')}
             busy={busy}
             error={error}
             onSubmitBind={() => void handleSubmitBind()}
             onUnbind={() => void handleUnbind()}
+            fsClient={fsClient}
           />
         </Popover.Content>
       </Popover.Portal>

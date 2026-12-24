@@ -31,12 +31,14 @@ import {
   hasSelectableThinkingLevels,
   type ThinkingCapability,
 } from '../workbench/thinking';
+import { DraftWorkspaceBar } from './DraftWorkspaceBar';
 
 export function ComposerBar({ isDocked = false }: { isDocked?: boolean }) {
   const {
     models,
     groupedModels,
     activeSession,
+    activeMessages,
     setSessionModel,
     setSessionThinkingLevel,
     setSessionModelAndThinking,
@@ -54,13 +56,14 @@ export function ComposerBar({ isDocked = false }: { isDocked?: boolean }) {
   } = useWorkbench();
 
   const [draftsBySession, setDraftsBySession] = useState<Record<string, string>>({});
-  const [submitting, setSubmitting] = useState(false);
+  const [submittingByKey, setSubmittingByKey] = useState<Record<string, number>>({});
   const [modelMenuOpen, setModelMenuOpen] = useState(false);
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
 
   const draftKey = activeSession.id || '__draft__';
   const activeDraftKeyRef = useRef(draftKey);
   activeDraftKeyRef.current = draftKey;
+  const submitting = (submittingByKey[draftKey] ?? 0) > 0;
 
   const draft = draftsBySession[draftKey] ?? '';
   const hasDraft = draft.trim().length > 0;
@@ -138,18 +141,28 @@ export function ComposerBar({ isDocked = false }: { isDocked?: boolean }) {
     const originSessionId = activeSession.id;
     const originKey = draftKey;
     const mode = isRunActive ? 'steer' : 'send';
-    setSubmitting(true);
+    let resolvedSessionId = originSessionId;
+    setSubmittingByKey((prev) => ({ ...prev, [originKey]: (prev[originKey] ?? 0) + 1 }));
     updateDraftFor(originKey, () => '');
     try {
-      const ok = await sendUserMessage(text, mode);
+      const ok = await sendUserMessage(text, mode, {
+        onResolvedSession: (sid) => {
+          resolvedSessionId = sid;
+        },
+      });
       if (ok === false) {
-        // Bind restoration to the originating session so switching sessions mid-flight
-        // never pollutes another session's draft.
-        const targetKey = originSessionId ? originKey : activeDraftKeyRef.current;
+        // Restore failed draft to the created session if one exists, otherwise back to the originating key.
+        const targetKey = resolvedSessionId || originKey;
         updateDraftFor(targetKey, (prev) => (prev ? `${text}\n${prev}` : text));
       }
     } finally {
-      setSubmitting(false);
+      setSubmittingByKey((prev) => {
+        const nextCount = (prev[originKey] ?? 1) - 1;
+        if (nextCount > 0) return { ...prev, [originKey]: nextCount };
+        const copy = { ...prev };
+        delete copy[originKey];
+        return copy;
+      });
     }
   };
 
@@ -184,6 +197,7 @@ export function ComposerBar({ isDocked = false }: { isDocked?: boolean }) {
 
   const showAbortButton = isRunActive && !hasDraft;
   const showCronPauseBanner = isInboxPaused;
+  const showDraftContextBar = !activeSession.id && activeMessages.length === 0 && !isRunActive;
 
   const favorites = groupedModels?.favorites ?? [];
   const providerGroups = (groupedModels?.providers ?? []).filter(
@@ -464,6 +478,9 @@ export function ComposerBar({ isDocked = false }: { isDocked?: boolean }) {
             </button>
           </div>
         )}
+
+        {/* 初始空聊天页输入框上方轻量上下文选择条 */}
+        {showDraftContextBar && <DraftWorkspaceBar />}
 
         {/* 紧凑单层建筑感输入框：文本左起点 (14px) 与底栏模型文字左起点 (6px + 8px = 14px) 精准对齐 */}
         <div

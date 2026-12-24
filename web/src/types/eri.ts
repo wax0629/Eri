@@ -74,6 +74,31 @@ export interface WorktreeRemoveResult {
   code?: string;
 }
 
+export type DraftRunMode = 'local' | 'worktree';
+
+export interface DraftWorkspaceTarget {
+  kind: 'standalone' | 'project' | 'local_dir';
+  projectId?: string;
+  localDirPath?: string;
+  isGitRepo?: boolean;
+  runMode: DraftRunMode;
+  worktreeBranch?: string;
+}
+
+export interface CreateProjectWithWorkspaceInput {
+  name: string;
+  repoRef?: string;
+  rootPath?: string;
+  enterDraft?: boolean;
+}
+
+export interface CreateProjectWithWorkspaceResult {
+  project: Project | null;
+  workspaceStatus?: WorkspaceStatus | null;
+  error?: string;
+  rolledBack?: boolean;
+}
+
 export type ActionState = 'pending' | 'running' | 'ACCEPTED' | 'BLOCKED' | 'UNKNOWN';
 
 export interface ModelOption {
@@ -571,9 +596,14 @@ export interface WorkbenchStateContextValue {
   activeSessionId: string;
   activeSession: Session;
   draftProjectId?: string;
+  draftWorkspaceTarget?: DraftWorkspaceTarget;
   selectSession: (sessionId: string) => void;
   startDraftSession?: (projectId?: string) => void;
+  setDraftWorkspaceTarget?: (target: DraftWorkspaceTarget) => void;
   createProject?: (name: string, repoRef?: string) => Promise<Project | null>;
+  createProjectWithWorkspace?: (
+    input: CreateProjectWithWorkspaceInput
+  ) => Promise<CreateProjectWithWorkspaceResult>;
   renameProject?: (projectId: string, name: string) => Promise<Project | null>;
   deleteProject?: (projectId: string) => Promise<boolean>;
   createSession?: (options?: {
@@ -640,7 +670,10 @@ export interface WorkbenchStateContextValue {
   sendUserMessage: (
     content: string,
     mode?: 'send' | 'steer',
-    options?: { thinkingLevel?: ThinkingLevel | '' }
+    options?: {
+      thinkingLevel?: ThinkingLevel | '';
+      onResolvedSession?: (sessionId: string) => void;
+    }
   ) => void | Promise<boolean>;
   resolveUnknownAction: (
     sessionId: string,
