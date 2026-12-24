@@ -21,6 +21,60 @@ function hasControlOrWhitespace(text: string): boolean {
   return /\s/.test(text);
 }
 
+function parseIPv4Octets(host: string): [number, number, number, number] | null {
+  const parts = host.split('.');
+  if (parts.length !== 4) return null;
+  const nums: number[] = [];
+  for (const part of parts) {
+    if (!/^\d{1,3}$/.test(part)) return null;
+    const n = Number(part);
+    if (n < 0 || n > 255) return null;
+    nums.push(n);
+  }
+  return [nums[0], nums[1], nums[2], nums[3]];
+}
+
+function isPrivateOrLocalIPv4([a, b]: [number, number, number, number]): boolean {
+  if (a === 0 || a === 10 || a === 127) return true;
+  if (a === 169 && b === 254) return true;
+  if (a === 172 && b >= 16 && b <= 31) return true;
+  if (a === 192 && b === 168) return true;
+  if (a === 100 && b >= 64 && b <= 127) return true;
+  return false;
+}
+
+function isPrivateOrLocalHostname(rawHost: string): boolean {
+  const host = rawHost.toLowerCase().replace(/\.$/, '');
+  if (!host) return true;
+  if (host === 'localhost' || host.endsWith('.localhost') || host.endsWith('.local')) {
+    return true;
+  }
+  if (host.startsWith('[') && host.endsWith(']')) {
+    const ipv6 = host.slice(1, -1);
+    if (ipv6 === '::' || ipv6 === '::1') return true;
+    const firstHextet = ipv6.split(':')[0];
+    if (/^fe[89ab][0-9a-f]?$/i.test(firstHextet)) return true;
+    if (/^f[cd][0-9a-f]{2}$/i.test(firstHextet)) return true;
+    const mappedV4 = /^::ffff:(\d+\.\d+\.\d+\.\d+)$/i.exec(ipv6);
+    if (mappedV4) {
+      const octets = parseIPv4Octets(mappedV4[1]);
+      return octets ? isPrivateOrLocalIPv4(octets) : true;
+    }
+    const mappedHex = /^::ffff:([0-9a-f]{1,4}):([0-9a-f]{1,4})$/i.exec(ipv6);
+    if (mappedHex) {
+      const hi = Number.parseInt(mappedHex[1], 16);
+      const lo = Number.parseInt(mappedHex[2], 16);
+      return isPrivateOrLocalIPv4([(hi >> 8) & 0xff, hi & 0xff, (lo >> 8) & 0xff, lo & 0xff]);
+    }
+    return false;
+  }
+  const ipv4 = parseIPv4Octets(host);
+  if (ipv4) {
+    return isPrivateOrLocalIPv4(ipv4);
+  }
+  return false;
+}
+
 export function sanitizeSafeWebUrl(raw?: string): string | null {
   if (!raw) return null;
   const trimmed = raw.trim();
@@ -34,6 +88,20 @@ export function sanitizeSafeWebUrl(raw?: string): string | null {
       return null;
     }
     return parsed.toString();
+  } catch {
+    return null;
+  }
+}
+
+export function sanitizeClickableWebUrl(raw?: string): string | null {
+  const safe = sanitizeSafeWebUrl(raw);
+  if (!safe) return null;
+  try {
+    const parsed = new URL(safe);
+    if (isPrivateOrLocalHostname(parsed.hostname)) {
+      return null;
+    }
+    return safe;
   } catch {
     return null;
   }
@@ -88,9 +156,10 @@ export function isWebReadToolCall(
 }
 
 function stripEmbeddedTargetsForErrorClassification(raw: string): string {
-  // Strip quoted query prefix and embedded URLs so user inputs cannot hijack error kind.
+  // Strip quoted query prefix, trailing canonical targets, and embedded URLs so user inputs cannot hijack error kind.
   return raw
     .replace(/^web search failed for "(?:[^"\\]|\\.)*"\s*:\s*/i, '')
+    .replace(/;\s*cannot (?:search|read) web:[\s\S]*$/i, '')
     .replace(/(?:web:)?https?:\/\/[^\s"'<>]+/gi, ' ');
 }
 
@@ -118,6 +187,13 @@ export function classifyWebError(
   }
   if (errorCode === 'invalid_arguments') {
     return { errorKind: 'invalid_request' };
+  }
+  if (
+    /not enabled in this runtime|web client is not configured|search provider is disabled|invalid web configuration/i.test(
+      sanitizedMsg
+    )
+  ) {
+    return { errorKind: 'capability_unavailable' };
   }
 
   if (/unsupported content type|binary file|cannot be read as text/i.test(sanitizedMsg)) {
@@ -177,12 +253,16 @@ export function classifyWebError(
   ) {
     return { errorKind: 'unreachable' };
   }
-  if (/exa api error|exa mcp (?:error|tool error|returned empty)/i.test(sanitizedMsg)) {
+  if (
+    /exa api error|exa mcp (?:error|tool error|returned empty)|invalid upstream search response/i.test(
+      sanitizedMsg
+    )
+  ) {
     return { errorKind: 'upstream_error' };
   }
   if (
     errorCode === 'capability_unavailable' ||
-    /not enabled in this runtime|capability unavailable|search provider is disabled|web client is not configured|api key is not configured|search endpoint is not configured/i.test(
+    /capability unavailable|api key is not configured|search endpoint is not configured/i.test(
       sanitizedMsg
     )
   ) {

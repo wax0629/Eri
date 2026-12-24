@@ -29,6 +29,7 @@ export {
   classifyWebError,
   extractWebDomain,
   isWebUrlOrCanonicalTarget,
+  sanitizeClickableWebUrl,
   sanitizeSafeWebUrl,
   stripWebTargetPrefix,
 } from './webActionAdapter';

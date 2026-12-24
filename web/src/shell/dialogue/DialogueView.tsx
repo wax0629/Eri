@@ -2,6 +2,7 @@ import { memo, useCallback, useEffect, useMemo, useRef, useState, type ReactNode
 import { AlertCircle, ChevronRight, GitFork } from 'lucide-react';
 import {
   useWorkbench,
+  type ActionItem,
   type Message,
   type PackDefinition,
   type PackId,
@@ -42,6 +43,12 @@ function renderUserInline(text: string): ReactNode[] {
     }
     return <span key={idx}>{part}</span>;
   });
+}
+
+function hasIncompleteAction(actions?: ActionItem[]): boolean {
+  return Boolean(
+    actions?.some((a) => a.state === 'UNKNOWN' || a.state === 'running' || a.state === 'pending')
+  );
 }
 
 export interface MessageTurnViewProps {
@@ -147,7 +154,12 @@ export const MessageTurnView = memo(function MessageTurnView({
   const lastAssistantIdx = steps.lastIndexOf(lastStep);
   const isTurnStreaming = summary.isStreaming || isTurnActiveRun;
   const footerTarget = summary.lastCommittedAssistant ?? lastStep;
-  const canForkTurn = !isTurnStreaming && canForkSession && Boolean(footerTarget);
+  const canForkTurn =
+    !isTurnStreaming &&
+    canForkSession &&
+    Boolean(footerTarget) &&
+    summary.unknownActions.length === 0 &&
+    !hasIncompleteAction(footerTarget.actions);
   const showPerStepFork = canForkSession && summary.assistantSteps.length > 1;
 
   const durationText = formatDuration(summary.processDurationMs);
@@ -174,17 +186,20 @@ export const MessageTurnView = memo(function MessageTurnView({
 
   const renderStepForkButton = (step: Message) => {
     if (!showPerStepFork || step.isStreaming || step === footerTarget) return null;
+    if (hasIncompleteAction(step.actions)) return null;
     const stepLabel = step.stepNumber > 0 ? `从第 ${step.stepNumber} 步 Fork` : '从此步 Fork';
     return (
-      <button
-        type="button"
-        onClick={() => forkAt(step)}
-        title={stepLabel}
-        className="eri-text-action pointer-events-none absolute right-0 top-0.5 inline-flex items-center gap-1 rounded bg-[var(--bg-canvas)] px-1.5 py-0.5 text-[11.5px] opacity-0 transition-opacity duration-150 group-hover/step:pointer-events-auto group-hover/step:opacity-100 focus-visible:pointer-events-auto focus-visible:opacity-100"
-      >
-        <GitFork size={12} />
-        <span>{stepLabel}</span>
-      </button>
+      <div className="flex items-center pt-0.5 opacity-0 transition-opacity duration-150 group-hover/step:opacity-100 focus-within:opacity-100">
+        <button
+          type="button"
+          onClick={() => forkAt(step)}
+          title={stepLabel}
+          className="eri-text-action inline-flex items-center gap-1 text-[11.5px] leading-4"
+        >
+          <GitFork size={12} />
+          <span>{stepLabel}</span>
+        </button>
+      </div>
     );
   };
 
@@ -215,6 +230,7 @@ export const MessageTurnView = memo(function MessageTurnView({
 
   const processStepNodes: ReactNode[] = [];
   const mainFlowNodes: ReactNode[] = [];
+  let hasMainFlowProse = false;
 
   for (let i = 0; i < steps.length; i += 1) {
     const step = steps[i];
@@ -228,47 +244,25 @@ export const MessageTurnView = memo(function MessageTurnView({
           content={step.content}
         />
       );
-      if (summary.hasProcessOverview && i < lastAssistantIdx) {
-        processStepNodes.push(noteNode);
-      } else {
+      if (hasMainFlowProse || i >= lastAssistantIdx) {
         mainFlowNodes.push(noteNode);
+      } else {
+        processStepNodes.push(noteNode);
       }
       continue;
     }
 
     const isLastAssistant = i === lastAssistantIdx;
-    const hasStepProcess = Boolean(step.thinking) || Boolean(step.actions && step.actions.length > 0);
-    const hasIntermediateText = !isLastAssistant && Boolean(step.content);
+    const hasActions = Boolean(step.actions && step.actions.length > 0);
+    const hasStepProcess = Boolean(step.thinking) || hasActions;
+    // Keep non-tool prose (e.g. length_continue first half, completion_check main answer) in main flow.
+    const isProcessTransitionText = !isLastAssistant && hasActions && Boolean(step.content);
+    const isMainProseStep = Boolean(step.content) && (isLastAssistant || !hasActions);
+    const isProcessError = !isLastAssistant && !isMainProseStep && Boolean(step.errorMessage);
 
-    if (summary.hasProcessOverview) {
-      if (hasStepProcess || hasIntermediateText || (!isLastAssistant && Boolean(step.errorMessage))) {
-        processStepNodes.push(
-          <div key={`proc:${stepKeyId}`} className="group/step relative space-y-1.5">
-            {step.thinking && (
-              <ThinkingBlock
-                durationSec={step.thinking.durationSec}
-                content={step.thinking.content}
-                isStreaming={step.isStreaming}
-              />
-            )}
-            {renderStepActions(step)}
-            {hasIntermediateText && <MarkdownContent content={step.content} />}
-            {!isLastAssistant && step.errorMessage && renderErrorBanner(step.errorMessage)}
-            {!isLastAssistant && renderStepForkButton(step)}
-          </div>
-        );
-      }
-      if (isLastAssistant) {
-        if (step.content) {
-          mainFlowNodes.push(<MarkdownContent key={`prose:${stepKeyId}`} content={step.content} />);
-        }
-        if (step.errorMessage) {
-          mainFlowNodes.push(renderErrorBanner(step.errorMessage, `err:${stepKeyId}`));
-        }
-      }
-    } else {
-      mainFlowNodes.push(
-        <div key={stepKeyId} className="group/step relative space-y-2.5">
+    if (hasStepProcess || isProcessTransitionText || isProcessError) {
+      processStepNodes.push(
+        <div key={stepKeyId} className="group/step space-y-1.5">
           {step.thinking && (
             <ThinkingBlock
               durationSec={step.thinking.durationSec}
@@ -277,13 +271,35 @@ export const MessageTurnView = memo(function MessageTurnView({
             />
           )}
           {renderStepActions(step)}
-          {step.content && <MarkdownContent content={step.content} />}
-          {step.errorMessage && renderErrorBanner(step.errorMessage)}
-          {!isLastAssistant && renderStepForkButton(step)}
+          {isProcessTransitionText && <MarkdownContent content={step.content} />}
+          {isProcessError && step.errorMessage && renderErrorBanner(step.errorMessage)}
+          {!isLastAssistant && !isMainProseStep && renderStepForkButton(step)}
         </div>
       );
     }
+
+    if (isMainProseStep || (isLastAssistant && Boolean(step.errorMessage))) {
+      hasMainFlowProse = true;
+      if (!isLastAssistant) {
+        mainFlowNodes.push(
+          <div key={`prose:${stepKeyId}`} className="group/step space-y-1.5">
+            {step.content && <MarkdownContent content={step.content} />}
+            {step.errorMessage && renderErrorBanner(step.errorMessage)}
+            {renderStepForkButton(step)}
+          </div>
+        );
+      } else {
+        if (step.content) {
+          mainFlowNodes.push(<MarkdownContent key={`prose:${stepKeyId}`} content={step.content} />);
+        }
+        if (step.errorMessage) {
+          mainFlowNodes.push(renderErrorBanner(step.errorMessage, `err:${stepKeyId}`));
+        }
+      }
+    }
   }
+
+  const showProcessToggle = summary.hasProcessOverview && processStepNodes.length > 0;
 
   return (
     <article
@@ -328,28 +344,33 @@ export const MessageTurnView = memo(function MessageTurnView({
       </div>
 
       <div className="space-y-2.5">
-        {summary.hasProcessOverview && processStepNodes.length > 0 && (
-          <div data-turn-process="true" className="space-y-1.5">
-            <button
-              type="button"
-              data-testid="turn-process-toggle"
-              onClick={() => setProcessExpanded((v) => !v)}
-              aria-expanded={processExpanded}
-              className="eri-disclosure-trigger-muted inline-flex items-center gap-1.5 rounded py-0.5 text-[12.5px] focus:outline-none focus-visible:ring-1 focus-visible:ring-[var(--border-focus)]"
-            >
-              <ChevronRight
-                size={12}
-                className="eri-chevron shrink-0"
-                style={{ transform: processExpanded ? 'rotate(90deg)' : 'rotate(0deg)' }}
-              />
-              <span className="tabular-nums">{processHeaderLabel}</span>
-            </button>
+        {processStepNodes.length > 0 && (
+          <div
+            data-turn-process={showProcessToggle ? 'true' : undefined}
+            className="space-y-1.5"
+          >
+            {showProcessToggle && (
+              <button
+                type="button"
+                data-testid="turn-process-toggle"
+                onClick={() => setProcessExpanded((v) => !v)}
+                aria-expanded={processExpanded}
+                className="eri-disclosure-trigger-muted inline-flex items-center gap-1.5 rounded py-0.5 text-[12.5px] focus:outline-none focus-visible:ring-1 focus-visible:ring-[var(--border-focus)]"
+              >
+                <ChevronRight
+                  size={12}
+                  className="eri-chevron shrink-0"
+                  style={{ transform: processExpanded ? 'rotate(90deg)' : 'rotate(0deg)' }}
+                />
+                <span className="tabular-nums">{processHeaderLabel}</span>
+              </button>
+            )}
 
-            {processExpanded && (
+            {(!showProcessToggle || processExpanded) && (
               <div className="space-y-1.5">{processStepNodes}</div>
             )}
 
-            {!processExpanded && summary.unknownActions.length > 0 && (
+            {showProcessToggle && !processExpanded && summary.unknownActions.length > 0 && (
               <div className="space-y-1.5">
                 {summary.unknownActions.map((act) => (
                   <UnknownActionCard key={act.id} action={act} theme={actionTheme} />

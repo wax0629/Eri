@@ -9,9 +9,14 @@ import {
   type Session,
   type WorkbenchStateContextValue,
 } from '../../types/eri';
-import { buildDialogueMessages, classifyWebError } from '../workbench/adapters';
-import { ActionSlotDispatcher, TurnActionsList } from './ActionBlocks';
-import { summarizeActionRow } from './actionSummary';
+import {
+  buildDialogueMessages,
+  classifyWebError,
+  sanitizeClickableWebUrl,
+} from '../workbench/adapters';
+import { buildWebReadMeta, buildWebSearchMeta } from '../workbench/webActionAdapter';
+import { ActionSlotDispatcher, ThinkingBlock, TurnActionsList } from './ActionBlocks';
+import { deriveFallbackExecMeta, summarizeActionRow } from './actionSummary';
 import { DialogueView } from './DialogueView';
 import { groupDialogueTurns } from './turnGrouper';
 
@@ -500,6 +505,18 @@ describe('Wave 3 dialogue aggregation, unified disclosure, synthetic notes & web
 
     const stdinInput = bgNode.querySelector('input[aria-label="向任务写入标准输入"]') as HTMLInputElement;
     expect(stdinInput).toBeTruthy();
+    const nativeValueSetter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')?.set;
+    await act(async () => {
+      nativeValueSetter?.call(stdinInput, 'hello');
+      stdinInput.dispatchEvent(new Event('input', { bubbles: true }));
+    });
+    const stdinForm = stdinInput.closest('form')!;
+    await act(async () => {
+      stdinForm.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }));
+    });
+    expect(writeTaskInputMock).toHaveBeenCalledWith('tsk_42', { data: 'hello', append_newline: true });
+    expect(stdinInput.value).toBe('');
+
     const stopBtn = [...bgNode.querySelectorAll('button')].find((b) => b.textContent?.includes('停止任务'))!;
     await act(async () => {
       stopBtn.click();
@@ -636,5 +653,573 @@ describe('Wave 3 dialogue aggregation, unified disclosure, synthetic notes & web
     expect(links).toHaveLength(1);
     expect(links[0].getAttribute('href')).toBe('https://go.dev/ref/spec');
     expect(nodeHits.querySelector('[data-testid="web-filtered-notice"]')?.textContent).toContain('已过滤 1 条');
+  });
+
+  it('preserves non-tool prose across length_continue and completion_check when collapsing process overview', () => {
+    const messages: Message[] = [
+      {
+        id: 'u_len',
+        renderKey: 'u_len',
+        sessionId: 'ses_w3',
+        role: 'user',
+        stepNumber: 0,
+        seq: 1,
+        runId: 'run_len',
+        timestamp: '12:00',
+        content: 'Write a full report',
+      },
+      {
+        id: 'a_len_1',
+        renderKey: 'assistant:run_len:1',
+        sessionId: 'ses_w3',
+        role: 'assistant',
+        stepNumber: 1,
+        seq: 2,
+        runId: 'run_len',
+        timestamp: '12:00',
+        modelLabel: 'Mock Eval Model',
+        stopReason: 'length',
+        thinking: { content: 'First-half reasoning', durationSec: 1.1 },
+        content: 'First half of formal answer that must stay visible.',
+      },
+      {
+        id: 'u_synth_len',
+        renderKey: 'u_synth_len',
+        sessionId: 'ses_w3',
+        role: 'user',
+        stepNumber: 1,
+        seq: 3,
+        runId: 'run_len',
+        timestamp: '12:00',
+        synthetic: true,
+        syntheticSource: 'length_continue',
+        content: 'Please continue from where you stopped.',
+      },
+      {
+        id: 'a_len_2',
+        renderKey: 'assistant:run_len:2',
+        sessionId: 'ses_w3',
+        role: 'assistant',
+        stepNumber: 2,
+        seq: 4,
+        runId: 'run_len',
+        timestamp: '12:01',
+        modelLabel: 'Mock Eval Model',
+        stopReason: 'stop',
+        content: 'Second half of formal answer.',
+      },
+    ];
+
+    act(() => {
+      root.render(
+        <WorkbenchStateContext.Provider value={makeWorkbench({ activeMessages: messages })}>
+          <DialogueView />
+        </WorkbenchStateContext.Provider>
+      );
+    });
+
+    const toggle = container.querySelector('[data-testid="turn-process-toggle"]') as HTMLButtonElement;
+    expect(toggle).toBeTruthy();
+    act(() => {
+      toggle.click();
+    });
+    expect(toggle.getAttribute('aria-expanded')).toBe('false');
+    expect(container.textContent).toContain('First half of formal answer that must stay visible.');
+    expect(container.textContent).toContain('Second half of formal answer.');
+    expect(container.querySelector('[data-synthetic-note="true"]')).toBeTruthy();
+    expect(container.textContent).not.toContain('已思考 1.1 秒');
+  });
+
+  it('re-aggregates forked child session turns without run_id while keeping unrelated turns separate', () => {
+    const forkedMessages: Message[] = [
+      {
+        id: 'f_u1',
+        renderKey: 'f_u1',
+        sessionId: 'ses_fork',
+        role: 'user',
+        stepNumber: 0,
+        seq: 1,
+        runId: '',
+        timestamp: '12:00',
+        content: 'Inspect repo',
+      },
+      {
+        id: 'f_a1',
+        renderKey: 'f_a1',
+        sessionId: 'ses_fork',
+        role: 'assistant',
+        stepNumber: 1,
+        seq: 2,
+        runId: '',
+        timestamp: '12:00',
+        modelLabel: 'Mock Eval Model',
+        stopReason: 'toolUse',
+        content: '',
+        actions: [
+          {
+            id: 'f_act_1',
+            toolName: 'bash',
+            category: 'side_effect',
+            state: 'ACCEPTED',
+            title: 'bash · ls',
+            argsSummary: 'ls',
+            argsJson: { command: 'ls' },
+            execMeta: { tool: 'bash', command: 'ls', status: 'exited', exitCode: 0 },
+          },
+        ],
+      },
+      {
+        id: 'f_a2',
+        renderKey: 'f_a2',
+        sessionId: 'ses_fork',
+        role: 'assistant',
+        stepNumber: 2,
+        seq: 3,
+        runId: '',
+        timestamp: '12:00',
+        modelLabel: 'Mock Eval Model',
+        stopReason: 'length',
+        content: 'Part 1',
+      },
+      {
+        id: 'f_synth',
+        renderKey: 'f_synth',
+        sessionId: 'ses_fork',
+        role: 'user',
+        stepNumber: 2,
+        seq: 4,
+        runId: '',
+        timestamp: '12:00',
+        synthetic: true,
+        syntheticSource: 'length_continue',
+        content: 'Continue.',
+      },
+      {
+        id: 'f_a3',
+        renderKey: 'f_a3',
+        sessionId: 'ses_fork',
+        role: 'assistant',
+        stepNumber: 3,
+        seq: 5,
+        runId: '',
+        timestamp: '12:01',
+        modelLabel: 'Mock Eval Model',
+        stopReason: 'stop',
+        content: 'Part 2',
+      },
+      {
+        id: 'f_handoff',
+        renderKey: 'f_handoff',
+        sessionId: 'ses_fork',
+        role: 'user',
+        stepNumber: 3,
+        seq: 6,
+        runId: '',
+        timestamp: '12:01',
+        synthetic: true,
+        syntheticSource: 'handoff',
+        content: 'Context summary handoff.',
+      },
+      {
+        id: 'f_standalone',
+        renderKey: 'f_standalone',
+        sessionId: 'ses_fork',
+        role: 'assistant',
+        stepNumber: 1,
+        seq: 7,
+        runId: '',
+        timestamp: '12:02',
+        modelLabel: 'Mock Eval Model',
+        stopReason: 'stop',
+        content: 'Independent reply',
+      },
+    ];
+
+    const turns = groupDialogueTurns(forkedMessages);
+    expect(turns.map((t) => t.kind)).toEqual(['user', 'assistant_turn', 'synthetic', 'assistant_turn']);
+    const firstTurn = turns[1];
+    expect(firstTurn.kind).toBe('assistant_turn');
+    if (firstTurn.kind === 'assistant_turn') {
+      expect(firstTurn.steps.map((s) => s.id)).toEqual(['f_a1', 'f_a2', 'f_synth', 'f_a3']);
+    }
+  });
+
+  it('keeps step Fork buttons non-overlapping and hides Fork on incomplete or UNKNOWN steps', () => {
+    const messages: Message[] = [
+      {
+        id: 'a_unk_1',
+        renderKey: 'assistant:run_unk:1',
+        sessionId: 'ses_w3',
+        role: 'assistant',
+        stepNumber: 1,
+        seq: 1,
+        runId: 'run_unk',
+        timestamp: '12:00',
+        modelLabel: 'Mock Eval Model',
+        stopReason: 'toolUse',
+        content: '',
+        actions: [
+          {
+            id: 'act_ok',
+            toolName: 'bash',
+            category: 'side_effect',
+            state: 'ACCEPTED',
+            title: 'bash · echo ok',
+            argsSummary: 'echo ok',
+            argsJson: { command: 'echo ok' },
+            execMeta: { tool: 'bash', command: 'echo ok', status: 'exited', exitCode: 0 },
+          },
+        ],
+      },
+      {
+        id: 'a_unk_2',
+        renderKey: 'assistant:run_unk:2',
+        sessionId: 'ses_w3',
+        role: 'assistant',
+        stepNumber: 2,
+        seq: 2,
+        runId: 'run_unk',
+        timestamp: '12:00',
+        modelLabel: 'Mock Eval Model',
+        stopReason: 'toolUse',
+        content: '',
+        actions: [
+          {
+            id: 'act_unk',
+            toolName: 'bash',
+            category: 'side_effect',
+            state: 'UNKNOWN',
+            title: 'bash · deploy',
+            argsSummary: 'deploy',
+            argsJson: { command: 'deploy' },
+          },
+        ],
+      },
+      {
+        id: 'a_unk_3',
+        renderKey: 'assistant:run_unk:3',
+        sessionId: 'ses_w3',
+        role: 'assistant',
+        stepNumber: 3,
+        seq: 3,
+        runId: 'run_unk',
+        timestamp: '12:01',
+        modelLabel: 'Mock Eval Model',
+        stopReason: 'stop',
+        content: 'Waiting for verification.',
+      },
+    ];
+
+    act(() => {
+      root.render(
+        <WorkbenchStateContext.Provider value={makeWorkbench({ activeMessages: messages })}>
+          <DialogueView />
+        </WorkbenchStateContext.Provider>
+      );
+    });
+
+    const step1Fork = [...container.querySelectorAll('button')].find((b) =>
+      b.textContent?.includes('从第 1 步 Fork')
+    );
+    const step2Fork = [...container.querySelectorAll('button')].find((b) =>
+      b.textContent?.includes('从第 2 步 Fork')
+    );
+    const footerFork = container.querySelector('[data-assistant-footer="true"] button');
+
+    expect(step1Fork).toBeTruthy();
+    expect(step1Fork?.className).not.toContain('absolute');
+    expect(step2Fork).toBeUndefined();
+    expect(footerFork).toBeNull();
+  });
+
+  it('preserves step 1 disclosure state across single-to-multi-step live transition and auto-collapses ThinkingBlock when streaming ends', () => {
+    const step1: Message = {
+      id: 'a_live_1',
+      renderKey: 'assistant:run_live:1',
+      sessionId: 'ses_w3',
+      role: 'assistant',
+      stepNumber: 1,
+      seq: 1,
+      runId: 'run_live',
+      timestamp: '12:00',
+      modelLabel: 'Mock Eval Model',
+      stopReason: 'toolUse',
+      content: '',
+      actions: [
+        {
+          id: 'act_live_1',
+          toolName: 'bash',
+          category: 'side_effect',
+          state: 'ACCEPTED',
+          title: 'bash · echo hi',
+          argsSummary: 'echo hi',
+          argsJson: { command: 'echo hi' },
+          execMeta: { tool: 'bash', command: 'echo hi', status: 'exited', exitCode: 0, output: 'hi\n' },
+        },
+      ],
+    };
+
+    act(() => {
+      root.render(
+        <WorkbenchStateContext.Provider value={makeWorkbench({ activeMessages: [step1], isRunActive: true })}>
+          <DialogueView />
+        </WorkbenchStateContext.Provider>
+      );
+    });
+
+    const toggle1 = container.querySelector('[data-action-id="act_live_1"] button[aria-expanded]') as HTMLButtonElement;
+    act(() => {
+      toggle1.click();
+    });
+    expect(toggle1.getAttribute('aria-expanded')).toBe('true');
+
+    const step2: Message = {
+      id: 'draft:run_live:2',
+      renderKey: 'assistant:run_live:2',
+      sessionId: 'ses_w3',
+      role: 'assistant',
+      stepNumber: 2,
+      runId: 'run_live',
+      timestamp: '生成中',
+      modelLabel: 'Mock Eval Model',
+      isStreaming: true,
+      content: 'Summarizing...',
+    };
+
+    act(() => {
+      root.render(
+        <WorkbenchStateContext.Provider
+          value={makeWorkbench({ activeMessages: [step1, step2], isRunActive: true })}
+        >
+          <DialogueView />
+        </WorkbenchStateContext.Provider>
+      );
+    });
+
+    expect(container.querySelector('[data-testid="turn-process-toggle"]')).toBeTruthy();
+    const toggle1After = container.querySelector(
+      '[data-action-id="act_live_1"] button[aria-expanded]'
+    ) as HTMLButtonElement;
+    expect(toggle1After.getAttribute('aria-expanded')).toBe('true');
+
+    act(() => {
+      root.render(<ThinkingBlock content="Streaming thought" isStreaming />);
+    });
+    expect(container.querySelector('button[aria-expanded]')?.getAttribute('aria-expanded')).toBe('true');
+
+    act(() => {
+      root.render(<ThinkingBlock content="Streaming thought" isStreaming={false} durationSec={0.8} />);
+    });
+    expect(container.querySelector('button[aria-expanded]')?.getAttribute('aria-expanded')).toBe('false');
+  });
+
+  it('converges running background task overlay to terminal state when later steps report failure', async () => {
+    readTaskOutputMock.mockResolvedValueOnce({
+      task_id: 'tsk_conv',
+      status: 'running',
+      output: 'booting\n',
+      offset: 0,
+      next_offset: 8,
+      total_bytes: 8,
+      eof: false,
+      truncated: false,
+    });
+
+    const runningAction: ActionItem = {
+      id: 'act_conv',
+      toolName: 'bash',
+      category: 'side_effect',
+      state: 'ACCEPTED',
+      title: 'bash · run worker',
+      argsSummary: 'run worker',
+      argsJson: { command: 'run worker' },
+      execMeta: {
+        tool: 'bash',
+        command: 'run worker',
+        taskId: 'tsk_conv',
+        status: 'running',
+        backgrounded: true,
+        output: '',
+        nextOffset: 0,
+      },
+    };
+    const ctx = makeWorkbench();
+    act(() => {
+      root.render(
+        <WorkbenchStateContext.Provider value={ctx}>
+          <ActionSlotDispatcher action={runningAction} session={ctx.activeSession} />
+        </WorkbenchStateContext.Provider>
+      );
+    });
+
+    const refreshBtn = [...container.querySelectorAll('button')].find((b) =>
+      b.textContent?.includes('刷新输出')
+    )!;
+    await act(async () => {
+      refreshBtn.click();
+    });
+    expect(container.querySelector('[data-testid="exec-output-pre"]')?.textContent).toBe('booting\n');
+    expect([...container.querySelectorAll('button')].some((b) => b.textContent?.includes('停止任务'))).toBe(true);
+
+    const convergedAction: ActionItem = {
+      ...runningAction,
+      execMeta: {
+        ...runningAction.execMeta!,
+        status: 'failed',
+        exitCode: 1,
+        durationMs: 1800,
+        errorMessage: 'process exited with code 1',
+        totalBytes: 8,
+      },
+    };
+    act(() => {
+      root.render(
+        <WorkbenchStateContext.Provider value={ctx}>
+          <ActionSlotDispatcher action={convergedAction} session={ctx.activeSession} />
+        </WorkbenchStateContext.Provider>
+      );
+    });
+
+    expect(container.textContent).toContain('退出码 1');
+    expect([...container.querySelectorAll('button')].some((b) => b.textContent?.includes('停止任务'))).toBe(false);
+    expect(container.querySelector('input[aria-label="向任务写入标准输入"]')).toBeNull();
+    expect(container.querySelector('[data-testid="exec-output-pre"]')?.textContent).toBe('booting\n');
+
+    expect(
+      deriveFallbackExecMeta({
+        id: 'act_fb',
+        toolName: 'bash',
+        category: 'side_effect',
+        state: 'ACCEPTED',
+        title: 'bash',
+        argsSummary: '',
+        argsJson: {},
+        targetPath: 'bash:daemon:npm run dev',
+      }).command
+    ).toBe('npm run dev');
+  });
+
+  it('prevents query keyword hijacking on disabled search, classifies malformed upstream responses, deduplicates redirects, and disables private/local web links', () => {
+    expect(
+      classifyWebError(
+        'capability_unavailable',
+        'web search is not enabled in this runtime; cannot search web:search:fix HTTP 429 timeout ssrf'
+      )
+    ).toEqual({ errorKind: 'capability_unavailable' });
+
+    expect(
+      classifyWebError(
+        'search_failed',
+        'web search failed for "q": invalid upstream search response: unexpected EOF'
+      )
+    ).toEqual({ errorKind: 'upstream_error' });
+
+    const dedupRead = buildWebReadMeta(
+      { path: 'https://example.com' },
+      {
+        id: 'a_dedup',
+        session_id: 'ses_w3',
+        run_id: 'run_w3',
+        step_no: 1,
+        state: 'ACCEPTED',
+        result_metadata: { url: 'https://example.com', final_url: 'https://example.com/' },
+      },
+      { headers: {}, body: 'hello', hasSeparator: true },
+      '',
+      'ACCEPTED',
+      false
+    );
+    expect(dedupRead.finalUrl).toBeUndefined();
+
+    const midFlightSearch = buildWebSearchMeta(
+      { query: 'golang' },
+      undefined,
+      { headers: {}, body: '', hasSeparator: false },
+      '',
+      'ACCEPTED',
+      false
+    );
+    expect(midFlightSearch.hits).toBeUndefined();
+    expect(midFlightSearch.resultCount).toBeUndefined();
+
+    expect(sanitizeClickableWebUrl('https://docs.example.com/guide')).toBe('https://docs.example.com/guide');
+    expect(sanitizeClickableWebUrl('http://localhost:8080/api')).toBeNull();
+    expect(sanitizeClickableWebUrl('http://127.0.0.1:9000/status')).toBeNull();
+    expect(sanitizeClickableWebUrl('http://192.168.1.10/admin')).toBeNull();
+    expect(sanitizeClickableWebUrl('http://169.254.169.254/latest/meta-data')).toBeNull();
+    expect(sanitizeClickableWebUrl('http://[::1]:8080/')).toBeNull();
+    expect(sanitizeClickableWebUrl('http://[::ffff:127.0.0.1]/')).toBeNull();
+
+    const runningRead: ActionItem = {
+      id: 'act_web_run',
+      toolName: 'read',
+      category: 'read_only',
+      state: 'running',
+      title: 'read · http://127.0.0.1:8080/secret',
+      argsSummary: 'http://127.0.0.1:8080/secret',
+      argsJson: { path: 'http://127.0.0.1:8080/secret' },
+      webMeta: { kind: 'web_read', url: 'http://127.0.0.1:8080/secret', domain: '127.0.0.1' },
+    };
+    const disabledRead: ActionItem = {
+      id: 'act_web_dis',
+      toolName: 'read',
+      category: 'read_only',
+      state: 'ACCEPTED',
+      isError: true,
+      title: 'read · https://example.com/docs',
+      argsSummary: 'https://example.com/docs',
+      argsJson: { path: 'https://example.com/docs' },
+      webMeta: {
+        kind: 'web_read',
+        url: 'https://example.com/docs',
+        domain: 'example.com',
+        errorCode: 'capability_unavailable',
+        errorKind: 'capability_unavailable',
+        errorMessage: 'web read is not enabled in this runtime; cannot read web:https://example.com/docs',
+      },
+    };
+    const localHitSearch: ActionItem = {
+      id: 'act_local_hit',
+      toolName: 'search',
+      category: 'read_only',
+      state: 'ACCEPTED',
+      title: 'search · internal',
+      argsSummary: 'internal',
+      argsJson: { query: 'internal' },
+      webMeta: {
+        kind: 'search',
+        query: 'internal',
+        hits: [
+          { title: 'Local Admin', url: 'http://127.0.0.1:8080/admin', domain: '127.0.0.1' },
+          { title: 'Public Docs', url: 'https://go.dev/doc/', domain: 'go.dev' },
+        ],
+      },
+    };
+
+    const ctx = makeWorkbench();
+    act(() => {
+      root.render(
+        <WorkbenchStateContext.Provider value={ctx}>
+          <TurnActionsList
+            actions={[runningRead, disabledRead, localHitSearch]}
+            session={ctx.activeSession}
+          />
+        </WorkbenchStateContext.Provider>
+      );
+    });
+
+    for (const id of ['act_web_run', 'act_web_dis', 'act_local_hit']) {
+      const node = container.querySelector(`[data-action-id="${id}"]`)!;
+      act(() => {
+        (node.querySelector('button[aria-expanded]') as HTMLButtonElement).click();
+      });
+    }
+
+    expect(container.querySelectorAll('[data-action-id="act_web_run"] a[href]')).toHaveLength(0);
+    expect(container.querySelectorAll('[data-action-id="act_web_dis"] a[href]')).toHaveLength(0);
+    const hitLinks = container.querySelectorAll('[data-action-id="act_local_hit"] a[href]');
+    expect(hitLinks).toHaveLength(1);
+    expect(hitLinks[0].getAttribute('href')).toBe('https://go.dev/doc/');
+    expect(container.querySelector('[data-action-id="act_local_hit"]')?.textContent).toContain('Local Admin');
   });
 });

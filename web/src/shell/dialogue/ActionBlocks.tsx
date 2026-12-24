@@ -1,4 +1,4 @@
-import { memo, useCallback, useMemo, useState, type ReactNode } from 'react';
+import { memo, useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import { AlertTriangle, ChevronRight, ExternalLink } from 'lucide-react';
 import {
   useWorkbench,
@@ -196,6 +196,20 @@ export const ThinkingBlock = memo(function ThinkingBlock({
   isStreaming = false,
 }: ThinkingBlockProps) {
   const [expanded, setExpanded] = useState<boolean>(isStreaming);
+  const userToggledRef = useRef(false);
+  const prevStreamingRef = useRef(isStreaming);
+
+  useEffect(() => {
+    if (prevStreamingRef.current && !isStreaming && !userToggledRef.current) {
+      setExpanded(false);
+    }
+    prevStreamingRef.current = isStreaming;
+  }, [isStreaming]);
+
+  const handleToggle = useCallback(() => {
+    userToggledRef.current = true;
+    setExpanded((v) => !v);
+  }, []);
 
   const label = isStreaming
     ? durationSec !== undefined
@@ -208,7 +222,7 @@ export const ThinkingBlock = memo(function ThinkingBlock({
   return (
     <DisclosureRow
       expanded={expanded}
-      onToggle={() => setExpanded((v) => !v)}
+      onToggle={handleToggle}
       tone={isStreaming ? 'running' : 'muted'}
       showDot={isStreaming}
       label={label}

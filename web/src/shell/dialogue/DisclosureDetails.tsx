@@ -22,6 +22,7 @@ import type { ActionItem, WebSearchHit } from '../../types/eri';
 import {
   classifyWebError,
   extractWebDomain,
+  sanitizeClickableWebUrl,
   sanitizeSafeWebUrl,
 } from '../workbench/adapters';
 import {
@@ -105,16 +106,32 @@ export function useLiveExecTask(
   }, []);
 
   const overlay = liveState && liveState.key === overlayKey ? liveState : null;
-  const effectiveStatus = overlay?.status ?? meta.status;
-  const effectiveDaemon = overlay?.daemon ?? Boolean(meta.daemon);
-  const effectiveExitCode = overlay?.exitCode ?? meta.exitCode;
-  const effectiveDurationMs = overlay?.durationMs ?? action.durationMs ?? meta.durationMs;
+  const metaConvergedToTerminal = Boolean(
+    overlay?.status === 'running' && meta.status && meta.status !== 'running'
+  );
+  const effectiveStatus = metaConvergedToTerminal ? meta.status : (overlay?.status ?? meta.status);
+  const effectiveDaemon = metaConvergedToTerminal
+    ? (meta.daemon ?? overlay?.daemon ?? false)
+    : (overlay?.daemon ?? Boolean(meta.daemon));
+  const effectiveExitCode = metaConvergedToTerminal
+    ? (meta.exitCode ?? overlay?.exitCode)
+    : (overlay?.exitCode ?? meta.exitCode);
+  const effectiveDurationMs = metaConvergedToTerminal
+    ? (meta.durationMs ?? action.durationMs ?? overlay?.durationMs)
+    : (overlay?.durationMs ?? action.durationMs ?? meta.durationMs);
   const effectiveOutput = overlay ? overlay.output : (meta.output ?? '');
   const effectiveNextOffset = overlay ? overlay.nextOffset : (meta.nextOffset ?? 0);
-  const effectiveTotalBytes = overlay?.totalBytes ?? meta.totalBytes;
+  const effectiveTotalBytes =
+    overlay?.totalBytes !== undefined && meta.totalBytes !== undefined
+      ? Math.max(overlay.totalBytes, meta.totalBytes)
+      : (overlay?.totalBytes ?? meta.totalBytes);
   const effectiveTruncated = overlay ? overlay.truncated : Boolean(meta.truncated);
-  const effectiveEof = overlay ? overlay.eof : Boolean(meta.eof);
-  const effectiveErrorMessage = overlay?.errorMessage ?? meta.errorMessage;
+  const effectiveEof = metaConvergedToTerminal
+    ? (effectiveTotalBytes !== undefined ? effectiveNextOffset >= effectiveTotalBytes : Boolean(meta.eof))
+    : (overlay ? overlay.eof : Boolean(meta.eof));
+  const effectiveErrorMessage = metaConvergedToTerminal
+    ? (meta.errorMessage ?? overlay?.errorMessage)
+    : (overlay?.errorMessage ?? meta.errorMessage);
   const hasUnreadOutput =
     effectiveTotalBytes !== undefined && effectiveNextOffset < effectiveTotalBytes;
 
@@ -587,15 +604,27 @@ function countContentLines(content?: string): number {
 
 export function getWebQuickOpenHref(action: ActionItem): string | null {
   const meta = action.webMeta ?? deriveFallbackWebMeta(action);
-  if (meta.kind !== 'web_read' || action.state === 'pending') return null;
+  if (
+    meta.kind !== 'web_read' ||
+    action.state === 'pending' ||
+    action.state === 'running' ||
+    action.state === 'UNKNOWN'
+  ) {
+    return null;
+  }
   if (action.isError) {
     const classified =
       meta.errorKind !== undefined
         ? { errorKind: meta.errorKind }
         : classifyWebError(meta.errorCode, meta.errorMessage || action.outputPreview);
-    if (classified.errorKind === 'ssrf_blocked') return null;
+    if (
+      classified.errorKind === 'ssrf_blocked' ||
+      classified.errorKind === 'capability_unavailable'
+    ) {
+      return null;
+    }
   }
-  return sanitizeSafeWebUrl(meta.finalUrl) ?? sanitizeSafeWebUrl(meta.url);
+  return sanitizeClickableWebUrl(meta.finalUrl) ?? sanitizeClickableWebUrl(meta.url);
 }
 
 export function WebDisclosureDetail({ action }: { action: ActionItem }) {
@@ -684,43 +713,62 @@ export function WebDisclosureDetail({ action }: { action: ActionItem }) {
           </div>
         ) : (
           <ol className="m-0 list-none space-y-2 p-0">
-            {safeHits.map((hit, idx) => (
-              <li key={`${hit.url}-${idx}`} data-testid="web-search-hit" className="flex min-w-0 items-start gap-2">
-                <span
-                  className="mt-0.5 w-4 shrink-0 font-mono text-[11.5px] tabular-nums"
-                  style={{ color: 'var(--text-muted)' }}
-                >
-                  {idx + 1}.
-                </span>
-                <div className="min-w-0 flex-1 space-y-0.5">
-                  <a
-                    href={hit.url}
-                    target="_blank"
-                    rel="noopener noreferrer"
-                    className="inline-flex max-w-full items-center gap-1 text-[13px] font-medium text-[var(--text-primary)] transition-colors hover:text-[var(--accent-text)]"
-                    title={hit.url}
+            {safeHits.map((hit, idx) => {
+              const clickableHitUrl = sanitizeClickableWebUrl(hit.url);
+              return (
+                <li key={`${hit.url}-${idx}`} data-testid="web-search-hit" className="flex min-w-0 items-start gap-2">
+                  <span
+                    className="mt-0.5 w-4 shrink-0 font-mono text-[11.5px] tabular-nums"
+                    style={{ color: 'var(--text-muted)' }}
                   >
-                    <span className="truncate">{hit.title}</span>
-                    <ExternalLink size={12} className="shrink-0 opacity-65" />
-                  </a>
-                  <div className="flex flex-wrap items-center gap-x-2 text-[12px]" style={{ color: 'var(--text-muted)' }}>
-                    <span className="font-mono" data-testid="web-hit-domain">
-                      {hit.domain}
-                    </span>
-                    {hit.publishedAt && <span className="tabular-nums">· {hit.publishedAt}</span>}
+                    {idx + 1}.
+                  </span>
+                  <div className="min-w-0 flex-1 space-y-0.5">
+                    {clickableHitUrl ? (
+                      <a
+                        href={clickableHitUrl}
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        className="inline-flex max-w-full items-center gap-1 text-[13px] font-medium text-[var(--text-primary)] transition-colors hover:text-[var(--accent-text)]"
+                        title={clickableHitUrl}
+                      >
+                        <span className="truncate">{hit.title}</span>
+                        <ExternalLink size={12} className="shrink-0 opacity-65" />
+                      </a>
+                    ) : (
+                      <span
+                        className="inline-flex max-w-full items-center gap-1.5 text-[13px] font-medium"
+                        style={{ color: 'var(--text-primary)' }}
+                        title={hit.url}
+                      >
+                        <span className="truncate">{hit.title}</span>
+                        <span
+                          className="shrink-0 text-[11px] font-normal"
+                          style={{ color: 'var(--text-muted)' }}
+                        >
+                          本地/内网地址
+                        </span>
+                      </span>
+                    )}
+                    <div className="flex flex-wrap items-center gap-x-2 text-[12px]" style={{ color: 'var(--text-muted)' }}>
+                      <span className="font-mono" data-testid="web-hit-domain">
+                        {clickableHitUrl ? hit.domain : hit.url}
+                      </span>
+                      {hit.publishedAt && <span className="tabular-nums">· {hit.publishedAt}</span>}
+                    </div>
+                    {hit.snippet && (
+                      <p
+                        data-testid="web-hit-snippet"
+                        className="m-0 line-clamp-2 leading-[1.55]"
+                        style={{ color: 'var(--text-secondary)' }}
+                      >
+                        {hit.snippet}
+                      </p>
+                    )}
                   </div>
-                  {hit.snippet && (
-                    <p
-                      data-testid="web-hit-snippet"
-                      className="m-0 line-clamp-2 leading-[1.55]"
-                      style={{ color: 'var(--text-secondary)' }}
-                    >
-                      {hit.snippet}
-                    </p>
-                  )}
-                </div>
-              </li>
-            ))}
+                </li>
+              );
+            })}
           </ol>
         )}
 
@@ -738,7 +786,14 @@ export function WebDisclosureDetail({ action }: { action: ActionItem }) {
 
   const safeUrl = sanitizeSafeWebUrl(meta.url);
   const safeFinalUrl = sanitizeSafeWebUrl(meta.finalUrl);
-  const canLink = resolvedError?.kind !== 'ssrf_blocked';
+  const clickableUrl = sanitizeClickableWebUrl(meta.url);
+  const clickableFinalUrl = sanitizeClickableWebUrl(meta.finalUrl);
+  const canLink =
+    !isPending &&
+    !isRunning &&
+    action.state !== 'UNKNOWN' &&
+    resolvedError?.kind !== 'ssrf_blocked' &&
+    resolvedError?.kind !== 'capability_unavailable';
   const hasRedirect = Boolean(
     meta.finalUrl &&
       (safeUrl && safeFinalUrl
@@ -763,13 +818,13 @@ export function WebDisclosureDetail({ action }: { action: ActionItem }) {
         )}
         {meta.url && (
           <div data-testid="web-read-url" className="flex min-w-0 items-center gap-1.5 text-[12px]">
-            {canLink && safeUrl ? (
+            {canLink && clickableUrl ? (
               <a
-                href={safeUrl}
+                href={clickableUrl}
                 target="_blank"
                 rel="noopener noreferrer"
                 className="eri-text-action-accent inline-flex min-w-0 items-center gap-1 font-mono"
-                title={safeUrl}
+                title={clickableUrl}
               >
                 <span className="truncate">{meta.url}</span>
                 <ExternalLink size={12} className="shrink-0" />
@@ -787,15 +842,15 @@ export function WebDisclosureDetail({ action }: { action: ActionItem }) {
             <span className="shrink-0" style={{ color: 'var(--text-muted)' }}>
               重定向至
             </span>
-            {canLink && safeFinalUrl ? (
+            {canLink && clickableFinalUrl ? (
               <a
-                href={safeFinalUrl}
+                href={clickableFinalUrl}
                 target="_blank"
                 rel="noopener noreferrer"
                 className="eri-text-action-accent inline-flex min-w-0 items-center gap-1 font-mono"
-                title={safeFinalUrl}
+                title={clickableFinalUrl}
               >
-                <span className="truncate">{safeFinalUrl}</span>
+                <span className="truncate">{clickableFinalUrl}</span>
                 <ExternalLink size={12} className="shrink-0" />
               </a>
             ) : (

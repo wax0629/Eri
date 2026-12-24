@@ -30,6 +30,45 @@ function sameMessageList(a: Message[], b: Message[]): boolean {
   return true;
 }
 
+function isToolUseStopReason(stopReason?: string): boolean {
+  return stopReason === 'toolUse' || stopReason === 'tool_use';
+}
+
+// Forked child sessions clear messages.run_id in SQLite while preserving step_no, stop_reason,
+// and synthetic metadata; reconstruct contiguous single-turn steps deterministically without
+// merging unrelated turns.
+function canJoinForkedRun(openSteps: Message[], next: Message): boolean {
+  const prev = openSteps[openSteps.length - 1];
+  if (!prev) return false;
+
+  let lastAssistant: Message | undefined;
+  for (let i = openSteps.length - 1; i >= 0; i -= 1) {
+    if (openSteps[i].role === 'assistant') {
+      lastAssistant = openSteps[i];
+      break;
+    }
+  }
+  if (!lastAssistant || lastAssistant.stepNumber <= 0) return false;
+
+  if (next.role === 'user' && next.synthetic) {
+    if (next.syntheticSource === 'handoff') return false;
+    return next.stepNumber >= lastAssistant.stepNumber;
+  }
+
+  if (next.role === 'assistant') {
+    if (next.stepNumber <= 0) return false;
+    if (prev.role === 'user' && prev.synthetic && prev.syntheticSource !== 'handoff') {
+      return next.stepNumber >= lastAssistant.stepNumber;
+    }
+    return (
+      isToolUseStopReason(lastAssistant.stopReason) &&
+      next.stepNumber > lastAssistant.stepNumber
+    );
+  }
+
+  return false;
+}
+
 export function groupDialogueTurns(
   messages: Message[],
   prevByKey?: ReadonlyMap<string, DialogueTurn>
@@ -49,7 +88,12 @@ export function groupDialogueTurns(
     }
 
     if (msg.role === 'user' && msg.synthetic) {
-      if (openAssistant && openAssistant.runId && msg.runId === openAssistant.runId) {
+      const sameRun = Boolean(
+        openAssistant &&
+          ((openAssistant.runId && msg.runId === openAssistant.runId) ||
+            (!openAssistant.runId && !msg.runId && canJoinForkedRun(openAssistant.steps, msg)))
+      );
+      if (sameRun && openAssistant) {
         openAssistant.steps.push(msg);
       } else {
         openAssistant = null;
@@ -62,7 +106,12 @@ export function groupDialogueTurns(
       continue;
     }
 
-    if (openAssistant && openAssistant.runId && msg.runId === openAssistant.runId) {
+    const sameAssistantRun = Boolean(
+      openAssistant &&
+        ((openAssistant.runId && msg.runId === openAssistant.runId) ||
+          (!openAssistant.runId && !msg.runId && canJoinForkedRun(openAssistant.steps, msg)))
+    );
+    if (sameAssistantRun && openAssistant) {
       openAssistant.steps.push(msg);
       continue;
     }

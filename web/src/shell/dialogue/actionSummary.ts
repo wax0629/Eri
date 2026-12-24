@@ -225,10 +225,12 @@ export function deriveFallbackExecMeta(action: ActionItem): ExecActionMeta {
     typeof args.task_id === 'string' && args.task_id.trim() ? args.task_id.trim() : undefined;
   const cwd = typeof args.cwd === 'string' && args.cwd.trim() ? args.cwd.trim() : undefined;
 
+  const targetCmd = action.targetPath?.replace(/^bash:(?:daemon:)?/, '').trim() || undefined;
+
   return {
     tool,
     command:
-      tool === 'bash' ? argCommand || action.targetPath || action.argsSummary || undefined : undefined,
+      tool === 'bash' ? argCommand || targetCmd || action.argsSummary || undefined : undefined,
     description,
     taskAction,
     taskId,
