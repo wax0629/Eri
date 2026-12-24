@@ -111,6 +111,9 @@ func (s *Server) registerWorkspaceRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("GET /api/projects/{project_id}/files/content", s.handleReadWorkspaceFileContent)
 	mux.HandleFunc("GET /api/sessions/{session_id}/files", s.handleListSessionWorkspaceFiles)
 	mux.HandleFunc("GET /api/sessions/{session_id}/files/content", s.handleReadSessionWorkspaceFileContent)
+
+	mux.HandleFunc("GET /api/fs/dirs", s.handleBrowseHostDirs)
+	mux.HandleFunc("POST /api/fs/dirs", s.handleCreateHostDir)
 }
 
 func (s *Server) workspaceManager() (*workspace.Manager, error) {

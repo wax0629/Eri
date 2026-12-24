@@ -29,6 +29,8 @@
 | `GET /api/projects/{project_id}/files/content` | 分段只读查看项目工作区内的文件内容、行数与 SHA-256 版本指纹 | `200 OK` |
 | `GET /api/sessions/{session_id}/files` | 列出指定会话生效工作目录（专用目录 > 项目目录 > 草稿目录，支持 `project_id == ""` 无项目会话）的稳定排序目录树 | `200 OK` |
 | `GET /api/sessions/{session_id}/files/content` | 分段只读查看指定会话生效工作目录内的文件内容、行数与 SHA-256 版本指纹 | `200 OK` |
+| `GET /api/fs/dirs` | 只读列举本机子目录、Git 仓库标记与快捷目录入口（支持 `~` 展开与前缀补全） | `200 OK` |
+| `POST /api/fs/dirs` | 在已存在的本机父目录下就地创建单层空子目录（仅 `os.Mkdir`，严禁递归） | `201 Created` |
 
 ---
 
@@ -160,6 +162,68 @@
 | `truncated` | `boolean` | 命中行数上限（`limit`）或单次响应字节预算（默认 `256 KiB`）时为 `true`。 |
 | `wrapped_long_lines` | `boolean` | 可选（为 `false` 时省略）。当文件包含超过单次字节预算的超长单行、服务端按 UTF-8 边界软折行编号以确保 `next_offset` 无损续读时为 `true`。 |
 
+### 2.4 `HostDirsResponse`、`HostDirShortcut` 与 `HostDirEntry`
+
+```json
+{
+  "path": "/Users/alice/projects",
+  "parent_path": "/Users/alice",
+  "home_path": "/Users/alice",
+  "is_git_repo": false,
+  "shortcuts": [
+    { "label": "Home", "path": "/Users/alice", "kind": "home" },
+    { "label": "Desktop", "path": "/Users/alice/Desktop", "kind": "desktop" },
+    { "label": "projects", "path": "/Users/alice/projects", "kind": "recent_parent" }
+  ],
+  "entries": [
+    {
+      "name": "eri",
+      "path": "/Users/alice/projects/eri",
+      "is_git_repo": true,
+      "is_symlink": false,
+      "hidden": false
+    }
+  ],
+  "truncated": false
+}
+```
+
+| 字段 | 类型 | 约束与说明 |
+| :--- | :--- | :--- |
+| `path` | `string` | 当前浏览目录的规范本机绝对路径。 |
+| `parent_path` | `string` | 上级目录绝对路径；当前目录为文件系统根目录（如 `/` 或 `C:\`）时固定为 `""`。 |
+| `home_path` | `string` | 当前用户主目录绝对路径；无法解析时为 `""`。 |
+| `is_git_repo` | `boolean` | 通过轻量 `os.Stat` 检测当前目录下是否存在 `.git` 目录或文件（支持普通仓库与 Git Worktree，严禁拉起 `git` 子进程）。 |
+| `shortcuts` | `array` | 存在且按规范路径去重的快捷目录入口（**永不为 `null`**，空为 `[]`）：依次包含 `home`、`desktop`、`documents`、`downloads` 以及最多 3 个从已绑定项目目录聚合出的常用父目录（`kind: "recent_parent"`，按使用频次降序、最近更新时间降序、路径升序排列）。 |
+| `shortcuts[].label` | `string` | 展示标签（标准入口为 `"Home"` / `"Desktop"` / `"Documents"` / `"Downloads"`，`recent_parent` 为目录基名）。 |
+| `shortcuts[].path` | `string` | 快捷目录规范绝对路径。 |
+| `shortcuts[].kind` | `string` | `"home"`、`"desktop"`、`"documents"`、`"downloads"` 或 `"recent_parent"`。 |
+| `entries` | `array` | 仅包含子目录条目（**永不为 `null`**，空为 `[]`），绝不列普通文件或读取文件内容；损坏或无权访问的符号链接静默跳过；按非隐藏在前、隐藏在后、同组小写字典序升序、同小写原名升序稳定排序。 |
+| `entries[].name` | `string` | 子目录基名。 |
+| `entries[].path` | `string` | 子目录规范绝对路径。 |
+| `entries[].is_git_repo` | `boolean` | 该子目录下是否存在 `.git` 目录或文件（轻量 `os.Stat` 检测）。 |
+| `entries[].is_symlink` | `boolean` | 该条目是否为指向目录的符号链接。 |
+| `entries[].hidden` | `boolean` | 目录名是否以 `.` 开头。 |
+| `truncated` | `boolean` | 匹配目录总数超过 `limit` 被截断时为 `true`。 |
+
+### 2.5 `CreateHostDirResponse`
+
+```json
+{
+  "name": "new-repo",
+  "path": "/Users/alice/projects/new-repo",
+  "parent_path": "/Users/alice/projects",
+  "is_git_repo": false
+}
+```
+
+| 字段 | 类型 | 约束与说明 |
+| :--- | :--- | :--- |
+| `name` | `string` | 新建单层目录基名。 |
+| `path` | `string` | 新建目录的规范绝对路径。 |
+| `parent_path` | `string` | 所属父目录的规范绝对路径。 |
+| `is_git_repo` | `boolean` | 新建空目录固定为 `false`。 |
+
 ---
 
 ## 3. 接口细则
@@ -272,6 +336,49 @@
 
 ---
 
+### 3.9 `GET /api/fs/dirs` — 只读列举本机子目录与快捷入口
+
+面向本地 Web 工作台目录选择器与路径输入框补全，挂载在 `server.WithWorkspace` 门控下（未注入时走 `/api/*` 兜底返回 `404 not_found`）。仅列举子目录，绝不列普通文件、绝不读取文件内容、绝不拉起 `git` 子进程。
+
+* **查询参数**：
+  * `path`（可选 `string`）：目标绝对路径，支持 `~` 与 `~/...` 展开；省略或空串默认解析为当前用户主目录（`os.UserHomeDir()`，不可得时回退进程 cwd）。相对路径或含 NUL 字节返回 `400 invalid_input`。
+  * `show_hidden`（可选 `bool`，严格接受 `"true"` / `"false"`，默认 `false`）：是否包含以 `.` 开头的隐藏子目录。
+  * `prefix`（可选 `string`）：目录名前缀过滤（不区分大小写），用于前端路径输入框实时联想补全；含 NUL 字节返回 `400 invalid_input`。
+  * `limit`（可选 `int`，默认 `200`，范围 `1..500`）：返回子目录条目上限；超限时返回 `truncated: true`。
+  * 任何查询参数重复传入或类型/范围非法一律返回 `400 invalid_input`。
+* **成功响应 (`200 OK`)**：返回 `HostDirsResponse`（`shortcuts` 与 `entries` 永不为 `null`）。
+* **典型错误**：
+  * `400 invalid_input`：查询参数重复/非法、相对路径、路径含 NUL，或目标路径指向非目录；
+  * `403 forbidden`：目标目录无读取/遍历权限（`workspace.ErrPermissionDenied`）；
+  * `404 not_found`：目标路径不存在，或服务端未注入 `WithWorkspace`。
+
+---
+
+### 3.10 `POST /api/fs/dirs` — 就地新建单层空子目录
+
+在已存在的本机父目录下以 `0755` 权限创建单层空子目录（底层仅调用 `os.Mkdir`，严禁递归 `MkdirAll`），遵循全站跨站写防护、`Content-Type: application/json` 校验与 `1 MiB` 严格 JSON 解析。
+
+* **请求体（JSON Object，拒绝未知字段）**：
+  * `parent_path`（`string`，**必填**）：已存在的本机绝对父目录（支持 `~` / `~/...` 展开）；空/纯空白、相对路径、含 NUL 或指向非目录返回 `400 invalid_input`；不存在返回 `404 not_found`；无权访问返回 `403 forbidden`。
+  * `name`（`string`，**必填**）：单层目录名；拒绝空/纯空白、`.`、`..`、`/`、`\`、任意控制字符/NUL、非法 UTF-8 及超过 255 字节（不合规返回 `400 invalid_input`）。
+* **请求示例**：
+  ```json
+  {
+    "parent_path": "~/projects",
+    "name": "new-repo"
+  }
+  ```
+* **成功响应 (`201 Created`)**：返回 `CreateHostDirResponse`（`is_git_repo: false`）。
+* **典型错误**：
+  * `400 invalid_input`：JSON 非法/未知字段/尾随 token、`parent_path` 或 `name` 不合规，或 `parent_path` 非目录；
+  * `403 forbidden`：跨站写防护拦截，或父目录无写/执行权限（`workspace.ErrPermissionDenied`）；
+  * `404 not_found`：`parent_path` 不存在，或服务端未注入 `WithWorkspace`；
+  * `409 conflict`：同名目录、文件或符号链接已存在（`workspace.ErrAlreadyExists`）；
+  * `413 request_too_large`：请求体超过 `1 MiB`；
+  * `415 unsupported_media_type`：携带非 `application/json` 的 `Content-Type`。
+
+---
+
 ## 4. 错误码映射与脱敏说明
 
 本模块所有错误均走 [README.md §2](./README.md#2-统一错误信封与稳定错误码) 统一信封，服务端绝不在 `error.message` 中回显宿主机绝对路径或底层文件系统错误明细：
@@ -279,10 +386,10 @@
 | HTTP 状态 | `error.code` | 对应 `workspace` 哨兵错误 / 触发场景 |
 | :---: | :--- | :--- |
 | `400` | `invalid_input` | 参数/JSON 校验失败、`ErrInvalidInput`、`ErrInvalidConfig`、`ErrIsDirectory`、`ErrNotDirectory`、`ErrBinaryFile` |
-| `403` | `forbidden` | `ErrPathEscape`（附带 `details.reason = "path_escape"`），或跨站写防护拦截 |
+| `403` | `forbidden` | `ErrPathEscape`（附带 `details.reason = "path_escape"`）、`ErrPermissionDenied`（宿主机目录无访问/创建权限），或跨站写防护拦截 |
 | `404` | `not_found` | `ErrBindingNotFound`、`ErrFileNotFound`、`store.ErrNotFound`，或服务端未挂载 `WithWorkspace` |
 | `405` | `method_not_allowed` | 对上述路径使用不支持的 HTTP 方法（附带 `Allow` 头） |
-| `409` | `conflict` | `ErrVersionConflict`、`ErrEditTargetNotFound`、`ErrEditTargetAmbiguous` |
+| `409` | `conflict` | `ErrVersionConflict`、`ErrAlreadyExists`、`ErrEditTargetNotFound`、`ErrEditTargetAmbiguous` |
 | `413` | `request_too_large` | JSON 请求体超过 `1 MiB` |
 | `415` | `unsupported_media_type` | 非安全请求携带非 `application/json` 的 `Content-Type` |
 | `422` | `workspace_unbound` | `ErrWorkspaceUnbound`（未绑定本机目录且无草稿目录回退） |

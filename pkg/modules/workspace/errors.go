@@ -56,6 +56,10 @@ var (
 	ErrEditTargetNotFound = errors.New("workspace: edit target text not found")
 	// ErrEditTargetAmbiguous indicates EditFile matched OldText more than once without ReplaceAll.
 	ErrEditTargetAmbiguous = errors.New("workspace: edit target text matched multiple locations")
+	// ErrPermissionDenied indicates the host OS denied read or write access to the target path.
+	ErrPermissionDenied = errors.New("workspace: permission denied")
+	// ErrAlreadyExists indicates a directory creation target already exists on disk.
+	ErrAlreadyExists = errors.New("workspace: target already exists")
 )
 
 // VersionConflictError wraps ErrVersionConflict with optional expected and current version fingerprints

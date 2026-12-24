@@ -1,0 +1,319 @@
+package server
+
+import (
+	"cmp"
+	"context"
+	"fmt"
+	"net/http"
+	"net/url"
+	"os"
+	"path/filepath"
+	"slices"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/wax0629/eri/pkg/modules/workspace"
+)
+
+const maxRecentParentShortcuts = 3
+
+type hostDirShortcutDTO struct {
+	Label string `json:"label"`
+	Path  string `json:"path"`
+	Kind  string `json:"kind"`
+}
+
+type hostDirEntryDTO struct {
+	Name      string `json:"name"`
+	Path      string `json:"path"`
+	IsGitRepo bool   `json:"is_git_repo"`
+	IsSymlink bool   `json:"is_symlink"`
+	Hidden    bool   `json:"hidden"`
+}
+
+type hostDirsResponse struct {
+	Path       string               `json:"path"`
+	ParentPath string               `json:"parent_path"`
+	HomePath   string               `json:"home_path"`
+	IsGitRepo  bool                 `json:"is_git_repo"`
+	Shortcuts  []hostDirShortcutDTO `json:"shortcuts"`
+	Entries    []hostDirEntryDTO    `json:"entries"`
+	Truncated  bool                 `json:"truncated"`
+}
+
+type createHostDirRequest struct {
+	ParentPath patchField[string] `json:"parent_path"`
+	Name       patchField[string] `json:"name"`
+}
+
+type createHostDirResponse struct {
+	Name       string `json:"name"`
+	Path       string `json:"path"`
+	ParentPath string `json:"parent_path"`
+	IsGitRepo  bool   `json:"is_git_repo"`
+}
+
+type browseHostDirsQuery struct {
+	path       string
+	showHidden bool
+	prefix     string
+	limit      int
+}
+
+func (s *Server) handleBrowseHostDirs(w http.ResponseWriter, r *http.Request) {
+	mgr, err := s.workspaceManager()
+	if err != nil {
+		writeAPIError(w, err)
+		return
+	}
+	q, err := parseBrowseHostDirsQuery(r)
+	if err != nil {
+		writeAPIError(w, err)
+		return
+	}
+	res, err := mgr.BrowseHostDirs(r.Context(), workspace.BrowseHostDirsRequest{
+		Path:       q.path,
+		ShowHidden: q.showHidden,
+		Prefix:     q.prefix,
+		Limit:      q.limit,
+	})
+	if err != nil {
+		writeAPIError(w, err)
+		return
+	}
+	shortcuts, err := buildHostDirShortcuts(r.Context(), mgr, res.HomePath)
+	if err != nil {
+		writeAPIError(w, err)
+		return
+	}
+
+	entries := make([]hostDirEntryDTO, len(res.Entries))
+	for i := range res.Entries {
+		e := res.Entries[i]
+		entries[i] = hostDirEntryDTO{
+			Name:      e.Name,
+			Path:      e.Path,
+			IsGitRepo: e.IsGitRepo,
+			IsSymlink: e.IsSymlink,
+			Hidden:    e.Hidden,
+		}
+	}
+
+	writeJSON(w, http.StatusOK, hostDirsResponse{
+		Path:       res.Path,
+		ParentPath: res.ParentPath,
+		HomePath:   res.HomePath,
+		IsGitRepo:  res.IsGitRepo,
+		Shortcuts:  shortcuts,
+		Entries:    entries,
+		Truncated:  res.Truncated,
+	})
+}
+
+func (s *Server) handleCreateHostDir(w http.ResponseWriter, r *http.Request) {
+	mgr, err := s.workspaceManager()
+	if err != nil {
+		writeAPIError(w, err)
+		return
+	}
+	req, err := decodeJSONObject[createHostDirRequest](w, r)
+	if err != nil {
+		writeAPIError(w, err)
+		return
+	}
+	if !req.ParentPath.set || req.ParentPath.null || strings.TrimSpace(req.ParentPath.value) == "" {
+		writeAPIError(w, invalidFieldError("parent_path", "parent_path must be a non-empty string"))
+		return
+	}
+	if !req.Name.set || req.Name.null || strings.TrimSpace(req.Name.value) == "" {
+		writeAPIError(w, invalidFieldError("name", "name must be a non-empty string"))
+		return
+	}
+	res, err := mgr.CreateHostDir(r.Context(), workspace.CreateHostDirRequest{
+		ParentPath: req.ParentPath.value,
+		Name:       req.Name.value,
+	})
+	if err != nil {
+		writeAPIError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusCreated, createHostDirResponse{
+		Name:       res.Name,
+		Path:       res.Path,
+		ParentPath: res.ParentPath,
+		IsGitRepo:  res.IsGitRepo,
+	})
+}
+
+func parseBrowseHostDirsQuery(r *http.Request) (browseHostDirsQuery, error) {
+	var out browseHostDirsQuery
+	if r == nil || r.URL == nil || r.URL.RawQuery == "" {
+		return out, nil
+	}
+	q, err := url.ParseQuery(r.URL.RawQuery)
+	if err != nil {
+		return browseHostDirsQuery{}, newAPIError(http.StatusBadRequest, ErrCodeInvalidInput, "invalid query string", nil)
+	}
+	if val, ok, err := singleQueryValue(q, "path"); err != nil {
+		return browseHostDirsQuery{}, err
+	} else if ok {
+		if strings.ContainsRune(val, '\x00') {
+			return browseHostDirsQuery{}, invalidFieldError("path", "path must not contain NUL bytes")
+		}
+		out.path = val
+	}
+	if val, ok, err := singleQueryValue(q, "show_hidden"); err != nil {
+		return browseHostDirsQuery{}, err
+	} else if ok {
+		switch val {
+		case "true":
+			out.showHidden = true
+		case "false":
+			out.showHidden = false
+		default:
+			return browseHostDirsQuery{}, invalidFieldError("show_hidden", "show_hidden must be true or false")
+		}
+	}
+	if val, ok, err := singleQueryValue(q, "prefix"); err != nil {
+		return browseHostDirsQuery{}, err
+	} else if ok {
+		if strings.ContainsRune(val, '\x00') {
+			return browseHostDirsQuery{}, invalidFieldError("prefix", "prefix must not contain NUL bytes")
+		}
+		out.prefix = val
+	}
+	if val, ok, err := singleQueryValue(q, "limit"); err != nil {
+		return browseHostDirsQuery{}, err
+	} else if ok {
+		n, parseErr := strconv.Atoi(val)
+		if parseErr != nil || n < 1 || n > workspace.MaxBrowseDirsLimit {
+			return browseHostDirsQuery{}, newAPIError(
+				http.StatusBadRequest,
+				ErrCodeInvalidInput,
+				fmt.Sprintf("limit must be an integer between 1 and %d", workspace.MaxBrowseDirsLimit),
+				map[string]any{"field": "limit", "min": 1, "max": workspace.MaxBrowseDirsLimit},
+			)
+		}
+		out.limit = n
+	}
+	return out, nil
+}
+
+type recentParentAgg struct {
+	path      string
+	count     int
+	latestMod time.Time
+}
+
+func buildHostDirShortcuts(ctx context.Context, mgr *workspace.Manager, homePath string) ([]hostDirShortcutDTO, error) {
+	shortcuts := make([]hostDirShortcutDTO, 0, 4+maxRecentParentShortcuts)
+	seen := make(map[string]struct{})
+
+	addIfDir := func(label, rawPath, kind string) {
+		if rawPath == "" {
+			return
+		}
+		cleanPath := filepath.Clean(rawPath)
+		info, err := os.Stat(cleanPath)
+		if err != nil || !info.IsDir() {
+			return
+		}
+		key := canonicalShortcutKey(cleanPath)
+		if _, dup := seen[key]; dup {
+			return
+		}
+		seen[key] = struct{}{}
+		shortcuts = append(shortcuts, hostDirShortcutDTO{
+			Label: label,
+			Path:  cleanPath,
+			Kind:  kind,
+		})
+	}
+
+	if homePath != "" {
+		addIfDir("Home", homePath, "home")
+		addIfDir("Desktop", filepath.Join(homePath, "Desktop"), "desktop")
+		addIfDir("Documents", filepath.Join(homePath, "Documents"), "documents")
+		addIfDir("Downloads", filepath.Join(homePath, "Downloads"), "downloads")
+	}
+
+	bindings, err := mgr.ListProjectBindings(ctx)
+	if err != nil {
+		return nil, err
+	}
+	aggByKey := make(map[string]*recentParentAgg)
+	for _, b := range bindings {
+		cleanRoot := filepath.Clean(b.RootPath)
+		parent := filepath.Dir(cleanRoot)
+		if parent == cleanRoot {
+			continue
+		}
+		info, statErr := os.Stat(parent)
+		if statErr != nil || !info.IsDir() {
+			continue
+		}
+		key := canonicalShortcutKey(parent)
+		if _, dup := seen[key]; dup {
+			continue
+		}
+		agg, ok := aggByKey[key]
+		if !ok {
+			aggByKey[key] = &recentParentAgg{
+				path:      parent,
+				count:     1,
+				latestMod: b.UpdatedAt,
+			}
+			continue
+		}
+		agg.count++
+		if b.UpdatedAt.After(agg.latestMod) {
+			agg.latestMod = b.UpdatedAt
+			agg.path = parent
+		}
+	}
+
+	recent := make([]*recentParentAgg, 0, len(aggByKey))
+	for _, agg := range aggByKey {
+		recent = append(recent, agg)
+	}
+	slices.SortFunc(recent, func(a, b *recentParentAgg) int {
+		if d := cmp.Compare(b.count, a.count); d != 0 {
+			return d
+		}
+		if a.latestMod.After(b.latestMod) {
+			return -1
+		}
+		if b.latestMod.After(a.latestMod) {
+			return 1
+		}
+		return cmp.Compare(a.path, b.path)
+	})
+
+	if len(recent) > maxRecentParentShortcuts {
+		recent = recent[:maxRecentParentShortcuts]
+	}
+	for _, item := range recent {
+		shortcuts = append(shortcuts, hostDirShortcutDTO{
+			Label: shortcutBaseLabel(item.path),
+			Path:  item.path,
+			Kind:  "recent_parent",
+		})
+	}
+	return shortcuts, nil
+}
+
+func canonicalShortcutKey(cleanPath string) string {
+	if resolved, err := filepath.EvalSymlinks(cleanPath); err == nil {
+		return filepath.Clean(resolved)
+	}
+	return cleanPath
+}
+
+func shortcutBaseLabel(cleanPath string) string {
+	base := filepath.Base(cleanPath)
+	if base == "" || base == "." {
+		return cleanPath
+	}
+	return base
+}

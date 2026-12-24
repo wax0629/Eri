@@ -151,6 +151,7 @@ var domainErrorRules = []domainErrorRule{
 	{model.ErrInvalidCredential, http.StatusBadRequest, ErrCodeInvalidInput, "invalid authentication credential"},
 	{model.ErrInvalidEnvPlaceholder, http.StatusBadRequest, ErrCodeInvalidInput, "invalid environment variable placeholder"},
 
+	{workspace.ErrPermissionDenied, http.StatusForbidden, ErrCodeForbidden, "permission denied"},
 	{workspace.ErrBindingNotFound, http.StatusNotFound, ErrCodeNotFound, "workspace binding not found"},
 	{workspace.ErrTaskNotFound, http.StatusNotFound, ErrCodeNotFound, "task not found"},
 	{workspace.ErrFileNotFound, http.StatusNotFound, ErrCodeNotFound, "workspace file or directory not found"},
@@ -189,6 +190,7 @@ var domainErrorRules = []domainErrorRule{
 	{model.ErrAmbiguousModel, http.StatusConflict, ErrCodeConflict, "ambiguous model reference across multiple providers"},
 	{model.ErrProviderModified, http.StatusConflict, ErrCodeConflict, "provider configuration changed concurrently"},
 	{workspace.ErrVersionConflict, http.StatusConflict, ErrCodeConflict, "workspace file version conflict"},
+	{workspace.ErrAlreadyExists, http.StatusConflict, ErrCodeConflict, "directory or file already exists"},
 	{workspace.ErrEditTargetNotFound, http.StatusConflict, ErrCodeConflict, "edit target text not found"},
 	{workspace.ErrEditTargetAmbiguous, http.StatusConflict, ErrCodeConflict, "edit target text matched multiple locations"},
 	{knowledge.ErrAlreadyExists, http.StatusConflict, ErrCodeConflict, "memory file already exists"},
