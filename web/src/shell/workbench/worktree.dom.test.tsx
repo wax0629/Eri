@@ -632,6 +632,98 @@ describe('Managed Git Worktree end-to-end UI flows (Issue #174)', () => {
     const restored = container.querySelector('[data-testid="workspace-header-capsule"]');
     expect(restored?.textContent).toContain('demo-repo');
     expect(restored?.getAttribute('data-worktree-state')).toBe('none');
+    expect(document.activeElement).not.toBe(document.body);
+  });
+
+  it('falls back to manual missing recovery form when worktree prune returns 422 worktree_not_managed', async () => {
+    const instanceId = `eb_wt_not_managed_${++instanceCounter}`;
+    const state: MockRepoState = {
+      projectRoot: '/Users/dev/demo-repo',
+      worktree: {
+        path: '/Users/dev/custom/worktrees/ses_1/manual-dir',
+        branch: 'manual',
+        dirty: false,
+        missing: true,
+      },
+      createError: null,
+      deleteCalls: [],
+      createBodies: [],
+    };
+    const baseFetch = installWorktreeBackendMock(state, instanceId);
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = new URL(String(input), 'http://127.0.0.1:8080');
+        const method = (init?.method ?? 'GET').toUpperCase();
+        if (url.pathname === '/api/sessions/ses_1/worktree' && method === 'DELETE') {
+          return jsonResponse(
+            { error: { code: 'worktree_not_managed', message: 'not a managed worktree' } },
+            { status: 422, instanceId, seq: 3 }
+          );
+        }
+        return baseFetch(input, init);
+      })
+    );
+
+    await act(async () => {
+      root.render(<WorktreeWorkbenchHarness />);
+      await flushMicrotasks(16);
+    });
+
+    const capsule = container.querySelector('[data-testid="workspace-header-capsule"]') as HTMLButtonElement;
+    await act(async () => {
+      capsule.click();
+      await flushMicrotasks(14);
+    });
+
+    const pruneBtn = document.body.querySelector(
+      '[data-testid="worktree-prune-remove-btn"]'
+    ) as HTMLButtonElement;
+    expect(pruneBtn).toBeTruthy();
+
+    await act(async () => {
+      pruneBtn.click();
+      await flushMicrotasks(14);
+    });
+
+    expect(document.body.querySelector('[data-testid="worktree-missing-section"]')).toBeNull();
+    expect(document.body.querySelector('#eri-workspace-root-path')).toBeTruthy();
+    expect(document.body.textContent).toContain('解绑专用目录');
+  });
+
+  it('never borrows a rebound project repo name for a managed worktree whose origin repo_root is unknown', () => {
+    const desc = describeWorkspaceCapsule({
+      sessionId: 'ses_rebound',
+      hasProject: true,
+      status: {
+        session_id: 'ses_rebound',
+        bound: true,
+        source: 'session',
+        root_path: '/tmp/eri/worktrees/ses_rebound/feat-demo',
+        dir_ready: true,
+        dedicated: true,
+        blocking_reason: '',
+        binding: null,
+      },
+      gitStatus: {
+        session_id: 'ses_rebound',
+        is_git_repo: true,
+        root_path: '/tmp/eri/worktrees/ses_rebound/feat-demo',
+        repo_root: '/tmp/eri/worktrees/ses_rebound/feat-demo',
+        branch: 'feat/demo',
+        head_sha: 'abc1234',
+        detached: false,
+        is_worktree: true,
+        managed_worktree: true,
+        ahead: 0,
+        behind: 0,
+        clean: true,
+        entries: [],
+      },
+    });
+    expect(desc.label).toBe('feat/demo');
+    expect(desc.branchBadge).toBeUndefined();
+    expect(desc.tooltip).toContain('/tmp/eri/worktrees/ses_rebound/feat-demo');
   });
 
   it('refreshes worktree dirty indicator after ACCEPTED bash action SSE (#185 integration)', async () => {

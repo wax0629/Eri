@@ -716,6 +716,8 @@ describe('Core Shell workspace UI & missing directory guidance (#7 §2.3 / U2 / 
     expect(worktreeHtml).not.toContain('解绑专用目录');
     expect(worktreeHtml).not.toContain('workspace-edit-path-toggle');
     expect(worktreeHtml).not.toContain('eri-workspace-root-path');
+    expect(worktreeHtml).toContain('max-w-[65%]');
+    expect(worktreeHtml).toContain('title="Worktree · feat/x"');
   });
 });
 

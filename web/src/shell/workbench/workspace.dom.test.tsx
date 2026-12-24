@@ -321,14 +321,8 @@ afterEach(async () => {
   vi.restoreAllMocks();
 });
 
-/* ============================================================================
- * Test Suite 1 (P0-1 & P1-1):
- * Real WorkbenchProvider (App.tsx) + WorkspaceHeaderCapsule + WorkspaceBindingDialog.
- * Verifies cross-project LeftNav isolation and draft/tab stability across SSE
- * streaming frames and project unbind.
- * ============================================================================ */
-describe('WorkspaceBindingDialog mounted interactions via real WorkbenchProvider (P0-1, P1-1)', () => {
-  it('isolates cross-project LeftNav open from activeSession and preserves input/tab across SSE streaming and unbind', async () => {
+describe('WorkspaceHeaderCapsule mounted interactions via real WorkbenchProvider', () => {
+  it('isolates controlled target open from activeSession and preserves edit draft across SSE streaming', async () => {
     const instanceId = `eb_dom_${++domInstanceCounter}`;
     let projABoundDir: string | null = '/Users/dev/proj-a';
     const projBBoundDir = '/Users/dev/proj-b';
@@ -648,6 +642,320 @@ describe('WorkspaceBindingDialog mounted interactions via real WorkbenchProvider
     expect(capsule.getAttribute('data-workspace-state')).toBe('project');
     expect(document.body.querySelector('[data-testid="worktree-create-section"]')).toBeTruthy();
     expect(document.body.textContent).not.toContain('解绑项目目录');
+  });
+
+  it('pauses submit instead of redirecting to project scope when async refresh flips binding during editing', async () => {
+    const instanceId = `eb_ws_drift_${++domInstanceCounter}`;
+    let sessionDedicated = true;
+    let delaySessionGet = false;
+    let resolveDelayedGet: ((res: Response) => void) | null = null;
+    const putCalls: string[] = [];
+
+    const makeProjectStatus = (): DTO.WorkspaceStatus => ({
+      project_id: 'prj_A',
+      bound: true,
+      source: 'project',
+      root_path: '/Users/dev/demo',
+      dir_ready: true,
+      dedicated: false,
+      blocking_reason: '',
+      binding: {
+        scope: 'project',
+        scope_id: 'prj_A',
+        project_id: 'prj_A',
+        root_path: '/Users/dev/demo',
+        created_at: '2026-12-15T10:00:00Z',
+        updated_at: '2026-12-15T10:00:00Z',
+      },
+    });
+    const makeSessionStatus = (): DTO.WorkspaceStatus =>
+      sessionDedicated
+        ? {
+            session_id: 'ses_A',
+            bound: true,
+            source: 'session',
+            root_path: '/Users/dev/garden',
+            dir_ready: true,
+            dedicated: true,
+            blocking_reason: '',
+            binding: {
+              scope: 'session',
+              scope_id: 'ses_A',
+              session_id: 'ses_A',
+              root_path: '/Users/dev/garden',
+              created_at: '2026-12-15T10:00:00Z',
+              updated_at: '2026-12-15T10:00:00Z',
+            },
+          }
+        : { ...makeProjectStatus(), session_id: 'ses_A' };
+
+    const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = new URL(String(input), 'http://127.0.0.1:8080');
+      const method = (init?.method ?? 'GET').toUpperCase();
+      if (method === 'PUT') {
+        putCalls.push(url.pathname);
+        return jsonResponse(makeProjectStatus(), { instanceId, seq: 3 });
+      }
+      if (url.pathname === '/api/capabilities') {
+        return jsonResponse(
+          { version: '0.1.0', webui_embedded: false, modules: ['core', 'pkg/modules/workspace'], packs: [] },
+          { instanceId, seq: 1 }
+        );
+      }
+      if (url.pathname === '/api/models') return jsonResponse(EMPTY_GROUPED_MODELS, { instanceId, seq: 1 });
+      if (url.pathname === '/api/projects') {
+        return jsonResponse(
+          pageBody([
+            { id: 'prj_A', name: '项目 A', repo_ref: '', metadata: {}, created_at: '2026-12-15T10:00:00Z', updated_at: '2026-12-15T10:00:00Z' },
+          ]),
+          { instanceId, seq: 1 }
+        );
+      }
+      if (url.pathname === '/api/sessions') {
+        return jsonResponse(
+          pageBody([
+            {
+              id: 'ses_A',
+              project_id: 'prj_A',
+              parent_session_id: '',
+              forked_up_to_seq: 0,
+              title: '会话 A',
+              active_model: 'anthropic/claude-sonnet-4-5',
+              thinking_level: '',
+              paused: false,
+              archived_at: null,
+              version: 1,
+              metadata: {},
+              created_at: '2026-12-15T10:00:00Z',
+              updated_at: '2026-12-15T10:00:00Z',
+            },
+          ]),
+          { instanceId, seq: 1 }
+        );
+      }
+      if (url.pathname === '/api/projects/prj_A/workspace') {
+        return jsonResponse(makeProjectStatus(), { instanceId, seq: 1 });
+      }
+      if (url.pathname === '/api/sessions/ses_A/workspace') {
+        if (delaySessionGet) {
+          delaySessionGet = false;
+          return new Promise<Response>((resolve) => {
+            resolveDelayedGet = resolve;
+          });
+        }
+        return jsonResponse(makeSessionStatus(), { instanceId, seq: 1 });
+      }
+      if (url.pathname === '/api/sessions/ses_A/git/status') {
+        return jsonResponse(
+          {
+            session_id: 'ses_A',
+            is_git_repo: false,
+            root_path: '/Users/dev/garden',
+            repo_root: '',
+            branch: '',
+            head_sha: '',
+            detached: false,
+            is_worktree: false,
+            managed_worktree: false,
+            ahead: 0,
+            behind: 0,
+            clean: true,
+            entries: [],
+          },
+          { instanceId, seq: 1 }
+        );
+      }
+      if (url.pathname === '/api/sessions/ses_A/messages') return jsonResponse(pageBody([]), { instanceId, seq: 1 });
+      if (url.pathname === '/api/sessions/ses_A/runs') return jsonResponse(pageBody([]), { instanceId, seq: 1 });
+      if (url.pathname === '/api/sessions/ses_A/inbox') return jsonResponse(pageBody([]), { instanceId, seq: 1 });
+      return jsonResponse({ error: { code: 'not_found', message: url.pathname } }, { status: 404, instanceId, seq: 1 });
+    });
+
+    vi.stubGlobal('fetch', fetchMock);
+    vi.stubGlobal('EventSource', FakeEventSource);
+
+    await act(async () => {
+      root.render(
+        <WorkbenchProvider>
+          <WorkspaceHeaderCapsule />
+        </WorkbenchProvider>
+      );
+      await flushMicrotasks(16);
+    });
+
+    delaySessionGet = true;
+    const capsule = container.querySelector('[data-testid="workspace-header-capsule"]') as HTMLButtonElement;
+    await act(async () => {
+      capsule.click();
+      await flushMicrotasks(4);
+    });
+
+    const editToggle = document.body.querySelector(
+      '[data-testid="workspace-edit-path-toggle"]'
+    ) as HTMLButtonElement;
+    expect(editToggle).toBeTruthy();
+    await act(async () => {
+      editToggle.click();
+      await flushMicrotasks();
+    });
+
+    const input = document.body.querySelector('#eri-workspace-root-path') as HTMLInputElement;
+    await act(async () => {
+      setNativeInputValue(input, '/Users/dev/dedicated');
+      await flushMicrotasks();
+    });
+
+    sessionDedicated = false;
+    await act(async () => {
+      resolveDelayedGet?.(jsonResponse(makeSessionStatus(), { instanceId, seq: 2 }));
+      await flushMicrotasks(10);
+    });
+
+    expect(document.body.querySelector('[data-testid="workspace-binding-drift-warning"]')).toBeTruthy();
+    const form = input.closest('form') as HTMLFormElement;
+    const submitBtn = form.querySelector('button[type="submit"]') as HTMLButtonElement;
+    expect(submitBtn.disabled).toBe(true);
+
+    await act(async () => {
+      form.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }));
+      await flushMicrotasks(8);
+    });
+    expect(putCalls).toEqual([]);
+
+    const syncBtn = document.body.querySelector(
+      '[data-testid="workspace-sync-latest-btn"]'
+    ) as HTMLButtonElement;
+    expect(syncBtn).toBeTruthy();
+    await act(async () => {
+      syncBtn.click();
+      await flushMicrotasks();
+    });
+    expect(document.body.querySelector('[data-testid="workspace-binding-drift-warning"]')).toBeNull();
+  });
+
+  it('drops stale open-time project GET that settles after saving a new project directory', async () => {
+    const instanceId = `eb_ws_stale_get_${++domInstanceCounter}`;
+    let currentDir = '/Users/dev/demo';
+    let delayNextProjectGet = false;
+    let resolveDelayedGet: ((res: Response) => void) | null = null;
+
+    const makeProjectStatus = (dir: string): DTO.WorkspaceStatus => ({
+      project_id: 'prj_A',
+      bound: true,
+      source: 'project',
+      root_path: dir,
+      dir_ready: true,
+      dedicated: false,
+      blocking_reason: '',
+      binding: {
+        scope: 'project',
+        scope_id: 'prj_A',
+        project_id: 'prj_A',
+        root_path: dir,
+        created_at: '2026-12-15T10:00:00Z',
+        updated_at: '2026-12-15T10:00:00Z',
+      },
+    });
+
+    const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = new URL(String(input), 'http://127.0.0.1:8080');
+      const method = (init?.method ?? 'GET').toUpperCase();
+      if (url.pathname === '/api/capabilities') {
+        return jsonResponse(
+          { version: '0.1.0', webui_embedded: false, modules: ['core', 'pkg/modules/workspace'], packs: [] },
+          { instanceId, seq: 1 }
+        );
+      }
+      if (url.pathname === '/api/models') return jsonResponse(EMPTY_GROUPED_MODELS, { instanceId, seq: 1 });
+      if (url.pathname === '/api/projects') {
+        return jsonResponse(
+          pageBody([
+            { id: 'prj_A', name: '项目 A', repo_ref: '', metadata: {}, created_at: '2026-12-15T10:00:00Z', updated_at: '2026-12-15T10:00:00Z' },
+          ]),
+          { instanceId, seq: 1 }
+        );
+      }
+      if (url.pathname === '/api/sessions') return jsonResponse(pageBody([]), { instanceId, seq: 1 });
+      if (url.pathname === '/api/projects/prj_A/workspace' && method === 'GET') {
+        if (delayNextProjectGet) {
+          delayNextProjectGet = false;
+          const staleDir = currentDir;
+          return new Promise<Response>((resolve) => {
+            resolveDelayedGet = (override?: Response) =>
+              resolve(override ?? jsonResponse(makeProjectStatus(staleDir), { instanceId, seq: 1 }));
+          });
+        }
+        return jsonResponse(makeProjectStatus(currentDir), { instanceId, seq: 1 });
+      }
+      if (url.pathname === '/api/projects/prj_A/workspace' && method === 'PUT') {
+        const body = JSON.parse(String(init?.body ?? '{}')) as { root_path: string };
+        currentDir = body.root_path;
+        return jsonResponse(makeProjectStatus(currentDir), { instanceId, seq: 2 });
+      }
+      return jsonResponse({ error: { code: 'not_found', message: url.pathname } }, { status: 404, instanceId, seq: 1 });
+    });
+
+    vi.stubGlobal('fetch', fetchMock);
+    vi.stubGlobal('EventSource', FakeEventSource);
+
+    const ctxRef: { current: WorkbenchStateContextValue | null } = { current: null };
+    function DraftBridge() {
+      ctxRef.current = useWorkbench();
+      return <WorkspaceHeaderCapsule />;
+    }
+
+    await act(async () => {
+      root.render(
+        <WorkbenchProvider>
+          <DraftBridge />
+        </WorkbenchProvider>
+      );
+      await flushMicrotasks(14);
+    });
+
+    await act(async () => {
+      ctxRef.current?.startDraftSession?.('prj_A');
+      await flushMicrotasks(6);
+    });
+
+    const capsule = container.querySelector('[data-testid="workspace-header-capsule"]') as HTMLButtonElement;
+    expect(capsule.textContent).toContain('demo');
+
+    delayNextProjectGet = true;
+    await act(async () => {
+      capsule.click();
+      await flushMicrotasks(4);
+    });
+
+    const editToggle = document.body.querySelector(
+      '[data-testid="workspace-edit-path-toggle"]'
+    ) as HTMLButtonElement;
+    await act(async () => {
+      editToggle.click();
+      await flushMicrotasks();
+    });
+
+    const input = document.body.querySelector('#eri-workspace-root-path') as HTMLInputElement;
+    await act(async () => {
+      setNativeInputValue(input, '/Users/dev/garden');
+      await flushMicrotasks();
+    });
+
+    const submitBtn = input.closest('form')!.querySelector('button[type="submit"]') as HTMLButtonElement;
+    await act(async () => {
+      submitBtn.click();
+      await flushMicrotasks(14);
+    });
+
+    expect(capsule.textContent).toContain('garden');
+
+    await act(async () => {
+      resolveDelayedGet?.(jsonResponse(makeProjectStatus('/Users/dev/demo'), { instanceId, seq: 1 }));
+      await flushMicrotasks(12);
+    });
+
+    expect(capsule.textContent).toContain('garden');
+    expect(capsule.textContent).not.toContain('demo');
   });
 });
 

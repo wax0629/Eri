@@ -33,6 +33,9 @@ export class WorkspaceDomain {
   private sessionWorkspaces = new Map<string, DTO.WorkspaceStatus>();
   private sessionGitStatuses = new Map<string, GitStatus>();
   private managedWorktreeSessions = new Set<string>();
+  private managedWorktreeRepoRoots = new Map<string, { worktreePath: string; repoRoot: string }>();
+  private projectWorkspaceReqSeq = new Map<string, number>();
+  private sessionWorkspaceReqSeq = new Map<string, number>();
   private gitStatusRequestSeq = new Map<string, number>();
   private seenMutatedActionIds = new Set<string>();
   private workspaceRevision = 0;
@@ -113,6 +116,9 @@ export class WorkspaceDomain {
       this.sessionWorkspaces.clear();
       this.sessionGitStatuses.clear();
       this.managedWorktreeSessions.clear();
+      this.managedWorktreeRepoRoots.clear();
+      this.projectWorkspaceReqSeq.clear();
+      this.sessionWorkspaceReqSeq.clear();
       this.gitStatusRequestSeq.clear();
     }
     this.seenMutatedActionIds.clear();
@@ -139,6 +145,7 @@ export class WorkspaceDomain {
         (ws && ws.source !== 'session' && ws.blocking_reason !== 'dedicated_workspace_missing')
       ) {
         this.managedWorktreeSessions.delete(sid);
+        this.managedWorktreeRepoRoots.delete(sid);
       }
     }
     for (const sid of [...this.gitStatusRequestSeq.keys()]) {
@@ -176,7 +183,21 @@ export class WorkspaceDomain {
     this.sessionWorkspaces.delete(sessionId);
     this.sessionGitStatuses.delete(sessionId);
     this.managedWorktreeSessions.delete(sessionId);
+    this.managedWorktreeRepoRoots.delete(sessionId);
+    this.sessionWorkspaceReqSeq.delete(sessionId);
     this.gitStatusRequestSeq.delete(sessionId);
+  }
+
+  private bumpProjectWorkspaceReqSeq(projectId: string): number {
+    const next = (this.projectWorkspaceReqSeq.get(projectId) ?? 0) + 1;
+    this.projectWorkspaceReqSeq.set(projectId, next);
+    return next;
+  }
+
+  private bumpSessionWorkspaceReqSeq(sessionId: string): number {
+    const next = (this.sessionWorkspaceReqSeq.get(sessionId) ?? 0) + 1;
+    this.sessionWorkspaceReqSeq.set(sessionId, next);
+    return next;
   }
 
   private bumpGitStatusRequestSeq(sessionId: string): number {
@@ -187,12 +208,26 @@ export class WorkspaceDomain {
 
   refreshProjectWorkspace = async (projectId: string): Promise<DTO.WorkspaceStatus | null> => {
     if (!projectId || !this.host.hasWorkspaceModule()) return null;
+    const reqSeq = this.bumpProjectWorkspaceReqSeq(projectId);
+    const epochAtStart = this.workspaceMutationEpoch;
     try {
       const status = await this.host.client.getProjectWorkspace(projectId);
+      if (
+        this.projectWorkspaceReqSeq.get(projectId) !== reqSeq ||
+        this.workspaceMutationEpoch !== epochAtStart
+      ) {
+        return null;
+      }
       this.projectWorkspaces.set(projectId, status);
       this.host.emit();
       return status;
     } catch (error) {
+      if (
+        this.projectWorkspaceReqSeq.get(projectId) !== reqSeq ||
+        this.workspaceMutationEpoch !== epochAtStart
+      ) {
+        return null;
+      }
       if (error instanceof ApiError && error.status === 404) {
         this.projectWorkspaces.delete(projectId);
         this.host.emit();
@@ -204,9 +239,17 @@ export class WorkspaceDomain {
 
   refreshSessionWorkspace = async (sessionId: string): Promise<DTO.WorkspaceStatus | null> => {
     if (!sessionId || !this.host.hasWorkspaceModule()) return null;
+    const reqSeq = this.bumpSessionWorkspaceReqSeq(sessionId);
+    const epochAtStart = this.workspaceMutationEpoch;
     try {
       const status = await this.host.client.getSessionWorkspace(sessionId);
-      if (this.host.isSessionDeleted(sessionId)) return null;
+      if (
+        this.host.isSessionDeleted(sessionId) ||
+        this.sessionWorkspaceReqSeq.get(sessionId) !== reqSeq ||
+        this.workspaceMutationEpoch !== epochAtStart
+      ) {
+        return null;
+      }
       const prev = this.sessionWorkspaces.get(sessionId);
       const changed =
         !prev ||
@@ -230,6 +273,7 @@ export class WorkspaceDomain {
           (status.source !== 'session' && status.blocking_reason !== 'dedicated_workspace_missing')
         ) {
           this.managedWorktreeSessions.delete(sessionId);
+          this.managedWorktreeRepoRoots.delete(sessionId);
         }
       }
       if (changed && prev) {
@@ -238,10 +282,18 @@ export class WorkspaceDomain {
       this.host.emit();
       return status;
     } catch (error) {
+      if (
+        this.host.isSessionDeleted(sessionId) ||
+        this.sessionWorkspaceReqSeq.get(sessionId) !== reqSeq ||
+        this.workspaceMutationEpoch !== epochAtStart
+      ) {
+        return null;
+      }
       if (error instanceof ApiError && error.status === 404) {
         this.sessionWorkspaces.delete(sessionId);
         this.sessionGitStatuses.delete(sessionId);
         this.managedWorktreeSessions.delete(sessionId);
+        this.managedWorktreeRepoRoots.delete(sessionId);
         this.bumpGitStatusRequestSeq(sessionId);
         this.host.emit();
         return null;
@@ -285,6 +337,7 @@ export class WorkspaceDomain {
     try {
       const status = await this.host.client.bindProjectWorkspace(projectId, { root_path: trimmed });
       this.workspaceMutationEpoch += 1;
+      this.bumpProjectWorkspaceReqSeq(projectId);
       this.projectWorkspaces.set(projectId, status);
       this.workspaceRevision += 1;
       this.host.emit();
@@ -303,6 +356,7 @@ export class WorkspaceDomain {
     try {
       await this.host.client.unbindProjectWorkspace(projectId);
       this.workspaceMutationEpoch += 1;
+      this.bumpProjectWorkspaceReqSeq(projectId);
       const latest = await this.refreshProjectWorkspace(projectId);
       if (!latest) {
         this.projectWorkspaces.set(projectId, {
@@ -338,9 +392,11 @@ export class WorkspaceDomain {
     try {
       const status = await this.host.client.bindSessionWorkspace(sessionId, { root_path: trimmed });
       this.workspaceMutationEpoch += 1;
+      this.bumpSessionWorkspaceReqSeq(sessionId);
       this.sessionWorkspaces.set(sessionId, status);
       this.sessionGitStatuses.delete(sessionId);
       this.managedWorktreeSessions.delete(sessionId);
+      this.managedWorktreeRepoRoots.delete(sessionId);
       this.bumpGitStatusRequestSeq(sessionId);
       this.workspaceRevision += 1;
       this.host.emit();
@@ -358,8 +414,10 @@ export class WorkspaceDomain {
     try {
       await this.host.client.unbindSessionWorkspace(sessionId);
       this.workspaceMutationEpoch += 1;
+      this.bumpSessionWorkspaceReqSeq(sessionId);
       this.sessionGitStatuses.delete(sessionId);
       this.managedWorktreeSessions.delete(sessionId);
+      this.managedWorktreeRepoRoots.delete(sessionId);
       this.bumpGitStatusRequestSeq(sessionId);
       await this.refreshSessionWorkspace(sessionId);
       this.workspaceRevision += 1;
@@ -392,16 +450,25 @@ export class WorkspaceDomain {
       ) {
         return null;
       }
-      this.sessionGitStatuses.set(sessionId, status);
-      if (status.managed_worktree) {
+      const recordedOrigin = this.managedWorktreeRepoRoots.get(sessionId);
+      const resolvedStatus =
+        status.managed_worktree &&
+        recordedOrigin &&
+        recordedOrigin.worktreePath === status.root_path &&
+        (!status.repo_root || status.repo_root === status.root_path)
+          ? { ...status, repo_root: recordedOrigin.repoRoot }
+          : status;
+      this.sessionGitStatuses.set(sessionId, resolvedStatus);
+      if (resolvedStatus.managed_worktree) {
         this.managedWorktreeSessions.add(sessionId);
       } else if (
         this.sessionWorkspaces.get(sessionId)?.blocking_reason !== 'dedicated_workspace_missing'
       ) {
         this.managedWorktreeSessions.delete(sessionId);
+        this.managedWorktreeRepoRoots.delete(sessionId);
       }
       this.host.emit();
-      return status;
+      return resolvedStatus;
     } catch (error) {
       if (
         this.host.isSessionDeleted(sessionId) ||
@@ -441,8 +508,17 @@ export class WorkspaceDomain {
       }
       this.workspaceMutationEpoch += 1;
       this.workspaceRevision += 1;
+      this.bumpSessionWorkspaceReqSeq(sessionId);
       this.bumpGitStatusRequestSeq(sessionId);
       this.managedWorktreeSessions.add(sessionId);
+      if (info.repo_root && info.repo_root !== info.path) {
+        this.managedWorktreeRepoRoots.set(sessionId, {
+          worktreePath: info.path,
+          repoRoot: info.repo_root,
+        });
+      } else {
+        this.managedWorktreeRepoRoots.delete(sessionId);
+      }
       this.sessionWorkspaces.set(sessionId, {
         session_id: sessionId,
         bound: true,
@@ -494,9 +570,11 @@ export class WorkspaceDomain {
       await this.host.worktreeClient.removeSessionWorktree(sessionId, options);
       this.workspaceMutationEpoch += 1;
       this.workspaceRevision += 1;
+      this.bumpSessionWorkspaceReqSeq(sessionId);
       this.bumpGitStatusRequestSeq(sessionId);
       this.sessionGitStatuses.delete(sessionId);
       this.managedWorktreeSessions.delete(sessionId);
+      this.managedWorktreeRepoRoots.delete(sessionId);
       await this.refreshSessionWorkspace(sessionId);
       this.host.emit();
       this.host.notify(

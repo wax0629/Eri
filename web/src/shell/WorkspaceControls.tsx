@@ -62,14 +62,13 @@ export interface WorkspaceCapsuleDescriptor {
 
 export function describeWorkspaceCapsule(params: {
   status?: WorkspaceStatus;
-  projectRootPath?: string;
   gitStatus?: GitStatus;
   sessionId?: string;
   knownManaged?: boolean;
   hasLiveSession?: boolean;
   hasProject: boolean;
 }): WorkspaceCapsuleDescriptor {
-  const { status, projectRootPath, gitStatus, sessionId, knownManaged, hasProject } = params;
+  const { status, gitStatus, sessionId, knownManaged, hasProject } = params;
   const base = {
     visible: true,
     tone: 'neutral' as const,
@@ -114,7 +113,7 @@ export function describeWorkspaceCapsule(params: {
     const clean = Boolean(gitStatus.clean);
     const fullPath = status.root_path || gitStatus.root_path;
     const repoCandidate =
-      projectRootPath || (gitStatus.repo_root && gitStatus.repo_root !== fullPath ? gitStatus.repo_root : '');
+      gitStatus.repo_root && gitStatus.repo_root !== fullPath ? gitStatus.repo_root : '';
     const repoName = getPathBasename(repoCandidate);
     const slugOfBranch = branchBadge.replace(/[^a-zA-Z0-9_-]+/g, '-');
     const showDistinctRepo = Boolean(repoName && repoName !== branchBadge && repoName !== slugOfBranch);
@@ -258,6 +257,8 @@ function InlineBanner({
 export interface WorkspacePopoverBodyProps {
   editScope: 'project' | 'session';
   editingPath: boolean;
+  bindingDrifted?: boolean;
+  onSyncLatestBinding?: () => void;
   onToggleEditingPath: (editing: boolean) => void;
   project?: Project;
   session?: Session;
@@ -284,6 +285,8 @@ export interface WorkspacePopoverBodyProps {
 export function WorkspacePopoverBody({
   editScope,
   editingPath,
+  bindingDrifted = false,
+  onSyncLatestBinding,
   onToggleEditingPath,
   project,
   session,
@@ -327,9 +330,10 @@ export function WorkspacePopoverBody({
     isManagedWorktreeActive || showManagedMissingSection || canCreateManagedWorktree;
 
   const canEditPath = !isManagedWorktreeActive && !showManagedMissingSection;
-  const showPathForm = canEditPath && (!hasExplicitBinding || isCurrentMissing || editingPath);
-  const showChangeToggle = canEditPath && hasExplicitBinding && !isCurrentMissing;
-  const showRecoveryUnbind = hasExplicitBinding && isCurrentMissing;
+  const showPathForm =
+    bindingDrifted || (canEditPath && (!hasExplicitBinding || isCurrentMissing || editingPath));
+  const showChangeToggle = !bindingDrifted && canEditPath && hasExplicitBinding && !isCurrentMissing;
+  const showRecoveryUnbind = !bindingDrifted && hasExplicitBinding && isCurrentMissing;
 
   const activeWorktreeBranch = formatWorktreeBranch(sessionGitStatus);
   const dirtyEntryCount = sessionGitStatus?.entries?.length ?? 0;
@@ -371,14 +375,15 @@ export function WorkspacePopoverBody({
         style={{ backgroundColor: 'var(--bg-panel)' }}
         data-testid="workspace-effective-summary"
       >
-        <div className="flex items-center justify-between gap-2 text-[11.5px]">
-          <span className="truncate min-w-0" style={{ color: 'var(--text-muted)' }}>
+        <div className="flex items-center justify-between gap-2 text-[11.5px] min-w-0">
+          <span className="truncate min-w-0 flex-1" style={{ color: 'var(--text-muted)' }}>
             {session ? session.title : `项目 · ${project?.name ?? ''}`}
           </span>
-          <div className="flex items-center gap-1.5 shrink-0">
+          <div className="flex items-center gap-1.5 shrink-0 max-w-[65%] min-w-0">
             <span
-              className="font-medium whitespace-nowrap"
+              className="font-medium truncate"
               style={{ color: effectiveSummary.isWarning ? 'var(--status-warning-text)' : 'var(--text-secondary)' }}
+              title={effectiveSummary.badge}
             >
               {effectiveSummary.badge}
             </span>
@@ -388,7 +393,7 @@ export function WorkspacePopoverBody({
                 data-testid="workspace-edit-path-toggle"
                 disabled={anyBusy}
                 onClick={() => onToggleEditingPath(!editingPath)}
-                className="eri-pressable inline-flex h-6 items-center rounded px-1.5 text-[11.5px] whitespace-nowrap text-[var(--text-muted)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+                className="eri-pressable inline-flex h-6 shrink-0 items-center rounded px-1.5 text-[11.5px] whitespace-nowrap text-[var(--text-muted)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
               >
                 {editingPath ? '收起' : '更改'}
               </button>
@@ -429,7 +434,29 @@ export function WorkspacePopoverBody({
                   : '绑定工作目录'}
           </label>
 
-          {isCurrentMissing && (
+          {bindingDrifted && (
+            <InlineBanner tone="warning" role="status" testId="workspace-binding-drift-warning">
+              <div className="flex items-center justify-between gap-2">
+                <span className="min-w-0 break-words">
+                  目录绑定状态已在后台更新，请确认最新状态后再保存。
+                </span>
+                {onSyncLatestBinding && (
+                  <button
+                    type="button"
+                    data-testid="workspace-sync-latest-btn"
+                    disabled={anyBusy}
+                    onClick={onSyncLatestBinding}
+                    className="eri-pressable inline-flex h-6 shrink-0 items-center rounded px-2 text-[11.5px] font-medium hover:bg-[var(--bg-hover)]"
+                    style={{ border: '1px solid var(--status-warning-border)' }}
+                  >
+                    同步状态
+                  </button>
+                )}
+              </div>
+            </InlineBanner>
+          )}
+
+          {isCurrentMissing && !bindingDrifted && (
             <InlineBanner tone="warning" role="status">
               <div className="flex items-start gap-1.5">
                 <AlertTriangle size={12} className="mt-0.5 shrink-0" />
@@ -449,14 +476,14 @@ export function WorkspacePopoverBody({
               value={pathDraft}
               onChange={(e) => onPathDraftChange(e.target.value)}
               placeholder="/Users/you/projects/demo"
-              disabled={anyBusy}
+              disabled={anyBusy || bindingDrifted}
               autoComplete="off"
               spellCheck={false}
               className="eri-search-input h-8 flex-1 min-w-0 rounded-md px-2.5 font-mono text-[12px] outline-none"
             />
             <button
               type="submit"
-              disabled={anyBusy || !pathDraft.trim()}
+              disabled={anyBusy || bindingDrifted || !pathDraft.trim()}
               className="eri-btn-primary inline-flex h-8 shrink-0 items-center justify-center rounded-md px-2.5 text-[12px] font-medium"
             >
               <span className="leading-none">
@@ -780,14 +807,8 @@ export function WorkspaceHeaderCapsule({
   ]);
 
   const activeGitStatus = gitStatusOverride ?? resolveSessionGit(activeSessionId, inspectRootPath);
-  const activeProjectRootPath = effectiveProjectId
-    ? (projectWorkspaces?.[effectiveProjectId]?.root_path ||
-      projects.find((p) => p.id === effectiveProjectId)?.workspaceStatus?.root_path ||
-      undefined)
-    : undefined;
   const desc = describeWorkspaceCapsule({
     status: effectiveStatus,
-    projectRootPath: activeProjectRootPath,
     gitStatus: activeGitStatus,
     sessionId: activeSessionId || undefined,
     knownManaged: Boolean(
@@ -810,6 +831,11 @@ export function WorkspaceHeaderCapsule({
       : rawSession;
 
   const [editingPath, setEditingPath] = useState(false);
+  const [lockedFormTarget, setLockedFormTarget] = useState<{
+    scope: 'project' | 'session';
+    targetId: string;
+  } | null>(null);
+  const [managedMissingRejected, setManagedMissingRejected] = useState(false);
   const [pathDraft, setPathDraft] = useState('');
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -817,6 +843,7 @@ export function WorkspaceHeaderCapsule({
   const [worktreeBusy, setWorktreeBusy] = useState(false);
   const [worktreeError, setWorktreeError] = useState<string | null>(null);
   const [worktreeDirtyConfirm, setWorktreeDirtyConfirm] = useState(false);
+  const restoreFocusToContentRef = useRef(false);
 
   const targetProjectStatus = targetProject
     ? (projectWorkspaces?.[targetProject.id] ?? targetProject.workspaceStatus)
@@ -828,7 +855,8 @@ export function WorkspaceHeaderCapsule({
     ? resolveSessionGit(targetSession.id, targetSessionStatus?.root_path ?? '')
     : undefined;
   const isTargetManagedMissing = Boolean(
-    targetSession &&
+    !managedMissingRejected &&
+      targetSession &&
       targetSessionStatus?.blocking_reason === 'dedicated_workspace_missing' &&
       (isManagedWorktreeSession?.(targetSession.id) ||
         isLikelyManagedWorktreePath(
@@ -848,15 +876,37 @@ export function WorkspaceHeaderCapsule({
       !isTargetManagedWorktreeActive &&
       !isTargetManagedMissing
   );
-  const editScope: 'project' | 'session' = isTargetManualDedicated
+  const derivedEditScope: 'project' | 'session' = isTargetManualDedicated
     ? 'session'
     : targetProject
       ? 'project'
       : 'session';
+  const derivedTargetId =
+    derivedEditScope === 'project' ? (targetProject?.id ?? '') : (targetSession?.id ?? '');
+  const editScope = lockedFormTarget?.scope ?? derivedEditScope;
+  const bindingDrifted = Boolean(
+    lockedFormTarget &&
+      (lockedFormTarget.scope !== derivedEditScope ||
+        lockedFormTarget.targetId !== derivedTargetId ||
+        isTargetManagedWorktreeActive ||
+        isTargetManagedMissing)
+  );
+
+  useEffect(() => {
+    if (
+      restoreFocusToContentRef.current &&
+      activeTarget &&
+      !isTargetManagedWorktreeActive &&
+      !isTargetManagedMissing
+    ) {
+      restoreFocusToContentRef.current = false;
+      contentRef.current?.focus();
+    }
+  }, [activeTarget, isTargetManagedWorktreeActive, isTargetManagedMissing]);
 
   const latestInitRef = useRef({
     target: activeTarget,
-    editScope,
+    editScope: derivedEditScope,
     session: targetSession,
     projectStatus: targetProjectStatus,
     sessionStatus: targetSessionStatus,
@@ -867,7 +917,7 @@ export function WorkspaceHeaderCapsule({
   });
   latestInitRef.current = {
     target: activeTarget,
-    editScope,
+    editScope: derivedEditScope,
     session: targetSession,
     projectStatus: targetProjectStatus,
     sessionStatus: targetSessionStatus,
@@ -890,6 +940,8 @@ export function WorkspaceHeaderCapsule({
     if (!latest.target) return;
 
     setEditingPath(false);
+    setLockedFormTarget(null);
+    setManagedMissingRejected(false);
     setError(null);
     setBusy(false);
     setWorktreeBranchDraft('');
@@ -967,12 +1019,33 @@ export function WorkspaceHeaderCapsule({
     setEditingPath(nextEditing);
     setError(null);
     if (nextEditing) {
+      setLockedFormTarget({ scope: derivedEditScope, targetId: derivedTargetId });
       setPathDraft(
-        editScope === 'project'
+        derivedEditScope === 'project'
           ? (targetProjectStatus?.bound ? targetProjectStatus.root_path : '')
           : (targetSessionStatus?.dedicated && targetSessionStatus?.bound ? targetSessionStatus.root_path : '')
       );
+    } else {
+      setLockedFormTarget(null);
     }
+  };
+
+  const handlePathDraftChange = (value: string) => {
+    if (!lockedFormTarget) {
+      setLockedFormTarget({ scope: derivedEditScope, targetId: derivedTargetId });
+    }
+    setPathDraft(value);
+  };
+
+  const handleSyncLatestBinding = () => {
+    setLockedFormTarget(null);
+    setEditingPath(false);
+    setError(null);
+    setPathDraft(
+      derivedEditScope === 'project'
+        ? (targetProjectStatus?.bound ? targetProjectStatus.root_path : '')
+        : (targetSessionStatus?.dedicated && targetSessionStatus?.bound ? targetSessionStatus.root_path : '')
+    );
   };
 
   const handleCreateWorktree = async () => {
@@ -1024,6 +1097,13 @@ export function WorkspaceHeaderCapsule({
             return;
           }
           setWorktreeDirtyConfirm(false);
+          if (res.code === 'worktree_not_managed') {
+            setManagedMissingRejected(true);
+            setLockedFormTarget(null);
+            setWorktreeError(null);
+            setError(res.error ?? '当前目录并非系统托管 Worktree，请重新绑定或解绑恢复。');
+            return;
+          }
           setWorktreeError(res.error ?? '移除托管 Worktree 失败');
           return;
         }
@@ -1035,9 +1115,11 @@ export function WorkspaceHeaderCapsule({
         if (popoverSessionTokenRef.current !== opToken) return;
         notify(force ? '已强制移除托管 Worktree 并恢复默认目录' : '已移除托管 Worktree 并恢复默认目录');
       }
+      restoreFocusToContentRef.current = true;
       setWorktreeDirtyConfirm(false);
       setWorktreeBranchDraft('');
       setEditingPath(false);
+      setLockedFormTarget(null);
     } catch (err) {
       if (popoverSessionTokenRef.current !== opToken) return;
       if (isWorktreeErrorCode(err, 'worktree_dirty')) {
@@ -1046,6 +1128,13 @@ export function WorkspaceHeaderCapsule({
       }
       setWorktreeDirtyConfirm(false);
       const msg = formatWorktreeError(err, '移除托管 Worktree 失败');
+      if (isWorktreeErrorCode(err, 'worktree_not_managed')) {
+        setManagedMissingRejected(true);
+        setLockedFormTarget(null);
+        setWorktreeError(null);
+        setError(msg);
+        return;
+      }
       setWorktreeError(msg);
       notify(msg);
     } finally {
@@ -1055,17 +1144,19 @@ export function WorkspaceHeaderCapsule({
 
   const handleSubmitBind = async () => {
     const trimmed = pathDraft.trim();
-    if (!trimmed || busy || worktreeBusy) return;
+    if (!trimmed || busy || worktreeBusy || bindingDrifted) return;
     const opToken = popoverSessionTokenRef.current;
-    const targetScope = editScope;
+    const targetScope = lockedFormTarget?.scope ?? derivedEditScope;
+    const targetId = lockedFormTarget?.targetId ?? derivedTargetId;
+    if (!targetId) return;
     setBusy(true);
     setError(null);
     try {
       const res =
-        targetScope === 'project' && targetProject && bindProjectWorkspace
-          ? await bindProjectWorkspace(targetProject.id, trimmed)
-          : targetScope === 'session' && targetSession && bindSessionWorkspace
-            ? await bindSessionWorkspace(targetSession.id, trimmed)
+        targetScope === 'project' && bindProjectWorkspace
+          ? await bindProjectWorkspace(targetId, trimmed)
+          : targetScope === 'session' && bindSessionWorkspace
+            ? await bindSessionWorkspace(targetId, trimmed)
             : null;
       if (!res || popoverSessionTokenRef.current !== opToken) return;
       if (res.error) {
@@ -1079,17 +1170,19 @@ export function WorkspaceHeaderCapsule({
   };
 
   const handleUnbind = async () => {
-    if (busy || worktreeBusy) return;
+    if (busy || worktreeBusy || bindingDrifted) return;
     const opToken = popoverSessionTokenRef.current;
-    const targetScope = editScope;
+    const targetScope = lockedFormTarget?.scope ?? derivedEditScope;
+    const targetId = lockedFormTarget?.targetId ?? derivedTargetId;
+    if (!targetId) return;
     setBusy(true);
     setError(null);
     try {
       const res =
-        targetScope === 'project' && targetProject && unbindProjectWorkspace
-          ? await unbindProjectWorkspace(targetProject.id)
-          : targetScope === 'session' && targetSession && unbindSessionWorkspace
-            ? await unbindSessionWorkspace(targetSession.id)
+        targetScope === 'project' && unbindProjectWorkspace
+          ? await unbindProjectWorkspace(targetId)
+          : targetScope === 'session' && unbindSessionWorkspace
+            ? await unbindSessionWorkspace(targetId)
             : null;
       if (!res || popoverSessionTokenRef.current !== opToken) return;
       if (!res.ok && res.error) {
@@ -1101,6 +1194,7 @@ export function WorkspaceHeaderCapsule({
         setWorktreeError(null);
       }
       setEditingPath(false);
+      setLockedFormTarget(null);
       setPathDraft('');
     } finally {
       if (popoverSessionTokenRef.current === opToken) setBusy(false);
@@ -1206,6 +1300,8 @@ export function WorkspaceHeaderCapsule({
           <WorkspacePopoverBody
             editScope={editScope}
             editingPath={editingPath}
+            bindingDrifted={bindingDrifted}
+            onSyncLatestBinding={handleSyncLatestBinding}
             onToggleEditingPath={handleToggleEditingPath}
             project={targetProject}
             session={targetSession}
@@ -1222,7 +1318,7 @@ export function WorkspaceHeaderCapsule({
             onRemoveWorktree={(force) => void handleRemoveWorktree(Boolean(force))}
             onCancelWorktreeForce={() => setWorktreeDirtyConfirm(false)}
             pathDraft={pathDraft}
-            onPathDraftChange={setPathDraft}
+            onPathDraftChange={handlePathDraftChange}
             busy={busy}
             error={error}
             onSubmitBind={() => void handleSubmitBind()}
