@@ -38,7 +38,7 @@ var (
 	ErrDedicatedWorkspaceMissing = fmt.Errorf("%w: dedicated workspace missing", ErrWorkspaceMissing)
 )
 
-var bashToolSchema = []byte(`{"type":"object","properties":{"command":{"type":"string","description":"Shell command to execute in the session working directory."},"cwd":{"type":"string","description":"Optional working directory override (relative to the session working directory, absolute, or ~/ path)."},"foreground_timeout_ms":{"type":"integer","minimum":1,"description":"Optional maximum milliseconds to wait in the foreground before auto-backgrounding the running command (independent of overall timeout_ms)."},"timeout_ms":{"type":"integer","minimum":1,"description":"Optional maximum total execution time in milliseconds before terminating the process group (no default limit when daemon is true)."},"daemon":{"type":"boolean","description":"Set true for long-lived preview or dev server commands that should stay running across Run completion or abort until explicitly stopped or the session is archived."}},"required":["command"],"additionalProperties":false}`)
+var bashToolSchema = []byte(`{"type":"object","properties":{"command":{"type":"string","description":"Shell command to execute in the session working directory."},"description":{"type":"string","description":"Optional short 3-10 word summary of what this command does for UI display (e.g. 'Run web lint and unit tests')."},"cwd":{"type":"string","description":"Optional working directory override (relative to the session working directory, absolute, or ~/ path)."},"foreground_timeout_ms":{"type":"integer","minimum":1,"description":"Optional maximum milliseconds to wait in the foreground before auto-backgrounding the running command (independent of overall timeout_ms)."},"timeout_ms":{"type":"integer","minimum":1,"description":"Optional maximum total execution time in milliseconds before terminating the process group (no default limit when daemon is true)."},"daemon":{"type":"boolean","description":"Set true for long-lived preview or dev server commands that should stay running across Run completion or abort until explicitly stopped or the session is archived."}},"required":["command"],"additionalProperties":false}`)
 
 // RunBashRequest describes a shell command execution scoped to a session, run, and action.
 type RunBashRequest struct {
@@ -108,6 +108,7 @@ func (t *BashTool) SideEffect() core.SideEffect { return core.SideEffectMutating
 
 type bashInput struct {
 	Command             string `json:"command"`
+	Description         string `json:"description,omitempty"`
 	Cwd                 string `json:"cwd,omitempty"`
 	ForegroundTimeoutMs *int   `json:"foreground_timeout_ms,omitempty"`
 	TimeoutMs           *int   `json:"timeout_ms,omitempty"`
@@ -124,6 +125,9 @@ func parseBashInput(raw json.RawMessage) (bashInput, string, error) {
 	}
 	if strings.TrimSpace(in.Command) == "" {
 		return bashInput{}, "", fmt.Errorf("%w: command is required", ErrInvalidCommand)
+	}
+	if strings.ContainsRune(in.Description, 0) {
+		return bashInput{}, "", fmt.Errorf("%w: description must not contain NUL bytes", ErrInvalidCommand)
 	}
 	if in.Cwd != "" {
 		for _, r := range in.Cwd {
