@@ -1,29 +1,188 @@
-import { memo, useMemo, useState, type ReactNode } from 'react';
-import {
-  AlertTriangle,
-  Check,
-  ChevronRight,
-  Clock,
-  Loader2,
-  ShieldAlert,
-} from 'lucide-react';
+import { memo, useCallback, useMemo, useState, type ReactNode } from 'react';
+import { AlertTriangle, ChevronRight, ExternalLink } from 'lucide-react';
 import {
   useWorkbench,
   type ActionItem,
   type PackDefinition,
   type PackId,
-  type ReadActionMeta,
   type Session,
   type ThemeMode,
 } from '../../types/eri';
 import { ThinkingMarkdown } from './MarkdownContent';
-import { ExecActionCard } from './ExecActionCard';
-import { WebActionCard } from './WebActionCard';
-import { isWebUrlOrCanonicalTarget } from '../workbench/adapters';
+import {
+  formatReadRangeInline,
+  formatReadSegmentSummary,
+  formatSyntheticNoteLabel,
+  isWebAction,
+  summarizeActionRow,
+  type DisclosureTone,
+} from './actionSummary';
+import {
+  ExecDisclosureDetail,
+  ExecInlineControls,
+  GenericDisclosureDetail,
+  getWebQuickOpenHref,
+  useLiveExecTask,
+  WebDisclosureDetail,
+} from './DisclosureDetails';
 
-/* ============================================================================
- * 1. 可折叠思考过程（安静无边框单行披露：已思考 2.4 秒）
- * ============================================================================ */
+export { isWebAction } from './actionSummary';
+
+function statusDotColor(tone: DisclosureTone): string {
+  switch (tone) {
+    case 'running':
+      return 'var(--accent-primary)';
+    case 'success':
+      return 'var(--status-success-text)';
+    case 'danger':
+      return 'var(--status-danger-text)';
+    default:
+      return 'var(--text-muted)';
+  }
+}
+
+export interface DisclosureRowProps {
+  expanded: boolean;
+  onToggle: () => void;
+  tone?: DisclosureTone;
+  showDot?: boolean;
+  label: string;
+  detail?: string;
+  monoDetail?: string;
+  suffix?: string;
+  dangerSuffix?: string;
+  diff?: { added: number; removed: number };
+  title?: string;
+  trailing?: ReactNode;
+  muted?: boolean;
+  compact?: boolean;
+  children?: ReactNode;
+}
+
+export function DisclosureRow({
+  expanded,
+  onToggle,
+  tone = 'neutral',
+  showDot = true,
+  label,
+  detail,
+  monoDetail,
+  suffix,
+  dangerSuffix,
+  diff,
+  title,
+  trailing,
+  muted = false,
+  compact = false,
+  children,
+}: DisclosureRowProps) {
+  const isDanger = tone === 'danger';
+  const isRunning = tone === 'running';
+  const triggerClass = muted
+    ? 'eri-disclosure-trigger-muted'
+    : 'eri-disclosure-trigger';
+
+  return (
+    <div className="min-w-0">
+      <div className="flex min-w-0 items-center justify-between gap-2 py-0.5">
+        <button
+          type="button"
+          onClick={onToggle}
+          aria-expanded={expanded}
+          title={title}
+          className={`${triggerClass} group flex min-w-0 flex-1 items-center gap-1.5 rounded py-0.5 text-left ${
+            compact ? 'text-[12.5px]' : 'text-[13.5px]'
+          } focus:outline-none focus-visible:ring-1 focus-visible:ring-[var(--border-focus)]`}
+        >
+          <ChevronRight
+            size={compact ? 12 : 14}
+            className="eri-chevron shrink-0 opacity-70 group-hover:opacity-100"
+            style={{ transform: expanded ? 'rotate(90deg)' : 'rotate(0deg)' }}
+          />
+
+          {showDot && (
+            <span
+              aria-hidden="true"
+              className={`h-1.5 w-1.5 shrink-0 rounded-full ${isRunning ? 'eri-pulse' : ''}`}
+              style={{ backgroundColor: statusDotColor(tone) }}
+            />
+          )}
+
+          <span className="flex min-w-0 items-baseline gap-1.5">
+            <span
+              className={monoDetail || detail ? 'shrink-0 whitespace-nowrap' : 'min-w-0 truncate'}
+              style={isDanger ? { color: 'var(--status-danger-text)' } : undefined}
+            >
+              {label}
+            </span>
+
+            {detail && (
+              <span
+                className="min-w-0 truncate text-[13px]"
+                style={{ color: 'var(--text-primary)' }}
+              >
+                {detail}
+              </span>
+            )}
+
+            {monoDetail && (
+              <span
+                className="min-w-0 truncate font-mono text-[12.5px]"
+                style={{ color: 'var(--text-muted)' }}
+              >
+                {monoDetail}
+              </span>
+            )}
+
+            {dangerSuffix && (
+              <span
+                className="shrink-0 whitespace-nowrap text-[12px] tabular-nums"
+                style={{ color: 'var(--status-danger-text)' }}
+              >
+                · {dangerSuffix}
+              </span>
+            )}
+
+            {diff && (
+              <span className="shrink-0 font-mono text-[12px] tabular-nums">
+                <span style={{ color: 'var(--diff-add-text)' }}>+{diff.added}</span>
+                {diff.removed > 0 && (
+                  <span className="ml-1" style={{ color: 'var(--diff-del-text)' }}>
+                    -{diff.removed}
+                  </span>
+                )}
+              </span>
+            )}
+
+            {suffix && (
+              <span
+                className="shrink-0 whitespace-nowrap text-[12px] tabular-nums"
+                style={{ color: 'var(--text-muted)' }}
+              >
+                · {suffix}
+              </span>
+            )}
+          </span>
+        </button>
+
+        {trailing}
+      </div>
+
+      {expanded && children && (
+        <div
+          className="eri-disclosure-enter mt-1.5 ml-[6px] pl-3.5 py-0.5"
+          style={{
+            borderLeft: `1px solid ${
+              isDanger ? 'var(--status-danger-border)' : 'var(--border-default)'
+            }`,
+          }}
+        >
+          {children}
+        </div>
+      )}
+    </div>
+  );
+}
 
 interface ThinkingBlockProps {
   durationSec?: number;
@@ -47,63 +206,60 @@ export const ThinkingBlock = memo(function ThinkingBlock({
       : '思考过程';
 
   return (
-    <div>
-      <button
-        type="button"
-        onClick={() => setExpanded((v) => !v)}
-        aria-expanded={expanded}
-        className="eri-disclosure-trigger-muted inline-flex items-center gap-1.5 rounded py-0.5 text-[13px] focus:outline-none focus-visible:ring-1 focus-visible:ring-[var(--border-focus)]"
-      >
-        <ChevronRight
-          size={14}
-          className="eri-chevron"
-          style={{
-            transform: expanded ? 'rotate(90deg)' : 'rotate(0deg)',
-          }}
-        />
-        {isStreaming && (
-          <span
-            className="h-1.5 w-1.5 rounded-full eri-pulse"
-            style={{ backgroundColor: 'var(--accent-primary)' }}
-          />
-        )}
-        <span className="tabular-nums">{label}</span>
-      </button>
+    <DisclosureRow
+      expanded={expanded}
+      onToggle={() => setExpanded((v) => !v)}
+      tone={isStreaming ? 'running' : 'muted'}
+      showDot={isStreaming}
+      label={label}
+      muted
+      compact
+    >
+      <div style={{ color: 'var(--text-secondary)' }}>
+        <ThinkingMarkdown content={content} />
+      </div>
+    </DisclosureRow>
+  );
+});
 
-      {expanded && (
+export const SyntheticNoteRow = memo(function SyntheticNoteRow({
+  source,
+  content,
+}: {
+  source?: string;
+  content: string;
+}) {
+  const [expanded, setExpanded] = useState(false);
+
+  // Wrapped in its own isolated div without any Fork button (W5).
+  return (
+    <div
+      data-synthetic-note="true"
+      data-synthetic-source={source || 'internal'}
+      className="min-w-0"
+    >
+      <DisclosureRow
+        expanded={expanded}
+        onToggle={() => setExpanded((v) => !v)}
+        showDot={false}
+        label={formatSyntheticNoteLabel(source)}
+        muted
+        compact
+      >
         <div
-          className="eri-disclosure-enter mt-1.5 ml-1.5 pl-3.5 py-0.5"
-          style={{
-            borderLeft: '1px solid var(--border-default)',
-            color: 'var(--text-secondary)',
-          }}
+          className="whitespace-pre-wrap break-words text-[12.5px] leading-[1.65]"
+          style={{ color: 'var(--text-secondary)' }}
         >
-          <ThinkingMarkdown content={content} />
+          {content}
         </div>
-      )}
+      </DisclosureRow>
     </div>
   );
 });
 
-/* ============================================================================
- * 2. 连续只读工具自动折叠组（如：已读取 2 个文件，搜索 1 处符号）
- * ============================================================================ */
-
 export type GroupedActionEntry =
   | { kind: 'read_only_group'; items: ActionItem[] }
   | { kind: 'single'; item: ActionItem };
-
-export function isWebAction(action: ActionItem): boolean {
-  if (action.webMeta) return true;
-  if (action.toolName === 'search') return true;
-  if (action.toolName === 'read') {
-    const argPath =
-      typeof action.argsJson?.path === 'string' ? action.argsJson.path.trim() : '';
-    const rawTarget = argPath || action.targetPath || '';
-    return isWebUrlOrCanonicalTarget(rawTarget);
-  }
-  return false;
-}
 
 export function groupConsecutiveActions(actions: ActionItem[]): GroupedActionEntry[] {
   const result: GroupedActionEntry[] = [];
@@ -119,10 +275,10 @@ export function groupConsecutiveActions(actions: ActionItem[]): GroupedActionEnt
   };
 
   for (const act of actions) {
-    const isDedicatedCard =
+    const isStandalone =
       act.toolName === 'bash' || act.toolName === 'task' || isWebAction(act);
     if (
-      !isDedicatedCard &&
+      !isStandalone &&
       act.category === 'read_only' &&
       act.state === 'ACCEPTED' &&
       !act.isError
@@ -175,512 +331,263 @@ function summarizeReadOnlyGroup(items: ActionItem[]): {
   };
 }
 
-function formatReadRangeInline(meta?: ReadActionMeta): string {
-  if (!meta) return '';
-  if (meta.isBinary) return '二进制';
-  if (meta.totalLines === 0 && !meta.truncated) return '空文件';
-  if (meta.startLine && meta.endLine) {
-    if (meta.totalLines && meta.totalLines > meta.endLine) {
-      return `L${meta.startLine}–${meta.endLine} / ${meta.totalLines}`;
-    }
-    return `L${meta.startLine}–${meta.endLine}`;
-  }
-  return '';
-}
-
-function formatReadSegmentSummary(meta: ReadActionMeta): string {
-  const parts: string[] = [];
-  if (meta.isBinary) {
-    parts.push('二进制文件');
-  } else if (meta.totalLines === 0 && !meta.truncated) {
-    parts.push('空文件（0 行）');
-  } else if (meta.startLine && meta.endLine) {
-    parts.push(
-      meta.totalLines
-        ? `第 ${meta.startLine}–${meta.endLine} 行 · 共 ${meta.totalLines} 行`
-        : `第 ${meta.startLine}–${meta.endLine} 行`
-    );
-  }
-  if (meta.wrappedLongLines) {
-    parts.push('超长行已按字节分段');
-  }
-  if (meta.truncated) {
-    parts.push(meta.nextOffset ? `已截断（下一页从第 ${meta.nextOffset} 行起）` : '已截断');
-  }
-  if (meta.totalBytes !== undefined && meta.totalBytes > 0) {
-    parts.push(
-      meta.totalBytes >= 1024
-        ? `${(meta.totalBytes / 1024).toFixed(1)} KiB`
-        : `${meta.totalBytes} B`
-    );
-  }
-  return parts.join(' · ');
-}
-
-export const ReadOnlyActionGroup = memo(function ReadOnlyActionGroup({ items }: { items: ActionItem[] }) {
+export const ReadOnlyActionGroup = memo(function ReadOnlyActionGroup({
+  items,
+}: {
+  items: ActionItem[];
+}) {
   const [expanded, setExpanded] = useState(false);
   const { headline, totalDurationMs } = summarizeReadOnlyGroup(items);
 
   return (
-    <div>
-      <button
-        type="button"
-        onClick={() => setExpanded((v) => !v)}
-        aria-expanded={expanded}
-        className="eri-disclosure-trigger group inline-flex items-center gap-1.5 py-0.5 text-left text-[13.5px]"
-      >
-        <ChevronRight
-          size={14}
-          className="eri-chevron shrink-0 opacity-70 group-hover:opacity-100"
-          style={{
-            transform: expanded ? 'rotate(90deg)' : 'rotate(0deg)',
-          }}
-        />
-        <span>{headline}</span>
-        {totalDurationMs > 0 && (
-          <span
-            className="font-mono text-[12px] tabular-nums opacity-0 transition-opacity group-hover:opacity-100"
-            style={{ color: 'var(--text-muted)' }}
-          >
-            {totalDurationMs}ms
-          </span>
-        )}
-      </button>
-
-      {expanded && (
-        <div
-          className="eri-disclosure-enter mt-1.5 ml-1.5 pl-3.5 space-y-1.5 py-0.5"
-          style={{ borderLeft: '1px solid var(--border-subtle)' }}
-        >
-          {items.map((act) => {
-            const rangeText = formatReadRangeInline(act.readMeta);
-            const segmentText = act.readMeta ? formatReadSegmentSummary(act.readMeta) : '';
-            return (
-              <div key={act.id} className="text-[13px] leading-[1.55]">
-                <div className="flex items-baseline justify-between gap-3">
-                  <div className="flex items-baseline gap-2 min-w-0">
-                    <span
-                      className="font-mono text-[12.5px] truncate"
-                      style={{ color: 'var(--text-secondary)' }}
-                      title={act.readMeta?.path || act.targetPath || act.title}
-                    >
-                      {act.readMeta?.path || act.targetPath || act.title}
-                    </span>
-                    {rangeText && (
-                      <span
-                        className="shrink-0 font-mono text-[11.5px] tabular-nums"
-                        style={{ color: 'var(--text-muted)' }}
-                      >
-                        {rangeText}
-                      </span>
-                    )}
-                  </div>
-                  {act.durationMs !== undefined && (
+    <DisclosureRow
+      expanded={expanded}
+      onToggle={() => setExpanded((v) => !v)}
+      tone="success"
+      label={headline}
+      suffix={totalDurationMs > 0 ? `${totalDurationMs}ms` : undefined}
+    >
+      <div className="space-y-1.5">
+        {items.map((act) => {
+          const rangeText = formatReadRangeInline(act.readMeta);
+          const segmentText = act.readMeta ? formatReadSegmentSummary(act.readMeta) : '';
+          return (
+            <div key={act.id} className="text-[13px] leading-[1.55]">
+              <div className="flex items-baseline justify-between gap-3">
+                <div className="flex min-w-0 items-baseline gap-2">
+                  <span
+                    className="truncate font-mono text-[12.5px]"
+                    style={{ color: 'var(--text-secondary)' }}
+                    title={act.readMeta?.path || act.targetPath || act.title}
+                  >
+                    {act.readMeta?.path || act.targetPath || act.title}
+                  </span>
+                  {rangeText && (
                     <span
                       className="shrink-0 font-mono text-[11.5px] tabular-nums"
                       style={{ color: 'var(--text-muted)' }}
                     >
-                      {act.durationMs}ms
+                      {rangeText}
                     </span>
                   )}
                 </div>
-                {segmentText ? (
-                  <div className="text-[12px]" style={{ color: 'var(--text-muted)' }}>
-                    {segmentText}
-                  </div>
-                ) : (
-                  act.outputPreview && (
-                    <div
-                      className="truncate font-mono text-[12px]"
-                      style={{ color: 'var(--text-muted)' }}
-                      title={act.outputPreview}
-                    >
-                      {act.outputPreview}
-                    </div>
-                  )
+                {act.durationMs !== undefined && (
+                  <span
+                    className="shrink-0 font-mono text-[11.5px] tabular-nums"
+                    style={{ color: 'var(--text-muted)' }}
+                  >
+                    {act.durationMs}ms
+                  </span>
                 )}
               </div>
-            );
-          })}
-        </div>
-      )}
-    </div>
+              {segmentText ? (
+                <div className="text-[12px]" style={{ color: 'var(--text-muted)' }}>
+                  {segmentText}
+                </div>
+              ) : (
+                act.outputPreview && (
+                  <div
+                    className="truncate font-mono text-[12px]"
+                    style={{ color: 'var(--text-muted)' }}
+                    title={act.outputPreview}
+                  >
+                    {act.outputPreview}
+                  </div>
+                )
+              )}
+            </div>
+          );
+        })}
+      </div>
+    </DisclosureRow>
   );
 });
 
-/* ============================================================================
- * 3. 工具动作展示（5 态语义化精简呈现 + message-renderer 插槽无耦合回退）
- *    - 普通完成 / 运行中 / 等待中 / 策略拦截：安静无边框单行披露，点击可展开细节
- *    - UNKNOWN（进程中断待核对）：唯一的独立提示块，统一 1px 警示细线 + 极淡底色（无嵌套子卡片）
- * ============================================================================ */
-
-function formatQuietActionLabel(action: ActionItem): string {
-  const path = action.readMeta?.path || action.targetPath || '';
-  const baseName = path ? path.split('/').pop() || path : '';
-
-  if (action.state === 'BLOCKED') {
-    const target = path || action.title;
-    const isWrite = action.toolName === 'write' || action.toolName === 'edit';
-    return isWrite
-      ? `PolicyHook 已拦截越界写入 · ${target}`
-      : `PolicyHook 已拦截 · ${target}`;
-  }
-  if (action.state === 'running') {
-    if (action.toolName === 'read' || action.toolName === 'read_file') {
-      return baseName ? `正在读取 ${baseName}` : '正在读取文件';
-    }
-    if (action.toolName === 'write') {
-      return baseName ? `正在写入 ${baseName}` : '正在写入文件';
-    }
-    if (action.toolName === 'edit') {
-      return baseName ? `正在修改 ${baseName}` : '正在修改文件';
-    }
-    return `正在执行：${action.title}`;
-  }
-  if (action.state === 'pending') {
-    return `等待执行：${action.title}`;
-  }
-
-  if (action.isError) {
-    if (action.toolName === 'read' || action.toolName === 'read_file') {
-      return baseName ? `读取失败 · ${baseName}` : '读取失败';
-    }
-    if (action.toolName === 'write') {
-      return baseName ? `写入失败 · ${baseName}` : '写入失败';
-    }
-    if (action.toolName === 'edit') {
-      return baseName ? `修改失败 · ${baseName}` : '修改失败';
-    }
-    return `执行失败 · ${action.title}`;
-  }
-
-  if (action.toolName === 'write' && baseName) {
-    return `已写入 ${baseName}`;
-  }
-  if (action.toolName === 'edit' && baseName) {
-    return `已修改 ${baseName}`;
-  }
-  if ((action.toolName === 'read' || action.toolName === 'read_file') && baseName) {
-    return `已读取 ${baseName}`;
-  }
-  return action.title;
-}
-
-const GenericActionCardInner = memo(function GenericActionCardInner({
+// Reserved Wave 4A dispatch point for crash-orphaned side-effect verification (#7 U4).
+export const UnknownActionCard = memo(function UnknownActionCard({
   action,
   theme = 'light',
 }: {
   action: ActionItem;
   theme?: ThemeMode;
 }) {
-  const [expanded, setExpanded] = useState<boolean>(false);
-  const [showUnknownArgs, setShowUnknownArgs] = useState<boolean>(false);
+  const [showArgs, setShowArgs] = useState(false);
   const argsJson = action.argsJson ?? {};
+  const command =
+    typeof argsJson.command === 'string'
+      ? argsJson.command
+      : typeof argsJson.cmd === 'string'
+        ? argsJson.cmd
+        : action.targetPath || action.argsSummary || action.title;
 
-  /*
-   * UNKNOWN：唯一需要独立区块的状态（#7 U4 + #116 只读待核对）。
-   * 统一 1px 警示细线 + 极淡矿物铜色底（禁止 >1px 彩色左边条），
-   * 命令行保持单行横向滚动、不折断路径；Slice 2 核对写路由落地前只读呈现，不伪造本地状态改写。
-   */
-  if (action.state === 'UNKNOWN') {
-    const command =
-      typeof argsJson.command === 'string'
-        ? argsJson.command
-        : typeof argsJson.cmd === 'string'
-          ? argsJson.cmd
-          : action.targetPath || action.argsSummary || action.title;
-
-    return (
-      <div
-        className="my-3 flex items-start gap-2.5 rounded-xl px-4 py-3.5"
-        style={{
-          backgroundColor:
-            theme === 'dark'
-              ? 'rgba(201, 151, 87, 0.06)'
-              : 'rgba(154, 107, 47, 0.04)',
-          border: '1px solid var(--status-warning-border)',
-        }}
-        data-action-id={action.id}
-        data-action-state="UNKNOWN"
-      >
-        <AlertTriangle
-          size={15}
-          className="mt-[3px] shrink-0"
-          style={{ color: 'var(--status-warning-text)' }}
-        />
-
-        <div className="min-w-0 flex-1 space-y-2.5">
-          <div className="space-y-1">
-            <div
-              className="text-[13.5px] font-semibold"
-              style={{ color: 'var(--text-primary)' }}
-            >
-              执行中断（UNKNOWN）· {action.title}
-            </div>
-            <p
-              className="text-[13px] leading-[1.65]"
-              style={{ color: 'var(--text-secondary)' }}
-            >
-              {action.recoveryHint ??
-                '进程在 side_effect 操作执行期间中断，SQLite WAL 尚未收到完成回执；系统不会自动重跑，请先核对实际状态。'}
-            </p>
-          </div>
-
-          {/* 命令行保持单行，窄栏时横向滚动，绝不在路径中间断行 */}
-          <div className="space-y-0.5">
-            <div className="text-[12px]" style={{ color: 'var(--text-muted)' }}>
-              side_effect · SQLite WAL 已预记日志
-            </div>
-            <div
-              className="overflow-x-auto whitespace-nowrap font-mono text-[12.5px] leading-[1.7]"
-              style={{ color: 'var(--text-primary)' }}
-            >
-              {command}
-            </div>
-          </div>
-
-          <div className="flex flex-wrap items-center justify-between gap-x-3 gap-y-2 pt-0.5">
-            <span
-              className="text-[12px]"
-              style={{ color: 'var(--status-warning-text)' }}
-            >
-              只读待核对 · 请先确认本机文件与命令执行结果（核对接口将在 Slice 2 上线，不伪造本地状态）
-            </span>
-
-            <button
-              type="button"
-              onClick={() => setShowUnknownArgs((v) => !v)}
-              aria-expanded={showUnknownArgs}
-              className="eri-disclosure-trigger-muted inline-flex items-center gap-1 text-[12px]"
-            >
-              <ChevronRight
-                size={12}
-                className="eri-chevron"
-                style={{
-                  transform: showUnknownArgs ? 'rotate(90deg)' : 'rotate(0deg)',
-                }}
-              />
-              <span>查看 JSON 参数</span>
-            </button>
-          </div>
-
-          {showUnknownArgs && (
-            <pre
-              className="eri-disclosure-enter m-0 overflow-x-auto pt-2.5 font-mono text-[12px] leading-[1.55]"
-              style={{
-                borderTop: '1px solid var(--status-warning-border)',
-                color: 'var(--text-secondary)',
-              }}
-            >
-              {JSON.stringify(argsJson, null, 2)}
-            </pre>
-          )}
-        </div>
-      </div>
-    );
-  }
-
-  /* 其余 4 态（ACCEPTED / BLOCKED / running / pending）：安静无边框单行披露 */
-  const isBlocked = action.state === 'BLOCKED';
-  const isError = Boolean(action.isError);
-  const isRunning = action.state === 'running';
-  const isPending = action.state === 'pending';
-  const readRangeInline = !isError ? formatReadRangeInline(action.readMeta) : '';
-  const readSummaryText =
-    action.readMeta && !isError ? formatReadSegmentSummary(action.readMeta) : '';
-
-  let stateIcon: ReactNode;
-  if (isBlocked) {
-    stateIcon = (
-      <ShieldAlert
-        size={14}
-        className="shrink-0"
-        style={{ color: 'var(--status-danger-text)' }}
-      />
-    );
-  } else if (isError) {
-    stateIcon = (
+  return (
+    <div
+      className="my-3 flex w-full min-w-0 items-start gap-2.5 rounded-xl px-4 py-3.5"
+      style={{
+        backgroundColor:
+          theme === 'dark' ? 'rgba(201, 151, 87, 0.06)' : 'rgba(154, 107, 47, 0.04)',
+        border: '1px solid var(--status-warning-border)',
+      }}
+      data-action-id={action.id}
+      data-action-state="UNKNOWN"
+    >
       <AlertTriangle
-        size={14}
-        className="shrink-0"
+        size={16}
+        className="mt-0.5 shrink-0"
         style={{ color: 'var(--status-warning-text)' }}
       />
-    );
-  } else if (isRunning) {
-    stateIcon = (
-      <Loader2
-        size={14}
-        className="shrink-0 animate-spin"
-        style={{ color: 'var(--accent-primary)' }}
-      />
-    );
-  } else if (isPending) {
-    stateIcon = (
-      <Clock size={14} className="shrink-0" style={{ color: 'var(--text-muted)' }} />
-    );
-  } else {
-    stateIcon = (
-      <Check
-        size={14}
-        className="shrink-0"
-        style={{ color: 'var(--status-success-text)' }}
-      />
-    );
-  }
+
+      <div className="min-w-0 flex-1 space-y-2.5">
+        <div className="space-y-1">
+          <div className="text-[13.5px] font-semibold" style={{ color: 'var(--text-primary)' }}>
+            执行中断（UNKNOWN）· {action.title}
+          </div>
+          <p className="text-[13px] leading-[1.65]" style={{ color: 'var(--text-secondary)' }}>
+            {action.recoveryHint ??
+              '进程在 side_effect 操作执行期间中断，SQLite WAL 尚未收到完成回执；系统不会自动重跑，请先核对实际状态。'}
+          </p>
+        </div>
+
+        <div className="space-y-0.5">
+          <div className="text-[12px]" style={{ color: 'var(--text-muted)' }}>
+            side_effect · SQLite WAL 已预记日志
+          </div>
+          <div
+            className="overflow-x-auto whitespace-nowrap font-mono text-[12.5px] leading-[1.7]"
+            style={{ color: 'var(--text-primary)' }}
+          >
+            {command}
+          </div>
+        </div>
+
+        <div className="flex flex-wrap items-center justify-between gap-x-3 gap-y-2 pt-0.5">
+          <span className="text-[12px]" style={{ color: 'var(--status-warning-text)' }}>
+            只读待核对 · 请先确认本机文件与命令执行结果（核对接口将在 Slice 2 上线，不伪造本地状态）
+          </span>
+
+          <button
+            type="button"
+            onClick={() => setShowArgs((v) => !v)}
+            aria-expanded={showArgs}
+            className="eri-disclosure-trigger-muted inline-flex items-center gap-1 text-[12px]"
+          >
+            <ChevronRight
+              size={12}
+              className="eri-chevron"
+              style={{ transform: showArgs ? 'rotate(90deg)' : 'rotate(0deg)' }}
+            />
+            <span>查看 JSON 参数</span>
+          </button>
+        </div>
+
+        {showArgs && (
+          <pre
+            className="eri-disclosure-enter m-0 overflow-x-auto pt-2.5 font-mono text-[12px] leading-[1.55]"
+            style={{
+              borderTop: '1px solid var(--status-warning-border)',
+              color: 'var(--text-secondary)',
+            }}
+          >
+            {JSON.stringify(argsJson, null, 2)}
+          </pre>
+        )}
+      </div>
+    </div>
+  );
+});
+
+const ExecToolDisclosure = memo(function ExecToolDisclosure({
+  action,
+}: {
+  action: ActionItem;
+}) {
+  const [expanded, setExpanded] = useState(false);
+  const forceExpand = useCallback(() => setExpanded(true), []);
+  const exec = useLiveExecTask(action, forceExpand);
+  const summary = useMemo(() => summarizeActionRow(action, exec.override), [action, exec.override]);
 
   return (
     <div
       data-action-id={action.id}
       data-action-state={action.state}
       data-tool={action.toolName}
+      data-task-id={exec.taskId || undefined}
+      className="min-w-0"
     >
-      <button
-        type="button"
-        onClick={() => setExpanded((v) => !v)}
-        aria-expanded={expanded}
-        className={`group inline-flex max-w-full items-center gap-1.5 py-0.5 text-left text-[13.5px] ${
-          isBlocked || isError
-            ? 'transition-opacity hover:opacity-80'
-            : isPending
-              ? 'eri-disclosure-trigger-muted'
-              : 'eri-disclosure-trigger'
-        }`}
-        style={
-          isBlocked
-            ? { color: 'var(--status-danger-text)' }
-            : isError
-              ? { color: 'var(--status-warning-text)' }
-              : undefined
-        }
-        title={action.readMeta?.path || action.targetPath || action.title}
+      <DisclosureRow
+        expanded={expanded}
+        onToggle={() => setExpanded((v) => !v)}
+        tone={summary.tone}
+        label={summary.label}
+        detail={summary.detail}
+        monoDetail={summary.monoDetail}
+        suffix={summary.suffix}
+        dangerSuffix={summary.dangerSuffix}
+        title={summary.title}
+        trailing={<ExecInlineControls exec={exec} />}
       >
-        <ChevronRight
-          size={14}
-          className="eri-chevron shrink-0 opacity-70 group-hover:opacity-100"
-          style={{
-            transform: expanded ? 'rotate(90deg)' : 'rotate(0deg)',
-          }}
-        />
-        {stateIcon}
-        <span className="truncate">
-          {formatQuietActionLabel(action)}
-        </span>
+        <ExecDisclosureDetail action={action} exec={exec} />
+      </DisclosureRow>
+    </div>
+  );
+});
 
-        {readRangeInline && (
-          <span
-            className="shrink-0 font-mono text-[11.5px] tabular-nums"
-            style={{ color: 'var(--text-muted)' }}
-          >
-            {readRangeInline}
-          </span>
-        )}
+const UnifiedToolDisclosure = memo(function UnifiedToolDisclosure({
+  action,
+  theme = 'light',
+}: {
+  action: ActionItem;
+  theme?: ThemeMode;
+}) {
+  const [expanded, setExpanded] = useState(false);
 
-        {action.diff && (
-          <span className="shrink-0 font-mono text-[12px] tabular-nums">
-            <span style={{ color: 'var(--diff-add-text)' }}>
-              +{action.diff.addedLines}
-            </span>
-            {action.diff.removedLines > 0 && (
-              <span className="ml-1" style={{ color: 'var(--diff-del-text)' }}>
-                -{action.diff.removedLines}
-              </span>
-            )}
-          </span>
-        )}
+  if (action.state === 'UNKNOWN') {
+    return <UnknownActionCard action={action} theme={theme} />;
+  }
 
-        {isRunning && action.durationMs !== undefined && (
-          <span
-            className="shrink-0 font-mono text-[12px] tabular-nums eri-pulse"
-            style={{ color: 'var(--accent-text)' }}
-          >
-            {(action.durationMs / 1000).toFixed(1)}s
-          </span>
-        )}
-      </button>
+  if ((action.toolName === 'bash' || action.toolName === 'task') && action.state !== 'BLOCKED') {
+    return <ExecToolDisclosure action={action} />;
+  }
 
-      {expanded && (
-        <div
-          className="eri-disclosure-enter mt-1.5 ml-1.5 pl-3.5 py-1 space-y-2 text-[12.5px]"
-          style={{
-            borderLeft: `1px solid ${
-              isBlocked
-                ? 'var(--status-danger-border)'
-                : isError
-                  ? 'var(--status-warning-border)'
-                  : 'var(--border-default)'
-            }`,
-          }}
-        >
-          {isBlocked && action.policyReason && (
-            <p style={{ color: 'var(--status-danger-text)' }}>{action.policyReason}</p>
-          )}
+  const web = isWebAction(action) && action.state !== 'BLOCKED';
+  const summary = summarizeActionRow(action);
+  const quickOpenHref = web ? getWebQuickOpenHref(action) : null;
 
-          {action.readMeta && !isError ? (
-            <div className="space-y-1.5">
-              <div
-                className="font-mono text-[12px] break-all"
-                style={{ color: 'var(--text-primary)' }}
-              >
-                {action.readMeta.path}
-              </div>
-              {readSummaryText && (
-                <div className="text-[12px]" style={{ color: 'var(--text-muted)' }}>
-                  {readSummaryText}
-                </div>
-              )}
-              {action.readMeta.contentPreview && (
-                <pre
-                  className="m-0 max-h-44 overflow-auto rounded-lg p-2.5 font-mono text-[12px] leading-[1.55]"
-                  style={{
-                    backgroundColor: 'var(--bg-code)',
-                    color: 'var(--text-secondary)',
-                  }}
-                >
-                  {action.readMeta.contentPreview}
-                </pre>
-              )}
-            </div>
-          ) : (
-            <>
-              {action.outputPreview && (
-                <div
-                  className="whitespace-pre-wrap break-words"
-                  style={{
-                    color: isError ? 'var(--status-warning-text)' : 'var(--text-secondary)',
-                  }}
-                >
-                  {action.outputPreview}
-                </div>
-              )}
-
-              {/* 当代码工作区扩展包关闭时，内核自带零耦合纯文本差异回退 */}
-              {action.diff && (
-                <pre
-                  className="m-0 max-h-52 overflow-auto rounded-lg p-2.5 font-mono text-[12px] leading-[1.55]"
-                  style={{
-                    backgroundColor: 'var(--bg-code)',
-                    color: 'var(--text-secondary)',
-                  }}
-                >
-                  {action.diff.unifiedPatch.replace(/\n$/, '')}
-                </pre>
-              )}
-
-              {!action.diff && (
-                <pre
-                  className="m-0 overflow-x-auto rounded-lg p-2.5 font-mono text-[12px] leading-[1.55]"
-                  style={{
-                    backgroundColor: 'var(--bg-code)',
-                    color: 'var(--text-secondary)',
-                  }}
-                >
-                  {JSON.stringify(argsJson, null, 2)}
-                </pre>
-              )}
-            </>
-          )}
-        </div>
-      )}
+  return (
+    <div
+      data-action-id={action.id}
+      data-action-state={action.state}
+      data-tool={action.toolName}
+      className="min-w-0"
+    >
+      <DisclosureRow
+        expanded={expanded}
+        onToggle={() => setExpanded((v) => !v)}
+        tone={summary.tone}
+        label={summary.label}
+        detail={summary.detail}
+        monoDetail={summary.monoDetail}
+        suffix={summary.suffix}
+        dangerSuffix={summary.dangerSuffix}
+        diff={summary.diff}
+        title={summary.title}
+        trailing={
+          quickOpenHref ? (
+            <a
+              href={quickOpenHref}
+              target="_blank"
+              rel="noopener noreferrer"
+              aria-label="在新标签页打开原始网页"
+              title={quickOpenHref}
+              className="eri-pressable-icon inline-flex h-6 w-6 shrink-0 items-center justify-center rounded-md text-[var(--text-muted)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+            >
+              <ExternalLink size={12} />
+            </a>
+          ) : undefined
+        }
+      >
+        {web ? <WebDisclosureDetail action={action} /> : <GenericDisclosureDetail action={action} />}
+      </DisclosureRow>
     </div>
   );
 });
@@ -692,28 +599,8 @@ export function GenericActionCard({
   session: Session;
 }) {
   const { theme } = useWorkbench();
-  if (
-    (action.toolName === 'bash' || action.toolName === 'task') &&
-    action.state !== 'UNKNOWN' &&
-    action.state !== 'BLOCKED'
-  ) {
-    return <ExecActionCard action={action} theme={theme} />;
-  }
-
-  if (
-    isWebAction(action) &&
-    action.state !== 'UNKNOWN' &&
-    action.state !== 'BLOCKED'
-  ) {
-    return <WebActionCard action={action} theme={theme} />;
-  }
-
-  return <GenericActionCardInner action={action} theme={theme} />;
+  return <UnifiedToolDisclosure action={action} theme={theme} />;
 }
-
-/* ============================================================================
- * 4. message-renderer 插槽分发器（扩展包开启时委托渲染，关闭时平滑退回内核披露行）
- * ============================================================================ */
 
 const ActionSlotDispatcherInner = memo(function ActionSlotDispatcherInner({
   action,
@@ -757,6 +644,8 @@ const ActionSlotDispatcherInner = memo(function ActionSlotDispatcherInner({
         <div
           className="my-1.5 w-full min-w-0"
           data-slot="message-renderer"
+          data-action-id={action.id}
+          data-action-state={action.state}
           data-tool={action.toolName}
         >
           {customNode}
@@ -765,23 +654,7 @@ const ActionSlotDispatcherInner = memo(function ActionSlotDispatcherInner({
     }
   }
 
-  if (
-    (action.toolName === 'bash' || action.toolName === 'task') &&
-    action.state !== 'UNKNOWN' &&
-    action.state !== 'BLOCKED'
-  ) {
-    return <ExecActionCard action={action} theme={theme} />;
-  }
-
-  if (
-    isWebAction(action) &&
-    action.state !== 'UNKNOWN' &&
-    action.state !== 'BLOCKED'
-  ) {
-    return <WebActionCard action={action} theme={theme} />;
-  }
-
-  return <GenericActionCardInner action={action} theme={theme} />;
+  return <UnifiedToolDisclosure action={action} theme={theme} />;
 });
 
 export function ActionSlotDispatcher({
@@ -806,21 +679,20 @@ export function ActionSlotDispatcher({
 export const TurnActionsList = memo(function TurnActionsList({
   actions,
   session,
+  theme,
   packs,
   enabledPacks,
-  theme,
 }: {
   actions: ActionItem[];
   session: Session;
+  theme?: ThemeMode;
   packs?: PackDefinition[];
   enabledPacks?: Record<PackId, boolean>;
-  theme?: ThemeMode;
 }) {
   const grouped = useMemo(() => groupConsecutiveActions(actions), [actions]);
-  const useDirectContext = packs !== undefined && enabledPacks !== undefined;
 
   return (
-    <div className="my-2 space-y-1">
+    <div className="my-1 space-y-1">
       {grouped.map((entry) => {
         if (entry.kind === 'read_only_group') {
           return (
@@ -830,7 +702,7 @@ export const TurnActionsList = memo(function TurnActionsList({
             />
           );
         }
-        if (useDirectContext) {
+        if (packs && enabledPacks) {
           return (
             <ActionSlotDispatcherInner
               key={entry.item.id}

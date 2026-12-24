@@ -174,6 +174,8 @@ export interface ExecActionMeta {
   tool: 'bash' | 'task';
   /** Full command string for bash or command reported by task status/stop */
   command?: string;
+  /** Optional model-provided human-readable intent phrase for bash */
+  description?: string;
   /** Task action kind for task tool (list/status/output/input/stop) */
   taskAction?: ExecTaskOperation;
   /** Associated background task identifier (tsk_...) */
@@ -213,6 +215,9 @@ export type WebErrorKind =
   | 'timeout'
   | 'not_found'
   | 'http_status'
+  | 'anti_bot'
+  | 'rate_limited'
+  | 'upstream_error'
   | 'ssrf_blocked'
   | 'binary_unsupported'
   | 'unreachable'
@@ -316,6 +321,9 @@ export interface Message {
   seq?: number;
   runId?: string;
   timestamp: string;
+  createdAtMs?: number;
+  synthetic?: boolean;
+  syntheticSource?: string;
   modelLabel?: string;
   provider?: string;
   isStreaming?: boolean;

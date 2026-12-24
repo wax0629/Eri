@@ -324,6 +324,11 @@ function buildExecMeta(
       ? argCommand || strippedBash.command || undefined
       : headers.command || undefined;
 
+  const description =
+    toolName === 'bash' && typeof argsJson.description === 'string' && argsJson.description.trim()
+      ? argsJson.description.trim()
+      : undefined;
+
   const taskAction =
     toolName === 'task'
       ? parseExecTaskOperation(meta?.action) ??
@@ -399,6 +404,7 @@ function buildExecMeta(
   return {
     tool: toolName,
     command,
+    description,
     taskAction,
     taskId,
     status,

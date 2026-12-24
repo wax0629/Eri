@@ -105,7 +105,8 @@ export function classifyWebError(
     /\bstatus(?:\s+code)?[:=\s]+(\d{3})\b/i.exec(sanitizedMsg);
   const parsedStatus = statusMatch ? Number.parseInt(statusMatch[1], 10) : undefined;
   const httpStatus =
-    parsedStatus !== undefined && parsedStatus >= 400 && parsedStatus < 600
+    parsedStatus !== undefined &&
+    (parsedStatus === 202 || (parsedStatus >= 400 && parsedStatus < 600))
       ? parsedStatus
       : undefined;
 
@@ -114,9 +115,6 @@ export function classifyWebError(
   }
   if (errorCode === 'not_found') {
     return { errorKind: 'not_found', httpStatus: httpStatus ?? 404 };
-  }
-  if (errorCode === 'capability_unavailable') {
-    return { errorKind: 'capability_unavailable' };
   }
   if (errorCode === 'invalid_arguments') {
     return { errorKind: 'invalid_request' };
@@ -139,6 +137,27 @@ export function classifyWebError(
   ) {
     return { errorKind: 'timeout', httpStatus };
   }
+  if (/all \d+ search providers failed/i.test(sanitizedMsg)) {
+    return { errorKind: 'upstream_error', httpStatus };
+  }
+  if (
+    httpStatus === 202 ||
+    /anti-bot challenge|bot challenge|search endpoint returned http 202/i.test(sanitizedMsg)
+  ) {
+    return {
+      errorKind: 'anti_bot',
+      httpStatus: httpStatus ?? (/\b202\b/.test(sanitizedMsg) ? 202 : undefined),
+    };
+  }
+  if (
+    httpStatus === 429 ||
+    /rate limit(?:ed| exceeded)?|too many requests/i.test(sanitizedMsg)
+  ) {
+    return {
+      errorKind: 'rate_limited',
+      httpStatus: httpStatus ?? (/\b429\b/.test(sanitizedMsg) ? 429 : undefined),
+    };
+  }
   if (httpStatus === 404) {
     return { errorKind: 'not_found', httpStatus };
   }
@@ -158,12 +177,19 @@ export function classifyWebError(
   ) {
     return { errorKind: 'unreachable' };
   }
+  if (/exa api error|exa mcp (?:error|tool error|returned empty)/i.test(sanitizedMsg)) {
+    return { errorKind: 'upstream_error' };
+  }
   if (
-    /web search unavailable|not enabled in this runtime|capability unavailable|search provider is disabled|web client is not configured/i.test(
+    errorCode === 'capability_unavailable' ||
+    /not enabled in this runtime|capability unavailable|search provider is disabled|web client is not configured|api key is not configured|search endpoint is not configured/i.test(
       sanitizedMsg
     )
   ) {
     return { errorKind: 'capability_unavailable' };
+  }
+  if (/web search unavailable/i.test(sanitizedMsg)) {
+    return { errorKind: 'upstream_error' };
   }
   if (
     /invalid web url|invalid search arguments|invalid read arguments|invalid resource target/i.test(

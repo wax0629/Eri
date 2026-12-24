@@ -1,5 +1,5 @@
-import { memo, useCallback, useEffect, useMemo, useRef, type ReactNode } from 'react';
-import { AlertCircle, GitFork } from 'lucide-react';
+import { memo, useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
+import { AlertCircle, ChevronRight, GitFork } from 'lucide-react';
 import {
   useWorkbench,
   type Message,
@@ -9,13 +9,20 @@ import {
   type ThemeMode,
 } from '../../types/eri';
 import { MarkdownContent } from './MarkdownContent';
-import { ThinkingBlock, TurnActionsList } from './ActionBlocks';
+import {
+  SyntheticNoteRow,
+  ThinkingBlock,
+  TurnActionsList,
+  UnknownActionCard,
+} from './ActionBlocks';
+import { formatDuration } from './actionSummary';
 import { ComposerBar } from './ComposerBar';
+import {
+  groupDialogueTurns,
+  summarizeAssistantTurn,
+  type DialogueTurn,
+} from './turnGrouper';
 
-/**
- * 用户气泡内联代码解析：将 `...` 片段渲染为克制的等宽小标签，其余保持原样换行。
- * 不走完整 Markdown，避免用户随手输入的 * _ # 被误解析。
- */
 function renderUserInline(text: string): ReactNode[] {
   const parts = text.split(/(`[^`\n]+`)/g);
   return parts.map((part, idx) => {
@@ -39,6 +46,8 @@ function renderUserInline(text: string): ReactNode[] {
 
 export interface MessageTurnViewProps {
   message: Message;
+  turnSteps?: Message[];
+  isTurnActiveRun?: boolean;
   canForkSession: boolean;
   actionSession?: Session;
   actionTheme?: ThemeMode;
@@ -50,6 +59,8 @@ export interface MessageTurnViewProps {
 
 export const MessageTurnView = memo(function MessageTurnView({
   message,
+  turnSteps,
+  isTurnActiveRun = false,
   canForkSession,
   actionSession,
   actionTheme,
@@ -58,34 +69,40 @@ export const MessageTurnView = memo(function MessageTurnView({
   forkSessionAtMessage,
   forkSessionFromStep,
 }: MessageTurnViewProps) {
-  const isUser = message.role === 'user';
+  // Default expanded so multi-step tool actions stay directly visible (W4).
+  const [processExpanded, setProcessExpanded] = useState(true);
 
-  const handleFork = () => {
+  const forkAt = (target: Message) => {
     if (forkSessionAtMessage) {
-      void forkSessionAtMessage(message);
+      void forkSessionAtMessage(target);
     } else {
-      void forkSessionFromStep(message.stepNumber);
+      void forkSessionFromStep(target.stepNumber);
     }
   };
 
-  const canFork = !message.isStreaming && canForkSession;
+  if (message.role === 'user' && message.synthetic) {
+    return (
+      <article className="min-w-0">
+        <SyntheticNoteRow source={message.syntheticSource} content={message.content} />
+      </article>
+    );
+  }
 
-  const isSteer =
-    isUser &&
-    (message.content.startsWith('[插话引导]') ||
+  if (message.role === 'user') {
+    const canFork = !message.isStreaming && canForkSession;
+    const isSteer =
+      message.content.startsWith('[插话引导]') ||
       message.content.startsWith('[Steer') ||
-      message.content.startsWith('**[Steer Injected Mid-Run]**'));
+      message.content.startsWith('**[Steer Injected Mid-Run]**');
 
-  const displayContent = isSteer
-    ? message.content
-        .replace('[插话引导]', '')
-        .replace(/^\[Steer[^\]]*\]/, '')
-        .replace('**[Steer Injected Mid-Run]**', '')
-        .trim()
-    : message.content;
+    const displayContent = isSteer
+      ? message.content
+          .replace('[插话引导]', '')
+          .replace(/^\[Steer[^\]]*\]/, '')
+          .replace('**[Steer Injected Mid-Run]**', '')
+          .trim()
+      : message.content;
 
-  /* 用户提问：克制冷灰雾底块，右对齐，悬停显示轻量「从此处 Fork」 */
-  if (isUser) {
     return (
       <article className="group flex flex-col items-end">
         <div
@@ -112,7 +129,7 @@ export const MessageTurnView = memo(function MessageTurnView({
           <div className="mt-1 flex items-center gap-2 pr-1 opacity-0 transition-opacity duration-150 group-hover:opacity-100 focus-within:opacity-100">
             <button
               type="button"
-              onClick={handleFork}
+              onClick={() => forkAt(message)}
               className="eri-text-action inline-flex items-center gap-1 text-[12px]"
             >
               <GitFork size={12} />
@@ -124,50 +141,185 @@ export const MessageTurnView = memo(function MessageTurnView({
     );
   }
 
-  /* 严格遵守 #5 §3.2 #6：unknown 或 cost_usd == null 时绝不渲染 $0.0000 */
-  const hasKnownCost =
-    message.metrics?.costStatus !== 'unknown' &&
-    typeof message.metrics?.costUsd === 'number' &&
-    Number.isFinite(message.metrics.costUsd);
+  const steps = turnSteps && turnSteps.length > 0 ? turnSteps : [message];
+  const summary = summarizeAssistantTurn(steps);
+  const lastStep = summary.lastAssistant;
+  const lastAssistantIdx = steps.lastIndexOf(lastStep);
+  const isTurnStreaming = summary.isStreaming || isTurnActiveRun;
+  const footerTarget = summary.lastCommittedAssistant ?? lastStep;
+  const canForkTurn = !isTurnStreaming && canForkSession && Boolean(footerTarget);
+  const showPerStepFork = canForkSession && summary.assistantSteps.length > 1;
+
+  const durationText = formatDuration(summary.processDurationMs);
+  const processHeaderLabel = isTurnStreaming
+    ? summary.actionCount > 0
+      ? `过程 · 已执行 ${summary.actionCount} 项操作${durationText ? ` · ${durationText}` : ''}`
+      : `过程 · 进行中${durationText ? ` · ${durationText}` : ''}`
+    : summary.actionCount > 0
+      ? `过程 · ${summary.actionCount} 项操作${durationText ? ` · 用时 ${durationText}` : ''}`
+      : `过程${durationText ? ` · 用时 ${durationText}` : ''}`;
+
+  const renderStepActions = (step: Message) => {
+    if (!step.actions || step.actions.length === 0 || !actionSession) return null;
+    return (
+      <TurnActionsList
+        actions={step.actions}
+        session={actionSession}
+        theme={actionTheme}
+        packs={actionPacks}
+        enabledPacks={actionEnabledPacks}
+      />
+    );
+  };
+
+  const renderStepForkButton = (step: Message) => {
+    if (!showPerStepFork || step.isStreaming || step === footerTarget) return null;
+    const stepLabel = step.stepNumber > 0 ? `从第 ${step.stepNumber} 步 Fork` : '从此步 Fork';
+    return (
+      <button
+        type="button"
+        onClick={() => forkAt(step)}
+        title={stepLabel}
+        className="eri-text-action pointer-events-none absolute right-0 top-0.5 inline-flex items-center gap-1 rounded bg-[var(--bg-canvas)] px-1.5 py-0.5 text-[11.5px] opacity-0 transition-opacity duration-150 group-hover/step:pointer-events-auto group-hover/step:opacity-100 focus-visible:pointer-events-auto focus-visible:opacity-100"
+      >
+        <GitFork size={12} />
+        <span>{stepLabel}</span>
+      </button>
+    );
+  };
+
+  const renderErrorBanner = (errText: string, key?: string) => (
+    <div
+      key={key}
+      className="flex items-start gap-2 rounded-xl px-3.5 py-2.5 text-[13px]"
+      style={{
+        backgroundColor: 'var(--status-danger-bg)',
+        border: '1px solid var(--status-danger-border)',
+        color: 'var(--status-danger-text)',
+      }}
+      role="alert"
+    >
+      <AlertCircle size={14} className="mt-0.5 shrink-0" />
+      <span className="min-w-0 break-words">{errText}</span>
+    </div>
+  );
 
   const hasRenderableBody =
-    Boolean(message.thinking) ||
-    Boolean(message.actions && message.actions.length > 0) ||
-    Boolean(message.content) ||
-    Boolean(message.errorMessage);
+    steps.some(
+      (s) =>
+        Boolean(s.thinking) ||
+        Boolean(s.actions && s.actions.length > 0) ||
+        Boolean(s.content) ||
+        Boolean(s.errorMessage)
+    );
 
-  /* 助手回复：去除左侧小头像与 pl-8 缩进，正文与底部输入框左右边缘 0px 严丝合缝对齐 */
+  const processStepNodes: ReactNode[] = [];
+  const mainFlowNodes: ReactNode[] = [];
+
+  for (let i = 0; i < steps.length; i += 1) {
+    const step = steps[i];
+    const stepKeyId = step.renderKey ?? step.id;
+
+    if (step.role === 'user' && step.synthetic) {
+      const noteNode = (
+        <SyntheticNoteRow
+          key={stepKeyId}
+          source={step.syntheticSource}
+          content={step.content}
+        />
+      );
+      if (summary.hasProcessOverview && i < lastAssistantIdx) {
+        processStepNodes.push(noteNode);
+      } else {
+        mainFlowNodes.push(noteNode);
+      }
+      continue;
+    }
+
+    const isLastAssistant = i === lastAssistantIdx;
+    const hasStepProcess = Boolean(step.thinking) || Boolean(step.actions && step.actions.length > 0);
+    const hasIntermediateText = !isLastAssistant && Boolean(step.content);
+
+    if (summary.hasProcessOverview) {
+      if (hasStepProcess || hasIntermediateText || (!isLastAssistant && Boolean(step.errorMessage))) {
+        processStepNodes.push(
+          <div key={`proc:${stepKeyId}`} className="group/step relative space-y-1.5">
+            {step.thinking && (
+              <ThinkingBlock
+                durationSec={step.thinking.durationSec}
+                content={step.thinking.content}
+                isStreaming={step.isStreaming}
+              />
+            )}
+            {renderStepActions(step)}
+            {hasIntermediateText && <MarkdownContent content={step.content} />}
+            {!isLastAssistant && step.errorMessage && renderErrorBanner(step.errorMessage)}
+            {!isLastAssistant && renderStepForkButton(step)}
+          </div>
+        );
+      }
+      if (isLastAssistant) {
+        if (step.content) {
+          mainFlowNodes.push(<MarkdownContent key={`prose:${stepKeyId}`} content={step.content} />);
+        }
+        if (step.errorMessage) {
+          mainFlowNodes.push(renderErrorBanner(step.errorMessage, `err:${stepKeyId}`));
+        }
+      }
+    } else {
+      mainFlowNodes.push(
+        <div key={stepKeyId} className="group/step relative space-y-2.5">
+          {step.thinking && (
+            <ThinkingBlock
+              durationSec={step.thinking.durationSec}
+              content={step.thinking.content}
+              isStreaming={step.isStreaming}
+            />
+          )}
+          {renderStepActions(step)}
+          {step.content && <MarkdownContent content={step.content} />}
+          {step.errorMessage && renderErrorBanner(step.errorMessage)}
+          {!isLastAssistant && renderStepForkButton(step)}
+        </div>
+      );
+    }
+  }
+
   return (
-    <article className="group" data-streaming={message.isStreaming ? 'true' : undefined}>
+    <article
+      className="group"
+      data-streaming={isTurnStreaming ? 'true' : undefined}
+      data-run-id={message.runId || undefined}
+    >
       <div className="mb-2 flex items-baseline gap-3">
-        <div className="flex items-center gap-2 min-w-0">
+        <div className="flex min-w-0 items-center gap-2">
           <span
             className="text-[13.5px] font-semibold tracking-[-0.01em]"
             style={{ color: 'var(--text-primary)' }}
           >
             Eri
           </span>
-          {message.modelLabel && (
+          {summary.modelLabel && (
             <span
               className="truncate text-[12.5px]"
               style={{ color: 'var(--text-muted)' }}
             >
-              {message.modelLabel}
+              {summary.modelLabel}
             </span>
           )}
-          {message.isStreaming && (
+          {isTurnStreaming && (
             <span
-              className="inline-block h-1.5 w-1.5 rounded-full eri-pulse shrink-0"
+              className="inline-block h-1.5 w-1.5 shrink-0 rounded-full eri-pulse"
               style={{ backgroundColor: 'var(--accent-primary)' }}
               aria-label="正在流式输出"
             />
           )}
-          {!message.isStreaming && message.stopReason === 'aborted' && (
+          {!isTurnStreaming && summary.terminalStopReason === 'aborted' && (
             <span className="text-[12px]" style={{ color: 'var(--text-muted)' }}>
               已中止
             </span>
           )}
-          {!message.isStreaming && message.stopReason === 'length' && (
+          {!isTurnStreaming && summary.terminalStopReason === 'length' && (
             <span className="text-[12px]" style={{ color: 'var(--status-warning-text)' }}>
               已达长度上限
             </span>
@@ -176,57 +328,55 @@ export const MessageTurnView = memo(function MessageTurnView({
       </div>
 
       <div className="space-y-2.5">
-        {message.thinking && (
-          <ThinkingBlock
-            durationSec={message.thinking.durationSec}
-            content={message.thinking.content}
-            isStreaming={message.isStreaming}
-          />
+        {summary.hasProcessOverview && processStepNodes.length > 0 && (
+          <div data-turn-process="true" className="space-y-1.5">
+            <button
+              type="button"
+              data-testid="turn-process-toggle"
+              onClick={() => setProcessExpanded((v) => !v)}
+              aria-expanded={processExpanded}
+              className="eri-disclosure-trigger-muted inline-flex items-center gap-1.5 rounded py-0.5 text-[12.5px] focus:outline-none focus-visible:ring-1 focus-visible:ring-[var(--border-focus)]"
+            >
+              <ChevronRight
+                size={12}
+                className="eri-chevron shrink-0"
+                style={{ transform: processExpanded ? 'rotate(90deg)' : 'rotate(0deg)' }}
+              />
+              <span className="tabular-nums">{processHeaderLabel}</span>
+            </button>
+
+            {processExpanded && (
+              <div className="space-y-1.5">{processStepNodes}</div>
+            )}
+
+            {!processExpanded && summary.unknownActions.length > 0 && (
+              <div className="space-y-1.5">
+                {summary.unknownActions.map((act) => (
+                  <UnknownActionCard key={act.id} action={act} theme={actionTheme} />
+                ))}
+              </div>
+            )}
+          </div>
         )}
 
-        {message.actions && message.actions.length > 0 && actionSession && (
-          <TurnActionsList
-            actions={message.actions}
-            session={actionSession}
-            theme={actionTheme}
-            packs={actionPacks}
-            enabledPacks={actionEnabledPacks}
-          />
-        )}
+        {mainFlowNodes}
 
-        {message.content && <MarkdownContent content={message.content} />}
-
-        {message.isStreaming && !hasRenderableBody && (
+        {isTurnStreaming && !hasRenderableBody && (
           <p className="text-[13.5px]" style={{ color: 'var(--text-muted)' }}>
             正在生成回复...
           </p>
         )}
-
-        {message.errorMessage && (
-          <div
-            className="flex items-start gap-2 rounded-xl px-3.5 py-2.5 text-[13px]"
-            style={{
-              backgroundColor: 'var(--status-danger-bg)',
-              border: '1px solid var(--status-danger-border)',
-              color: 'var(--status-danger-text)',
-            }}
-            role="alert"
-          >
-            <AlertCircle size={14} className="mt-0.5 shrink-0" />
-            <span className="min-w-0 break-words">{message.errorMessage}</span>
-          </div>
-        )}
       </div>
 
-      {!message.isStreaming && (
+      {!isTurnStreaming && footerTarget && (
         <div
           data-assistant-footer="true"
           className="mt-2 flex items-center gap-3 text-[12px] opacity-0 transition-opacity duration-150 group-hover:opacity-100 focus-within:opacity-100"
         >
-          {canFork && (
+          {canForkTurn && (
             <button
               type="button"
-              onClick={handleFork}
+              onClick={() => forkAt(footerTarget)}
               className="eri-text-action inline-flex items-center gap-1"
             >
               <GitFork size={12} />
@@ -234,10 +384,9 @@ export const MessageTurnView = memo(function MessageTurnView({
             </button>
           )}
           <span className="tabular-nums" style={{ color: 'var(--text-muted)' }}>
-            {message.timestamp}
-            {hasKnownCost && message.metrics?.costUsd != null
-              ? ` · $${message.metrics.costUsd.toFixed(4)}`
-              : ''}
+            {footerTarget.timestamp}
+            {durationText && summary.assistantSteps.length > 1 ? ` · ${durationText}` : ''}
+            {summary.totalCostUsd !== null ? ` · $${summary.totalCostUsd.toFixed(4)}` : ''}
           </span>
         </div>
       )}
@@ -275,6 +424,17 @@ export function DialogueView() {
   const lastScrollTopRef = useRef(0);
   const streamScrollFrameRef = useRef<number | null>(null);
 
+  const prevTurnsMapRef = useRef<Map<string, DialogueTurn>>(new Map());
+  const dialogueTurns = useMemo(() => {
+    const next = groupDialogueTurns(activeMessages, prevTurnsMapRef.current);
+    const nextMap = new Map<string, DialogueTurn>();
+    for (const turn of next) {
+      nextMap.set(turn.key, turn);
+    }
+    prevTurnsMapRef.current = nextMap;
+    return next;
+  }, [activeMessages]);
+
   const stableEnabledPacksRef = useRef<Record<PackId, boolean> | undefined>(undefined);
   const stableEnabledPacks = useMemo<Record<PackId, boolean>>(() => {
     const next = (enabledPacks ?? {}) as Record<PackId, boolean>;
@@ -301,6 +461,16 @@ export function DialogueView() {
     hasStreamingDraftRef.current = hasStreamingDraft;
   }, [hasStreamingDraft]);
   const lastMsg = activeMessages.at(-1);
+
+  const lastTurn = dialogueTurns.at(-1);
+  const activeRunAttachedToLastTurn = Boolean(
+    isRunActive &&
+      !hasStreamingDraft &&
+      lastTurn?.kind === 'assistant_turn' &&
+      lastTurn.runId &&
+      activeSession.activeRunId &&
+      lastTurn.runId === activeSession.activeRunId
+  );
 
   const cancelScheduledStreamScroll = useCallback(() => {
     if (streamScrollFrameRef.current !== null) {
@@ -355,12 +525,6 @@ export function DialogueView() {
     }
   };
 
-  /*
-   * 滚动跟随策略：
-   * - 切入已有会话（含首次挂载打开已有会话或异步历史加载完成）时，自动直达底部查看最新消息；
-   * - 同一会话追加新消息或运行启动时，平滑滚动到底部；
-   * - 流式增量、流式收敛落盘、末尾消息更新及内容增高期间，合并至单次 requestAnimationFrame 跟随，避免逐 token 强制同步回流。
-   */
   const prevSessionIdRef = useRef<string | null>(null);
   const prevMessageCountRef = useRef(activeMessages.length);
   const prevRunActiveRef = useRef(isRunActive);
@@ -464,7 +628,7 @@ export function DialogueView() {
   const isEmptyState = activeMessages.length === 0 && !isRunActive;
   const targetProjectId = activeSession.id
     ? activeSession.projectId
-    : (draftProjectId || activeSession.projectId);
+    : draftProjectId || activeSession.projectId;
   const targetProject = targetProjectId
     ? projects.find((p) => p.id === targetProjectId)
     : undefined;
@@ -528,7 +692,6 @@ export function DialogueView() {
       className="flex h-full w-full flex-col overflow-hidden"
       style={{ backgroundColor: 'var(--bg-canvas)' }}
     >
-      {/* 分叉来源或已绑定目录磁盘缺失提示（1px 细线分隔，零粗左边框，同步 scrollbarGutter: 'stable' 保持中轴锁定） */}
       {(hasForkOrigin || isDedicatedMissing || isProjectDirMissing) && (
         <div
           className={`shrink-0 overflow-y-auto eri-hairline-b ${
@@ -557,10 +720,10 @@ export function DialogueView() {
             {(isDedicatedMissing || isProjectDirMissing) && (
               <div
                 data-testid="workspace-missing-notice"
-                className="flex flex-wrap items-center justify-between gap-x-3 gap-y-1 flex-1 min-w-0"
+                className="flex min-w-0 flex-1 flex-wrap items-center justify-between gap-x-3 gap-y-1"
               >
                 <div
-                  className="flex items-center gap-1.5 min-w-0"
+                  className="flex min-w-0 items-center gap-1.5"
                   style={{ color: 'var(--status-warning-text)' }}
                 >
                   <AlertCircle size={14} className="shrink-0" />
@@ -605,8 +768,7 @@ export function DialogueView() {
         </div>
       )}
 
-      {/* 主对话阅读流（scrollbarGutter: 'stable' 与底部 ComposerBar 像素级对齐，上下边缘极淡实色渐隐） */}
-      <div className="relative flex-1 min-h-0 flex flex-col overflow-hidden">
+      <div className="relative flex min-h-0 flex-1 flex-col overflow-hidden">
         <div
           aria-hidden="true"
           className="eri-scroll-edge-top pointer-events-none absolute inset-x-0 top-0 z-10 h-3.5"
@@ -614,7 +776,7 @@ export function DialogueView() {
         <div
           ref={scrollContainerRef}
           onScroll={handleScroll}
-          className={`flex-1 min-h-0 overflow-y-auto flex flex-col ${
+          className={`flex min-h-0 flex-1 flex-col overflow-y-auto ${
             isDocked ? 'px-4 py-6' : 'px-6 py-8'
           }`}
           style={{ scrollbarGutter: 'stable' }}
@@ -625,8 +787,8 @@ export function DialogueView() {
             className={
               isEmptyState
                 ? isDocked
-                  ? 'w-full flex-1 flex flex-col items-center justify-center pb-16 text-center'
-                  : 'mx-auto w-full max-w-[720px] flex-1 flex flex-col items-center justify-center pb-24 text-center'
+                  ? 'flex w-full flex-1 flex-col items-center justify-center pb-16 text-center'
+                  : 'mx-auto flex w-full max-w-[720px] flex-1 flex-col items-center justify-center pb-24 text-center'
                 : isDocked
                   ? 'w-full space-y-6'
                   : 'mx-auto w-full max-w-[720px] space-y-8'
@@ -642,26 +804,26 @@ export function DialogueView() {
               ) : (
                 <div
                   data-empty-state="welcome"
-                  className="flex flex-col items-center text-center space-y-5"
+                  className="flex flex-col items-center space-y-5 text-center"
                 >
-                    <img
-                      src={emptyMarkSrc}
-                      alt="Eri"
-                      width={136}
-                      height={136}
-                      className="h-[136px] w-[136px] object-contain bg-transparent select-none"
-                      draggable={false}
-                    />
+                  <img
+                    src={emptyMarkSrc}
+                    alt="Eri"
+                    width={136}
+                    height={136}
+                    className="h-[136px] w-[136px] select-none bg-transparent object-contain"
+                    draggable={false}
+                  />
                   <div className="space-y-2">
                     <p
-                      className="text-[22px] font-medium tracking-[-0.02em] leading-snug"
+                      className="text-[22px] font-medium leading-snug tracking-[-0.02em]"
                       style={{ color: 'var(--text-primary)' }}
                     >
                       今天想做点什么？
                     </p>
                     {targetProject && (
                       <p
-                        className="text-[13px] max-w-[460px] truncate"
+                        className="max-w-[460px] truncate text-[13px]"
                         style={{ color: 'var(--text-muted)' }}
                         title={targetProject.name}
                       >
@@ -673,24 +835,39 @@ export function DialogueView() {
               )
             ) : (
               <>
-                {activeMessages.map((msg) => {
-                  const hasActions = Boolean(msg.actions && msg.actions.length > 0);
+                {dialogueTurns.map((turn, idx) => {
+                  if (turn.kind === 'assistant_turn') {
+                    const hasActions = turn.steps.some((s) => Boolean(s.actions && s.actions.length > 0));
+                    const isActiveAttached =
+                      activeRunAttachedToLastTurn && idx === dialogueTurns.length - 1;
+                    return (
+                      <MessageTurnView
+                        key={turn.key}
+                        message={turn.primary}
+                        turnSteps={turn.steps.length > 1 ? turn.steps : undefined}
+                        isTurnActiveRun={isActiveAttached}
+                        canForkSession={canForkSession}
+                        actionSession={hasActions ? activeSession : undefined}
+                        actionTheme={hasActions ? theme : undefined}
+                        actionPacks={hasActions ? packs : undefined}
+                        actionEnabledPacks={hasActions ? stableEnabledPacks : undefined}
+                        forkSessionAtMessage={forkSessionAtMessage}
+                        forkSessionFromStep={forkSessionFromStep}
+                      />
+                    );
+                  }
                   return (
                     <MessageTurnView
-                      key={msg.renderKey ?? msg.id}
-                      message={msg}
+                      key={turn.key}
+                      message={turn.message}
                       canForkSession={canForkSession}
-                      actionSession={hasActions ? activeSession : undefined}
-                      actionTheme={hasActions ? theme : undefined}
-                      actionPacks={hasActions ? packs : undefined}
-                      actionEnabledPacks={hasActions ? stableEnabledPacks : undefined}
                       forkSessionAtMessage={forkSessionAtMessage}
                       forkSessionFromStep={forkSessionFromStep}
                     />
                   );
                 })}
 
-                {isRunActive && !hasStreamingDraft && (
+                {isRunActive && !hasStreamingDraft && !activeRunAttachedToLastTurn && (
                   <article className="space-y-1.5" data-running-indicator="true">
                     <div className="flex items-center gap-2">
                       <span
@@ -721,7 +898,6 @@ export function DialogueView() {
         />
       </div>
 
-      {/* 底部输入区 */}
       <ComposerBar isDocked={isDocked} />
     </div>
   );
