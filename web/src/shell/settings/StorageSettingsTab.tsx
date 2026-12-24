@@ -421,9 +421,6 @@ export function StorageSettingsTab({
     };
   }, [open, runProbe]);
 
-  const effectiveCapabilities =
-    state.checkedAt !== null ? state.capabilities : initialCapabilities;
-
   return (
     <StorageSettingsView
       state={state}
@@ -432,7 +429,13 @@ export function StorageSettingsTab({
       onRefresh={() => void runProbe()}
       telemetry={telemetry}
       onToggleTelemetry={(next) => void handleToggleTelemetry(next)}
-      onRetryTelemetry={() => void loadTelemetry(effectiveCapabilities)}
+      onRetryTelemetry={() => {
+        if (state.capabilities) {
+          void loadTelemetry(state.capabilities);
+        } else {
+          void runProbe();
+        }
+      }}
     />
   );
 }

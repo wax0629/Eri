@@ -2,7 +2,6 @@ import { memo, useCallback, useEffect, useMemo, useRef, useState, type ReactNode
 import { AlertCircle, ArrowRightLeft, ChevronRight, GitFork } from 'lucide-react';
 import {
   useWorkbench,
-  type ActionItem,
   type Message,
   type PackDefinition,
   type PackId,
@@ -22,6 +21,7 @@ import {
   ContextExhaustedCard,
   ForkSessionDialog,
   isContextExhaustedMessage,
+  messageBlocksFork,
 } from './ContextControls';
 import {
   groupDialogueTurns,
@@ -50,17 +50,12 @@ function renderUserInline(text: string): ReactNode[] {
   });
 }
 
-function hasIncompleteAction(actions?: ActionItem[]): boolean {
-  return Boolean(
-    actions?.some((a) => a.state === 'UNKNOWN' || a.state === 'running' || a.state === 'pending')
-  );
-}
-
 export interface MessageTurnViewProps {
   message: Message;
   turnSteps?: Message[];
   isTurnActiveRun?: boolean;
   canForkSession: boolean;
+  forkBlockedFromStep?: number;
   actionSession?: Session;
   actionTheme?: ThemeMode;
   actionPacks?: PackDefinition[];
@@ -74,6 +69,7 @@ export const MessageTurnView = memo(function MessageTurnView({
   turnSteps,
   isTurnActiveRun = false,
   canForkSession,
+  forkBlockedFromStep,
   actionSession,
   actionTheme,
   actionPacks,
@@ -101,7 +97,7 @@ export const MessageTurnView = memo(function MessageTurnView({
   }
 
   if (message.role === 'user') {
-    const canFork = !message.isStreaming && canForkSession;
+    const canFork = !message.isStreaming && canForkSession && forkBlockedFromStep === undefined;
     const isSteer =
       message.content.startsWith('[插话引导]') ||
       message.content.startsWith('[Steer') ||
@@ -159,12 +155,16 @@ export const MessageTurnView = memo(function MessageTurnView({
   const lastAssistantIdx = steps.lastIndexOf(lastStep);
   const isTurnStreaming = summary.isStreaming || isTurnActiveRun;
   const footerTarget = summary.lastCommittedAssistant ?? lastStep;
+  const footerStepIdx = footerTarget ? steps.indexOf(footerTarget) : -1;
+  const footerBlocked =
+    forkBlockedFromStep !== undefined && (footerStepIdx < 0 || footerStepIdx >= forkBlockedFromStep);
   const canForkTurn =
     !isTurnStreaming &&
     canForkSession &&
+    !footerBlocked &&
     Boolean(footerTarget) &&
     summary.unknownActions.length === 0 &&
-    !hasIncompleteAction(footerTarget.actions);
+    !messageBlocksFork(footerTarget);
   const showPerStepFork = canForkSession && summary.assistantSteps.length > 1;
 
   const durationText = formatDuration(summary.processDurationMs);
@@ -189,9 +189,10 @@ export const MessageTurnView = memo(function MessageTurnView({
     );
   };
 
-  const renderStepForkButton = (step: Message) => {
+  const renderStepForkButton = (step: Message, stepIndex: number) => {
     if (!showPerStepFork || step.isStreaming || step === footerTarget) return null;
-    if (hasIncompleteAction(step.actions)) return null;
+    if (forkBlockedFromStep !== undefined && stepIndex >= forkBlockedFromStep) return null;
+    if (messageBlocksFork(step)) return null;
     const stepLabel = step.stepNumber > 0 ? `从第 ${step.stepNumber} 步 Fork` : '从此步 Fork';
     return (
       <div className="flex items-center pt-0.5 opacity-0 transition-opacity duration-150 group-hover/step:opacity-100 focus-within:opacity-100">
@@ -278,7 +279,7 @@ export const MessageTurnView = memo(function MessageTurnView({
           {renderStepActions(step)}
           {isProcessTransitionText && <MarkdownContent content={step.content} />}
           {isProcessError && step.errorMessage && renderErrorBanner(step.errorMessage)}
-          {!isLastAssistant && !isMainProseStep && renderStepForkButton(step)}
+          {!isLastAssistant && !isMainProseStep && renderStepForkButton(step, i)}
         </div>
       );
     }
@@ -290,7 +291,7 @@ export const MessageTurnView = memo(function MessageTurnView({
           <div key={`prose:${stepKeyId}`} className="group/step space-y-1.5">
             {step.content && <MarkdownContent content={step.content} />}
             {step.errorMessage && renderErrorBanner(step.errorMessage)}
-            {renderStepForkButton(step)}
+            {renderStepForkButton(step, i)}
           </div>
         );
       } else {
@@ -560,11 +561,40 @@ export function DialogueView() {
     }
   };
 
+  const firstForkBlockingIndex = useMemo(
+    () => activeMessages.findIndex(messageBlocksFork),
+    [activeMessages]
+  );
+
+  const contextExhaustedError = useMemo(() => {
+    if (isRunActive) return null;
+    if (activeSession.latestRunStatus !== undefined) {
+      return activeSession.latestRunStatus === 'failed' &&
+        isContextExhaustedMessage(activeSession.latestRunErrorMessage)
+        ? activeSession.latestRunErrorMessage!
+        : null;
+    }
+    if (isContextExhaustedMessage(activeSession.latestRunErrorMessage)) {
+      return activeSession.latestRunErrorMessage!;
+    }
+    if (lastTurn?.kind === 'assistant_turn') {
+      const lastErr = lastTurn.steps.at(-1)?.errorMessage;
+      if (isContextExhaustedMessage(lastErr)) return lastErr!;
+    }
+    return null;
+  }, [
+    isRunActive,
+    activeSession.latestRunStatus,
+    activeSession.latestRunErrorMessage,
+    lastTurn,
+  ]);
+
   const prevSessionIdRef = useRef<string | null>(null);
   const prevMessageCountRef = useRef(activeMessages.length);
   const prevRunActiveRef = useRef(isRunActive);
   const prevHasStreamingDraftRef = useRef(hasStreamingDraft);
   const prevLastMsgRef = useRef<Message | undefined>(lastMsg);
+  const prevContextExhaustedRef = useRef<string | null>(contextExhaustedError);
   const pendingBottomScrollSessionRef = useRef<string | null>(activeSession.id || null);
 
   useEffect(() => {
@@ -585,12 +615,18 @@ export function DialogueView() {
       !sessionChanged &&
       lastMsg !== undefined &&
       lastMsg !== prevLastMsgRef.current;
+    const exhaustedAppeared =
+      !isInitialMount &&
+      !sessionChanged &&
+      !prevContextExhaustedRef.current &&
+      Boolean(contextExhaustedError);
 
     prevSessionIdRef.current = activeSession.id;
     prevMessageCountRef.current = activeMessages.length;
     prevRunActiveRef.current = isRunActive;
     prevHasStreamingDraftRef.current = hasStreamingDraft;
     prevLastMsgRef.current = lastMsg;
+    prevContextExhaustedRef.current = contextExhaustedError;
 
     if (sessionChanged) {
       pendingBottomScrollSessionRef.current = activeSession.id || null;
@@ -626,7 +662,10 @@ export function DialogueView() {
       cancelScheduledStreamScroll();
       isNearBottomRef.current = true;
       el.scrollTo({ top: el.scrollHeight, behavior: 'smooth' });
-    } else if ((hasStreamingDraft || streamConverged || lastMsgUpdated) && isNearBottomRef.current) {
+    } else if (
+      (hasStreamingDraft || streamConverged || lastMsgUpdated || exhaustedAppeared) &&
+      isNearBottomRef.current
+    ) {
       scheduleStreamScrollToBottom();
     }
   }, [
@@ -634,6 +673,7 @@ export function DialogueView() {
     lastMsg,
     hasStreamingDraft,
     isRunActive,
+    contextExhaustedError,
     activeSession.id,
     initialLoading,
     sessionLoading,
@@ -668,16 +708,24 @@ export function DialogueView() {
     ? projects.find((p) => p.id === targetProjectId)
     : undefined;
 
-  const isHandoffOrigin = Boolean(activeSession.handoffParentSessionId);
-  const originParentId = activeSession.handoffParentSessionId || activeSession.parentSessionId;
+  const hasForkBoundary =
+    activeSession.forkedUpToSeq !== undefined || activeSession.forkedFromStep !== undefined;
+  const firstMsgIsHandoff = Boolean(
+    activeMessages[0]?.role === 'user' &&
+      activeMessages[0]?.synthetic &&
+      activeMessages[0]?.syntheticSource === 'handoff'
+  );
+  const isHandoffOrigin =
+    !hasForkBoundary &&
+    (Boolean(activeSession.handoffParentSessionId) ||
+      (Boolean(activeSession.parentSessionId) && firstMsgIsHandoff));
+  const originParentId = isHandoffOrigin
+    ? activeSession.handoffParentSessionId || activeSession.parentSessionId
+    : activeSession.parentSessionId;
   const parentSession = originParentId
     ? sessions.find((s) => s.id === originParentId)
     : undefined;
-  const hasForkOrigin =
-    isHandoffOrigin ||
-    activeSession.forkedUpToSeq !== undefined ||
-    activeSession.forkedFromStep !== undefined ||
-    Boolean(activeSession.parentSessionId);
+  const hasForkOrigin = isHandoffOrigin || hasForkBoundary || Boolean(activeSession.parentSessionId);
 
   const renderForkOriginText = () => {
     if (isHandoffOrigin) {
@@ -722,23 +770,6 @@ export function DialogueView() {
     }
     return <span>Fork 自历史会话 · {boundary}</span>;
   };
-
-  const contextExhaustedError = useMemo(() => {
-    if (isRunActive || activeSession.latestRunStatus === 'completed') return null;
-    if (isContextExhaustedMessage(activeSession.latestRunErrorMessage)) {
-      return activeSession.latestRunErrorMessage!;
-    }
-    if (lastTurn?.kind === 'assistant_turn') {
-      const lastErr = lastTurn.steps.at(-1)?.errorMessage;
-      if (isContextExhaustedMessage(lastErr)) return lastErr!;
-    }
-    return null;
-  }, [
-    isRunActive,
-    activeSession.latestRunStatus,
-    activeSession.latestRunErrorMessage,
-    lastTurn,
-  ]);
 
   const activeWorkspaceStatus = activeSession.id
     ? (sessionWorkspaces?.[activeSession.id] ?? activeSession.workspaceStatus)
@@ -917,6 +948,15 @@ export function DialogueView() {
                     const hasActions = turn.steps.some((s) => Boolean(s.actions && s.actions.length > 0));
                     const isActiveAttached =
                       activeRunAttachedToLastTurn && idx === dialogueTurns.length - 1;
+                    let forkBlockedFromStep: number | undefined;
+                    if (firstForkBlockingIndex >= 0) {
+                      const firstStepIdx = activeMessages.indexOf(turn.steps[0]);
+                      if (firstStepIdx >= firstForkBlockingIndex) {
+                        forkBlockedFromStep = 0;
+                      } else if (firstStepIdx >= 0 && firstStepIdx + turn.steps.length > firstForkBlockingIndex) {
+                        forkBlockedFromStep = firstForkBlockingIndex - firstStepIdx;
+                      }
+                    }
                     return (
                       <MessageTurnView
                         key={turn.key}
@@ -924,6 +964,7 @@ export function DialogueView() {
                         turnSteps={turn.steps.length > 1 ? turn.steps : undefined}
                         isTurnActiveRun={isActiveAttached}
                         canForkSession={canForkSession}
+                        forkBlockedFromStep={forkBlockedFromStep}
                         actionSession={hasActions ? activeSession : undefined}
                         actionTheme={hasActions ? theme : undefined}
                         actionPacks={hasActions ? packs : undefined}
@@ -933,11 +974,15 @@ export function DialogueView() {
                       />
                     );
                   }
+                  const msgIdx = firstForkBlockingIndex >= 0 ? activeMessages.indexOf(turn.message) : -1;
                   return (
                     <MessageTurnView
                       key={turn.key}
                       message={turn.message}
                       canForkSession={canForkSession}
+                      forkBlockedFromStep={
+                        firstForkBlockingIndex >= 0 && msgIdx >= firstForkBlockingIndex ? 0 : undefined
+                      }
                       forkSessionAtMessage={forkSessionAtMessage}
                       forkSessionFromStep={forkSessionFromStep}
                     />

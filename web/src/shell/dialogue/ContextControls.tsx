@@ -1,7 +1,7 @@
 import { useMemo, useRef } from 'react';
 import * as Dialog from '@radix-ui/react-dialog';
 import { AlertTriangle, ArrowRightLeft, Cpu, GitFork, Minimize2, X } from 'lucide-react';
-import type { ActionItem, Message, ThemeMode } from '../../types/eri';
+import type { Message, ThemeMode } from '../../types/eri';
 
 export type SlashCommandName = 'compact' | 'handoff' | 'fork';
 export interface SlashCommandItem { name: SlashCommandName; label: string; description: string; }
@@ -12,9 +12,9 @@ export const SLASH_COMMANDS: readonly SlashCommandItem[] = [
   { name: 'fork', label: '从历史步骤分叉', description: '选择本会话已完成轮次或步骤创建独立子会话' },
 ];
 
-export function matchSlashQuery(draft: string): { query: string; prefix: string } | null {
-  const m = draft.match(/^(^|[\s\S]*?\s)\/([a-zA-Z0-9_-]*)$/);
-  return m ? { prefix: m[1], query: m[2] } : null;
+export function matchSlashQuery(draft: string): string | null {
+  const m = draft.match(/^\s*\/([a-zA-Z0-9_-]*)$/);
+  return m ? m[1] : null;
 }
 
 export function filterSlashCommands(query: string): SlashCommandItem[] {
@@ -85,8 +85,14 @@ export function SlashCommandMenu({
   );
 }
 
-const hasIncompleteActions = (actions?: ActionItem[]) =>
-  Boolean(actions?.some((a) => a.state === 'UNKNOWN' || a.state === 'running' || a.state === 'pending'));
+export function messageBlocksFork(msg: Message): boolean {
+  if (msg.isStreaming) return true;
+  if (!msg.actions?.length) return false;
+  if (msg.actions.some((a) => a.state === 'UNKNOWN')) return true;
+  // Aborted/errored streams never create SQLite actions or tool_results; partial tool_use blocks do not block fork.
+  if (msg.stopReason === 'aborted' || msg.stopReason === 'error') return false;
+  return msg.actions.some((a) => a.state === 'running' || a.state === 'pending');
+}
 
 const canForkMessage = (msg: Message) =>
   Boolean(msg.forkTarget || (msg.role === 'assistant' && msg.runId && msg.stepNumber > 0) || (typeof msg.seq === 'number' && msg.seq >= 0));
@@ -117,7 +123,7 @@ export function buildForkCandidates(messages: Message[]): { candidates: ForkCand
   for (const msg of messages) {
     if (msg.role === 'user' && msg.synthetic) continue;
     // SQLite ValidateForkBoundary rejects any cut_seq >= an unfinished/UNKNOWN action's seq.
-    if (msg.isStreaming || hasIncompleteActions(msg.actions) || blockedByEarlierIncomplete) {
+    if (messageBlocksFork(msg) || blockedByEarlierIncomplete) {
       blockedByEarlierIncomplete = true;
       filteredCount += 1;
       continue;
@@ -233,8 +239,10 @@ export function ForkSessionDialog({ open, onOpenChange, sessionTitle, messages, 
   );
 }
 
-export const isContextExhaustedMessage = (message?: string): boolean =>
-  Boolean(message && message.trim().startsWith('context_exhausted:'));
+export function isContextExhaustedMessage(message?: string): boolean {
+  const trimmed = message?.trim() ?? '';
+  return trimmed === 'context_exhausted' || trimmed.startsWith('context_exhausted:');
+}
 
 export interface ContextExhaustedCardProps {
   errorMessage: string;
@@ -248,7 +256,7 @@ export interface ContextExhaustedCardProps {
 export function ContextExhaustedCard({
   errorMessage, theme = 'light', busyAction, onHandoff, onOpenFork, onSwitchModel,
 }: ContextExhaustedCardProps) {
-  const detail = errorMessage.replace(/^context_exhausted:\s*/i, '').trim();
+  const detail = errorMessage.trim().replace(/^context_exhausted:?\s*/i, '').trim();
   const isBusy = Boolean(busyAction);
 
   return (

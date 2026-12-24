@@ -1493,12 +1493,29 @@ export class WorkbenchController {
       this.notify(`当前会话正在执行中，请等待完成或停止后再${action === 'compact' ? '压缩上下文' : '交接'}`);
       return null;
     }
-    return this.contextActionBySession.has(sid) ? null : sid;
+    if (this.contextActionBySession.has(sid)) {
+      this.notify('当前已有上下文操作正在进行，请稍候完成后再试');
+      return null;
+    }
+    return sid;
   }
 
-  private async switchToChildSession(child: DTO.Session, notice: string): Promise<Session | null> {
+  private async switchToChildSession(
+    originSessionId: string,
+    selectionEpochAtStart: number,
+    child: DTO.Session,
+    notice: string,
+    backgroundNotice: string
+  ): Promise<Session | null> {
     this.deletedSessionIds.delete(child.id);
     this.sessionMutations.set(child.id, child);
+    const stillOnOrigin =
+      this.selectionEpoch === selectionEpochAtStart && this.activeSessionId === originSessionId;
+    if (!stillOnOrigin) {
+      this.emit();
+      this.notify(backgroundNotice);
+      return this.cachedSnapshot.sessions.find((s) => s.id === child.id) ?? null;
+    }
     this.selectionEpoch += 1;
     this.explicitDraft = false;
     this.draftProjectId = '';
@@ -1554,6 +1571,7 @@ export class WorkbenchController {
   handoffSession = async (options?: DTO.HandoffSessionInput): Promise<Session | null> => {
     const sid = this.guardContextMaintenance('handoff');
     if (!sid) return null;
+    const selectionEpochAtStart = this.selectionEpoch;
     this.contextActionBySession.set(sid, 'handoff');
     this.emit();
     try {
@@ -1563,7 +1581,13 @@ export class WorkbenchController {
       if (options?.thinking_level !== undefined) body.thinking_level = options.thinking_level;
       if (options?.instructions?.trim()) body.instructions = options.instructions.trim();
       const res = await this.client.handoffSession(sid, body);
-      return await this.switchToChildSession(res.session, '已生成交接摘要并切换至新会话');
+      return await this.switchToChildSession(
+        sid,
+        selectionEpochAtStart,
+        res.session,
+        '已生成交接摘要并切换至新会话',
+        '原会话已完成交接，新会话已添加到左侧列表'
+      );
     } catch (error) {
       if (isApiErrorStatus(error, 404, 'not_found') && !this.capabilities?.modules?.includes('pkg/modules/context')) {
         this.notify('当前后端未启用上下文交接模块');
@@ -1598,11 +1622,18 @@ export class WorkbenchController {
           : null);
     if (!body) return null;
 
+    const selectionEpochAtStart = this.selectionEpoch;
     this.contextActionBySession.set(sid, 'fork');
     this.emit();
     try {
       const forked = await this.client.forkSession(sid, body);
-      return await this.switchToChildSession(forked, '已从此处 Fork 出新会话');
+      return await this.switchToChildSession(
+        sid,
+        selectionEpochAtStart,
+        forked,
+        '已从此处 Fork 出新会话',
+        '原会话分叉已完成，新会话已添加到左侧列表'
+      );
     } catch (error) {
       this.notify(
         isApiErrorStatus(error, 409, 'conflict')

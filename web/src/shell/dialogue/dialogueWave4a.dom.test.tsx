@@ -106,14 +106,16 @@ describe('Wave 4A UNKNOWN read-only card, slash commands, fork dialog & context_
     expect(container.querySelector('pre')?.textContent).toContain('crash-interrupted-command');
   });
 
-  it('opens slash menu with only /compact, /handoff, /fork and supports keyboard filtering & dispatch', async () => {
-    const compactSession = vi.fn(async () => ({ compacted: true }));
-    const handoffSession = vi.fn(async () => null);
+  it('opens slash menu only at input start, autocompletes on Tab, executes on Enter, and preserves/restores draft on guard or failure', async () => {
+    const compactSession = vi.fn().mockResolvedValueOnce(null).mockResolvedValueOnce({ compacted: true });
+    const handoffSession = vi.fn(async () => makeSession({ id: 'ses_next' }));
     const sendUserMessage = vi.fn(async () => true);
     renderDialogue({ compactSession, handoffSession, sendUserMessage });
 
     const textarea = container.querySelector('textarea') as HTMLTextAreaElement;
-    act(() => setTextarea(textarea, 'foo/bar'));
+    act(() => setTextarea(textarea, '帮我检查根目录 /'));
+    expect(container.querySelector('[data-testid="slash-command-menu"]')).toBeNull();
+    act(() => setTextarea(textarea, '看看路由 /ha'));
     expect(container.querySelector('[data-testid="slash-command-menu"]')).toBeNull();
 
     act(() => setTextarea(textarea, '/'));
@@ -130,35 +132,76 @@ describe('Wave 4A UNKNOWN read-only card, slash commands, fork dialog & context_
     expect([...container.querySelectorAll('[data-slash-command]')].map((el) => el.getAttribute('data-slash-command'))).toEqual(['handoff']);
 
     await act(async () => { pressKey(textarea, 'Tab'); await Promise.resolve(); });
-    expect(handoffSession).toHaveBeenCalledTimes(1);
+    expect(handoffSession).not.toHaveBeenCalled();
+    expect(textarea.value).toBe('/handoff ');
+
+    act(() => setTextarea(textarea, '/handoff 保留迁移约束'));
+    await act(async () => { pressKey(textarea, 'Enter'); await Promise.resolve(); });
+    expect(handoffSession).toHaveBeenCalledWith({ instructions: '保留迁移约束' });
     expect(textarea.value).toBe('');
 
     act(() => setTextarea(textarea, '/compact 保留核心约束'));
     await act(async () => { pressKey(textarea, 'Enter'); await Promise.resolve(); });
     expect(compactSession).toHaveBeenCalledWith('保留核心约束');
+    expect(textarea.value).toBe('/compact 保留核心约束');
+
+    renderDialogue({ isRunActive: true, compactSession, handoffSession, sendUserMessage });
+    await act(async () => { pressKey(textarea, 'Enter'); await Promise.resolve(); });
+    expect(compactSession).toHaveBeenCalledTimes(1);
+    expect(textarea.value).toBe('/compact 保留核心约束');
     expect(sendUserMessage).not.toHaveBeenCalled();
   });
 
-  it('opens /fork dialog filtering synthetic/UNKNOWN steps, renders handoff synthetic note, and forks selected step', async () => {
+  it('filters UNKNOWN steps in /fork & inline hover Fork, allows aborted partial tool_use, and distinguishes handoff vs forked-from-handoff origin', async () => {
     const forkSessionAtMessage = vi.fn(async () => makeSession({ id: 'ses_child' }));
+    const selectSession = vi.fn();
     const messages: Message[] = [
       { id: 'm_handoff', sessionId: 'ses_w4a', role: 'user', stepNumber: 0, seq: 1, timestamp: '14:00', synthetic: true, syntheticSource: 'handoff', content: 'Handoff summary' },
-      { id: 'm_u1', sessionId: 'ses_w4a', role: 'user', stepNumber: 0, seq: 2, timestamp: '14:01', content: '检查构建配置', forkTarget: { up_to_seq: 2 } },
-      { id: 'm_a1', sessionId: 'ses_w4a', role: 'assistant', stepNumber: 1, seq: 3, runId: 'run_1', timestamp: '14:01', content: '已完成构建检查。', forkTarget: { run_id: 'run_1', step_no: 1 } },
+      { id: 'm_u0', sessionId: 'ses_w4a', role: 'user', stepNumber: 0, seq: 2, timestamp: '14:00', content: '先看配置', forkTarget: { up_to_seq: 2 } },
       {
-        id: 'm_a2_unk', sessionId: 'ses_w4a', role: 'assistant', stepNumber: 2, seq: 4, runId: 'run_1', timestamp: '14:02', content: '',
+        id: 'm_aborted', sessionId: 'ses_w4a', role: 'assistant', stepNumber: 1, seq: 3, runId: 'run_0', timestamp: '14:00', stopReason: 'aborted', content: '',
+        forkTarget: { run_id: 'run_0', step_no: 1 },
+        actions: [{ id: 'm_aborted:tool:0', toolName: 'read', category: 'read_only', state: 'running', title: 'read · a.go', argsSummary: 'a.go', argsJson: { path: 'a.go' } }],
+      },
+      { id: 'm_u1', sessionId: 'ses_w4a', role: 'user', stepNumber: 0, seq: 4, timestamp: '14:01', content: '检查构建配置', forkTarget: { up_to_seq: 4 } },
+      { id: 'm_a1', sessionId: 'ses_w4a', role: 'assistant', stepNumber: 1, seq: 5, runId: 'run_1', timestamp: '14:01', content: '已完成构建检查。', forkTarget: { run_id: 'run_1', step_no: 1 } },
+      {
+        id: 'm_a2_unk', sessionId: 'ses_w4a', role: 'assistant', stepNumber: 2, seq: 6, runId: 'run_1', timestamp: '14:02', content: '',
         actions: [{ id: 'act_unk', toolName: 'bash', category: 'side_effect', state: 'UNKNOWN', title: 'bash · deploy', argsSummary: 'deploy', argsJson: { command: 'deploy' } }],
       },
-      { id: 'm_u2_after_unk', sessionId: 'ses_w4a', role: 'user', stepNumber: 0, seq: 5, timestamp: '14:03', content: '继续检查现场', forkTarget: { up_to_seq: 5 } },
+      { id: 'm_u2_after_unk', sessionId: 'ses_w4a', role: 'user', stepNumber: 0, seq: 7, timestamp: '14:03', content: '继续检查现场', forkTarget: { up_to_seq: 7 } },
     ];
-    const child = makeSession({ parentSessionId: 'ses_parent', handoffParentSessionId: 'ses_parent' });
+    const forkedFromHandoff = makeSession({ parentSessionId: 'ses_B', forkedUpToSeq: 6 });
     renderDialogue({
-      activeSession: child,
-      sessions: [child, makeSession({ id: 'ses_parent', title: '上一轮会话' })],
+      activeSession: forkedFromHandoff,
+      sessions: [
+        forkedFromHandoff,
+        makeSession({ id: 'ses_B', title: '交接会话 B' }),
+        makeSession({ id: 'ses_A', title: '最早会话 A' }),
+      ],
+      activeMessages: messages,
+      forkSessionAtMessage,
+      selectSession,
+    });
+
+    expect(container.textContent).toContain('Fork 自');
+    expect(container.textContent).toContain('交接会话 B');
+    expect(container.textContent).not.toContain('交接自');
+
+    // Hover Fork buttons must be hidden on post-UNKNOWN messages while preserved before UNKNOWN.
+    const userArticles = [...container.querySelectorAll('article')].filter((el) => el.textContent?.includes('继续检查现场'));
+    expect(userArticles[0]?.textContent).not.toContain('从此处 Fork');
+    const preUnkArticles = [...container.querySelectorAll('article')].filter((el) => el.textContent?.includes('检查构建配置'));
+    expect(preUnkArticles[0]?.textContent).toContain('从此处 Fork');
+
+    // Cross-tab SSE handoff session (parentSessionId + handoff first msg, no forkedUpToSeq) shows 交接自.
+    const sseHandoffChild = makeSession({ parentSessionId: 'ses_B' });
+    renderDialogue({
+      activeSession: sseHandoffChild,
+      sessions: [sseHandoffChild, makeSession({ id: 'ses_B', title: '交接会话 B' })],
       activeMessages: messages,
       forkSessionAtMessage,
     });
-
     expect(container.textContent).toContain('交接自');
     expect(container.querySelectorAll('[data-synthetic-source="handoff"]')).toHaveLength(1);
 
@@ -168,7 +211,7 @@ describe('Wave 4A UNKNOWN read-only card, slash commands, fork dialog & context_
 
     const dialog = document.querySelector('[data-testid="fork-session-dialog"]');
     expect(dialog).not.toBeNull();
-    expect([...dialog!.querySelectorAll('[data-fork-candidate-id]')].map((el) => el.getAttribute('data-fork-candidate-id'))).toEqual(['m_u1', 'm_a1']);
+    expect([...dialog!.querySelectorAll('[data-fork-candidate-id]')].map((el) => el.getAttribute('data-fork-candidate-id'))).toEqual(['m_u0', 'm_aborted', 'm_u1', 'm_a1']);
     expect(dialog!.textContent).toContain('已自动过滤 2 个未完成或含中断（UNKNOWN）动作的不可分叉步骤');
 
     await act(async () => {
@@ -207,12 +250,26 @@ describe('Wave 4A UNKNOWN read-only card, slash commands, fork dialog & context_
 
     await act(async () => { buttons[2].click(); await Promise.resolve(); });
     expect(openSettings).toHaveBeenCalledWith('models');
+
+    // Bare context_exhausted shows card; subsequent aborted run clears it even if old message had error.
+    renderDialogue({
+      activeSession: makeSession({ latestRunStatus: 'failed', latestRunErrorMessage: 'context_exhausted' }),
+      activeMessages: [{ id: 'm_old', sessionId: 'ses_w4a', role: 'assistant', stepNumber: 1, seq: 1, timestamp: '14:00', content: '', errorMessage: 'context_exhausted: old' }],
+    });
+    expect(container.querySelector('[data-testid="context-exhausted-card"]')).not.toBeNull();
+
+    renderDialogue({
+      activeSession: makeSession({ latestRunStatus: 'aborted', latestRunErrorMessage: '' }),
+      activeMessages: [{ id: 'm_old', sessionId: 'ses_w4a', role: 'assistant', stepNumber: 1, seq: 1, timestamp: '14:00', content: '', errorMessage: 'context_exhausted: old' }],
+    });
+    expect(container.querySelector('[data-testid="context-exhausted-card"]')).toBeNull();
   });
 
-  it('wires compactSession, handoffSession, and SSE context_exhausted updates in WorkbenchController', async () => {
+  it('wires compactSession, handoffSession (incl. background navigation guard), fractional-sec run ordering, and fork-of-handoff metadata in WorkbenchController', async () => {
     const notices: string[] = [];
     let emitEvent!: (state: EventState, event: EriEvent) => void;
     let currentState!: EventState;
+    let resolveBgHandoff!: (v: DTO.HandoffSessionResponse) => void;
 
     const srcSession: DTO.Session = {
       id: 'ses_1', project_id: '', parent_session_id: '', forked_up_to_seq: 0, title: '源会话',
@@ -222,6 +279,14 @@ describe('Wave 4A UNKNOWN read-only card, slash commands, fork dialog & context_
     const nextSession: DTO.Session = {
       ...srcSession, id: 'ses_2', parent_session_id: 'ses_1',
       metadata: { handoff_parent_session_id: 'ses_1', handoff_up_to_seq: 2 }, updated_at: '2026-12-24T10:05:00Z',
+    };
+    const forkedChildOfHandoff: DTO.Session = {
+      ...nextSession, id: 'ses_3', parent_session_id: 'ses_2', forked_up_to_seq: 4,
+      metadata: { handoff_parent_session_id: 'ses_1', handoff_up_to_seq: 2 }, updated_at: '2026-12-24T10:06:00Z',
+    };
+    const bgHandoffChild: DTO.Session = {
+      ...nextSession, id: 'ses_4', parent_session_id: 'ses_2',
+      metadata: { handoff_parent_session_id: 'ses_2', handoff_up_to_seq: 3 }, updated_at: '2026-12-24T10:07:00Z',
     };
     const handoffFirstMsg: DTO.Message = {
       id: 'msg_handoff_1', session_id: 'ses_2', seq: 1, step_no: 0, role: 'user',
@@ -233,7 +298,9 @@ describe('Wave 4A UNKNOWN read-only card, slash commands, fork dialog & context_
       compactSession: vi.fn()
         .mockResolvedValueOnce({ compacted: false, reason: 'nothing_to_compact' })
         .mockResolvedValueOnce({ compacted: true, before_tokens: 12000, after_tokens: 3000 }),
-      handoffSession: vi.fn(async () => ({ session: nextSession, handoff_summary: '## Current Goal' })),
+      handoffSession: vi.fn()
+        .mockResolvedValueOnce({ session: nextSession, handoff_summary: '## Current Goal' })
+        .mockImplementationOnce(() => new Promise<DTO.HandoffSessionResponse>((r) => { resolveBgHandoff = r; })),
       listMessages: vi.fn(async (sid: string) => ({ items: sid === 'ses_2' ? [handoffFirstMsg] : [], next_marker: '', has_more: false })),
       listRuns: vi.fn(async () => ({ items: [], next_marker: '', has_more: false })),
       listActions: vi.fn(async () => ({ run_id: '', actions: [] })),
@@ -246,20 +313,28 @@ describe('Wave 4A UNKNOWN read-only card, slash commands, fork dialog & context_
         emitEvent = onChange;
         currentState = {
           cursor: { instance_id: 'inst_1', seq: 1 },
-          sessions: new Map([['ses_1', srcSession]]),
-          runs: new Map([['run_old', { id: 'run_old', session_id: 'ses_1', status: 'completed', current_step: 1, created_at: '2026-12-24T10:00:01Z' }]]),
+          sessions: new Map([['ses_1', srcSession], ['ses_3', forkedChildOfHandoff]]),
+          runs: new Map([
+            ['run_old_1', { id: 'run_old_1', session_id: 'ses_1', status: 'failed', current_step: 1, error_message: 'context_exhausted: old', created_at: '2026-12-24T10:00:00.5Z' }],
+            ['run_newer_2', { id: 'run_newer_2', session_id: 'ses_1', status: 'completed', current_step: 1, error_message: '', created_at: '2026-12-24T10:00:00.51Z' }],
+          ]),
           actions: new Map(), inboxCoverage: 'unknown', inbox: new Map(), messages: new Map(), drafts: new Map(), committedSteps: new Set(),
         };
         onSnapshot(currentState, {
           capabilities: { version: '0.4.0', webui_embedded: false, modules: ['core', 'pkg/modules/context'], packs: [] },
           models: { favorites: [], providers: [] }, projects: [], projectWorkspaces: {}, sessionWorkspaces: {},
-          sessions: [srcSession], messages: [], runs: [], actions: [], inbox: [],
+          sessions: [srcSession, forkedChildOfHandoff], messages: [], runs: [], actions: [], inbox: [],
           loadedSessionId: 'ses_1', checkedInboxIds: [], selectionEpochAtStart: 0, projectEpochAtStart: 0, workspaceEpochAtStart: 0,
         } as unknown as Parameters<typeof onSnapshot>[1]);
         return () => {};
       },
     });
     controller.start();
+
+    expect(controller.getSnapshot().activeSession.latestRunStatus).toBe('completed');
+    const ses3 = controller.getSnapshot().sessions.find((s) => s.id === 'ses_3');
+    expect(ses3?.parentSessionId).toBe('ses_2');
+    expect(ses3?.handoffParentSessionId).toBeUndefined();
 
     const nextRuns = new Map(currentState.runs);
     nextRuns.set('run_exhausted', { id: 'run_exhausted', session_id: 'ses_1', status: 'failed', current_step: 1, error_message: 'context_exhausted: compaction failed 2 consecutive times' });
@@ -277,9 +352,7 @@ describe('Wave 4A UNKNOWN read-only card, slash commands, fork dialog & context_
         },
       },
     });
-
     expect(controller.getSnapshot().activeSession.latestRunStatus).toBe('failed');
-    expect(controller.getSnapshot().activeSession.latestRunErrorMessage).toContain('context_exhausted:');
 
     await controller.compactSession();
     expect(notices.at(-1)).toBe('当前会话暂无可压缩的历史上下文');
@@ -291,5 +364,14 @@ describe('Wave 4A UNKNOWN read-only card, slash commands, fork dialog & context_
     expect(controller.getSnapshot().activeSessionId).toBe('ses_2');
     expect(controller.getSnapshot().activeSession.handoffParentSessionId).toBe('ses_1');
     expect(controller.getSnapshot().activeMessages[0]).toMatchObject({ id: 'msg_handoff_1', synthetic: true, syntheticSource: 'handoff' });
+
+    // Switching to draft while a slow handoff is in flight must not hijack active screen.
+    const bgPromise = controller.handoffSession();
+    controller.startDraftSession('');
+    resolveBgHandoff({ session: bgHandoffChild, handoff_summary: 'bg' });
+    await bgPromise;
+    expect(controller.getSnapshot().activeSessionId).toBe('');
+    expect(controller.getSnapshot().sessions.some((s) => s.id === 'ses_4')).toBe(true);
+    expect(notices.at(-1)).toContain('已添加到左侧列表');
   });
 });

@@ -117,4 +117,37 @@ describe('StorageSettingsTab telemetry capture toggle', () => {
     expect(container.textContent).toContain('当前未启用');
     expect(container.querySelector('[role="alert"]')).toBeNull();
   });
+
+  it('recovers telemetry toggle when clicking Retry after an initial probe + fetch outage', async () => {
+    const probeClient: RuntimeProbeClient = {
+      fetchHealthz: vi.fn().mockRejectedValueOnce(new TypeError('offline')).mockResolvedValueOnce(HEALTH),
+      fetchCapabilities: vi.fn().mockRejectedValueOnce(new TypeError('offline')).mockResolvedValueOnce(CAPS_ON),
+    };
+    const telemetryClient: TelemetryApi = {
+      getSettings: vi
+        .fn()
+        .mockRejectedValueOnce(new TypeError('offline'))
+        .mockResolvedValueOnce({ detail_capture_enabled: false }),
+      updateSettings: vi.fn(async () => ({ detail_capture_enabled: true })),
+    };
+
+    await act(async () => {
+      root.render(
+        <StorageSettingsTab open initialCapabilities={CAPS_ON} initialConnected probeClient={probeClient} telemetryClient={telemetryClient} />
+      );
+    });
+    await flush();
+
+    const retryBtn = [...container.querySelectorAll('[data-testid="telemetry-capture-setting"] button')].find(
+      (btn) => btn.textContent?.includes('重试')
+    ) as HTMLButtonElement | undefined;
+    expect(retryBtn).toBeDefined();
+
+    await act(async () => retryBtn!.click());
+    await flush();
+
+    const toggle = container.querySelector('button[role="switch"][aria-label="详细发包采集"]') as HTMLButtonElement | null;
+    expect(toggle?.getAttribute('aria-checked')).toBe('false');
+    expect(container.querySelector('[data-testid="telemetry-capture-setting"] [role="alert"]')).toBeNull();
+  });
 });

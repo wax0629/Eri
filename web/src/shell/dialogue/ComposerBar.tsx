@@ -103,13 +103,13 @@ export function ComposerBar({
 
   const draft = draftsBySession[draftKey] ?? '';
   const hasDraft = draft.trim().length > 0;
-  const slashMatch = useMemo(() => matchSlashQuery(draft), [draft]);
+  const slashQuery = useMemo(() => matchSlashQuery(draft), [draft]);
   const slashItems = useMemo(
-    () => (slashMatch ? filterSlashCommands(slashMatch.query) : []),
-    [slashMatch]
+    () => (slashQuery !== null ? filterSlashCommands(slashQuery) : []),
+    [slashQuery]
   );
   const slashMenuOpen = Boolean(
-    slashMatch && slashItems.length > 0 && slashDismissedDraft !== draft
+    slashQuery !== null && slashItems.length > 0 && slashDismissedDraft !== draft
   );
 
   useEffect(() => {
@@ -187,22 +187,37 @@ export function ComposerBar({
     }));
 
   const executeSlashCommand = useCallback(
-    async (command: SlashCommandName, instructions?: string) => {
-      updateDraftFor(draftKey, () => '');
+    async (command: SlashCommandName, instructions?: string, rawDraft?: string) => {
+      if (!activeSession.id) {
+        notify(`请先创建或选择一个会话后再执行 /${command}`);
+        return;
+      }
+      if (isRunActive) {
+        notify(`当前会话正在执行中，请等待完成或停止后再${command === 'compact' ? '压缩上下文' : command === 'handoff' ? '交接' : '分叉'}`);
+        return;
+      }
+      if (contextActionBusy) {
+        notify('当前已有上下文操作正在进行，请稍候完成后再试');
+        return;
+      }
+
+      const originKey = draftKey;
+      const restoreText = rawDraft ?? (instructions ? `/${command} ${instructions}` : `/${command}`);
+      updateDraftFor(originKey, () => '');
       setSlashDismissedDraft(null);
-      if (command === 'compact') {
-        if (compactSession) await compactSession(instructions || undefined);
-        else if (!activeSession.id) notify('请先创建或选择一个会话后再执行 /compact');
+
+      if (command === 'fork') {
+        onOpenForkDialog?.();
         return;
       }
-      if (command === 'handoff') {
-        if (handoffSession) await handoffSession(instructions ? { instructions } : undefined);
-        else if (!activeSession.id) notify('请先创建或选择一个会话后再执行 /handoff');
-        return;
+
+      const result =
+        command === 'compact'
+          ? await compactSession?.(instructions || undefined)
+          : await handoffSession?.(instructions ? { instructions } : undefined);
+      if (!result) {
+        updateDraftFor(originKey, (prev) => (prev ? `${restoreText}\n${prev}` : restoreText));
       }
-      if (!activeSession.id) return notify('请先创建或选择一个会话后再执行 /fork');
-      if (isRunActive) return notify('当前会话正在执行中，请等待完成或停止后再分叉');
-      if (!contextActionBusy) onOpenForkDialog?.();
     },
     [draftKey, updateDraftFor, compactSession, handoffSession, activeSession.id, isRunActive, contextActionBusy, onOpenForkDialog, notify]
   );
@@ -212,7 +227,7 @@ export function ComposerBar({
     if (!text.trim() || submitting) return;
     const directSlash = parseDirectSlashSubmission(text);
     if (directSlash) {
-      await executeSlashCommand(directSlash.command, directSlash.instructions);
+      await executeSlashCommand(directSlash.command, directSlash.instructions, text);
       return;
     }
     const originSessionId = activeSession.id;
@@ -275,10 +290,19 @@ export function ComposerBar({
         setSlashDismissedDraft(draft);
         return;
       }
-      if (e.key === 'Tab' || (e.key === 'Enter' && !e.shiftKey)) {
+      if (e.key === 'Tab') {
         e.preventDefault();
         const picked = slashItems[slashActiveIndex] ?? slashItems[0];
-        if (picked) void executeSlashCommand(picked.name, slashMatch?.prefix.trim() || undefined);
+        if (picked) {
+          setSlashDismissedDraft(null);
+          updateDraftFor(draftKey, () => `/${picked.name} `);
+        }
+        return;
+      }
+      if (e.key === 'Enter' && !e.shiftKey) {
+        e.preventDefault();
+        const picked = slashItems[slashActiveIndex] ?? slashItems[0];
+        if (picked) void executeSlashCommand(picked.name, undefined, draft);
         return;
       }
     }
@@ -595,7 +619,7 @@ export function ComposerBar({
             isRunActive={isRunActive}
             busyAction={contextActionBusy}
             onHighlight={setSlashActiveIndex}
-            onSelect={(cmd) => void executeSlashCommand(cmd, slashMatch?.prefix.trim() || undefined)}
+            onSelect={(cmd) => void executeSlashCommand(cmd, undefined, draft)}
           />
         )}
 
