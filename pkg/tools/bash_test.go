@@ -60,7 +60,7 @@ func TestBashTool_DefinitionSchemaAndClassifyCall(t *testing.T) {
 	if !slices.Equal(parsedSchema.Required, []string{"command"}) {
 		t.Fatalf("bash schema required = %v, want [command]", parsedSchema.Required)
 	}
-	for _, field := range []string{"command", "cwd", "foreground_timeout_ms", "timeout_ms", "daemon"} {
+	for _, field := range []string{"command", "description", "cwd", "foreground_timeout_ms", "timeout_ms", "daemon"} {
 		if _, ok := parsedSchema.Properties[field]; !ok {
 			t.Errorf("bash schema missing property %q", field)
 		}
@@ -74,6 +74,11 @@ func TestBashTool_DefinitionSchemaAndClassifyCall(t *testing.T) {
 		{
 			name:       "simple_command",
 			input:      `{"command":"go test ./pkg/tools/..."}`,
+			wantTarget: "bash:go test ./pkg/tools/...",
+		},
+		{
+			name:       "with_optional_description",
+			input:      `{"command":"go test ./pkg/tools/...","description":"Run Go tools unit tests"}`,
 			wantTarget: "bash:go test ./pkg/tools/...",
 		},
 		{
@@ -133,6 +138,8 @@ func TestBashTool_DefinitionSchemaAndClassifyCall(t *testing.T) {
 		{"missing_command", []byte(`{}`)},
 		{"whitespace_command", []byte(`{"command":"   \n\t  "}`)},
 		{"nul_in_command", []byte(`{"command":"echo \u0000hi"}`)},
+		{"nul_in_description", []byte(`{"command":"ls","description":"list\u0000files"}`)},
+		{"non_string_description", []byte(`{"command":"ls","description":123}`)},
 		{"whitespace_cwd", []byte(`{"command":"ls","cwd":"   "}`)},
 		{"control_char_cwd", []byte(`{"command":"ls","cwd":"dir\nnext"}`)},
 		{"zero_foreground_timeout", []byte(`{"command":"ls","foreground_timeout_ms":0}`)},
