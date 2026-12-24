@@ -69,15 +69,17 @@ export function KnowledgeSkillsPane({ scopeSummary, loading, error, data }: Know
                   </div>
                   <div className="flex items-center justify-between gap-4 py-2.5">
                     <span style={{ color: 'var(--text-secondary)' }}>注入行数</span>
-                    <span className="tabular-nums font-mono text-[12px]" style={{ color: agents.truncated ? 'var(--status-warning-text)' : 'var(--text-primary)' }}>
-                      {agents.lines} / {agents.total_lines} 行
-                    </span>
+                    <span className="tabular-nums font-mono text-[12px]" style={{ color: agents.truncated ? 'var(--status-warning-text)' : 'var(--text-primary)' }}>{agents.lines} / {agents.total_lines} 行</span>
                   </div>
-                  {agents.truncated && (
-                    <div className="py-2 text-[12px]" style={{ color: 'var(--status-warning-text)' }}>
-                      AGENTS.md 超出首屏注入上限，已截断至前 {agents.lines} 行（共 {agents.total_lines} 行）；模型可按需通过 read 继续读取剩余内容。
-                    </div>
-                  )}
+                  {agents.truncated && <div className="py-2 text-[12px]" style={{ color: 'var(--status-warning-text)' }}>AGENTS.md 超出首屏注入上限，已截断至前 {agents.lines} 行（共 {agents.total_lines} 行）；模型可按需通过 read 继续读取剩余内容。</div>}
+                </>
+              ) : agents?.path ? (
+                <>
+                  <div className="flex items-start justify-between gap-4 py-2.5">
+                    <span className="shrink-0" style={{ color: 'var(--text-secondary)' }}>磁盘路径</span>
+                    <code className="min-w-0 break-all text-right font-mono text-[12px]" style={{ color: 'var(--text-primary)' }}>{agents.path}</code>
+                  </div>
+                  <div className="py-2.5 text-[12px]" style={{ color: 'var(--text-muted)' }}>文件内容为空。</div>
                 </>
               ) : (
                 <div className="py-2.5 text-[12px]" style={{ color: 'var(--text-muted)' }}>当前上下文未绑定就绪工作目录，或目录根下未找到 AGENTS.md。</div>
@@ -88,9 +90,7 @@ export function KnowledgeSkillsPane({ scopeSummary, loading, error, data }: Know
           <section aria-label="生效 Skill 清单" className="space-y-2">
             <div className="flex items-center justify-between gap-2">
               <h4 className="text-[12.5px] font-medium" style={{ color: 'var(--text-primary)' }}>生效技能清单</h4>
-              <span className="text-[12px] tabular-nums" style={{ color: 'var(--text-muted)' }}>
-                共 {items.length} 项{archivedCount > 0 ? `（含 ${archivedCount} 项已归档）` : ''}
-              </span>
+              <span className="text-[12px] tabular-nums" style={{ color: 'var(--text-muted)' }}>共 {items.length} 项{archivedCount > 0 ? `（含 ${archivedCount} 项已归档）` : ''}</span>
             </div>
 
             {items.length === 0 ? (
@@ -104,12 +104,7 @@ export function KnowledgeSkillsPane({ scopeSummary, loading, error, data }: Know
                       <div className="flex flex-wrap items-center gap-2">
                         <span className="text-[13px] font-medium" style={{ color: 'var(--text-primary)' }}>{item.name}</span>
                         <span className="inline-flex items-center rounded-xs px-1.5 py-0.5 font-mono text-[11px] leading-none" style={badge.style}>{badge.label}</span>
-                        {item.archived && (
-                          <>
-                            <span className="inline-flex items-center rounded-xs px-1.5 py-0.5 text-[11px] leading-none" style={TONE.warning}>archived</span>
-                            <span className="text-[11.5px]" style={{ color: 'var(--text-muted)' }}>已归档 · 不进入 L0 索引</span>
-                          </>
-                        )}
+                        {item.archived && <><span className="inline-flex items-center rounded-xs px-1.5 py-0.5 text-[11px] leading-none" style={TONE.warning}>archived</span><span className="text-[11.5px]" style={{ color: 'var(--text-muted)' }}>已归档 · 不进入 L0 索引</span></>}
                       </div>
                       {item.description && <p className="text-[12.5px] leading-relaxed" style={{ color: 'var(--text-secondary)' }}>{item.description}</p>}
                       <code className="block break-all font-mono text-[11.5px]" style={{ color: 'var(--text-muted)' }}>{item.path}</code>

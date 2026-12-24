@@ -60,19 +60,18 @@ interface EditorFeedback {
   notice: string | null;
   secret: SecretDetectedDetails | null;
   conflict: MemoryConflictDetails | null;
+  conflictSavedFor: string | null;
   confirmDelete: boolean;
 }
-const EMPTY_FB: EditorFeedback = { error: null, notice: null, secret: null, conflict: null, confirmDelete: false };
+const EMPTY_FB: EditorFeedback = { error: null, notice: null, secret: null, conflict: null, conflictSavedFor: null, confirmDelete: false };
 
-function SegmentedTabs<T extends string>({ label, value, options, onChange, fullWidth }: {
-  label: string; value: T; options: readonly (readonly [T, string])[]; onChange: (next: T) => void; fullWidth?: boolean;
+function SegmentedTabs<T extends string>({ label, value, options, onChange, fullWidth, disabled }: {
+  label: string; value: T; options: readonly (readonly [T, string])[]; onChange: (next: T) => void; fullWidth?: boolean; disabled?: boolean;
 }) {
   return (
     <div role="tablist" aria-label={label} className={fullWidth ? 'grid grid-cols-2 rounded-lg p-0.5' : 'inline-flex items-center rounded-lg p-0.5'} style={{ backgroundColor: 'var(--bg-subtle)' }}>
       {options.map(([id, text]) => (
-        <button key={id} type="button" role="tab" aria-selected={value === id} onClick={() => onChange(id)} className="eri-pressable eri-segment-btn h-6 rounded-md px-2.5 text-[12px]">
-          {text}
-        </button>
+        <button key={id} type="button" role="tab" aria-selected={value === id} disabled={disabled} onClick={() => onChange(id)} className="eri-pressable eri-segment-btn h-6 rounded-md px-2.5 text-[12px]">{text}</button>
       ))}
     </div>
   );
@@ -83,20 +82,12 @@ function Banner({ tone, className = '', children }: { tone: 'danger' | 'success'
 }
 
 export function KnowledgeSettingsTab({
-  open,
-  activeSessionId = '',
-  activeSessionTitle = '',
-  activeProjectId = '',
-  projects,
-  runtimeCapabilities,
-  knowledgeClient = knowledgeApi,
-  notify,
+  open, activeSessionId = '', activeSessionTitle = '', activeProjectId = '', projects, runtimeCapabilities, knowledgeClient = knowledgeApi, notify,
 }: KnowledgeSettingsTabProps) {
   const [subTab, setSubTab] = useState<'memory' | 'skills'>('memory');
   const [scope, setScope] = useState<MemoryScope>('global');
   const [selectedProjectId, setSelectedProjectId] = useState(() => activeProjectId || projects[0]?.id || '');
   const [moduleUnavailable, setModuleUnavailable] = useState(false);
-
   const [memoryItems, setMemoryItems] = useState<MemoryListItem[]>([]);
   const [listLoading, setListLoading] = useState(false);
   const [listError, setListError] = useState<string | null>(null);
@@ -108,7 +99,6 @@ export function KnowledgeSettingsTab({
   const [newPath, setNewPath] = useState('');
   const [busy, setBusy] = useState<'idle' | 'saving' | 'deleting'>('idle');
   const [fb, setFb] = useState<EditorFeedback>(EMPTY_FB);
-
   const [skillsData, setSkillsData] = useState<ListSkillsResponse | null>(null);
   const [skillsLoading, setSkillsLoading] = useState(false);
   const [skillsError, setSkillsError] = useState<string | null>(null);
@@ -118,19 +108,17 @@ export function KnowledgeSettingsTab({
   const skillsAbortRef = useRef<AbortController | null>(null);
   const selectedPathRef = useRef<string | null>(null);
   selectedPathRef.current = selectedPath;
+  const opEpochRef = useRef(0);
+  const activeWriteRef = useRef(0);
+  const bumpEpoch = useCallback(() => ++opEpochRef.current, []);
 
   const capabilitiesKnown = runtimeCapabilities !== null;
   const unavailable = (capabilitiesKnown && !runtimeCapabilities.modules.includes('pkg/modules/knowledge')) || moduleUnavailable;
 
   useEffect(() => { if (open) setModuleUnavailable(false); }, [open, runtimeCapabilities]);
+  useEffect(() => { if (open && activeProjectId && projects.some((p) => p.id === activeProjectId)) setSelectedProjectId(activeProjectId); }, [open, activeProjectId, projects]);
   useEffect(() => {
-    if (open && activeProjectId && projects.some((p) => p.id === activeProjectId)) setSelectedProjectId(activeProjectId);
-  }, [open, activeProjectId, projects]);
-  useEffect(() => {
-    setSelectedProjectId((curr) => {
-      if (curr && projects.some((p) => p.id === curr)) return curr;
-      return activeProjectId && projects.some((p) => p.id === activeProjectId) ? activeProjectId : (projects[0]?.id ?? '');
-    });
+    setSelectedProjectId((curr) => (curr && projects.some((p) => p.id === curr) ? curr : activeProjectId && projects.some((p) => p.id === activeProjectId) ? activeProjectId : (projects[0]?.id ?? '')));
   }, [activeProjectId, projects]);
 
   const effectiveProjectId = scope === 'project' ? selectedProjectId : '';
@@ -178,7 +166,7 @@ export function KnowledgeSettingsTab({
     }
   }, [knowledgeClient]);
 
-  const loadMemoryList = useCallback(async (options?: { selectPath?: string | null; autoSelectFirst?: boolean }) => {
+  const loadMemoryList = useCallback(async (options?: { selectPath?: string | null; autoSelectFirst?: boolean; preserveEditor?: boolean; refreshSelected?: boolean }) => {
     if (unavailable) return;
     if (scope === 'project' && !effectiveProjectId) {
       listAbortRef.current?.abort();
@@ -197,14 +185,23 @@ export function KnowledgeSettingsTab({
       if (ctrl.signal.aborted) return;
       const items = res.items ?? [];
       setMemoryItems(items);
+      if (options?.preserveEditor) return;
       if (options?.selectPath) return void (await loadMemoryFile(scope, effectiveProjectId, options.selectPath));
       if (options?.selectPath === null) return resetSelection();
-      if (selectedPathRef.current && items.some((it) => it.path === selectedPathRef.current)) return;
+      const curr = selectedPathRef.current;
+      if (options?.refreshSelected && curr) {
+        if (items.some((it) => it.path === curr)) return void (await loadMemoryFile(scope, effectiveProjectId, curr));
+        if (items.length > 0) await loadMemoryFile(scope, effectiveProjectId, items[0].path);
+        else resetSelection();
+        if (!ctrl.signal.aborted) setFb({ ...EMPTY_FB, notice: `文件「${curr}」已被外部移除，已刷新列表` });
+        return;
+      }
+      if (curr && items.some((it) => it.path === curr)) return;
       if (options?.autoSelectFirst !== false && items.length > 0) await loadMemoryFile(scope, effectiveProjectId, items[0].path);
       else resetSelection();
     } catch (error) {
       if (isAbortError(error) || ctrl.signal.aborted) return;
-      if (isApiErrorStatus(error, 404, 'not_found') && (scope === 'global' || !capabilitiesKnown)) return setModuleUnavailable(true);
+      if (isApiErrorStatus(error, 404, 'not_found') && !capabilitiesKnown && scope === 'global') return setModuleUnavailable(true);
       setMemoryItems([]);
       setListError(formatKnowledgeError(error, '读取记忆列表失败'));
     } finally {
@@ -222,7 +219,7 @@ export function KnowledgeSettingsTab({
       if (!ctrl.signal.aborted) setSkillsData(res);
     } catch (error) {
       if (isAbortError(error) || ctrl.signal.aborted) return;
-      if (isApiErrorStatus(error, 404, 'not_found') && (!capabilitiesKnown || (!skillsQuery.session_id && !skillsQuery.project_id))) return setModuleUnavailable(true);
+      if (isApiErrorStatus(error, 404, 'not_found') && !capabilitiesKnown && !skillsQuery.session_id && !skillsQuery.project_id) return setModuleUnavailable(true);
       setSkillsError(formatKnowledgeError(error, '读取技能与 AGENTS.md 状态失败'));
     } finally {
       if (!ctrl.signal.aborted) setSkillsLoading(false);
@@ -230,13 +227,16 @@ export function KnowledgeSettingsTab({
   }, [capabilitiesKnown, knowledgeClient, skillsQuery, unavailable]);
 
   useEffect(() => {
-    if (!open || unavailable || subTab !== 'memory') return;
+    bumpEpoch();
+    activeWriteRef.current += 1;
+    setBusy('idle');
+    if (!open || unavailable) return;
     setIsCreating(false);
     resetSelection();
     setFb(EMPTY_FB);
     void loadMemoryList({ autoSelectFirst: true });
     return () => { listAbortRef.current?.abort(); fileAbortRef.current?.abort(); };
-  }, [open, unavailable, subTab, scope, effectiveProjectId, loadMemoryList, resetSelection]);
+  }, [open, unavailable, scope, effectiveProjectId, bumpEpoch, loadMemoryList, resetSelection]);
 
   useEffect(() => {
     if (!open || unavailable || subTab !== 'skills') return;
@@ -245,6 +245,8 @@ export function KnowledgeSettingsTab({
   }, [open, unavailable, subTab, loadSkills]);
 
   const handleStartCreate = (presetPath = '') => {
+    if (busy !== 'idle') return;
+    bumpEpoch();
     fileAbortRef.current?.abort();
     setIsCreating(true);
     resetSelection();
@@ -253,72 +255,86 @@ export function KnowledgeSettingsTab({
   };
 
   const handleSave = async (saveConflictDraft = false) => {
+    if (busy !== 'idle') return;
     if (isCreating && !newPath.trim()) {
       setFb((prev) => ({ ...prev, error: '请输入相对 .md 文件路径，例如 MEMORY.md 或 topics/preferences.md' }));
       return;
     }
     if (!isCreating && !loadedFile) return;
+    const epoch = opEpochRef.current;
+    const writeId = ++activeWriteRef.current;
+    const creating = isCreating;
+    const submittedDraft = draftContent;
     setBusy('saving');
     setFb((prev) => ({ ...prev, error: null, notice: null, secret: null }));
     try {
       const res = await knowledgeClient.putMemoryFile(
-        isCreating
-          ? { scope, project_id: scope === 'project' ? effectiveProjectId : undefined, path: newPath.trim(), content: draftContent, create_only: true }
-          : { scope, project_id: scope === 'project' ? effectiveProjectId : undefined, path: loadedFile!.path, content: draftContent, expected_version: loadedFile!.version, save_conflict_draft: saveConflictDraft || undefined },
+        creating
+          ? { scope, project_id: scope === 'project' ? effectiveProjectId : undefined, path: newPath.trim(), content: submittedDraft, create_only: true }
+          : { scope, project_id: scope === 'project' ? effectiveProjectId : undefined, path: loadedFile!.path, content: submittedDraft, expected_version: loadedFile!.version, save_conflict_draft: saveConflictDraft || undefined },
       );
-      if (isCreating) { setIsCreating(false); setNewPath(''); }
-      notify?.(`${isCreating ? '已创建记忆文件' : '已保存'} ${res.path}`);
+      if (opEpochRef.current !== epoch) return;
+      if (creating) { setIsCreating(false); setNewPath(''); }
+      notify?.(`${creating ? '已创建记忆文件' : '已保存'} ${res.path}`);
       await loadMemoryList({ selectPath: res.path });
-      setFb({ ...EMPTY_FB, notice: `${isCreating ? `已创建 ${res.path}` : '已保存'}（新会话生效，不破坏当前会话缓存）` });
+      if (opEpochRef.current !== epoch) return;
+      setFb({ ...EMPTY_FB, notice: `${creating ? `已创建 ${res.path}` : '已保存'}（新会话生效，不破坏当前会话缓存）` });
     } catch (error) {
+      if (opEpochRef.current !== epoch) return;
       const secret = getSecretDetectedDetails(error);
       if (secret) setFb((prev) => ({ ...prev, secret }));
-      else if (isCreating && isApiErrorStatus(error, 409, 'conflict')) setFb((prev) => ({ ...prev, error: '目标记忆文件已存在，请更换文件名或在左侧列表选择后编辑' }));
+      else if (creating && isApiErrorStatus(error, 409, 'conflict')) setFb((prev) => ({ ...prev, error: '目标记忆文件已存在，请更换文件名或在左侧列表选择后编辑' }));
       else {
         const details = getMemoryConflictDetails(error);
         if (details) {
-          setFb((prev) => ({ ...prev, conflict: details }));
+          setFb((prev) => ({ ...prev, conflict: details, conflictSavedFor: details.conflict_draft_path ? submittedDraft : prev.conflictSavedFor }));
           if (details.conflict_draft_path) {
             notify?.(`已另存冲突草稿：${details.conflict_draft_path}`);
-            void loadMemoryList({ autoSelectFirst: false });
+            void loadMemoryList({ preserveEditor: true });
           }
         } else {
-          setFb((prev) => ({ ...prev, error: formatKnowledgeError(error, isCreating ? '创建记忆文件失败' : '保存记忆文件失败') }));
+          setFb((prev) => ({ ...prev, error: formatKnowledgeError(error, creating ? '创建记忆文件失败' : '保存记忆文件失败') }));
         }
       }
     } finally {
-      setBusy('idle');
+      if (activeWriteRef.current === writeId) setBusy('idle');
     }
   };
 
   const handleReloadRemote = async () => {
-    if (!loadedFile) return;
+    if (!loadedFile || busy !== 'idle') return;
+    const epoch = bumpEpoch();
     if (fb.conflict && !fb.conflict.current_version) {
       setFb(EMPTY_FB);
       await loadMemoryList({ selectPath: null, autoSelectFirst: false });
-      notify?.('远端文件已不存在，已刷新列表');
+      if (opEpochRef.current === epoch) notify?.('远端文件已不存在，已刷新列表');
       return;
     }
     const ok = await loadMemoryFile(scope, effectiveProjectId, loadedFile.path);
-    await loadMemoryList({ selectPath: ok ? undefined : null, autoSelectFirst: false });
-    if (ok) notify?.('已重新加载远端最新版本');
+    if (opEpochRef.current !== epoch) return;
+    await loadMemoryList({ preserveEditor: true });
+    if (opEpochRef.current === epoch && ok) notify?.('已重新加载远端最新版本');
   };
 
   const handleConfirmDelete = async () => {
-    if (!loadedFile) return;
+    if (!loadedFile || busy !== 'idle') return;
+    const epoch = opEpochRef.current;
+    const writeId = ++activeWriteRef.current;
+    const deletedPath = loadedFile.path;
     setBusy('deleting');
     setFb((prev) => ({ ...prev, error: null, notice: null }));
     try {
-      await knowledgeClient.deleteMemoryFile({ scope, project_id: scope === 'project' ? effectiveProjectId : undefined, path: loadedFile.path, expected_version: loadedFile.version });
-      const deletedPath = loadedFile.path;
+      await knowledgeClient.deleteMemoryFile({ scope, project_id: scope === 'project' ? effectiveProjectId : undefined, path: deletedPath, expected_version: loadedFile.version });
+      if (opEpochRef.current !== epoch) return;
       setFb(EMPTY_FB);
       await loadMemoryList({ selectPath: null, autoSelectFirst: false });
-      notify?.(`已彻底删除 ${deletedPath}`);
+      if (opEpochRef.current === epoch) notify?.(`已彻底删除 ${deletedPath}`);
     } catch (error) {
+      if (opEpochRef.current !== epoch) return;
       const details = getMemoryConflictDetails(error);
       if (details) {
         setFb({ ...EMPTY_FB, conflict: details, error: '该文件版本已变更，已取消删除；请先核对远端最新版本' });
-        void loadMemoryList({ autoSelectFirst: false });
+        void loadMemoryList({ preserveEditor: true });
       } else if (isApiErrorStatus(error, 404, 'not_found')) {
         setFb({ ...EMPTY_FB, notice: '该记忆文件已不存在，已刷新列表' });
         await loadMemoryList({ selectPath: null, autoSelectFirst: false });
@@ -326,7 +342,7 @@ export function KnowledgeSettingsTab({
         setFb((prev) => ({ ...prev, confirmDelete: false, error: formatKnowledgeError(error, '删除记忆文件失败') }));
       }
     } finally {
-      setBusy('idle');
+      if (activeWriteRef.current === writeId) setBusy('idle');
     }
   };
 
@@ -336,7 +352,7 @@ export function KnowledgeSettingsTab({
         <BookOpen size={20} style={{ color: 'var(--text-muted)' }} aria-hidden="true" />
         <h3 className="mt-3 text-[14px] font-medium" style={{ color: 'var(--text-primary)' }}>知识模块未启用</h3>
         <p className="mt-1.5 max-w-[380px] text-[12.5px] leading-relaxed" style={{ color: 'var(--text-muted)' }}>
-          当前后端未装配 pkg/modules/knowledge，白盒记忆管理与四源技能检视暂不可用。使用标准 eri serve 启动即可默认启用。
+          当前后端未装配 pkg/modules/knowledge，记忆管理与技能检视暂不可用。使用标准 eri serve 启动即可默认启用。
         </p>
       </div>
     );
@@ -346,21 +362,17 @@ export function KnowledgeSettingsTab({
   const hasIndexFile = memoryItems.some((item) => item.is_index);
   const saving = busy === 'saving';
   const deleting = busy === 'deleting';
+  const locked = busy !== 'idle';
+  const conflictDraftAlreadySaved = Boolean(fb.conflict?.conflict_draft_path && fb.conflictSavedFor === draftContent);
 
   return (
     <div className="flex min-h-0 flex-1 flex-col overflow-hidden">
       <div className="flex shrink-0 items-center justify-between gap-3 px-5 py-3 eri-hairline-b">
         <div className="flex items-center gap-3">
           <h3 className="text-[14px] font-medium" style={{ color: 'var(--text-primary)' }}>记忆与技能</h3>
-          <SegmentedTabs label="记忆与技能子视图" value={subTab} options={[['memory', '白盒记忆'], ['skills', '技能与规则']] as const} onChange={setSubTab} />
+          <SegmentedTabs label="记忆与技能子视图" value={subTab} options={[['memory', '记忆'], ['skills', '技能与规则']] as const} onChange={setSubTab} disabled={locked} />
         </div>
-        <button
-          type="button"
-          onClick={() => (subTab === 'memory' ? void loadMemoryList({ selectPath: selectedPathRef.current ?? undefined, autoSelectFirst: !isCreating }) : void loadSkills())}
-          disabled={subTab === 'memory' ? listLoading || fileLoading : skillsLoading}
-          className="eri-pressable inline-flex h-7 shrink-0 items-center gap-1.5 rounded-md px-2.5 text-[12px] hover:bg-[var(--bg-hover)]"
-          style={STYLES.outline}
-        >
+        <button type="button" onClick={() => (subTab === 'memory' ? void loadMemoryList(isCreating ? { preserveEditor: true } : { refreshSelected: true }) : void loadSkills())} disabled={locked || (subTab === 'memory' ? listLoading || fileLoading : skillsLoading)} className="eri-pressable inline-flex h-7 shrink-0 items-center gap-1.5 rounded-md px-2.5 text-[12px] hover:bg-[var(--bg-hover)]" style={STYLES.outline}>
           <RefreshCw size={12} className={(subTab === 'memory' ? listLoading : skillsLoading) ? 'eri-run-ring' : undefined} />
           <span className="leading-none">刷新</span>
         </button>
@@ -372,10 +384,10 @@ export function KnowledgeSettingsTab({
         <div className="flex min-h-0 flex-1 overflow-hidden">
           <aside aria-label="记忆文件列表" className="flex w-[216px] shrink-0 flex-col overflow-hidden eri-hairline-r" style={{ backgroundColor: 'var(--bg-canvas)' }}>
             <div className="space-y-2 px-2.5 py-2.5 eri-hairline-b">
-              <SegmentedTabs label="记忆作用域" value={scope} options={[['global', '全局记忆'], ['project', '项目记忆']] as const} onChange={setScope} fullWidth />
+              <SegmentedTabs label="记忆作用域" value={scope} options={[['global', '全局记忆'], ['project', '项目记忆']] as const} onChange={setScope} fullWidth disabled={locked} />
               {scope === 'project' &&
                 (projects.length > 0 ? (
-                  <select aria-label="选择记忆所属项目" value={selectedProjectId} onChange={(e) => setSelectedProjectId(e.target.value)} className="eri-search-input h-7 w-full rounded-md px-2 text-[12px] focus:outline-none">
+                  <select aria-label="选择记忆所属项目" value={selectedProjectId} disabled={locked} onChange={(e) => setSelectedProjectId(e.target.value)} className="eri-search-input h-7 w-full rounded-md px-2 text-[12px] focus:outline-none">
                     {projects.map((p) => <option key={p.id} value={p.id}>{p.name}</option>)}
                   </select>
                 ) : (
@@ -385,9 +397,8 @@ export function KnowledgeSettingsTab({
 
             <div className="flex items-center justify-between px-3 py-2">
               <span className="text-[11.5px] font-medium" style={{ color: 'var(--text-muted)' }}>文件（{memoryItems.length}）</span>
-              <button type="button" onClick={() => handleStartCreate('')} disabled={scope === 'project' && !effectiveProjectId} className="eri-pressable inline-flex h-6 items-center gap-1 rounded-md px-1.5 text-[11.5px] hover:bg-[var(--bg-hover)]" style={{ color: 'var(--text-secondary)' }}>
-                <Plus size={12} />
-                <span className="leading-none">新建</span>
+              <button type="button" onClick={() => handleStartCreate('')} disabled={locked || (scope === 'project' && !effectiveProjectId)} className="eri-pressable inline-flex h-6 items-center gap-1 rounded-md px-1.5 text-[11.5px] hover:bg-[var(--bg-hover)]" style={{ color: 'var(--text-secondary)' }}>
+                <Plus size={12} /><span className="leading-none">新建</span>
               </button>
             </div>
 
@@ -400,14 +411,14 @@ export function KnowledgeSettingsTab({
               ) : memoryItems.length === 0 ? (
                 <div className="space-y-2 px-2 py-6 text-center">
                   <p className="text-[12px]" style={{ color: 'var(--text-muted)' }}>当前作用域暂无记忆文件</p>
-                  <button type="button" onClick={() => handleStartCreate('MEMORY.md')} className="eri-pressable inline-flex h-7 items-center rounded-md px-2.5 text-[12px] hover:bg-[var(--bg-hover)]" style={STYLES.outlinePrimary}>新建 MEMORY.md</button>
+                  <button type="button" onClick={() => handleStartCreate('MEMORY.md')} disabled={locked} className="eri-pressable inline-flex h-7 items-center rounded-md px-2.5 text-[12px] hover:bg-[var(--bg-hover)]" style={STYLES.outlinePrimary}>新建 MEMORY.md</button>
                 </div>
               ) : (
                 <div className="space-y-0.5">
                   {memoryItems.map((item) => {
                     const isSelected = !isCreating && selectedPath === item.path;
                     return (
-                      <button key={item.path} type="button" onClick={() => void loadMemoryFile(scope, effectiveProjectId, item.path)} data-selected={isSelected ? 'true' : undefined} className="eri-pressable eri-selectable-row flex w-full flex-col gap-0.5 rounded-md px-2.5 py-2 text-left">
+                      <button key={item.path} type="button" disabled={locked} onClick={() => { if (isSelected && loadedFile && !fb.error) return; bumpEpoch(); void loadMemoryFile(scope, effectiveProjectId, item.path); }} data-selected={isSelected ? 'true' : undefined} className="eri-pressable eri-selectable-row flex w-full flex-col gap-0.5 rounded-md px-2.5 py-2 text-left">
                         <div className="flex min-w-0 items-center justify-between gap-1.5">
                           <span title={item.path} className="truncate font-mono text-[12px]" style={{ color: isSelected ? 'var(--text-primary)' : 'var(--text-secondary)', fontWeight: isSelected ? 500 : 400 }}>{item.path}</span>
                           {item.is_index && <span className="shrink-0 rounded-xs px-1 py-0.5 text-[10.5px] leading-none" style={STYLES.info}>索引</span>}
@@ -438,10 +449,8 @@ export function KnowledgeSettingsTab({
                       <span className="text-[11.5px]" style={{ color: 'var(--text-muted)' }}>{scope === 'global' ? '全局记忆' : `项目记忆 · ${selectedProject?.name ?? effectiveProjectId}`}</span>
                     </div>
                     <div className="flex items-center gap-2">
-                      <input type="text" aria-label="记忆文件路径" value={newPath} onChange={(e) => setNewPath(e.target.value)} placeholder="例如 MEMORY.md 或 topics/preferences.md" className="eri-search-input h-8 min-w-0 flex-1 rounded-md px-2.5 font-mono text-[12.5px] focus:outline-none" />
-                      {!hasIndexFile && newPath !== 'MEMORY.md' && (
-                        <button type="button" onClick={() => setNewPath('MEMORY.md')} className="eri-pressable inline-flex h-8 shrink-0 items-center rounded-md px-2.5 font-mono text-[11.5px] hover:bg-[var(--bg-hover)]" style={STYLES.outline}>MEMORY.md</button>
-                      )}
+                      <input type="text" aria-label="记忆文件路径" value={newPath} readOnly={locked} onChange={(e) => setNewPath(e.target.value)} placeholder="例如 MEMORY.md 或 topics/preferences.md" className="eri-search-input h-8 min-w-0 flex-1 rounded-md px-2.5 font-mono text-[12.5px] focus:outline-none" />
+                      {!hasIndexFile && newPath !== 'MEMORY.md' && <button type="button" disabled={locked} onClick={() => setNewPath('MEMORY.md')} className="eri-pressable inline-flex h-8 shrink-0 items-center rounded-md px-2.5 font-mono text-[11.5px] hover:bg-[var(--bg-hover)]" style={STYLES.outline}>MEMORY.md</button>}
                     </div>
                     <p className="text-[11.5px]" style={{ color: 'var(--text-muted)' }}>仅支持相对 .md 路径；保存后新会话生效，不破坏当前会话缓存。</p>
                   </div>
@@ -453,15 +462,12 @@ export function KnowledgeSettingsTab({
                         {loadedFile!.path === 'MEMORY.md' && <span className="shrink-0 rounded-xs px-1.5 py-0.5 text-[10.5px] leading-none" style={STYLES.info}>索引文件</span>}
                       </div>
                       <div className="mt-0.5 flex flex-wrap items-center gap-x-2 text-[11.5px] tabular-nums" style={{ color: 'var(--text-muted)' }}>
-                        <span>{loadedFile!.lines} 行</span>
-                        <span style={{ color: 'var(--text-faint)' }}>·</span>
-                        <span>{formatBytes(loadedFile!.size_bytes)}</span>
+                        <span>{loadedFile!.lines} 行</span><span style={{ color: 'var(--text-faint)' }}>·</span><span>{formatBytes(loadedFile!.size_bytes)}</span>
                         {loadedFile!.updated_at && <><span style={{ color: 'var(--text-faint)' }}>·</span><span>更新于 {formatUpdatedAt(loadedFile!.updated_at)}</span></>}
                       </div>
                     </div>
-                    <button type="button" onClick={() => setFb((prev) => ({ ...prev, confirmDelete: !prev.confirmDelete }))} disabled={busy !== 'idle'} aria-label={`删除 ${loadedFile!.path}`} className="eri-pressable eri-text-action-danger inline-flex h-7 shrink-0 items-center gap-1 rounded-md px-2 text-[12px]">
-                      <Trash2 size={12} />
-                      <span className="leading-none">删除</span>
+                    <button type="button" onClick={() => setFb((prev) => ({ ...prev, confirmDelete: !prev.confirmDelete }))} disabled={locked} aria-label={`删除 ${loadedFile!.path}`} className="eri-pressable eri-text-action-danger inline-flex h-7 shrink-0 items-center gap-1 rounded-md px-2 text-[12px]">
+                      <Trash2 size={12} /><span className="leading-none">删除</span>
                     </button>
                   </div>
                 )}
@@ -479,33 +485,21 @@ export function KnowledgeSettingsTab({
                     </Banner>
                   )}
 
-                  {fb.secret && (
-                    <Banner tone="danger">
-                      检测到明文密钥，已拦截保存{fb.secret.rule ? `（命中规则：${fb.secret.rule}）` : ''}。当前编辑草稿已完整保留，请移除敏感凭据后重试。
-                    </Banner>
-                  )}
+                  {fb.secret && <Banner tone="danger">检测到明文密钥，已拦截保存{fb.secret.rule ? `（命中规则：${fb.secret.rule}）` : ''}。当前编辑草稿已完整保留，请移除敏感凭据后重试。</Banner>}
 
                   {!isCreating && fb.conflict && (
                     <div role="alert" className="space-y-2 rounded-md px-3 py-2.5 text-[12px]" style={STYLES.warning}>
-                      <div className="font-medium" style={{ color: 'var(--status-warning-text)' }}>
-                        {fb.conflict.current_version ? '检测到版本冲突：磁盘文件已被其他操作更新' : '检测到版本冲突：磁盘上的原文件已被删除'}
-                      </div>
-                      {fb.conflict.conflict_draft_path && (
-                        <div className="text-[12px]" style={{ color: 'var(--status-success-text)' }}>
-                          已保存冲突草稿：<code className="ml-1 font-mono text-[11.5px]">{fb.conflict.conflict_draft_path}</code>
-                        </div>
-                      )}
+                      <div className="font-medium" style={{ color: 'var(--status-warning-text)' }}>{fb.conflict.current_version ? '检测到版本冲突：磁盘文件已被其他操作更新' : '检测到版本冲突：磁盘上的原文件已被删除'}</div>
+                      {fb.conflict.conflict_draft_path && <div className="text-[12px]" style={{ color: 'var(--status-success-text)' }}>已保存冲突草稿：<code className="ml-1 font-mono text-[11.5px]">{fb.conflict.conflict_draft_path}</code></div>}
                       {fb.conflict.current_version && (
                         <div className="space-y-1">
                           <div className="text-[11.5px]" style={{ color: 'var(--text-secondary)' }}>远端最新版本（可与下方我的草稿对照）</div>
-                          <pre className="max-h-[112px] overflow-auto whitespace-pre-wrap break-words rounded px-2.5 py-2 font-mono text-[11.5px]" style={{ backgroundColor: 'var(--bg-canvas)', color: 'var(--text-primary)', border: '1px solid var(--border-subtle)' }}>
-                            {fb.conflict.current_content || '（远端文件当前为空）'}
-                          </pre>
+                          <pre className="max-h-[112px] overflow-auto whitespace-pre-wrap break-words rounded px-2.5 py-2 font-mono text-[11.5px]" style={{ backgroundColor: 'var(--bg-canvas)', color: 'var(--text-primary)', border: '1px solid var(--border-subtle)' }}>{fb.conflict.current_content || '（远端文件当前为空）'}</pre>
                         </div>
                       )}
                       <div className="flex flex-wrap items-center gap-2 pt-0.5">
-                        <button type="button" onClick={() => void handleSave(true)} disabled={saving} className="eri-btn-primary inline-flex h-7 items-center rounded-md px-2.5 text-[12px] font-medium">保留我的修改并保存冲突草稿</button>
-                        <button type="button" onClick={() => void handleReloadRemote()} disabled={saving} className="eri-pressable inline-flex h-7 items-center rounded-md px-2.5 text-[12px] hover:bg-[var(--bg-hover)]" style={STYLES.outlinePrimary}>重新加载远端版本</button>
+                        <button type="button" onClick={() => void handleSave(true)} disabled={locked || conflictDraftAlreadySaved} className="eri-btn-primary inline-flex h-7 items-center rounded-md px-2.5 text-[12px] font-medium">{conflictDraftAlreadySaved ? '已保存冲突草稿' : '保留我的修改并保存冲突草稿'}</button>
+                        <button type="button" onClick={() => void handleReloadRemote()} disabled={locked || fileLoading} className="eri-pressable inline-flex h-7 items-center rounded-md px-2.5 text-[12px] hover:bg-[var(--bg-hover)]" style={STYLES.outlinePrimary}>重新加载远端版本</button>
                       </div>
                     </div>
                   )}
@@ -514,41 +508,14 @@ export function KnowledgeSettingsTab({
                   {fb.notice && !fb.conflict && !fb.secret && <Banner tone="success" className="py-1.5">{fb.notice}</Banner>}
                   {!isCreating && fb.conflict && <div className="text-[11.5px]" style={{ color: 'var(--text-secondary)' }}>我的当前草稿</div>}
 
-                  <textarea
-                    aria-label="记忆文件内容"
-                    value={draftContent}
-                    onChange={(e) => setDraftContent(e.target.value)}
-                    placeholder={isCreating ? '# 标题\n\n使用纯文本 Markdown 记录需要长期保留的偏好或项目约定…' : undefined}
-                    className="eri-search-input min-h-[180px] flex-1 resize-none rounded-md p-3 font-mono text-[12.5px] leading-relaxed focus:outline-none"
-                  />
+                  <textarea aria-label="记忆文件内容" value={draftContent} readOnly={locked} onChange={(e) => setDraftContent(e.target.value)} placeholder={isCreating ? '# 标题\n\n使用纯文本 Markdown 记录需要长期保留的偏好或项目约定…' : undefined} className="eri-search-input min-h-[180px] flex-1 resize-none rounded-md p-3 font-mono text-[12.5px] leading-relaxed focus:outline-none" />
                 </div>
 
                 <div className="flex shrink-0 items-center justify-between gap-3 px-5 py-2.5 eri-hairline-t">
-                  <span className="text-[11.5px]" style={{ color: isDirty ? 'var(--status-warning-text)' : 'var(--text-muted)' }}>
-                    {isCreating ? '新建白盒 Markdown 记忆' : isDirty ? '有未保存更改' : '已与磁盘同步'}
-                  </span>
+                  <span className="text-[11.5px]" style={{ color: isDirty ? 'var(--status-warning-text)' : 'var(--text-muted)' }}>{isCreating ? '新建 Markdown 记忆' : isDirty ? '有未保存更改' : '已与磁盘同步'}</span>
                   <div className="flex items-center gap-2">
-                    <button
-                      type="button"
-                      onClick={() => {
-                        if (isCreating) {
-                          setIsCreating(false);
-                          setFb(EMPTY_FB);
-                          if (memoryItems[0]) void loadMemoryFile(scope, effectiveProjectId, memoryItems[0].path);
-                        } else if (loadedFile) {
-                          setDraftContent(loadedFile.content);
-                          setFb(EMPTY_FB);
-                        }
-                      }}
-                      disabled={saving || (!isCreating && !isDirty)}
-                      className="eri-pressable inline-flex h-7 items-center rounded-md px-2.5 text-[12px] hover:bg-[var(--bg-hover)]"
-                      style={STYLES.outline}
-                    >
-                      {isCreating ? '取消' : '还原'}
-                    </button>
-                    <button type="button" onClick={() => void handleSave(false)} disabled={saving || (isCreating ? !newPath.trim() : !isDirty)} className="eri-btn-primary inline-flex h-7 items-center rounded-md px-3 text-[12px] font-medium">
-                      {saving ? (isCreating ? '创建中…' : '保存中…') : isCreating ? '创建并保存' : '保存'}
-                    </button>
+                    <button type="button" onClick={() => { if (isCreating) { setIsCreating(false); setFb(EMPTY_FB); if (memoryItems[0]) void loadMemoryFile(scope, effectiveProjectId, memoryItems[0].path); } else if (loadedFile) { setDraftContent(loadedFile.content); setFb(EMPTY_FB); } }} disabled={locked || (!isCreating && !isDirty)} className="eri-pressable inline-flex h-7 items-center rounded-md px-2.5 text-[12px] hover:bg-[var(--bg-hover)]" style={STYLES.outline}>{isCreating ? '取消' : '还原'}</button>
+                    <button type="button" onClick={() => void handleSave(false)} disabled={locked || (isCreating ? !newPath.trim() : !isDirty)} className="eri-btn-primary inline-flex h-7 items-center rounded-md px-3 text-[12px] font-medium">{saving ? (isCreating ? '创建中…' : '保存中…') : isCreating ? '创建并保存' : '保存'}</button>
                   </div>
                 </div>
               </>
@@ -557,10 +524,7 @@ export function KnowledgeSettingsTab({
                 {fb.error && <Banner tone="danger" className="mb-2 max-w-[360px]">{fb.error}</Banner>}
                 {fb.notice && <Banner tone="success" className="mb-2 max-w-[360px]">{fb.notice}</Banner>}
                 <p className="text-[12.5px]" style={{ color: 'var(--text-muted)' }}>从左侧选择一份记忆文件查看或编辑，或新建一份 Markdown 记忆。</p>
-                <button type="button" onClick={() => handleStartCreate(hasIndexFile ? '' : 'MEMORY.md')} className="eri-pressable inline-flex h-7 items-center gap-1 rounded-md px-3 text-[12px] hover:bg-[var(--bg-hover)]" style={STYLES.outlinePrimary}>
-                  <Plus size={12} />
-                  <span className="leading-none">新建记忆文件</span>
-                </button>
+                <button type="button" onClick={() => handleStartCreate(hasIndexFile ? '' : 'MEMORY.md')} className="eri-pressable inline-flex h-7 items-center gap-1 rounded-md px-3 text-[12px] hover:bg-[var(--bg-hover)]" style={STYLES.outlinePrimary}><Plus size={12} /><span className="leading-none">新建记忆文件</span></button>
               </div>
             )}
           </section>

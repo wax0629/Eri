@@ -52,19 +52,7 @@ function clickButton(text: string) {
 async function renderTab(props: Partial<KnowledgeSettingsTabProps> = {}) {
   const client = props.knowledgeClient ?? makeClient();
   await act(async () => {
-    root.render(
-      <KnowledgeSettingsTab
-        open
-        activeSessionId="ses_1"
-        activeSessionTitle="Demo Session"
-        activeProjectId="prj_alpha"
-        projects={PROJECTS}
-        runtimeCapabilities={ENABLED_CAPS}
-        knowledgeClient={client}
-        notify={vi.fn()}
-        {...props}
-      />,
-    );
+    root.render(<KnowledgeSettingsTab open activeSessionId="ses_1" activeSessionTitle="Demo Session" activeProjectId="prj_alpha" projects={PROJECTS} runtimeCapabilities={ENABLED_CAPS} knowledgeClient={client} notify={vi.fn()} {...props} />);
   });
   return client;
 }
@@ -158,10 +146,81 @@ describe('KnowledgeSettingsTab DOM flows', () => {
       scope: 'global', project_id: undefined, path: 'MEMORY.md', content: 'my local edits', expected_version: 'sha256:v1', save_conflict_draft: true,
     });
     expect(container.textContent).toContain('MEMORY.conflict-a1b2c3d4.md');
+    expect([...container.querySelectorAll('button')].find((el) => el.textContent?.includes('已保存冲突草稿'))?.disabled).toBe(true);
 
     await act(async () => clickButton('重新加载远端版本'));
     expect(textarea().value).toBe('remote updated content');
     expect(container.textContent).not.toContain('检测到版本冲突');
+  });
+
+  it('keeps editor and conflict draft path on deleted-on-disk 409, handles create/delete 409, and guards refresh/switch drafts', async () => {
+    let items = [makeFile('MEMORY.md', 'v1', 'sha256:v1')];
+    let resolveSave!: () => void;
+    const client = makeClient({
+      listMemory: vi.fn(async () => ({ scope: 'global' as const, items: items.map(toListItem) })),
+      getMemoryFile: vi.fn(async ({ path }) => {
+        const hit = items.find((it) => it.path === path);
+        if (!hit) throw new ApiError(404, 'not_found', 'missing');
+        return hit;
+      }),
+      putMemoryFile: vi.fn(async (input) => {
+        if (input.create_only) throw new ApiError(409, 'conflict', 'already exists');
+        if (input.content === 'in-flight') {
+          await new Promise<void>((r) => { resolveSave = r; });
+          return { scope: 'global' as const, path: input.path, created: false, version: 'sha256:v2', bytes_written: 9 };
+        }
+        items = input.save_conflict_draft ? [makeFile('MEMORY.conflict-1.md', input.content, 'sha256:c1')] : [];
+        throw new ApiError(409, 'conflict', 'deleted', { current_version: '', current_content: '', ...(input.save_conflict_draft ? { conflict_draft_path: 'MEMORY.conflict-1.md' } : {}) });
+      }),
+      deleteMemoryFile: vi.fn(async () => { throw new ApiError(409, 'conflict', 'changed', { current_version: 'sha256:v9', current_content: 'newer remote' }); }),
+    });
+
+    await renderTab({ knowledgeClient: client });
+    const textarea = () => container.querySelector<HTMLTextAreaElement>('textarea[aria-label="记忆文件内容"]')!;
+
+    await act(async () => setInputValue(textarea(), 'unsaved keep'));
+    await act(async () => clickButton('技能与规则'));
+    await act(async () => clickButton('记忆'));
+    await act(async () => container.querySelector<HTMLButtonElement>('button[data-selected="true"]')!.click());
+    expect(textarea().value).toBe('unsaved keep');
+
+    await act(async () => clickButton('保存'));
+    await act(async () => clickButton('保留我的修改并保存冲突草稿'));
+    expect(container.textContent).toContain('MEMORY.conflict-1.md');
+    expect(textarea().value).toBe('unsaved keep');
+
+    await act(async () => container.querySelector<HTMLButtonElement>('button[aria-label="删除 MEMORY.md"]')!.click());
+    await act(async () => clickButton('确认真删'));
+    expect(container.textContent).toContain('该文件版本已变更，已取消删除');
+    expect(container.textContent).toContain('newer remote');
+
+    items = [];
+    const getCallsBefore = vi.mocked(client.getMemoryFile).mock.calls.length;
+    await act(async () => clickButton('刷新'));
+    expect(vi.mocked(client.getMemoryFile).mock.calls.length).toBe(getCallsBefore);
+    expect(container.textContent).toContain('已被外部移除');
+
+    await act(async () => clickButton('新建'));
+    await act(async () => {
+      setInputValue(container.querySelector<HTMLInputElement>('input[aria-label="记忆文件路径"]')!, 'dup.md');
+      setInputValue(textarea(), 'new draft');
+    });
+    await act(async () => clickButton('刷新'));
+    expect(textarea().value).toBe('new draft');
+    await act(async () => clickButton('创建并保存'));
+    expect(container.textContent).toContain('目标记忆文件已存在');
+    expect(textarea().value).toBe('new draft');
+
+    items = [makeFile('MEMORY.md', 'base', 'sha256:v1')];
+    const notify = vi.fn();
+    await renderTab({ open: false, knowledgeClient: client, notify });
+    await renderTab({ open: true, knowledgeClient: client, notify });
+    await act(async () => setInputValue(textarea(), 'in-flight'));
+    await act(async () => { clickButton('保存'); });
+    expect([...container.querySelectorAll('button')].find((el) => el.textContent === '项目记忆')?.disabled).toBe(true);
+    await renderTab({ open: false, knowledgeClient: client, notify });
+    await act(async () => { resolveSave(); await Promise.resolve(); });
+    expect(notify).not.toHaveBeenCalled();
   });
 
   it('blocks 422 secret_detected with rule name without losing user draft', async () => {
@@ -226,11 +285,17 @@ describe('KnowledgeSettingsTab DOM flows', () => {
     await renderTab({ activeSessionId: '', activeProjectId: 'prj_alpha', knowledgeClient: client });
     expect(client.listSkills).toHaveBeenLastCalledWith({ project_id: 'prj_alpha' }, expect.any(AbortSignal));
 
+    vi.mocked(client.listSkills).mockResolvedValueOnce({
+      items: [],
+      agents_md: { path: '/repo/alpha/AGENTS.md', loaded: false, truncated: false, lines: 0, total_lines: 0 },
+    });
     await renderTab({ activeSessionId: '', activeProjectId: '', projects: [], knowledgeClient: client });
     expect(client.listSkills).toHaveBeenLastCalledWith({}, expect.any(AbortSignal));
+    expect(container.textContent).toContain('/repo/alpha/AGENTS.md');
+    expect(container.textContent).toContain('文件内容为空');
   });
 
-  it('renders calm unavailable empty state when knowledge module is not mounted or returns 404', async () => {
+  it('handles unavailable module, scoped 404 without false lock, and zero-project guidance', async () => {
     const clientCap = makeClient();
     await renderTab({ runtimeCapabilities: { version: '0.2.0', modules: ['pkg/modules/workspace'], packs: [], webui_embedded: false }, knowledgeClient: clientCap });
     expect(container.textContent).toContain('知识模块未启用');
@@ -239,6 +304,27 @@ describe('KnowledgeSettingsTab DOM flows', () => {
     const client404 = makeClient({ listMemory: vi.fn(async () => { throw new ApiError(404, 'not_found', 'route not found'); }) });
     await renderTab({ runtimeCapabilities: null, knowledgeClient: client404 });
     expect(container.textContent).toContain('知识模块未启用');
+
+    const scoped404 = makeClient({
+      listMemory: vi.fn(async ({ scope }) => {
+        if (scope === 'project') throw new ApiError(404, 'not_found', 'project missing');
+        return { scope: 'global' as const, items: [] };
+      }),
+      listSkills: vi.fn(async () => { throw new ApiError(404, 'not_found', 'session missing'); }),
+    });
+    await renderTab({ open: false, runtimeCapabilities: null, knowledgeClient: scoped404 });
+    await renderTab({ open: true, runtimeCapabilities: null, activeSessionId: 'ses_gone', knowledgeClient: scoped404 });
+    await act(async () => clickButton('项目记忆'));
+    expect(container.textContent).not.toContain('知识模块未启用');
+    expect(container.textContent).toContain('目标记忆文件、项目或会话不存在');
+    await act(async () => clickButton('技能与规则'));
+    expect(container.textContent).not.toContain('知识模块未启用');
+    expect(container.textContent).toContain('目标记忆文件、项目或会话不存在');
+
+    await renderTab({ projects: [], activeProjectId: '', knowledgeClient: makeClient() });
+    await act(async () => clickButton('记忆'));
+    await act(async () => clickButton('项目记忆'));
+    expect(container.textContent).toContain('当前没有可管理的项目记忆');
   });
 
   it('integrates KnowledgeSettingsTab into SettingsModal without requiring extra props', async () => {
