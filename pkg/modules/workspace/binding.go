@@ -252,6 +252,40 @@ func (m *Manager) GetProjectBinding(ctx context.Context, projectID string) (Bind
 	return m.getBinding(ctx, ScopeProject, projectID)
 }
 
+// ListProjectBindings returns all persisted project directory bindings ordered by most recently updated first.
+func (m *Manager) ListProjectBindings(ctx context.Context) ([]Binding, error) {
+	if err := m.requireReady(); err != nil {
+		return nil, err
+	}
+	c := ctxOrBG(ctx)
+	var out []Binding
+	err := m.store.WithReadTx(c, func(tx *sql.Tx) error {
+		rows, err := tx.QueryContext(c,
+			`SELECT `+bindingCols+` FROM local_dir_bindings WHERE scope_type = ? ORDER BY updated_at DESC, scope_id ASC`,
+			string(ScopeProject),
+		)
+		if err != nil {
+			return fmt.Errorf("list project workspace bindings: %w", err)
+		}
+		defer func() { _ = rows.Close() }()
+		for rows.Next() {
+			b, err := scanBinding(rows)
+			if err != nil {
+				return err
+			}
+			out = append(out, b)
+		}
+		return rows.Err()
+	})
+	if err != nil {
+		return nil, err
+	}
+	if out == nil {
+		out = []Binding{}
+	}
+	return out, nil
+}
+
 // BindSessionDir binds (or re-binds) a session's dedicated local directory or worktree.
 func (m *Manager) BindSessionDir(ctx context.Context, sessionID, rootPath string) (Binding, error) {
 	return m.bindDir(ctx, ScopeSession, sessionID, rootPath)

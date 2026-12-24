@@ -14,7 +14,7 @@
 | **生命周期门控** | 所有 `/api/*` 请求在进入路由与业务 handler 前统一校验 `Runtime` 活性；当 `Runtime` 为空或已关闭（含注入外部 Store 场景）时统一返回 `503 runtime_closed`。 |
 | **时间格式** | 所有时间戳字段统一使用 **RFC 3339 UTC** 字符串（如 `2026-12-10T14:00:00Z`）。 |
 | **请求体上限** | JSON 请求体硬上限 **`1 MiB`（`1,048,576` 字节）**；超限统一返回 `413 request_too_large`。 |
-| **严格 JSON 解析** | 拒绝空请求体、畸形 JSON、未声明的未知字段（`DisallowUnknownFields`）以及单请求体内的尾随非空白 token，一律返回 `400 invalid_input`。 |
+| **严格 JSON 解析** | 拒绝空请求体、非 UTF-8 字节、畸形 JSON、未声明的未知字段（`DisallowUnknownFields`）以及单请求体内的尾随非空白 token，一律返回 `400 invalid_input`。 |
 | **`/api` 路由兜底** | 未匹配路由的 `/api` 与 `/api/*` 请求统一返回 JSON `404 not_found`（不返回纯文本 404）；路径匹配但方法不支持时返回 JSON `405 method_not_allowed` 并附带标准 `Allow` 响应头。 |
 
 ---
@@ -38,10 +38,10 @@
 | 错误码 (`error.code`) | HTTP 状态 | 典型触发场景与域错误映射 |
 | :--- | :---: | :--- |
 | `invalid_input` | `400` | 查询/路径参数非法、空/畸形 JSON、未知字段、尾随 token、非法或过期分页 `marker`/`limit`；`store.ErrInvalidMarker`（`details.field = "marker"`）、`store.ErrInvalidInput`、`model.ErrInvalidModelConfig`、`model.ErrInvalidCredential`、`model.ErrInvalidEnvPlaceholder`、`model.ErrDiscoveryInvalidInput`、`model.ErrProviderInvalidInput`、`core.ErrInvalidConfig`、`core.ErrModelRequired`、`core.ErrUnsupportedWireAPI`、`core.ErrInvalidEventType`、`core.ErrInvalidEventPayload`、`workspace.ErrIsDirectory`、`workspace.ErrNotDirectory`、`workspace.ErrBinaryFile`、`workspace.ErrCommandInvalid`（**优先于 `workspace.ErrInvalidInput` 匹配**）、`workspace.ErrInvalidInput`、`workspace.ErrInvalidConfig`、`context.ErrInvalidInput`、`context.ErrInvalidConfig`、`telemetry.ErrInvalidInput`、`telemetry.ErrInvalidConfig`、`knowledge.ErrInvalidPath`、`knowledge.ErrNoProject`、`knowledge.ErrInvalidInput`、`knowledge.ErrInvalidConfig` |
-| `forbidden` | `403` | 非安全请求未通过跨站来源校验（`Sec-Fetch-Site` 非 `same-origin`/`none`，或缺少 `Sec-Fetch-Site` 时 `Origin` 非法/与请求 `Host` 不一致）；或工作区/Git Diff 路径逃逸：`workspace.ErrPathEscape`（`details.reason = "path_escape"`） |
+| `forbidden` | `403` | 非安全请求未通过跨站来源校验（`Sec-Fetch-Site` 非 `same-origin`/`none`，或缺少 `Sec-Fetch-Site` 时 `Origin` 非法/与请求 `Host` 不一致）；工作区/Git Diff 路径逃逸：`workspace.ErrPathEscape`（`details.reason = "path_escape"`）；或宿主机目录访问/创建权限不足：`workspace.ErrPermissionDenied` |
 | `not_found` | `404` | `/api/*` 路径不存在（含未注入 `WithWorkspace` / `WithGit` / `WithProcesses` / `WithContext` / `WithTelemetry` / `WithKnowledge` 时对应模块端点），或实体不存在：`workspace.ErrBindingNotFound`、`workspace.ErrTaskNotFound`（**均优先于 `store.ErrNotFound` 匹配**）、`workspace.ErrFileNotFound`、`store.ErrNotFound`、`model.ErrProviderNotFound`、`model.ErrModelNotFound`、`model.ErrAuthNotFound`、`model.ErrDiscoveryNotFound`、`telemetry.ErrNotFound`、`knowledge.ErrNotFound` |
 | `method_not_allowed` | `405` | 路径存在但 HTTP Method 不受支持（同时返回 `Allow` 响应头） |
-| `conflict` | `409` | 唯一约束/乐观锁版本冲突、未收齐步骤 Fork、歧义模型名、发现期间配置变更、会话已有专用工作区或工作区/记忆文件并发与编辑冲突：`store.ErrConflict`、`store.ErrIncompleteStep`、`model.ErrAmbiguousModel`、`model.ErrProviderModified`、`workspace.ErrSessionHasDedicatedWorkspace`、`workspace.ErrVersionConflict`、`workspace.ErrEditTargetNotFound`、`workspace.ErrEditTargetAmbiguous`、`knowledge.ErrAlreadyExists`、`knowledge.ErrVersionConflict`（附 `details: {current_version, current_content, conflict_draft_path?}`）、`knowledge.ErrEditTargetNotFound`、`knowledge.ErrEditTargetAmbiguous` |
+| `conflict` | `409` | 唯一约束/乐观锁版本冲突、未收齐步骤 Fork、歧义模型名、发现期间配置变更、会话已有专用工作区、目录或文件已存在或工作区/记忆文件并发与编辑冲突：`store.ErrConflict`、`store.ErrIncompleteStep`、`model.ErrAmbiguousModel`、`model.ErrProviderModified`、`workspace.ErrSessionHasDedicatedWorkspace`、`workspace.ErrVersionConflict`、`workspace.ErrAlreadyExists`、`workspace.ErrEditTargetNotFound`、`workspace.ErrEditTargetAmbiguous`、`knowledge.ErrAlreadyExists`、`knowledge.ErrVersionConflict`（附 `details: {current_version, current_content, conflict_draft_path?}`）、`knowledge.ErrEditTargetNotFound`、`knowledge.ErrEditTargetAmbiguous` |
 | `stale_epoch` | `409` | Run/Step 写入被单调租约 `epoch` 围栏拒绝：`store.ErrStaleEpoch`（**优先于 `store.ErrConflict` 匹配**） |
 | `invalid_transition` | `409` | 非法 Run 或 Action 状态转移：`store.ErrInvalidTransition` |
 | `worktree_dirty` | `409` | 托管 Git Worktree 存在未提交或未跟踪改动，未传 `?force=true` 拒绝删除：`workspace.ErrWorktreeDirty` |

@@ -7,6 +7,7 @@ import (
 	"path"
 	"path/filepath"
 	"strings"
+	"unicode/utf8"
 )
 
 // FileTargetPrefix is the canonical ResolvedTarget prefix for absolute or "~"-prefixed local file
@@ -157,10 +158,14 @@ func (m *Manager) homeDir() (string, error) {
 	if err != nil {
 		return "", fmt.Errorf("%w: cannot resolve user home directory for \"~\" path: %w", ErrInvalidInput, err)
 	}
-	if home == "" {
-		return "", fmt.Errorf("%w: user home directory is empty for \"~\" path", ErrInvalidInput)
+	if home == "" || !utf8.ValidString(home) || strings.ContainsAny(home, "\x00\r\n") {
+		return "", fmt.Errorf("%w: user home directory is invalid for \"~\" path", ErrInvalidInput)
 	}
-	return filepath.Clean(home), nil
+	cleaned := filepath.Clean(home)
+	if !filepath.IsAbs(cleaned) {
+		return "", fmt.Errorf("%w: user home directory must be an absolute path", ErrInvalidInput)
+	}
+	return cleaned, nil
 }
 
 // canonicalizeHostPath evaluates symlinks along the longest existing prefix of abs and appends the
