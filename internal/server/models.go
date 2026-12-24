@@ -13,6 +13,7 @@ import (
 	"strconv"
 	"strings"
 	"unicode"
+	"unicode/utf8"
 
 	"github.com/wax0629/eri/pkg/core"
 	"github.com/wax0629/eri/pkg/core/model"
@@ -504,6 +505,9 @@ func decodeJSONObjectBody(w http.ResponseWriter, r *http.Request, dst any, allow
 			return requestTooLargeError(maxBytesErr.Limit)
 		}
 		return newAPIError(http.StatusBadRequest, ErrCodeInvalidInput, "failed to read request body", nil)
+	}
+	if !utf8.Valid(raw) {
+		return newAPIError(http.StatusBadRequest, ErrCodeInvalidInput, "request body must be valid UTF-8", nil)
 	}
 	trimmed := bytes.TrimSpace(raw)
 	if len(trimmed) == 0 {

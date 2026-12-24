@@ -50,23 +50,23 @@ type createFSDirRespDTO struct {
 	IsGitRepo  bool   `json:"is_git_repo"`
 }
 
+func doRawJSON(h http.Handler, method, target, rawBody string, headers map[string]string) *httptest.ResponseRecorder {
+	req := httptest.NewRequest(method, target, strings.NewReader(rawBody))
+	req.Header.Set("Content-Type", "application/json")
+	for k, v := range headers {
+		req.Header.Set(k, v)
+	}
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	return rec
+}
+
 func TestFSDirsBrowseAndShortcuts(t *testing.T) {
 	t.Parallel()
 
 	home := t.TempDir()
 	env := newWorkspaceTestEnv(t, workspace.WithUserHomeDir(home))
-
-	for _, rel := range []string{
-		"Desktop",
-		"Documents",
-		"projects/repo-a/.git",
-		"projects/repo-b",
-		"work/app-1",
-		"lab/exp-1",
-		"extra/pkg-1",
-		"empty-dir",
-		".secret",
-	} {
+	for _, rel := range []string{"Desktop", "Documents", "projects/repo-a/.git", "projects/repo-b", "work/app-1", "lab/exp-1", "extra/pkg-1", "empty-dir", ".secret"} {
 		if err := os.MkdirAll(filepath.Join(home, rel), 0o755); err != nil {
 			t.Fatalf("MkdirAll(%s): %v", rel, err)
 		}
@@ -80,18 +80,15 @@ func TestFSDirsBrowseAndShortcuts(t *testing.T) {
 
 	deletedParent := filepath.Join(t.TempDir(), "vanished")
 	deletedRepo := filepath.Join(deletedParent, "gone")
-	if err := os.MkdirAll(deletedRepo, 0o755); err != nil {
-		t.Fatalf("MkdirAll deletedRepo: %v", err)
-	}
-
 	projectsAlias := filepath.Join(t.TempDir(), "projects-link")
-	if err := os.Symlink(filepath.Join(home, "projects"), projectsAlias); err != nil {
-		t.Fatalf("Symlink projectsAlias: %v", err)
-	}
-
 	desktopRepo := filepath.Join(home, "Desktop", "desk-app")
-	if err := os.MkdirAll(desktopRepo, 0o755); err != nil {
-		t.Fatalf("MkdirAll desktopRepo: %v", err)
+	for _, d := range []string{deletedRepo, desktopRepo} {
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			t.Fatalf("MkdirAll(%s): %v", d, err)
+		}
+	}
+	if err := os.Symlink(filepath.Join(home, "projects"), projectsAlias); err != nil {
+		t.Fatalf("Symlink: %v", err)
 	}
 
 	bind := func(name, dir string) {
@@ -103,91 +100,62 @@ func TestFSDirsBrowseAndShortcuts(t *testing.T) {
 		time.Sleep(2 * time.Millisecond)
 	}
 	bind("desk", desktopRepo)
+	if infoLower, err := os.Stat(filepath.Join(home, "desktop")); err == nil {
+		if infoUpper, err2 := os.Stat(filepath.Join(home, "Desktop")); err2 == nil && os.SameFile(infoLower, infoUpper) {
+			bind("desk-lower", filepath.Join(home, "desktop", "desk-app"))
+		}
+	}
 	bind("gone", deletedRepo)
 	bind("extra", filepath.Join(home, "extra", "pkg-1"))
 	bind("lab", filepath.Join(home, "lab", "exp-1"))
 	bind("work", filepath.Join(home, "work", "app-1"))
 	bind("repo-b-alias", filepath.Join(projectsAlias, "repo-b"))
 	bind("repo-a", filepath.Join(home, "projects", "repo-a"))
-
-	if err := os.RemoveAll(deletedParent); err != nil {
-		t.Fatalf("RemoveAll deletedParent: %v", err)
-	}
+	_ = os.RemoveAll(deletedParent)
 
 	t.Run("default browse returns deduped shortcuts and sorted non-hidden dirs", func(t *testing.T) {
-		rec := doWorkspaceReq(t, env.handler, http.MethodGet, "/api/fs/dirs", nil)
-		got := decodeBody[fsDirsRespDTO](t, rec, http.StatusOK)
-
+		got := decodeBody[fsDirsRespDTO](t, doWorkspaceReq(t, env.handler, http.MethodGet, "/api/fs/dirs", nil), http.StatusOK)
 		if got.Path != filepath.Clean(home) || got.HomePath != filepath.Clean(home) {
 			t.Fatalf("path/home = (%q, %q), want %q", got.Path, got.HomePath, home)
 		}
-
-		// Standard existing shortcuts (Home, Desktop, Documents; Downloads absent) + top 3 recent_parent:
-		// projects (count=2 via canonical dedup with symlink), work (count=1 newer), lab (count=1 newer than extra).
-		wantKinds := []string{"home", "desktop", "documents", "recent_parent", "recent_parent", "recent_parent"}
-		wantLabels := []string{"Home", "Desktop", "Documents", "projects", "work", "lab"}
-		gotKinds := make([]string, len(got.Shortcuts))
-		gotLabels := make([]string, len(got.Shortcuts))
-		for i, sc := range got.Shortcuts {
-			gotKinds[i] = sc.Kind
-			gotLabels[i] = sc.Label
+		// Standard shortcuts (Home, Desktop, Documents) + top 3 recent_parent: projects (count=2 via SameFile), work, lab.
+		var gotKinds, gotLabels []string
+		for _, sc := range got.Shortcuts {
+			gotKinds = append(gotKinds, sc.Kind)
+			gotLabels = append(gotLabels, sc.Label)
 		}
-		if !slices.Equal(gotKinds, wantKinds) || !slices.Equal(gotLabels, wantLabels) {
-			t.Fatalf("shortcuts = %+v, want kinds=%v labels=%v", got.Shortcuts, wantKinds, wantLabels)
+		if !slices.Equal(gotKinds, []string{"home", "desktop", "documents", "recent_parent", "recent_parent", "recent_parent"}) ||
+			!slices.Equal(gotLabels, []string{"Home", "Desktop", "Documents", "projects", "work", "lab"}) {
+			t.Fatalf("shortcuts = %+v", got.Shortcuts)
 		}
-
 		for _, e := range got.Entries {
 			if e.Name == "notes.txt" || e.Name == ".secret" {
-				t.Fatalf("unexpected entry %+v in default browse", e)
+				t.Fatalf("unexpected entry %+v", e)
 			}
 		}
 	})
 
-	t.Run("tilde path with git dir and worktree file detection", func(t *testing.T) {
-		rec := doWorkspaceReq(t, env.handler, http.MethodGet, "/api/fs/dirs?path="+url.QueryEscape("~/projects"), nil)
-		got := decodeBody[fsDirsRespDTO](t, rec, http.StatusOK)
-
-		if len(got.Entries) != 2 || !got.Entries[0].IsGitRepo || !got.Entries[1].IsGitRepo {
-			t.Fatalf("expected both repo-a and repo-b to be git repos: %+v", got.Entries)
+	t.Run("tilde git detection, empty non-null arrays, filters, and empty path", func(t *testing.T) {
+		gitGot := decodeBody[fsDirsRespDTO](t, doWorkspaceReq(t, env.handler, http.MethodGet, "/api/fs/dirs?path="+url.QueryEscape("~/projects"), nil), http.StatusOK)
+		if len(gitGot.Entries) != 2 || !gitGot.Entries[0].IsGitRepo || !gitGot.Entries[1].IsGitRepo {
+			t.Fatalf("expected git repos: %+v", gitGot.Entries)
 		}
-	})
-
-	t.Run("empty dir serializes non-null empty arrays", func(t *testing.T) {
-		rec := doWorkspaceReq(t, env.handler, http.MethodGet, "/api/fs/dirs?path="+url.QueryEscape("~/empty-dir"), nil)
-		if rec.Code != http.StatusOK {
-			t.Fatalf("status=%d body=%s", rec.Code, rec.Body.String())
-		}
+		emptyRec := doWorkspaceReq(t, env.handler, http.MethodGet, "/api/fs/dirs?path="+url.QueryEscape("~/empty-dir"), nil)
 		var raw map[string]json.RawMessage
-		if err := json.Unmarshal(rec.Body.Bytes(), &raw); err != nil {
-			t.Fatalf("unmarshal raw: %v", err)
+		if err := json.Unmarshal(emptyRec.Body.Bytes(), &raw); err != nil || string(raw["entries"]) != "[]" || string(raw["shortcuts"]) == "null" {
+			t.Fatalf("empty arrays invalid: %s", emptyRec.Body.String())
 		}
-		if string(raw["entries"]) != "[]" {
-			t.Fatalf("entries raw = %s, want []", raw["entries"])
+		emptyPathGot := decodeBody[fsDirsRespDTO](t, doWorkspaceReq(t, env.handler, http.MethodGet, "/api/fs/dirs?path=", nil), http.StatusOK)
+		if emptyPathGot.Path != filepath.Clean(home) {
+			t.Fatalf("empty ?path= got %q, want %q", emptyPathGot.Path, filepath.Clean(home))
 		}
-		if string(raw["shortcuts"]) == "null" {
-			t.Fatalf("shortcuts must never be null")
+		hidGot := decodeBody[fsDirsRespDTO](t, doWorkspaceReq(t, env.handler, http.MethodGet, "/api/fs/dirs?show_hidden=true&prefix=.SE", nil), http.StatusOK)
+		if len(hidGot.Entries) != 1 || hidGot.Entries[0].Name != ".secret" || !hidGot.Entries[0].Hidden {
+			t.Fatalf("hidden prefix got %+v", hidGot.Entries)
 		}
-	})
-
-	t.Run("explicit empty path falls back to home", func(t *testing.T) {
-		rec := doWorkspaceReq(t, env.handler, http.MethodGet, "/api/fs/dirs?path=", nil)
-		got := decodeBody[fsDirsRespDTO](t, rec, http.StatusOK)
-		if got.Path != filepath.Clean(home) {
-			t.Fatalf("path = %q, want %q", got.Path, filepath.Clean(home))
-		}
-	})
-
-	t.Run("show_hidden prefix and limit query filters", func(t *testing.T) {
-		rec := doWorkspaceReq(t, env.handler, http.MethodGet, "/api/fs/dirs?show_hidden=true&prefix=.SE", nil)
-		got := decodeBody[fsDirsRespDTO](t, rec, http.StatusOK)
-		if len(got.Entries) != 1 || got.Entries[0].Name != ".secret" || !got.Entries[0].Hidden {
-			t.Fatalf("entries = %+v, want [.secret]", got.Entries)
-		}
-
-		truncRec := doWorkspaceReq(t, env.handler, http.MethodGet, "/api/fs/dirs?limit=2", nil)
-		trunc := decodeBody[fsDirsRespDTO](t, truncRec, http.StatusOK)
-		if len(trunc.Entries) != 2 || !trunc.Truncated {
-			t.Fatalf("limit=2 got len=%d truncated=%v", len(trunc.Entries), trunc.Truncated)
+		truncGot := decodeBody[fsDirsRespDTO](t, doWorkspaceReq(t, env.handler, http.MethodGet, "/api/fs/dirs?limit=2", nil), http.StatusOK)
+		if len(truncGot.Entries) != 2 || !truncGot.Truncated {
+			t.Fatalf("limit=2 got %+v", truncGot)
 		}
 	})
 }
@@ -203,7 +171,7 @@ func TestFSDirsBrowseValidationAndSanitization(t *testing.T) {
 	}
 	missingPath := filepath.Join(home, "no-such-secret-dir")
 
-	cases := []struct {
+	for _, tc := range []struct {
 		name       string
 		target     string
 		wantStatus int
@@ -213,6 +181,7 @@ func TestFSDirsBrowseValidationAndSanitization(t *testing.T) {
 		{"duplicate show_hidden", "/api/fs/dirs?show_hidden=true&show_hidden=false", http.StatusBadRequest, server.ErrCodeInvalidInput},
 		{"duplicate prefix", "/api/fs/dirs?prefix=a&prefix=b", http.StatusBadRequest, server.ErrCodeInvalidInput},
 		{"duplicate limit", "/api/fs/dirs?limit=10&limit=20", http.StatusBadRequest, server.ErrCodeInvalidInput},
+		{"duplicate unknown param", "/api/fs/dirs?extra=1&extra=2", http.StatusBadRequest, server.ErrCodeInvalidInput},
 		{"invalid show_hidden", "/api/fs/dirs?show_hidden=yes", http.StatusBadRequest, server.ErrCodeInvalidInput},
 		{"empty show_hidden", "/api/fs/dirs?show_hidden=", http.StatusBadRequest, server.ErrCodeInvalidInput},
 		{"empty limit", "/api/fs/dirs?limit=", http.StatusBadRequest, server.ErrCodeInvalidInput},
@@ -229,35 +198,35 @@ func TestFSDirsBrowseValidationAndSanitization(t *testing.T) {
 		{"invalid utf8 in prefix", "/api/fs/dirs?prefix=%FF", http.StatusBadRequest, server.ErrCodeInvalidInput},
 		{"not found", "/api/fs/dirs?path=" + url.QueryEscape(missingPath), http.StatusNotFound, server.ErrCodeNotFound},
 		{"regular file", "/api/fs/dirs?path=" + url.QueryEscape(filePath), http.StatusBadRequest, server.ErrCodeInvalidInput},
-	}
-
-	for _, tc := range cases {
+	} {
 		t.Run(tc.name, func(t *testing.T) {
-			rec := doWorkspaceReq(t, env.handler, http.MethodGet, tc.target, nil)
-			errEnv := assertWorkspaceError(t, rec, tc.wantStatus, tc.wantCode)
+			errEnv := assertWorkspaceError(t, doWorkspaceReq(t, env.handler, http.MethodGet, tc.target, nil), tc.wantStatus, tc.wantCode)
 			if strings.Contains(errEnv.Error.Message, home) || strings.Contains(errEnv.Error.Message, "no-such-secret-dir") {
 				t.Fatalf("error message leaked host path: %q", errEnv.Error.Message)
 			}
 		})
 	}
 
-	t.Run("permission denied is 403 and sanitized", func(t *testing.T) {
+	t.Run("permission denied on 0000 and 0400 is 403 and sanitized", func(t *testing.T) {
 		if runtime.GOOS == "windows" || os.Geteuid() == 0 {
-			t.Skip("chmod 0000 does not restrict root or windows")
+			t.Skip("chmod does not restrict root or windows")
 		}
-		locked := filepath.Join(home, "locked-secret-dir")
-		if err := os.Mkdir(locked, 0o755); err != nil {
-			t.Fatalf("Mkdir: %v", err)
-		}
-		if err := os.Chmod(locked, 0o000); err != nil {
-			t.Fatalf("Chmod: %v", err)
-		}
-		t.Cleanup(func() { _ = os.Chmod(locked, 0o755) })
-
-		rec := doWorkspaceReq(t, env.handler, http.MethodGet, "/api/fs/dirs?path="+url.QueryEscape(locked), nil)
-		errEnv := assertWorkspaceError(t, rec, http.StatusForbidden, server.ErrCodeForbidden)
-		if strings.Contains(errEnv.Error.Message, home) || strings.Contains(errEnv.Error.Message, "locked-secret-dir") {
-			t.Fatalf("error message leaked host path: %q", errEnv.Error.Message)
+		for _, tc := range []struct {
+			name string
+			mode os.FileMode
+		}{{"locked-0000", 0o000}, {"no-traverse-0400", 0o400}} {
+			dir := filepath.Join(home, tc.name)
+			if err := os.Mkdir(dir, 0o755); err != nil {
+				t.Fatalf("Mkdir: %v", err)
+			}
+			if err := os.Chmod(dir, tc.mode); err != nil {
+				t.Fatalf("Chmod: %v", err)
+			}
+			t.Cleanup(func() { _ = os.Chmod(dir, 0o755) })
+			errEnv := assertWorkspaceError(t, doWorkspaceReq(t, env.handler, http.MethodGet, "/api/fs/dirs?path="+url.QueryEscape(dir), nil), http.StatusForbidden, server.ErrCodeForbidden)
+			if strings.Contains(errEnv.Error.Message, home) || strings.Contains(errEnv.Error.Message, tc.name) {
+				t.Fatalf("error message leaked host path: %q", errEnv.Error.Message)
+			}
 		}
 	})
 }
@@ -272,46 +241,24 @@ func TestFSDirsCreateAndHardening(t *testing.T) {
 		t.Fatalf("WriteFile: %v", err)
 	}
 
-	t.Run("creates single empty dir and returns 201", func(t *testing.T) {
-		rec := doWorkspaceReq(t, env.handler, http.MethodPost, "/api/fs/dirs", map[string]any{
-			"parent_path": "~",
-			"name":        "new-repo",
-		})
-		got := decodeBody[createFSDirRespDTO](t, rec, http.StatusCreated)
-		wantPath := filepath.Join(home, "new-repo")
-		if got.Name != "new-repo" || got.Path != wantPath || got.ParentPath != filepath.Clean(home) || got.IsGitRepo {
+	t.Run("creates dir, accepts valid surrogate pair, and rejects conflicts", func(t *testing.T) {
+		got := decodeBody[createFSDirRespDTO](t, doWorkspaceReq(t, env.handler, http.MethodPost, "/api/fs/dirs", map[string]any{"parent_path": "~", "name": "new-repo"}), http.StatusCreated)
+		if got.Name != "new-repo" || got.Path != filepath.Join(home, "new-repo") || got.ParentPath != filepath.Clean(home) || got.IsGitRepo {
 			t.Fatalf("unexpected 201 payload: %+v", got)
 		}
-		if info, err := os.Stat(wantPath); err != nil || !info.IsDir() {
-			t.Fatalf("dir not created on disk: err=%v", err)
+		emojiGot := decodeBody[createFSDirRespDTO](t, doRawJSON(env.handler, http.MethodPost, "/api/fs/dirs", `{"parent_path":"~","name":"emoji-\ud83d\ude00"}`, nil), http.StatusCreated)
+		if emojiGot.Name != "emoji-😀" {
+			t.Fatalf("emoji name = %q", emojiGot.Name)
 		}
-	})
-
-	t.Run("valid UTF-16 surrogate pair emoji succeeds", func(t *testing.T) {
-		req := httptest.NewRequest(http.MethodPost, "/api/fs/dirs", strings.NewReader(`{"parent_path":"~","name":"emoji-\ud83d\ude00"}`))
-		req.Header.Set("Content-Type", "application/json")
-		rec := httptest.NewRecorder()
-		env.handler.ServeHTTP(rec, req)
-		got := decodeBody[createFSDirRespDTO](t, rec, http.StatusCreated)
-		if got.Name != "emoji-😀" {
-			t.Fatalf("name = %q, want emoji-😀", got.Name)
-		}
-	})
-
-	t.Run("conflict on existing directory or file returns 409", func(t *testing.T) {
-		for _, dupName := range []string{"new-repo", "regular.txt"} {
-			rec := doWorkspaceReq(t, env.handler, http.MethodPost, "/api/fs/dirs", map[string]any{
-				"parent_path": home,
-				"name":        dupName,
-			})
-			errEnv := assertWorkspaceError(t, rec, http.StatusConflict, server.ErrCodeConflict)
+		for _, dup := range []string{"new-repo", "regular.txt"} {
+			errEnv := assertWorkspaceError(t, doWorkspaceReq(t, env.handler, http.MethodPost, "/api/fs/dirs", map[string]any{"parent_path": home, "name": dup}), http.StatusConflict, server.ErrCodeConflict)
 			if strings.Contains(errEnv.Error.Message, home) {
-				t.Fatalf("error message leaked host path: %q", errEnv.Error.Message)
+				t.Fatalf("error leaked path: %q", errEnv.Error.Message)
 			}
 		}
 	})
 
-	badRawCases := []struct {
+	for _, tc := range []struct {
 		name       string
 		rawBody    string
 		wantStatus int
@@ -337,55 +284,38 @@ func TestFSDirsCreateAndHardening(t *testing.T) {
 		{"relative parent", `{"parent_path":"rel/dir","name":"ok"}`, http.StatusBadRequest, server.ErrCodeInvalidInput},
 		{"file parent", `{"parent_path":` + mustJSON(t, filePath) + `,"name":"ok"}`, http.StatusBadRequest, server.ErrCodeInvalidInput},
 		{"missing parent", `{"parent_path":` + mustJSON(t, filepath.Join(home, "no-parent")) + `,"name":"ok"}`, http.StatusNotFound, server.ErrCodeNotFound},
-	}
-
-	for _, tc := range badRawCases {
+	} {
 		t.Run(tc.name, func(t *testing.T) {
-			req := httptest.NewRequest(http.MethodPost, "/api/fs/dirs", strings.NewReader(tc.rawBody))
-			req.Header.Set("Content-Type", "application/json")
-			rec := httptest.NewRecorder()
-			env.handler.ServeHTTP(rec, req)
-			errEnv := assertWorkspaceError(t, rec, tc.wantStatus, tc.wantCode)
+			errEnv := assertWorkspaceError(t, doRawJSON(env.handler, http.MethodPost, "/api/fs/dirs", tc.rawBody, nil), tc.wantStatus, tc.wantCode)
 			if strings.Contains(errEnv.Error.Message, home) {
-				t.Fatalf("error message leaked host path: %q", errEnv.Error.Message)
+				t.Fatalf("error leaked host path: %q", errEnv.Error.Message)
 			}
 		})
 	}
 
-	t.Run("hardening: cross-site, content-type, 1MiB limit, 405 method", func(t *testing.T) {
-		crossSite := httptest.NewRequest(http.MethodPost, "/api/fs/dirs", strings.NewReader(`{"parent_path":"~","name":"x"}`))
-		crossSite.Header.Set("Content-Type", "application/json")
-		crossSite.Header.Set("Sec-Fetch-Site", "cross-site")
-		rec := httptest.NewRecorder()
-		env.handler.ServeHTTP(rec, crossSite)
-		assertWorkspaceError(t, rec, http.StatusForbidden, server.ErrCodeForbidden)
+	t.Run("hardening: cross-site, content-type, 1MiB, 405, provider UTF-8", func(t *testing.T) {
+		assertWorkspaceError(t, doRawJSON(env.handler, http.MethodPost, "/api/fs/dirs", `{"parent_path":"~","name":"x"}`, map[string]string{"Sec-Fetch-Site": "cross-site"}), http.StatusForbidden, server.ErrCodeForbidden)
 
 		badOrigin := httptest.NewRequest(http.MethodPost, "/api/fs/dirs", strings.NewReader(`{"parent_path":"~","name":"x"}`))
 		badOrigin.Host = "127.0.0.1:8080"
 		badOrigin.Header.Set("Content-Type", "application/json")
 		badOrigin.Header.Set("Origin", "https://evil.example")
-		rec = httptest.NewRecorder()
+		rec := httptest.NewRecorder()
 		env.handler.ServeHTTP(rec, badOrigin)
 		assertWorkspaceError(t, rec, http.StatusForbidden, server.ErrCodeForbidden)
 
-		badCT := httptest.NewRequest(http.MethodPost, "/api/fs/dirs", strings.NewReader(`{"parent_path":"~","name":"x"}`))
-		badCT.Header.Set("Content-Type", "text/plain")
-		rec = httptest.NewRecorder()
-		env.handler.ServeHTTP(rec, badCT)
-		assertWorkspaceError(t, rec, http.StatusUnsupportedMediaType, server.ErrCodeUnsupportedMediaType)
+		assertWorkspaceError(t, doRawJSON(env.handler, http.MethodPost, "/api/fs/dirs", `{"parent_path":"~","name":"x"}`, map[string]string{"Content-Type": "text/plain"}), http.StatusUnsupportedMediaType, server.ErrCodeUnsupportedMediaType)
 
 		oversized := `{"parent_path":"~","name":"` + strings.Repeat("x", int(server.MaxJSONBodyBytes)+16) + `"}`
-		bigReq := httptest.NewRequest(http.MethodPost, "/api/fs/dirs", strings.NewReader(oversized))
-		bigReq.Header.Set("Content-Type", "application/json")
-		rec = httptest.NewRecorder()
-		env.handler.ServeHTTP(rec, bigReq)
-		assertWorkspaceError(t, rec, http.StatusRequestEntityTooLarge, server.ErrCodeRequestTooLarge)
+		assertWorkspaceError(t, doRawJSON(env.handler, http.MethodPost, "/api/fs/dirs", oversized, nil), http.StatusRequestEntityTooLarge, server.ErrCodeRequestTooLarge)
 
 		delRec := doWorkspaceReq(t, env.handler, http.MethodDelete, "/api/fs/dirs", nil)
 		assertWorkspaceError(t, delRec, http.StatusMethodNotAllowed, server.ErrCodeMethodNotAllowed)
 		if delRec.Header().Get("Allow") == "" {
 			t.Fatalf("expected Allow header on 405")
 		}
+
+		assertWorkspaceError(t, doRawJSON(env.handler, http.MethodPut, "/api/providers/review", "{\"name\":\"A\xffZ\",\"wire_api\":\"openai-responses\"}", nil), http.StatusBadRequest, server.ErrCodeInvalidInput)
 	})
 
 	t.Run("read-only parent returns 403 sanitized", func(t *testing.T) {
@@ -400,53 +330,40 @@ func TestFSDirsCreateAndHardening(t *testing.T) {
 			t.Fatalf("Chmod: %v", err)
 		}
 		t.Cleanup(func() { _ = os.Chmod(roDir, 0o755) })
-
-		rec := doWorkspaceReq(t, env.handler, http.MethodPost, "/api/fs/dirs", map[string]any{
-			"parent_path": roDir,
-			"name":        "blocked",
-		})
-		errEnv := assertWorkspaceError(t, rec, http.StatusForbidden, server.ErrCodeForbidden)
+		errEnv := assertWorkspaceError(t, doWorkspaceReq(t, env.handler, http.MethodPost, "/api/fs/dirs", map[string]any{"parent_path": roDir, "name": "blocked"}), http.StatusForbidden, server.ErrCodeForbidden)
 		if strings.Contains(errEnv.Error.Message, home) || strings.Contains(errEnv.Error.Message, "readonly-parent") {
-			t.Fatalf("error message leaked host path: %q", errEnv.Error.Message)
+			t.Fatalf("error leaked path: %q", errEnv.Error.Message)
 		}
 	})
 }
 
-func TestFSDirsDisabledWithoutWithWorkspace(t *testing.T) {
+func TestFSDirsDisabledAndClosedRuntime(t *testing.T) {
 	t.Parallel()
 
-	rt, err := core.New(core.WithHome(t.TempDir()))
-	if err != nil {
-		t.Fatalf("core.New: %v", err)
-	}
-	t.Cleanup(func() { _ = rt.Close() })
+	t.Run("disabled without WithWorkspace returns 404", func(t *testing.T) {
+		rt, err := core.New(core.WithHome(t.TempDir()))
+		if err != nil {
+			t.Fatalf("core.New: %v", err)
+		}
+		t.Cleanup(func() { _ = rt.Close() })
+		srv, err := server.New(rt)
+		if err != nil {
+			t.Fatalf("server.New: %v", err)
+		}
+		t.Cleanup(srv.Close)
+		h := srv.Handler()
+		assertWorkspaceError(t, doWorkspaceReq(t, h, http.MethodGet, "/api/fs/dirs", nil), http.StatusNotFound, server.ErrCodeNotFound)
+		assertWorkspaceError(t, doWorkspaceReq(t, h, http.MethodPost, "/api/fs/dirs", map[string]any{"parent_path": "/tmp", "name": "x"}), http.StatusNotFound, server.ErrCodeNotFound)
+	})
 
-	srv, err := server.New(rt)
-	if err != nil {
-		t.Fatalf("server.New: %v", err)
-	}
-	t.Cleanup(srv.Close)
-	h := srv.Handler()
-
-	assertWorkspaceError(t, doWorkspaceReq(t, h, http.MethodGet, "/api/fs/dirs", nil), http.StatusNotFound, server.ErrCodeNotFound)
-	assertWorkspaceError(t, doWorkspaceReq(t, h, http.MethodPost, "/api/fs/dirs", map[string]any{
-		"parent_path": "/tmp",
-		"name":        "x",
-	}), http.StatusNotFound, server.ErrCodeNotFound)
-}
-
-func TestFSDirsClosedRuntimeReturns503(t *testing.T) {
-	t.Parallel()
-
-	env := newWorkspaceTestEnv(t, workspace.WithUserHomeDir(t.TempDir()))
-	if err := env.rt.Close(); err != nil {
-		t.Fatalf("rt.Close: %v", err)
-	}
-	assertWorkspaceError(t, doWorkspaceReq(t, env.handler, http.MethodGet, "/api/fs/dirs", nil), http.StatusServiceUnavailable, server.ErrCodeRuntimeClosed)
-	assertWorkspaceError(t, doWorkspaceReq(t, env.handler, http.MethodPost, "/api/fs/dirs", map[string]any{
-		"parent_path": "~",
-		"name":        "x",
-	}), http.StatusServiceUnavailable, server.ErrCodeRuntimeClosed)
+	t.Run("closed runtime returns 503", func(t *testing.T) {
+		env := newWorkspaceTestEnv(t, workspace.WithUserHomeDir(t.TempDir()))
+		if err := env.rt.Close(); err != nil {
+			t.Fatalf("rt.Close: %v", err)
+		}
+		assertWorkspaceError(t, doWorkspaceReq(t, env.handler, http.MethodGet, "/api/fs/dirs", nil), http.StatusServiceUnavailable, server.ErrCodeRuntimeClosed)
+		assertWorkspaceError(t, doWorkspaceReq(t, env.handler, http.MethodPost, "/api/fs/dirs", map[string]any{"parent_path": "~", "name": "x"}), http.StatusServiceUnavailable, server.ErrCodeRuntimeClosed)
+	})
 }
 
 func mustJSON(t *testing.T, v any) string {

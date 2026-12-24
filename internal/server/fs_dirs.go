@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"net/http"
 	"net/url"
 	"os"
@@ -231,6 +232,16 @@ func parseBrowseHostDirsQuery(r *http.Request) (browseHostDirsQuery, error) {
 	if err != nil {
 		return browseHostDirsQuery{}, newAPIError(http.StatusBadRequest, ErrCodeInvalidInput, "invalid query string", nil)
 	}
+	for _, k := range slices.Sorted(maps.Keys(q)) {
+		if len(q[k]) > 1 {
+			switch k {
+			case "path", "show_hidden", "prefix", "limit":
+				return browseHostDirsQuery{}, invalidFieldError(k, fmt.Sprintf("%s query parameter must not be repeated", k))
+			default:
+				return browseHostDirsQuery{}, newAPIError(http.StatusBadRequest, ErrCodeInvalidInput, "query parameter must not be repeated", nil)
+			}
+		}
+	}
 	if val, ok, err := singleQueryValue(q, "path"); err != nil {
 		return browseHostDirsQuery{}, err
 	} else if ok {
@@ -278,13 +289,14 @@ func parseBrowseHostDirsQuery(r *http.Request) (browseHostDirsQuery, error) {
 
 type recentParentAgg struct {
 	path      string
+	info      os.FileInfo
 	count     int
 	latestMod time.Time
 }
 
 func buildHostDirShortcuts(ctx context.Context, mgr *workspace.Manager, homePath string) ([]hostDirShortcutDTO, error) {
 	shortcuts := make([]hostDirShortcutDTO, 0, 4+maxRecentParentShortcuts)
-	seen := make(map[string]struct{})
+	seenInfos := make([]os.FileInfo, 0, 4)
 
 	addIfDir := func(label, rawPath, kind string) {
 		if rawPath == "" {
@@ -292,19 +304,11 @@ func buildHostDirShortcuts(ctx context.Context, mgr *workspace.Manager, homePath
 		}
 		cleanPath := filepath.Clean(rawPath)
 		info, err := os.Stat(cleanPath)
-		if err != nil || !info.IsDir() {
+		if err != nil || !info.IsDir() || matchesAnyDirInfo(seenInfos, info) {
 			return
 		}
-		key := canonicalShortcutKey(cleanPath)
-		if _, dup := seen[key]; dup {
-			return
-		}
-		seen[key] = struct{}{}
-		shortcuts = append(shortcuts, hostDirShortcutDTO{
-			Label: label,
-			Path:  cleanPath,
-			Kind:  kind,
-		})
+		seenInfos = append(seenInfos, info)
+		shortcuts = append(shortcuts, hostDirShortcutDTO{Label: label, Path: cleanPath, Kind: kind})
 	}
 
 	if homePath != "" {
@@ -319,11 +323,11 @@ func buildHostDirShortcuts(ctx context.Context, mgr *workspace.Manager, homePath
 		return nil, err
 	}
 	type parentProbe struct {
-		key string
-		ok  bool
+		info os.FileInfo
+		ok   bool
 	}
 	probeByParent := make(map[string]parentProbe)
-	aggByKey := make(map[string]*recentParentAgg)
+	var recent []*recentParentAgg
 	for _, b := range bindings {
 		cleanRoot := filepath.Clean(b.RootPath)
 		parent := filepath.Dir(cleanRoot)
@@ -333,23 +337,22 @@ func buildHostDirShortcuts(ctx context.Context, mgr *workspace.Manager, homePath
 		probe, cached := probeByParent[parent]
 		if !cached {
 			if info, statErr := os.Stat(parent); statErr == nil && info.IsDir() {
-				probe = parentProbe{key: canonicalShortcutKey(parent), ok: true}
+				probe = parentProbe{info: info, ok: true}
 			}
 			probeByParent[parent] = probe
 		}
-		if !probe.ok {
+		if !probe.ok || matchesAnyDirInfo(seenInfos, probe.info) {
 			continue
 		}
-		if _, dup := seen[probe.key]; dup {
-			continue
-		}
-		agg, ok := aggByKey[probe.key]
-		if !ok {
-			aggByKey[probe.key] = &recentParentAgg{
-				path:      parent,
-				count:     1,
-				latestMod: b.UpdatedAt,
+		var agg *recentParentAgg
+		for _, existing := range recent {
+			if os.SameFile(existing.info, probe.info) {
+				agg = existing
+				break
 			}
+		}
+		if agg == nil {
+			recent = append(recent, &recentParentAgg{path: parent, info: probe.info, count: 1, latestMod: b.UpdatedAt})
 			continue
 		}
 		agg.count++
@@ -359,10 +362,6 @@ func buildHostDirShortcuts(ctx context.Context, mgr *workspace.Manager, homePath
 		}
 	}
 
-	recent := make([]*recentParentAgg, 0, len(aggByKey))
-	for _, agg := range aggByKey {
-		recent = append(recent, agg)
-	}
 	slices.SortFunc(recent, func(a, b *recentParentAgg) int {
 		if d := cmp.Compare(b.count, a.count); d != 0 {
 			return d
@@ -389,11 +388,13 @@ func buildHostDirShortcuts(ctx context.Context, mgr *workspace.Manager, homePath
 	return shortcuts, nil
 }
 
-func canonicalShortcutKey(cleanPath string) string {
-	if resolved, err := filepath.EvalSymlinks(cleanPath); err == nil {
-		return filepath.Clean(resolved)
+func matchesAnyDirInfo(seen []os.FileInfo, target os.FileInfo) bool {
+	for _, existing := range seen {
+		if os.SameFile(existing, target) {
+			return true
+		}
 	}
-	return cleanPath
+	return false
 }
 
 func shortcutBaseLabel(cleanPath string) string {

@@ -198,7 +198,7 @@
 | `shortcuts[].label` | `string` | 展示标签（标准入口为 `"Home"` / `"Desktop"` / `"Documents"` / `"Downloads"`，`recent_parent` 为目录基名）。 |
 | `shortcuts[].path` | `string` | 快捷目录规范绝对路径。 |
 | `shortcuts[].kind` | `string` | `"home"`、`"desktop"`、`"documents"`、`"downloads"` 或 `"recent_parent"`。 |
-| `entries` | `array` | 仅包含子目录条目（**永不为 `null`**，空为 `[]`），绝不列普通文件或读取文件内容；损坏或无权访问的符号链接静默跳过；按非隐藏在前、隐藏在后、同组小写字典序升序、同小写原名升序稳定排序。 |
+| `entries` | `array` | 仅包含子目录条目（**永不为 `null`**，空为 `[]`），绝不列普通文件或读取文件内容；损坏或无权访问的符号链接以及无法通过本接口无损往返的目录名（含换行符或非法 UTF-8 字节）静默跳过；按非隐藏在前、隐藏在后、同组小写字典序升序、同小写原名升序稳定排序。 |
 | `entries[].name` | `string` | 子目录基名。 |
 | `entries[].path` | `string` | 子目录规范绝对路径。 |
 | `entries[].is_git_repo` | `boolean` | 该子目录下是否存在 `.git` 目录或文件（轻量 `os.Stat` 检测）。 |

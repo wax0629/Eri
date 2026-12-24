@@ -6,7 +6,6 @@ import (
 	"errors"
 	"fmt"
 	"os"
-	"path"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -82,11 +81,8 @@ func (m *Manager) BrowseHostDirs(ctx context.Context, req BrowseHostDirsRequest)
 	if err := c.Err(); err != nil {
 		return BrowseHostDirsResult{}, err
 	}
-	if !utf8.ValidString(req.Prefix) {
-		return BrowseHostDirsResult{}, fmt.Errorf("%w: prefix must be valid UTF-8", ErrInvalidInput)
-	}
-	if strings.ContainsRune(req.Prefix, '\x00') {
-		return BrowseHostDirsResult{}, fmt.Errorf("%w: prefix contains NUL byte", ErrInvalidInput)
+	if !utf8.ValidString(req.Prefix) || strings.ContainsRune(req.Prefix, '\x00') {
+		return BrowseHostDirsResult{}, fmt.Errorf("%w: prefix contains invalid encoding or NUL byte", ErrInvalidInput)
 	}
 	limit := req.Limit
 	if limit == 0 {
@@ -97,22 +93,25 @@ func (m *Manager) BrowseHostDirs(ctx context.Context, req BrowseHostDirsRequest)
 	}
 
 	homePath := m.optionalHomeDir()
-	targetPath, err := m.resolveHostDirPath(req.Path, true, homePath)
+	rawTarget, err := m.resolveHostDirPath(req.Path, true, homePath)
 	if err != nil {
 		return BrowseHostDirsResult{}, err
 	}
 
-	info, err := os.Stat(targetPath)
+	dirFile, err := openAccessibleDir(rawTarget)
+	if err != nil {
+		return BrowseHostDirsResult{}, err
+	}
+	defer func() { _ = dirFile.Close() }()
+
+	dirEntries, err := dirFile.ReadDir(-1)
 	if err != nil {
 		return BrowseHostDirsResult{}, classifyHostFSErr(err)
-	}
-	if !info.IsDir() {
-		return BrowseHostDirsResult{}, fmt.Errorf("%w: target path is not a directory", ErrNotDirectory)
 	}
 
-	dirEntries, err := os.ReadDir(targetPath)
+	targetPath, err := finalizeExistingHostDirPath(rawTarget)
 	if err != nil {
-		return BrowseHostDirsResult{}, classifyHostFSErr(err)
+		return BrowseHostDirsResult{}, err
 	}
 
 	prefixLower := strings.ToLower(req.Prefix)
@@ -122,6 +121,9 @@ func (m *Manager) BrowseHostDirs(ctx context.Context, req BrowseHostDirsRequest)
 			return BrowseHostDirsResult{}, err
 		}
 		name := de.Name()
+		if !utf8.ValidString(name) || strings.ContainsAny(name, "\x00\r\n") {
+			continue
+		}
 		hidden := strings.HasPrefix(name, ".")
 		if !req.ShowHidden && hidden {
 			continue
@@ -134,10 +136,12 @@ func (m *Manager) BrowseHostDirs(ctx context.Context, req BrowseHostDirsRequest)
 		entryPath := filepath.Join(targetPath, name)
 		isSymlink := de.Type()&os.ModeSymlink != 0
 		if isSymlink {
-			targetInfo, statErr := os.Stat(entryPath)
-			if statErr != nil || !targetInfo.IsDir() {
+			// Verify symlink targets are actually readable and traversable before sorting/truncation.
+			symFile, symErr := openAccessibleDir(entryPath)
+			if symErr != nil {
 				continue
 			}
+			_ = symFile.Close()
 		} else if !de.IsDir() {
 			continue
 		}
@@ -198,17 +202,21 @@ func (m *Manager) CreateHostDir(ctx context.Context, req CreateHostDirRequest) (
 	if err := validateSingleDirName(req.Name); err != nil {
 		return CreateHostDirResult{}, err
 	}
-	parentPath, err := m.resolveHostDirPath(req.ParentPath, false, m.optionalHomeDir())
+	rawParent, err := m.resolveHostDirPath(req.ParentPath, false, m.optionalHomeDir())
 	if err != nil {
 		return CreateHostDirResult{}, err
 	}
 
-	info, err := os.Stat(parentPath)
+	info, err := os.Stat(rawParent)
 	if err != nil {
 		return CreateHostDirResult{}, classifyHostFSErr(err)
 	}
 	if !info.IsDir() {
 		return CreateHostDirResult{}, fmt.Errorf("%w: parent path is not a directory", ErrNotDirectory)
+	}
+	parentPath, err := finalizeExistingHostDirPath(rawParent)
+	if err != nil {
+		return CreateHostDirResult{}, err
 	}
 
 	targetPath := filepath.Join(parentPath, req.Name)
@@ -245,20 +253,21 @@ func (m *Manager) resolveHostDirPath(raw string, allowEmpty bool, homePath strin
 		if err != nil {
 			return "", fmt.Errorf("resolve working directory: %w", err)
 		}
-		return filepath.Clean(cwd), nil
+		cleanedCWD := filepath.Clean(cwd)
+		if !utf8.ValidString(cleanedCWD) || strings.ContainsAny(cleanedCWD, "\x00\r\n") || !filepath.IsAbs(cleanedCWD) {
+			return "", fmt.Errorf("%w: working directory is not a valid absolute path", ErrInvalidInput)
+		}
+		return cleanedCWD, nil
 	}
-	if !utf8.ValidString(raw) {
-		return "", fmt.Errorf("%w: path must be valid UTF-8", ErrInvalidInput)
-	}
-	if strings.ContainsAny(raw, "\x00\r\n") {
-		return "", fmt.Errorf("%w: path contains forbidden control characters", ErrInvalidInput)
+	if !utf8.ValidString(raw) || strings.ContainsAny(raw, "\x00\r\n") {
+		return "", fmt.Errorf("%w: path contains invalid encoding or control characters", ErrInvalidInput)
 	}
 	if isHomeRelative(raw) {
 		home, err := m.homeDir()
 		if err != nil {
 			return "", err
 		}
-		return expandHomeDirPath(home, raw), nil
+		return expandHomeDirRawForSep(home, raw, filepath.Separator), nil
 	}
 	isAbs := filepath.IsAbs(raw)
 	if err := validateHostPlatformPath(raw, filepath.Separator, isAbs); err != nil {
@@ -267,14 +276,11 @@ func (m *Manager) resolveHostDirPath(raw string, allowEmpty bool, homePath strin
 	if !isAbs {
 		return "", fmt.Errorf("%w: directory path must be absolute", ErrInvalidInput)
 	}
-	return filepath.Clean(raw), nil
+	return raw, nil
 }
 
-func expandHomeDirPath(home, raw string) string {
-	return expandHomeDirPathForSep(home, raw, filepath.Separator)
-}
-
-func expandHomeDirPathForSep(home, raw string, sep rune) string {
+// expandHomeDirRawForSep expands "~" without lexically collapsing ".." so OS resolution checks intermediate segments.
+func expandHomeDirRawForSep(home, raw string, sep rune) string {
 	rest := raw[1:]
 	if sep == '\\' {
 		rest = strings.ReplaceAll(rest, `\`, "/")
@@ -283,14 +289,60 @@ func expandHomeDirPathForSep(home, raw string, sep rune) string {
 	if trimmed == "" {
 		return filepath.Clean(home)
 	}
-	cleaned := path.Clean(trimmed)
-	if cleaned == "." || cleaned == "" {
-		return filepath.Clean(home)
-	}
 	if sep == '\\' {
-		return filepath.Clean(filepath.Join(home, filepath.FromSlash(cleaned)))
+		return strings.TrimRight(home, `\/`) + `\` + strings.ReplaceAll(trimmed, "/", `\`)
 	}
-	return filepath.Clean(filepath.Join(home, cleaned))
+	if home == "/" {
+		return "/" + trimmed
+	}
+	return strings.TrimRight(home, "/") + "/" + trimmed
+}
+
+func finalizeExistingHostDirPath(raw string) (string, error) {
+	if hasDotDotSegment(raw, filepath.Separator) {
+		resolved, err := filepath.EvalSymlinks(raw)
+		if err != nil {
+			return "", classifyHostFSErr(err)
+		}
+		return filepath.Clean(resolved), nil
+	}
+	return filepath.Clean(raw), nil
+}
+
+func hasDotDotSegment(p string, sep rune) bool {
+	return slices.ContainsFunc(strings.FieldsFunc(p, func(r rune) bool {
+		return r == '/' || (sep == '\\' && r == '\\')
+	}), func(seg string) bool {
+		return seg == ".."
+	})
+}
+
+func openAccessibleDir(rawPath string) (*os.File, error) {
+	info, err := os.Stat(rawPath)
+	if err != nil {
+		return nil, classifyHostFSErr(err)
+	}
+	if !info.IsDir() {
+		return nil, fmt.Errorf("%w: target path is not a directory", ErrNotDirectory)
+	}
+	// Stat "<dir>/." without filepath.Clean to verify traverse/search permission (e.g. rejects mode 0400).
+	if _, err := os.Stat(dirSelfDotPath(rawPath)); err != nil {
+		return nil, classifyHostFSErr(err)
+	}
+	//nolint:gosec // G304: host directory browsing intentionally opens user-selected local directories read-only.
+	f, err := os.Open(rawPath)
+	if err != nil {
+		return nil, classifyHostFSErr(err)
+	}
+	return f, nil
+}
+
+func dirSelfDotPath(dir string) string {
+	sep := string(filepath.Separator)
+	if strings.HasSuffix(dir, sep) {
+		return dir + "."
+	}
+	return dir + sep + "."
 }
 
 func validateSingleDirName(name string) error {
