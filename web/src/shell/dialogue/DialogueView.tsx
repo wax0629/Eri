@@ -1,5 +1,5 @@
 import { memo, useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
-import { AlertCircle, ChevronRight, GitFork } from 'lucide-react';
+import { AlertCircle, ArrowRightLeft, ChevronRight, GitFork } from 'lucide-react';
 import {
   useWorkbench,
   type ActionItem,
@@ -18,6 +18,11 @@ import {
 } from './ActionBlocks';
 import { formatDuration } from './actionSummary';
 import { ComposerBar } from './ComposerBar';
+import {
+  ContextExhaustedCard,
+  ForkSessionDialog,
+  isContextExhaustedMessage,
+} from './ContextControls';
 import {
   groupDialogueTurns,
   summarizeAssistantTurn,
@@ -424,6 +429,8 @@ export function DialogueView() {
     draftProjectId,
     activeMessages,
     selectSession,
+    contextActionBusy,
+    handoffSession,
     forkSessionAtMessage,
     forkSessionFromStep,
     packs,
@@ -437,6 +444,13 @@ export function DialogueView() {
     projectWorkspaces,
     openWorkspaceBinding,
   } = useWorkbench();
+
+  const [forkDialogOpen, setForkDialogOpen] = useState(false);
+  const [openModelMenuNonce, setOpenModelMenuNonce] = useState(0);
+
+  useEffect(() => {
+    setForkDialogOpen(false);
+  }, [activeSession.id]);
 
   const isDocked = activeStageMode !== 'dialogue';
   const scrollContainerRef = useRef<HTMLDivElement | null>(null);
@@ -654,15 +668,36 @@ export function DialogueView() {
     ? projects.find((p) => p.id === targetProjectId)
     : undefined;
 
-  const parentSession = activeSession.parentSessionId
-    ? sessions.find((s) => s.id === activeSession.parentSessionId)
+  const isHandoffOrigin = Boolean(activeSession.handoffParentSessionId);
+  const originParentId = activeSession.handoffParentSessionId || activeSession.parentSessionId;
+  const parentSession = originParentId
+    ? sessions.find((s) => s.id === originParentId)
     : undefined;
   const hasForkOrigin =
+    isHandoffOrigin ||
     activeSession.forkedUpToSeq !== undefined ||
     activeSession.forkedFromStep !== undefined ||
     Boolean(activeSession.parentSessionId);
 
   const renderForkOriginText = () => {
+    if (isHandoffOrigin) {
+      if (parentSession) {
+        return (
+          <>
+            <span>交接自</span>
+            <button
+              type="button"
+              onClick={() => selectSession(parentSession.id)}
+              className="eri-text-action-accent font-medium"
+            >
+              「{parentSession.title}」
+            </button>
+          </>
+        );
+      }
+      return <span>交接自历史会话</span>;
+    }
+
     const boundary =
       activeSession.forkedUpToSeq !== undefined
         ? `消息 #${activeSession.forkedUpToSeq}`
@@ -687,6 +722,23 @@ export function DialogueView() {
     }
     return <span>Fork 自历史会话 · {boundary}</span>;
   };
+
+  const contextExhaustedError = useMemo(() => {
+    if (isRunActive || activeSession.latestRunStatus === 'completed') return null;
+    if (isContextExhaustedMessage(activeSession.latestRunErrorMessage)) {
+      return activeSession.latestRunErrorMessage!;
+    }
+    if (lastTurn?.kind === 'assistant_turn') {
+      const lastErr = lastTurn.steps.at(-1)?.errorMessage;
+      if (isContextExhaustedMessage(lastErr)) return lastErr!;
+    }
+    return null;
+  }, [
+    isRunActive,
+    activeSession.latestRunStatus,
+    activeSession.latestRunErrorMessage,
+    lastTurn,
+  ]);
 
   const activeWorkspaceStatus = activeSession.id
     ? (sessionWorkspaces?.[activeSession.id] ?? activeSession.workspaceStatus)
@@ -733,7 +785,11 @@ export function DialogueView() {
                 className="flex items-center gap-1.5"
                 style={{ color: 'var(--text-secondary)' }}
               >
-                <GitFork size={12} style={{ color: 'var(--accent-text)' }} />
+                {isHandoffOrigin ? (
+                  <ArrowRightLeft size={12} style={{ color: 'var(--accent-text)' }} />
+                ) : (
+                  <GitFork size={12} style={{ color: 'var(--accent-text)' }} />
+                )}
                 {renderForkOriginText()}
               </div>
             )}
@@ -909,6 +965,16 @@ export function DialogueView() {
                     </p>
                   </article>
                 )}
+                {contextExhaustedError && (
+                  <ContextExhaustedCard
+                    errorMessage={contextExhaustedError}
+                    theme={theme}
+                    busyAction={contextActionBusy}
+                    onHandoff={() => void handoffSession?.()}
+                    onOpenFork={() => setForkDialogOpen(true)}
+                    onSwitchModel={() => setOpenModelMenuNonce((n) => n + 1)}
+                  />
+                )}
               </>
             )}
           </div>
@@ -919,7 +985,25 @@ export function DialogueView() {
         />
       </div>
 
-      <ComposerBar isDocked={isDocked} />
+      <ComposerBar
+        isDocked={isDocked}
+        onOpenForkDialog={() => setForkDialogOpen(true)}
+        openModelMenuNonce={openModelMenuNonce}
+      />
+
+      <ForkSessionDialog
+        open={forkDialogOpen}
+        onOpenChange={setForkDialogOpen}
+        sessionTitle={activeSession.title}
+        messages={activeMessages}
+        busy={contextActionBusy === 'fork'}
+        onFork={async (msg) => {
+          if (forkSessionAtMessage) {
+            return forkSessionAtMessage(msg);
+          }
+          return forkSessionFromStep(msg.stepNumber);
+        }}
+      />
     </div>
   );
 }

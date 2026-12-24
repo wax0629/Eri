@@ -1,6 +1,8 @@
 import { createContext, useContext, type ReactNode } from 'react';
 import type {
+  CompactSessionResponse,
   GroupedModels,
+  HandoffSessionInput,
   RuntimeCapabilities,
   ThinkingLevel,
   ThinkingMap,
@@ -157,8 +159,11 @@ export interface Session {
   traceRuns?: RunTraceData[];
   contextManifests?: ContextManifestData[];
   parentSessionId?: string;
+  handoffParentSessionId?: string;
   forkedFromStep?: number;
   forkedUpToSeq?: number;
+  latestRunStatus?: 'queued' | 'running' | 'completed' | 'aborted' | 'failed';
+  latestRunErrorMessage?: string;
 }
 
 export interface ActionDiff {
@@ -675,11 +680,9 @@ export interface WorkbenchStateContextValue {
       onResolvedSession?: (sessionId: string) => void;
     }
   ) => void | Promise<boolean>;
-  resolveUnknownAction: (
-    sessionId: string,
-    actionId: string,
-    resolution: 'verified_accepted' | 'discard_blocked'
-  ) => void;
+  contextActionBusy?: 'compact' | 'handoff' | 'fork' | null;
+  compactSession?: (instructions?: string) => Promise<CompactSessionResponse | null>;
+  handoffSession?: (options?: HandoffSessionInput) => Promise<Session | null>;
   forkSessionFromStep: (stepNumber: number) => Session | Promise<Session | null>;
   forkSessionAtMessage?: (message: Message) => Promise<Session | null>;
 

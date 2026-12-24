@@ -142,6 +142,10 @@ function client(signal?: AbortSignal, observe?: (cursor: DTO.Cursor) => void) {
           }),
       ),
     forkSession: (id: string, body: DTO.ForkSession) => send<DTO.Session>('POST', session(id) + '/fork', body),
+    compactSession: (id: string, body: DTO.CompactSessionInput = {}) =>
+      send<DTO.CompactSessionResponse>('POST', session(id) + '/compact', body),
+    handoffSession: (id: string, body: DTO.HandoffSessionInput = {}) =>
+      send<DTO.HandoffSessionResponse>('POST', session(id) + '/handoff', body),
     listMessages: (id: string, params?: DTO.PageQuery) =>
       get<DTO.Page<DTO.Message>>(session(id) + '/messages' + query(params)),
     sendMessage: (id: string, body: DTO.UserInput) =>

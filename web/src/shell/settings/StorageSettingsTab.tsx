@@ -1,5 +1,12 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
+import * as Switch from '@radix-ui/react-switch';
 import { ChevronRight, RefreshCw } from 'lucide-react';
+import { isApiErrorStatus } from '../../api/client';
+import {
+  formatTelemetryError,
+  telemetryApi,
+  type TelemetryApi,
+} from '../../api/telemetry';
 import type { RuntimeCapabilities } from '../../api/types';
 import {
   createInitialRuntimeProbeState,
@@ -8,11 +15,19 @@ import {
   type RuntimeProbeState,
 } from './controller';
 
+export interface TelemetryCaptureState {
+  status: 'idle' | 'loading' | 'ready' | 'unavailable' | 'error';
+  enabled: boolean;
+  saving: boolean;
+  error: string | null;
+}
+
 export interface StorageSettingsTabProps {
   open: boolean;
   initialCapabilities: RuntimeCapabilities | null;
   initialConnected: boolean;
   probeClient?: RuntimeProbeClient;
+  telemetryClient?: TelemetryApi;
 }
 
 export interface StorageSettingsViewProps {
@@ -21,6 +36,9 @@ export interface StorageSettingsViewProps {
   fallbackConnected: boolean;
   onRefresh: () => void;
   defaultDetailsOpen?: boolean;
+  telemetry?: TelemetryCaptureState;
+  onToggleTelemetry?: (enabled: boolean) => void;
+  onRetryTelemetry?: () => void;
 }
 
 export function StorageSettingsView({
@@ -29,6 +47,9 @@ export function StorageSettingsView({
   fallbackConnected,
   onRefresh,
   defaultDetailsOpen = false,
+  telemetry,
+  onToggleTelemetry,
+  onRetryTelemetry,
 }: StorageSettingsViewProps) {
   const [detailsOpen, setDetailsOpen] = useState(defaultDetailsOpen);
   const [errorDetailOpen, setErrorDetailOpen] = useState(false);
@@ -165,6 +186,64 @@ export function StorageSettingsView({
             </span>
           </div>
         )}
+
+        {telemetry && telemetry.status !== 'idle' && (
+          <div className="space-y-2 py-3" data-testid="telemetry-capture-setting">
+            <div className="flex items-center justify-between gap-4">
+              <div className="min-w-0">
+                <div style={{ color: 'var(--text-secondary)' }}>详细发包采集</div>
+                <p className="mt-0.5 text-[12px]" style={{ color: 'var(--text-muted)' }}>
+                  记录模型调用的完整请求与响应快照；关闭后立即停止新采集，已存数据保留且不影响对话。
+                </p>
+              </div>
+              {telemetry.status === 'unavailable' ? (
+                <span className="shrink-0 text-[12px]" style={{ color: 'var(--text-muted)' }}>当前未启用</span>
+              ) : telemetry.status === 'error' ? (
+                <button
+                  type="button"
+                  onClick={onRetryTelemetry}
+                  className="eri-pressable inline-flex h-7 shrink-0 items-center rounded-md px-2.5 text-[12px] hover:bg-[var(--bg-hover)]"
+                  style={{ color: 'var(--text-secondary)', border: '1px solid var(--border-default)' }}
+                >
+                  重试
+                </button>
+              ) : (
+                <Switch.Root
+                  checked={telemetry.enabled}
+                  disabled={telemetry.status === 'loading' || telemetry.saving}
+                  onCheckedChange={(checked) => onToggleTelemetry?.(checked)}
+                  aria-label="详细发包采集"
+                  className="eri-switch-root relative inline-flex h-5 w-9 shrink-0 items-center rounded-full"
+                  style={{
+                    backgroundColor: telemetry.enabled ? 'var(--btn-primary-bg)' : 'var(--bg-subtle)',
+                    border: telemetry.enabled ? '1px solid transparent' : '1px solid var(--border-default)',
+                  }}
+                >
+                  <Switch.Thumb
+                    className="eri-switch-thumb block h-3.5 w-3.5 rounded-full"
+                    style={{
+                      backgroundColor: telemetry.enabled ? 'var(--btn-primary-text)' : 'var(--text-muted)',
+                      transform: telemetry.enabled ? 'translateX(17px)' : 'translateX(2px)',
+                    }}
+                  />
+                </Switch.Root>
+              )}
+            </div>
+            {telemetry.error && (
+              <div
+                role="alert"
+                className="rounded-md px-2.5 py-1.5 text-[12px]"
+                style={{
+                  backgroundColor: 'var(--status-danger-bg)',
+                  border: '1px solid var(--status-danger-border)',
+                  color: 'var(--status-danger-text)',
+                }}
+              >
+                {telemetry.error}
+              </div>
+            )}
+          </div>
+        )}
       </div>
 
       <div className="pt-1">
@@ -237,41 +316,98 @@ export function StorageSettingsView({
   );
 }
 
+const INITIAL_TELEMETRY_STATE: TelemetryCaptureState = {
+  status: 'idle',
+  enabled: true,
+  saving: false,
+  error: null,
+};
+
 export function StorageSettingsTab({
   open,
   initialCapabilities,
   initialConnected,
   probeClient,
+  telemetryClient = telemetryApi,
 }: StorageSettingsTabProps) {
   const [state, setState] = useState<RuntimeProbeState>(createInitialRuntimeProbeState);
+  const [telemetry, setTelemetry] = useState<TelemetryCaptureState>(INITIAL_TELEMETRY_STATE);
   const abortRef = useRef<AbortController | null>(null);
+  const telemetryAbortRef = useRef<AbortController | null>(null);
+  const patchAbortRef = useRef<AbortController | null>(null);
+  const savingTelemetryRef = useRef(false);
+
+  const loadTelemetry = useCallback(
+    async (caps: RuntimeCapabilities | null) => {
+      telemetryAbortRef.current?.abort();
+      if (!caps) return;
+      if (!caps.modules.includes('pkg/modules/telemetry')) {
+        setTelemetry({ status: 'unavailable', enabled: false, saving: false, error: null });
+        return;
+      }
+      const ac = new AbortController();
+      telemetryAbortRef.current = ac;
+      setTelemetry((prev) => ({ ...prev, status: prev.status === 'ready' ? 'ready' : 'loading', error: null }));
+      try {
+        const res = await telemetryClient.getSettings(ac.signal);
+        if (telemetryAbortRef.current === ac) {
+          setTelemetry({ status: 'ready', enabled: res.detail_capture_enabled, saving: false, error: null });
+        }
+      } catch (err) {
+        if ((err instanceof Error && err.name === 'AbortError') || telemetryAbortRef.current !== ac) return;
+        setTelemetry((prev) =>
+          isApiErrorStatus(err, 404)
+            ? { status: 'unavailable', enabled: false, saving: false, error: null }
+            : { ...prev, status: 'error', saving: false, error: formatTelemetryError(err, '读取详细发包采集开关失败') }
+        );
+      }
+    },
+    [telemetryClient],
+  );
 
   const runProbe = useCallback(async () => {
     abortRef.current?.abort();
     const ac = new AbortController();
     abortRef.current = ac;
-
-    setState((prev) => ({
-      ...prev,
-      loading: true,
-      healthError: null,
-      capabilitiesError: null,
-    }));
-
+    setState((prev) => ({ ...prev, loading: true, healthError: null, capabilitiesError: null }));
     try {
       const next = await probeRuntime(probeClient, ac.signal);
       if (abortRef.current === ac) {
         setState(next);
+        void loadTelemetry(next.capabilities ?? initialCapabilities);
       }
     } catch (err) {
-      if (err instanceof Error && err.name === 'AbortError') {
-        return;
-      }
-      if (abortRef.current === ac) {
-        setState((prev) => ({ ...prev, loading: false }));
-      }
+      if (err instanceof Error && err.name === 'AbortError') return;
+      if (abortRef.current === ac) setState((prev) => ({ ...prev, loading: false }));
     }
-  }, [probeClient]);
+  }, [probeClient, loadTelemetry, initialCapabilities]);
+
+  const handleToggleTelemetry = useCallback(
+    async (nextEnabled: boolean) => {
+      if (savingTelemetryRef.current) return;
+      savingTelemetryRef.current = true;
+      patchAbortRef.current?.abort();
+      const ac = new AbortController();
+      patchAbortRef.current = ac;
+      setTelemetry((prev) => ({ ...prev, saving: true, error: null }));
+      try {
+        const res = await telemetryClient.updateSettings({ detail_capture_enabled: nextEnabled }, ac.signal);
+        if (patchAbortRef.current === ac) {
+          setTelemetry({ status: 'ready', enabled: res.detail_capture_enabled, saving: false, error: null });
+        }
+      } catch (err) {
+        if ((err instanceof Error && err.name === 'AbortError') || patchAbortRef.current !== ac) return;
+        setTelemetry((prev) =>
+          isApiErrorStatus(err, 404)
+            ? { status: 'unavailable', enabled: false, saving: false, error: null }
+            : { ...prev, saving: false, error: formatTelemetryError(err, '更新详细发包采集开关失败') }
+        );
+      } finally {
+        if (patchAbortRef.current === ac) savingTelemetryRef.current = false;
+      }
+    },
+    [telemetryClient],
+  );
 
   useEffect(() => {
     if (open) {
@@ -279,8 +415,14 @@ export function StorageSettingsTab({
     }
     return () => {
       abortRef.current?.abort();
+      telemetryAbortRef.current?.abort();
+      patchAbortRef.current?.abort();
+      savingTelemetryRef.current = false;
     };
   }, [open, runProbe]);
+
+  const effectiveCapabilities =
+    state.checkedAt !== null ? state.capabilities : initialCapabilities;
 
   return (
     <StorageSettingsView
@@ -288,6 +430,9 @@ export function StorageSettingsTab({
       fallbackCapabilities={initialCapabilities}
       fallbackConnected={initialConnected}
       onRefresh={() => void runProbe()}
+      telemetry={telemetry}
+      onToggleTelemetry={(next) => void handleToggleTelemetry(next)}
+      onRetryTelemetry={() => void loadTelemetry(effectiveCapabilities)}
     />
   );
 }
