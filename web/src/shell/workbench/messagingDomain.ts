@@ -247,7 +247,10 @@ export class MessagingDomain {
   sendUserMessage = async (
     content: string,
     mode: 'send' | 'steer' = 'send',
-    options?: { thinkingLevel?: DTO.ThinkingLevel | '' }
+    options?: {
+      thinkingLevel?: DTO.ThinkingLevel | '';
+      onResolvedSession?: (sessionId: string) => void;
+    }
   ): Promise<boolean> => {
     const trimmed = content.trim();
     if (!trimmed) return false;
@@ -270,6 +273,7 @@ export class MessagingDomain {
             });
         if (!created) return false;
         sid = created.id;
+        options?.onResolvedSession?.(sid);
       } finally {
         this.draftDispatchInFlight = false;
       }

@@ -950,7 +950,7 @@ export class WorkbenchController {
     if (wsStatus) {
       this.workspace.recordProjectWorkspaceBound(created.id, wsStatus);
     } else if (this.hasWorkspaceModule()) {
-      this.workspace.setProjectWorkspace(created.id, unboundProjectWorkspace(created.id));
+      this.workspace.recordProjectWorkspaceBound(created.id, unboundProjectWorkspace(created.id));
     }
   }
 
@@ -1168,8 +1168,27 @@ export class WorkbenchController {
       projectId = this.draftProjectId;
     }
 
-    const wantWorktree =
-      target.runMode === 'worktree' && Boolean(projectId) && this.hasWorkspaceModule();
+    const projectWs = projectId ? this.workspace.getProjectWorkspace(projectId) : undefined;
+    const projectWorkspaceIneligible = Boolean(
+      projectWs &&
+        (!projectWs.bound ||
+          !projectWs.dir_ready ||
+          projectWs.blocking_reason === 'workspace_missing')
+    );
+    let wantWorktree =
+      target.runMode === 'worktree' &&
+      Boolean(projectId) &&
+      this.hasWorkspaceModule() &&
+      !projectWorkspaceIneligible;
+    if (target.runMode === 'worktree' && !wantWorktree && this.selectionEpoch === selectionEpochAtStart) {
+      this.draftWorkspaceTarget = {
+        ...this.draftWorkspaceTarget,
+        isGitRepo: false,
+        runMode: 'local',
+        worktreeBranch: undefined,
+      };
+      this.emit();
+    }
 
     const modelId =
       options.modelId ??
@@ -1428,7 +1447,10 @@ export class WorkbenchController {
   sendUserMessage = (
     content: string,
     mode: 'send' | 'steer' = 'send',
-    options?: { thinkingLevel?: DTO.ThinkingLevel | '' }
+    options?: {
+      thinkingLevel?: DTO.ThinkingLevel | '';
+      onResolvedSession?: (sessionId: string) => void;
+    }
   ): Promise<boolean> => this.messaging.sendUserMessage(content, mode, options);
 
   cancelQueuedSteer = (eventId: string): Promise<string | null> =>
@@ -1495,14 +1517,44 @@ export class WorkbenchController {
   refreshActiveWorkspace = (): Promise<DTO.WorkspaceStatus | null> =>
     this.workspace.refreshActiveWorkspace();
 
-  bindProjectWorkspace = (
+  bindProjectWorkspace = async (
     projectId: string,
     rootPath: string
-  ): Promise<WorkspaceMutationResult> =>
-    this.workspace.bindProjectWorkspace(projectId, rootPath);
+  ): Promise<WorkspaceMutationResult> => {
+    const res = await this.workspace.bindProjectWorkspace(projectId, rootPath);
+    if (
+      res.status &&
+      this.draftWorkspaceTarget.kind === 'project' &&
+      this.draftWorkspaceTarget.projectId === projectId
+    ) {
+      this.draftWorkspaceTarget = {
+        ...this.draftWorkspaceTarget,
+        isGitRepo: false,
+        runMode: 'local',
+        worktreeBranch: undefined,
+      };
+      this.emit();
+    }
+    return res;
+  };
 
-  unbindProjectWorkspace = (projectId: string): Promise<WorkspaceUnbindResult> =>
-    this.workspace.unbindProjectWorkspace(projectId);
+  unbindProjectWorkspace = async (projectId: string): Promise<WorkspaceUnbindResult> => {
+    const res = await this.workspace.unbindProjectWorkspace(projectId);
+    if (
+      res.ok &&
+      this.draftWorkspaceTarget.kind === 'project' &&
+      this.draftWorkspaceTarget.projectId === projectId
+    ) {
+      this.draftWorkspaceTarget = {
+        ...this.draftWorkspaceTarget,
+        isGitRepo: false,
+        runMode: 'local',
+        worktreeBranch: undefined,
+      };
+      this.emit();
+    }
+    return res;
+  };
 
   bindSessionWorkspace = (
     sessionId: string,

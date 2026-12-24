@@ -27,6 +27,32 @@ export interface LocalDirSelection {
   isGitRepo: boolean;
 }
 
+export type ResolveHostDirResult =
+  | { ok: true; selection: LocalDirSelection }
+  | { ok: false; error: string };
+
+export async function resolveHostDirPath(
+  rawPath: string,
+  currentSelection?: LocalDirSelection | null,
+  fsClient: FsApi = fsApi
+): Promise<ResolveHostDirResult> {
+  const trimmed = rawPath.trim();
+  if (!trimmed) return { ok: false, error: '请输入或选择本机目录路径' };
+  const needsHomeExpand = trimmed === '~' || trimmed.startsWith('~/');
+  if (!needsHomeExpand && currentSelection && currentSelection.path === trimmed) {
+    return { ok: true, selection: currentSelection };
+  }
+  try {
+    const res = await fsClient.listHostDirs({ path: trimmed, limit: 1 });
+    return {
+      ok: true,
+      selection: { path: res.path, isGitRepo: Boolean(res.is_git_repo) },
+    };
+  } catch (err) {
+    return { ok: false, error: formatHostDirError(err, '读取本机目录失败') };
+  }
+}
+
 export interface LocalDirBrowserProps {
   initialPath?: string;
   selectedPath?: string;
@@ -34,6 +60,8 @@ export interface LocalDirBrowserProps {
   onPathInputChange?: (value: string) => void;
   onSelect: (selection: LocalDirSelection) => void;
   onConfirm?: (selection: LocalDirSelection) => void;
+  initialAutoSelect?: boolean;
+  onInitialFallback?: (fallbackDir: LocalDirSelection) => void;
   inputId?: string;
   compact?: boolean;
   disabled?: boolean;
@@ -114,6 +142,8 @@ export function LocalDirBrowser({
   onPathInputChange,
   onSelect,
   onConfirm,
+  initialAutoSelect,
+  onInitialFallback,
   inputId,
   compact = false,
   disabled = false,
@@ -151,6 +181,8 @@ export function LocalDirBrowser({
   onSelectRef.current = onSelect;
   const onPathInputChangeRef = useRef(onPathInputChange);
   onPathInputChangeRef.current = onPathInputChange;
+  const onInitialFallbackRef = useRef(onInitialFallback);
+  onInitialFallbackRef.current = onInitialFallback;
 
   const isInputControlled = controlledPathInput !== undefined;
   const pathInputValue = isInputControlled ? controlledPathInput : localInput;
@@ -238,7 +270,12 @@ export function LocalDirBrowser({
               setDirData(res);
               if (res.shortcuts.length > 0) setShortcuts(res.shortcuts);
               setLoading(false);
+              if (!isInputControlled) setLocalInput('');
               setFallbackNotice('原目录已不存在，已定位至可用目录，请重新选择');
+              onInitialFallbackRef.current?.({
+                path: res.path,
+                isGitRepo: Boolean(res.is_git_repo),
+              });
               return;
             } catch {
               if (!mountedRef.current || ac.signal.aborted || browseSeqRef.current !== seq) return;
@@ -255,10 +292,11 @@ export function LocalDirBrowser({
 
   useEffect(() => {
     mountedRef.current = true;
+    const autoSelect = initialAutoSelect ?? !isInputControlled;
     void loadDirectory(initialPath?.trim() || undefined, {
-      syncInput: !isInputControlled,
+      syncInput: autoSelect,
       allowInitialFallback: Boolean(initialPath?.trim()),
-      notifySelection: !isInputControlled,
+      notifySelection: autoSelect,
     });
     return () => {
       mountedRef.current = false;
@@ -351,6 +389,13 @@ export function LocalDirBrowser({
     cancelPendingSuggestions();
     setPathInput(entry.path, true);
     onSelect({ path: entry.path, isGitRepo: entry.is_git_repo });
+  };
+
+  const handleSelectCurrentDir = () => {
+    if (interactionDisabled || !dirData) return;
+    cancelPendingSuggestions();
+    setPathInput(dirData.path, true);
+    onSelect({ path: dirData.path, isGitRepo: Boolean(dirData.is_git_repo) });
   };
 
   const handlePathKeyDown = (e: KeyboardEvent<HTMLInputElement>) => {
@@ -562,11 +607,12 @@ export function LocalDirBrowser({
                   )}
                   <button
                     type="button"
-                    disabled={interactionDisabled || isLast}
-                    onClick={() => handleNavigate(seg.path)}
+                    disabled={interactionDisabled || (!isLast && !seg.path)}
+                    onClick={() => (isLast ? handleSelectCurrentDir() : handleNavigate(seg.path))}
                     className="eri-pressable rounded px-1 py-0.5 font-mono text-[11.5px] hover:bg-[var(--bg-hover)] disabled:opacity-100"
                     style={{ color: isLast ? 'var(--text-primary)' : 'var(--text-muted)', fontWeight: isLast ? 500 : 400 }}
-                    title={seg.path}
+                    title={isLast ? `选择当前目录：${seg.path}` : seg.path}
+                    data-testid={isLast ? 'dir-browser-current-crumb' : undefined}
                   >
                     {seg.label}
                   </button>
@@ -721,8 +767,28 @@ export function LocalDirBrowser({
               {browseError}
             </div>
           ) : !dirData || dirData.entries.length === 0 ? (
-            <div className="px-2.5 py-6 text-center text-[12px]" style={{ color: 'var(--text-muted)' }}>
-              当前目录下没有子文件夹，可直接选择当前目录或新建文件夹
+            <div className="flex flex-col items-center justify-center gap-2 px-2.5 py-6 text-center text-[12px]" style={{ color: 'var(--text-muted)' }}>
+              <span>
+                {dirData && effectiveSelectedPath === dirData.path
+                  ? '当前目录下没有子文件夹，已选中当前目录'
+                  : '当前目录下没有子文件夹，可直接选择当前目录或新建文件夹'}
+              </span>
+              {dirData && effectiveSelectedPath !== dirData.path && (
+                <button
+                  type="button"
+                  disabled={interactionDisabled}
+                  onClick={handleSelectCurrentDir}
+                  data-testid="dir-browser-select-current-btn"
+                  className="eri-pressable inline-flex h-7 items-center gap-1 rounded-md px-2.5 text-[11.5px] font-medium hover:bg-[var(--bg-hover)]"
+                  style={{
+                    border: '1px solid var(--border-subtle)',
+                    color: 'var(--text-primary)',
+                  }}
+                >
+                  <Check size={12} className="shrink-0" style={{ color: 'var(--accent-text)' }} />
+                  <span className="leading-none">选择当前目录</span>
+                </button>
+              )}
             </div>
           ) : (
             <div className="space-y-0.5">
@@ -798,23 +864,63 @@ export function LocalDirPickerDialog({
   onOpenChange,
   initialSelection = null,
   onConfirm,
-  fsClient,
+  fsClient = fsApi,
 }: LocalDirPickerDialogProps) {
   const [pendingDir, setPendingDir] = useState<LocalDirSelection | null>(initialSelection);
+  const [pathInput, setPathInput] = useState(initialSelection?.path ?? '');
+  const [resolving, setResolving] = useState(false);
+  const [resolveError, setResolveError] = useState<string | null>(null);
   const contentRef = useRef<HTMLDivElement | null>(null);
+  const confirmTokenRef = useRef(0);
 
   useEffect(() => {
-    if (open) setPendingDir(initialSelection);
+    if (!open) return;
+    confirmTokenRef.current += 1;
+    setPendingDir(initialSelection);
+    setPathInput(initialSelection?.path ?? '');
+    setResolving(false);
+    setResolveError(null);
   }, [open, initialSelection]);
 
-  const commit = (sel: LocalDirSelection | null) => {
+  const commitSelection = (sel: LocalDirSelection | null) => {
     if (!sel?.path) return;
     onConfirm(sel);
     onOpenChange(false);
   };
 
+  const handleConfirmClick = async () => {
+    const trimmed = pathInput.trim();
+    if (!trimmed || resolving) return;
+    const token = ++confirmTokenRef.current;
+    setResolving(true);
+    setResolveError(null);
+    try {
+      const resolved = await resolveHostDirPath(trimmed, pendingDir, fsClient);
+      if (confirmTokenRef.current !== token) return;
+      if (!resolved.ok) {
+        setResolveError(resolved.error);
+        return;
+      }
+      setPendingDir(resolved.selection);
+      setPathInput(resolved.selection.path);
+      commitSelection(resolved.selection);
+    } finally {
+      if (confirmTokenRef.current === token) setResolving(false);
+    }
+  };
+
+  const trimmedInput = pathInput.trim();
+  const displayPath = trimmedInput || pendingDir?.path || '';
+  const showGitTag = Boolean(pendingDir && pendingDir.path === trimmedInput && pendingDir.isGitRepo);
+
   return (
-    <Dialog.Root open={open} onOpenChange={onOpenChange}>
+    <Dialog.Root
+      open={open}
+      onOpenChange={(nextOpen) => {
+        if (resolving && !nextOpen) return;
+        onOpenChange(nextOpen);
+      }}
+    >
       <Dialog.Portal>
         <Dialog.Overlay className="eri-dialog-overlay fixed inset-0 z-40" style={{ backgroundColor: 'var(--bg-overlay)' }} />
         <Dialog.Content
@@ -844,6 +950,7 @@ export function LocalDirPickerDialog({
             <Dialog.Close asChild>
               <button
                 type="button"
+                disabled={resolving}
                 className="eri-pressable-icon inline-flex h-7 w-7 items-center justify-center rounded-md hover:bg-[var(--bg-hover)]"
                 style={{ color: 'var(--text-muted)' }}
                 aria-label="关闭目录选择器"
@@ -854,27 +961,57 @@ export function LocalDirPickerDialog({
           </div>
           <div className="flex-1 overflow-y-auto px-5 py-4 space-y-2.5">
             <LocalDirBrowser
-              initialPath={pendingDir?.path}
+              initialPath={initialSelection?.path}
               selectedPath={pendingDir?.path}
-              onSelect={setPendingDir}
-              onConfirm={commit}
+              controlledPathInput={pathInput}
+              onPathInputChange={(val) => {
+                setPathInput(val);
+                if (resolveError) setResolveError(null);
+              }}
+              initialAutoSelect={!initialSelection?.path}
+              onInitialFallback={() => {
+                setPendingDir(null);
+                setPathInput('');
+              }}
+              onSelect={(sel) => {
+                setPendingDir(sel);
+                setPathInput(sel.path);
+                setResolveError(null);
+              }}
+              onConfirm={commitSelection}
+              disabled={resolving}
               fsClient={fsClient}
             />
-            {pendingDir && (
+            {displayPath && (
               <div
                 className="flex items-center justify-between gap-2 rounded-lg px-3 py-2 text-[12px]"
                 style={{ backgroundColor: 'var(--bg-panel)', border: '1px solid var(--border-subtle)' }}
               >
                 <span className="truncate font-mono" style={{ color: 'var(--text-primary)' }}>
-                  {pendingDir.path}
+                  {displayPath}
                 </span>
-                {pendingDir.isGitRepo && <GitTag />}
+                {showGitTag && <GitTag />}
+              </div>
+            )}
+            {resolveError && (
+              <div
+                role="alert"
+                data-testid="draft-dir-picker-error"
+                className="rounded-lg px-3 py-2 text-[12px]"
+                style={{
+                  backgroundColor: 'var(--status-danger-bg)',
+                  border: '1px solid var(--status-danger-border)',
+                  color: 'var(--status-danger-text)',
+                }}
+              >
+                {resolveError}
               </div>
             )}
           </div>
           <div className="flex shrink-0 items-center justify-end gap-2 px-5 py-3 eri-hairline-t">
             <button
               type="button"
+              disabled={resolving}
               onClick={() => onOpenChange(false)}
               className="eri-pressable inline-flex h-8 items-center justify-center rounded-lg px-3 text-[12.5px] hover:bg-[var(--bg-hover)]"
               style={{ color: 'var(--text-secondary)' }}
@@ -883,12 +1020,12 @@ export function LocalDirPickerDialog({
             </button>
             <button
               type="button"
-              disabled={!pendingDir?.path}
-              onClick={() => commit(pendingDir)}
+              disabled={resolving || !trimmedInput}
+              onClick={() => void handleConfirmClick()}
               data-testid="draft-dir-picker-confirm"
               className="eri-btn-primary inline-flex h-8 items-center justify-center rounded-lg px-3.5 text-[12.5px] font-medium"
             >
-              <span className="leading-none">使用此目录</span>
+              <span className="leading-none">{resolving ? '校验中...' : '使用此目录'}</span>
             </button>
           </div>
         </Dialog.Content>

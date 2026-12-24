@@ -56,13 +56,14 @@ export function ComposerBar({ isDocked = false }: { isDocked?: boolean }) {
   } = useWorkbench();
 
   const [draftsBySession, setDraftsBySession] = useState<Record<string, string>>({});
-  const [submitting, setSubmitting] = useState(false);
+  const [submittingByKey, setSubmittingByKey] = useState<Record<string, number>>({});
   const [modelMenuOpen, setModelMenuOpen] = useState(false);
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
 
   const draftKey = activeSession.id || '__draft__';
   const activeDraftKeyRef = useRef(draftKey);
   activeDraftKeyRef.current = draftKey;
+  const submitting = (submittingByKey[draftKey] ?? 0) > 0;
 
   const draft = draftsBySession[draftKey] ?? '';
   const hasDraft = draft.trim().length > 0;
@@ -140,18 +141,28 @@ export function ComposerBar({ isDocked = false }: { isDocked?: boolean }) {
     const originSessionId = activeSession.id;
     const originKey = draftKey;
     const mode = isRunActive ? 'steer' : 'send';
-    setSubmitting(true);
+    let resolvedSessionId = originSessionId;
+    setSubmittingByKey((prev) => ({ ...prev, [originKey]: (prev[originKey] ?? 0) + 1 }));
     updateDraftFor(originKey, () => '');
     try {
-      const ok = await sendUserMessage(text, mode);
+      const ok = await sendUserMessage(text, mode, {
+        onResolvedSession: (sid) => {
+          resolvedSessionId = sid;
+        },
+      });
       if (ok === false) {
-        // Bind restoration to the originating session so switching sessions mid-flight
-        // never pollutes another session's draft.
-        const targetKey = originSessionId ? originKey : activeDraftKeyRef.current;
+        // Restore failed draft to the created session if one exists, otherwise back to the originating key.
+        const targetKey = resolvedSessionId || originKey;
         updateDraftFor(targetKey, (prev) => (prev ? `${text}\n${prev}` : text));
       }
     } finally {
-      setSubmitting(false);
+      setSubmittingByKey((prev) => {
+        const nextCount = (prev[originKey] ?? 1) - 1;
+        if (nextCount > 0) return { ...prev, [originKey]: nextCount };
+        const copy = { ...prev };
+        delete copy[originKey];
+        return copy;
+      });
     }
   };
 

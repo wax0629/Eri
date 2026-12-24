@@ -1,9 +1,13 @@
 import { useEffect, useRef, useState, type FormEvent } from 'react';
 import * as Dialog from '@radix-ui/react-dialog';
 import { FolderGit2, FolderOpen, MessageSquare, X } from 'lucide-react';
-import type { FsApi } from '../api/fs';
-import { useWorkbench } from '../types/eri';
-import { LocalDirBrowser, type LocalDirSelection } from './LocalDirBrowser';
+import { fsApi, type FsApi } from '../api/fs';
+import { useWorkbench, type Project } from '../types/eri';
+import {
+  LocalDirBrowser,
+  resolveHostDirPath,
+  type LocalDirSelection,
+} from './LocalDirBrowser';
 
 export interface NewProjectDialogProps {
   open: boolean;
@@ -16,9 +20,15 @@ function basenameOf(dirPath: string): string {
   return parts[parts.length - 1] ?? '';
 }
 
-export function NewProjectDialog({ open, onOpenChange, fsClient }: NewProjectDialogProps) {
-  const { runtimeCapabilities, createProjectWithWorkspace, createProject, startDraftSession } =
-    useWorkbench();
+export function NewProjectDialog({ open, onOpenChange, fsClient = fsApi }: NewProjectDialogProps) {
+  const {
+    runtimeCapabilities,
+    createProjectWithWorkspace,
+    createProject,
+    bindProjectWorkspace,
+    renameProject,
+    startDraftSession,
+  } = useWorkbench();
   const hasWorkspaceModule = Boolean(
     runtimeCapabilities?.modules?.includes('pkg/modules/workspace')
   );
@@ -29,6 +39,8 @@ export function NewProjectDialog({ open, onOpenChange, fsClient }: NewProjectDia
   const [name, setName] = useState('');
   const [nameManuallyEdited, setNameManuallyEdited] = useState(false);
   const [selectedDir, setSelectedDir] = useState<LocalDirSelection | null>(null);
+  const [pathInput, setPathInput] = useState('');
+  const [pendingUnboundProject, setPendingUnboundProject] = useState<Project | null>(null);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
@@ -42,12 +54,15 @@ export function NewProjectDialog({ open, onOpenChange, fsClient }: NewProjectDia
     setName('');
     setNameManuallyEdited(false);
     setSelectedDir(null);
+    setPathInput('');
+    setPendingUnboundProject(null);
     setBusy(false);
     setError(null);
   }, [open, hasWorkspaceModule]);
 
   const handleDirSelect = (selection: LocalDirSelection) => {
     setSelectedDir(selection);
+    setPathInput(selection.path);
     setError(null);
     if (!nameManuallyEdited || !name.trim()) {
       const derived = basenameOf(selection.path);
@@ -58,11 +73,17 @@ export function NewProjectDialog({ open, onOpenChange, fsClient }: NewProjectDia
     }
   };
 
+  const handlePathInputChange = (nextPath: string) => {
+    setPathInput(nextPath);
+    if (error) setError(null);
+  };
+
   const handleSubmit = async (e?: FormEvent) => {
     e?.preventDefault();
-    const trimmedName = name.trim();
-    if (!trimmedName || busy) return;
-    if (mode === 'bind_dir' && hasWorkspaceModule && !selectedDir?.path) {
+    const initialName = name.trim();
+    if (!initialName || busy) return;
+    const rawPath = pathInput.trim();
+    if (mode === 'bind_dir' && hasWorkspaceModule && !rawPath) {
       setError('请先选择一个本机目录，或切换为纯对话项目');
       return;
     }
@@ -71,20 +92,70 @@ export function NewProjectDialog({ open, onOpenChange, fsClient }: NewProjectDia
     setBusy(true);
     setError(null);
     try {
+      let resolvedPath: string | undefined;
+      let effectiveName = initialName;
+
+      if (mode === 'bind_dir' && hasWorkspaceModule) {
+        const resolved = await resolveHostDirPath(rawPath, selectedDir, fsClient);
+        if (submitTokenRef.current !== token) return;
+        if (!resolved.ok) {
+          setError(resolved.error);
+          return;
+        }
+        const dirChanged = resolved.selection.path !== selectedDir?.path;
+        setSelectedDir(resolved.selection);
+        setPathInput(resolved.selection.path);
+        resolvedPath = resolved.selection.path;
+        if (dirChanged && !nameManuallyEdited) {
+          const derived = basenameOf(resolved.selection.path);
+          if (derived) {
+            effectiveName = derived;
+            setName(derived);
+          }
+        }
+      }
+
+      if (pendingUnboundProject) {
+        if (effectiveName !== pendingUnboundProject.name && renameProject) {
+          const renamed = await renameProject(pendingUnboundProject.id, effectiveName);
+          if (submitTokenRef.current !== token) return;
+          if (renamed) setPendingUnboundProject(renamed);
+        }
+        if (mode === 'bind_dir' && hasWorkspaceModule && resolvedPath) {
+          if (!bindProjectWorkspace) {
+            setError('当前环境不支持绑定项目目录');
+            return;
+          }
+          const bindRes = await bindProjectWorkspace(pendingUnboundProject.id, resolvedPath);
+          if (submitTokenRef.current !== token) return;
+          if (bindRes.error || !bindRes.status) {
+            setError(bindRes.error ?? '绑定项目目录失败');
+            return;
+          }
+        }
+        startDraftSession?.(pendingUnboundProject.id);
+        setPendingUnboundProject(null);
+        onOpenChange(false);
+        return;
+      }
+
       if (createProjectWithWorkspace) {
         const res = await createProjectWithWorkspace({
-          name: trimmedName,
-          rootPath: mode === 'bind_dir' ? selectedDir?.path : undefined,
+          name: effectiveName,
+          rootPath: resolvedPath,
           enterDraft: true,
         });
         if (submitTokenRef.current !== token) return;
         if (res.error || !res.project) {
+          if (res.rolledBack === false && res.project) {
+            setPendingUnboundProject(res.project);
+          }
           setError(res.error ?? '创建项目失败');
           return;
         }
         onOpenChange(false);
       } else if (createProject) {
-        const created = await createProject(trimmedName);
+        const created = await createProject(effectiveName);
         if (submitTokenRef.current !== token) return;
         if (!created) {
           setError('创建项目失败');
@@ -210,19 +281,29 @@ export function NewProjectDialog({ open, onOpenChange, fsClient }: NewProjectDia
                     <span className="shrink-0 text-[12.5px] font-medium" style={{ color: 'var(--text-primary)' }}>
                       选择本机文件夹
                     </span>
-                    {selectedDir && (
+                    {(pathInput.trim() || selectedDir) && (
                       <span
                         className="flex min-w-0 items-center gap-1 truncate font-mono text-[11.5px]"
                         style={{ color: 'var(--text-muted)' }}
-                        title={selectedDir.path}
+                        title={pathInput.trim() || selectedDir?.path}
                         data-testid="new-project-selected-path"
                       >
-                        {selectedDir.isGitRepo && <FolderGit2 size={12} className="shrink-0" style={{ color: 'var(--accent-text)' }} />}
-                        <span className="truncate">{selectedDir.path}</span>
+                        {selectedDir && selectedDir.path === pathInput.trim() && selectedDir.isGitRepo && (
+                          <FolderGit2 size={12} className="shrink-0" style={{ color: 'var(--accent-text)' }} />
+                        )}
+                        <span className="truncate">{pathInput.trim() || selectedDir?.path}</span>
                       </span>
                     )}
                   </div>
-                  <LocalDirBrowser selectedPath={selectedDir?.path} onSelect={handleDirSelect} disabled={busy} fsClient={fsClient} />
+                  <LocalDirBrowser
+                    selectedPath={selectedDir?.path}
+                    controlledPathInput={pathInput}
+                    onPathInputChange={handlePathInputChange}
+                    initialAutoSelect
+                    onSelect={handleDirSelect}
+                    disabled={busy}
+                    fsClient={fsClient}
+                  />
                 </div>
               ) : (
                 <p
@@ -235,6 +316,21 @@ export function NewProjectDialog({ open, onOpenChange, fsClient }: NewProjectDia
                 >
                   纯对话项目不绑定本地代码目录，会话文件操作将自动使用隔离的临时草稿目录；后续也可随时在顶栏绑定本机文件夹。
                 </p>
+              )}
+
+              {pendingUnboundProject && (
+                <div
+                  role="status"
+                  data-testid="new-project-pending-retry-notice"
+                  className="rounded-lg px-3 py-2 text-[12px]"
+                  style={{
+                    backgroundColor: 'var(--status-warning-bg)',
+                    border: '1px solid var(--status-warning-border)',
+                    color: 'var(--status-warning-text)',
+                  }}
+                >
+                  项目「{pendingUnboundProject.name}」已创建（尚未绑定目录）。请换选有效目录后点击「重试绑定目录」，或切至纯对话直接进入，不会重复创建项目。
+                </div>
               )}
 
               {error && (
@@ -265,11 +361,21 @@ export function NewProjectDialog({ open, onOpenChange, fsClient }: NewProjectDia
               </button>
               <button
                 type="submit"
-                disabled={busy || !name.trim() || (mode === 'bind_dir' && hasWorkspaceModule && !selectedDir)}
+                disabled={busy || !name.trim() || (mode === 'bind_dir' && hasWorkspaceModule && !pathInput.trim())}
                 data-testid="new-project-submit-btn"
                 className="eri-btn-primary inline-flex h-8 items-center justify-center rounded-lg px-3.5 text-[12.5px] font-medium"
               >
-                <span className="leading-none">{busy ? '创建中...' : '创建项目'}</span>
+                <span className="leading-none">
+                  {busy
+                    ? pendingUnboundProject
+                      ? '绑定中...'
+                      : '创建中...'
+                    : pendingUnboundProject
+                      ? mode === 'bind_dir' && hasWorkspaceModule
+                        ? '重试绑定目录'
+                        : '进入已建项目'
+                      : '创建项目'}
+                </span>
               </button>
             </div>
           </form>

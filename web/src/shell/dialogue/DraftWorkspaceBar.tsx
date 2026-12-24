@@ -100,6 +100,39 @@ export function DraftWorkspaceBar({ fsClient = fsApi }: DraftWorkspaceBarProps =
     startDraftSession?.(next.kind === 'project' ? (next.projectId ?? '') : '');
   };
 
+  useEffect(() => {
+    if (target.runMode !== 'worktree') return;
+    const projectIneligible =
+      target.kind === 'project' &&
+      (!selectedProject ||
+        isProjectMissing ||
+        !projectReadyPath ||
+        (probedGit?.path === projectReadyPath && !probedGit.isGitRepo));
+    const shouldDowngrade =
+      !hasWorkspaceModule ||
+      target.kind === 'standalone' ||
+      (target.kind === 'local_dir' && !target.isGitRepo) ||
+      projectIneligible;
+    if (!shouldDowngrade) return;
+    if (setDraftWorkspaceTarget) {
+      setDraftWorkspaceTarget({
+        ...target,
+        isGitRepo: false,
+        runMode: 'local',
+        worktreeBranch: undefined,
+      });
+    }
+  }, [
+    hasWorkspaceModule,
+    isProjectMissing,
+    probedGit?.isGitRepo,
+    probedGit?.path,
+    projectReadyPath,
+    selectedProject,
+    setDraftWorkspaceTarget,
+    target,
+  ]);
+
   const handleSelectProject = (projectId: string) => {
     const ws = projectWorkspaces?.[projectId] ?? projects.find((p) => p.id === projectId)?.workspaceStatus;
     updateTarget({

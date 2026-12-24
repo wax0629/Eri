@@ -10,7 +10,7 @@ import {
   Trash2,
   Unlink2,
 } from 'lucide-react';
-import type { FsApi } from '../api/fs';
+import { fsApi, type FsApi } from '../api/fs';
 import type { WorkspaceStatus } from '../api/types';
 import {
   formatWorktreeError,
@@ -25,7 +25,7 @@ import {
   type Session,
   type WorkspaceBindingDialogTarget,
 } from '../types/eri';
-import { LocalDirBrowser } from './LocalDirBrowser';
+import { LocalDirBrowser, resolveHostDirPath } from './LocalDirBrowser';
 
 export function formatCompactPath(path: string | null | undefined): string {
   if (!path) return '无目录';
@@ -278,6 +278,7 @@ export interface WorkspacePopoverBodyProps {
   onCancelWorktreeForce?: () => void;
   pathDraft: string;
   onPathDraftChange: (value: string) => void;
+  onClearMissingDraft?: () => void;
   busy: boolean;
   error: string | null;
   onSubmitBind: () => void;
@@ -307,6 +308,7 @@ export function WorkspacePopoverBody({
   onCancelWorktreeForce,
   pathDraft,
   onPathDraftChange,
+  onClearMissingDraft,
   busy,
   error,
   onSubmitBind,
@@ -491,6 +493,7 @@ export function WorkspacePopoverBody({
             selectedPath={pathDraft}
             controlledPathInput={pathDraft}
             onPathInputChange={onPathDraftChange}
+            onInitialFallback={onClearMissingDraft}
             onSelect={(sel) => onPathDraftChange(sel.path)}
             compact
             disabled={anyBusy || bindingDrifted}
@@ -1224,11 +1227,22 @@ export function WorkspaceHeaderCapsule({
     setBusy(true);
     setError(null);
     try {
+      let resolvedPath = trimmed;
+      if (trimmed === '~' || trimmed.startsWith('~/')) {
+        const resolved = await resolveHostDirPath(trimmed, null, fsClient ?? fsApi);
+        if (popoverSessionTokenRef.current !== opToken) return;
+        if (!resolved.ok) {
+          setError(resolved.error);
+          return;
+        }
+        resolvedPath = resolved.selection.path;
+        setPathDraft(resolvedPath);
+      }
       const res =
         targetScope === 'project' && bindProjectWorkspace
-          ? await bindProjectWorkspace(targetId, trimmed)
+          ? await bindProjectWorkspace(targetId, resolvedPath)
           : targetScope === 'session' && bindSessionWorkspace
-            ? await bindSessionWorkspace(targetId, trimmed)
+            ? await bindSessionWorkspace(targetId, resolvedPath)
             : null;
       if (!res || popoverSessionTokenRef.current !== opToken) return;
       if (res.error) {
@@ -1393,6 +1407,7 @@ export function WorkspaceHeaderCapsule({
             onCancelWorktreeForce={() => setWorktreeDirtyConfirm(false)}
             pathDraft={pathDraft}
             onPathDraftChange={handlePathDraftChange}
+            onClearMissingDraft={() => setPathDraft('')}
             busy={busy}
             error={error}
             onSubmitBind={() => void handleSubmitBind()}

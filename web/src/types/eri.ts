@@ -662,7 +662,10 @@ export interface WorkbenchStateContextValue {
   sendUserMessage: (
     content: string,
     mode?: 'send' | 'steer',
-    options?: { thinkingLevel?: ThinkingLevel | '' }
+    options?: {
+      thinkingLevel?: ThinkingLevel | '';
+      onResolvedSession?: (sessionId: string) => void;
+    }
   ) => void | Promise<boolean>;
   resolveUnknownAction: (
     sessionId: string,

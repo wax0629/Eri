@@ -9,7 +9,7 @@ import type { WorktreeInfo } from '../../api/worktree';
 import { WorkbenchProvider } from '../../App';
 import { useWorkbench, type WorkbenchStateContextValue } from '../../types/eri';
 import { LeftNav } from '../LeftNav';
-import { LocalDirBrowser, splitPathForCompletion } from '../LocalDirBrowser';
+import { LocalDirBrowser, LocalDirPickerDialog, splitPathForCompletion } from '../LocalDirBrowser';
 import { WorkspaceHeaderCapsule } from '../WorkspaceControls';
 import { ComposerBar } from '../dialogue/ComposerBar';
 import { EMPTY_GROUPED_MODELS } from './defaults';
@@ -92,7 +92,7 @@ function makeSessionDTO(id: string, projectId: string, title: string): DTO.Sessi
 
 function installBaseFetch(
   instanceId: string,
-  handler: (url: URL, method: string, init?: RequestInit) => Response | undefined
+  handler: (url: URL, method: string, init?: RequestInit) => Response | Promise<Response> | undefined
 ) {
   let seq = 1;
   vi.stubGlobal('EventSource', FakeEventSource);
@@ -497,5 +497,505 @@ describe('Unified New Project, Draft Workspace Bar & TopBar Q4 flows', () => {
     expect(document.body.querySelector('[data-testid="workspace-standalone-note"]')).toBeTruthy();
     expect(document.body.querySelector('#eri-workspace-root-path')).toBeNull();
     expect(document.body.querySelector('[data-testid="local-dir-browser"]')).toBeNull();
+  });
+
+  it('resolves pasted/tilde paths on submit without pressing Enter in NewProjectDialog, LocalDirPickerDialog, and TopBar popover', async () => {
+    const instanceId = `eb_ux_tilde_${++uxInstanceCounter}`;
+    const boundPaths: string[] = [];
+    installBaseFetch(instanceId, (url, method, init) => {
+      if (url.pathname === '/api/projects' && method === 'GET') {
+        return jsonRes(pageBody([makeProjectDTO('prj_top', 'TopProj')]), instanceId);
+      }
+      if (url.pathname === '/api/sessions' && method === 'GET') {
+        return jsonRes(pageBody([]), instanceId);
+      }
+      if (url.pathname === '/api/projects' && method === 'POST') {
+        const body = JSON.parse(String(init?.body ?? '{}')) as { name: string };
+        return jsonRes(makeProjectDTO('prj_pasted', body.name), instanceId, 201);
+      }
+      if (url.pathname === '/api/projects/prj_top/workspace' && method === 'GET') {
+        return jsonRes({ project_id: 'prj_top', bound: false, source: 'none', root_path: '', dir_ready: false, dedicated: false, blocking_reason: '', binding: null }, instanceId);
+      }
+      if ((url.pathname === '/api/projects/prj_pasted/workspace' || url.pathname === '/api/projects/prj_top/workspace') && method === 'PUT') {
+        const body = JSON.parse(String(init?.body ?? '{}')) as { root_path: string };
+        boundPaths.push(`${url.pathname}:${body.root_path}`);
+        return jsonRes({
+          project_id: url.pathname.includes('prj_pasted') ? 'prj_pasted' : 'prj_top',
+          bound: true,
+          source: 'project',
+          root_path: body.root_path,
+          dir_ready: true,
+          dedicated: false,
+          blocking_reason: '',
+          binding: null,
+        }, instanceId);
+      }
+      if (url.pathname === '/api/fs/dirs' && method === 'GET') {
+        const p = url.searchParams.get('path') ?? '';
+        if (p === '~/projects/eri') {
+          return jsonRes({
+            path: '/Users/me/projects/eri',
+            parent_path: '/Users/me/projects',
+            home_path: '/Users/me',
+            is_git_repo: true,
+            entries: [],
+            shortcuts: [],
+            truncated: false,
+          }, instanceId);
+        }
+        return jsonRes({
+          path: '/Users/me',
+          parent_path: '/Users',
+          home_path: '/Users/me',
+          is_git_repo: false,
+          entries: [],
+          shortcuts: [{ label: 'me', path: '/Users/me', kind: 'home' }],
+          truncated: false,
+        }, instanceId);
+      }
+      return undefined;
+    });
+
+    const ctxBox: { current: WorkbenchStateContextValue | null } = { current: null };
+    function Capture() {
+      ctxBox.current = useWorkbench();
+      return null;
+    }
+
+    await act(async () => {
+      root.render(
+        <WorkbenchProvider>
+          <Capture />
+          <LeftNav />
+          <WorkspaceHeaderCapsule />
+        </WorkbenchProvider>
+      );
+      await flush(16);
+    });
+
+    await act(async () => {
+      (container.querySelector('[data-testid="left-nav-new-project-btn"]') as HTMLButtonElement).click();
+      await flush(14);
+    });
+    const dialogPathInput = document.body.querySelector(
+      '[data-testid="new-project-dialog"] [data-testid="local-dir-browser"] input[aria-label="本机目录路径"]'
+    ) as HTMLInputElement;
+    await act(async () => {
+      setInput(dialogPathInput, '~/projects/eri');
+      await flush(4);
+    });
+    await act(async () => {
+      (document.body.querySelector('[data-testid="new-project-submit-btn"]') as HTMLButtonElement).click();
+      await flush(20);
+    });
+
+    expect(boundPaths).toContain('/api/projects/prj_pasted/workspace:/Users/me/projects/eri');
+    expect(document.body.querySelector('[data-testid="new-project-dialog"]')).toBeNull();
+
+    let pickedDir: { path: string; isGitRepo: boolean } | null = null;
+    const pickerHost = document.createElement('div');
+    document.body.appendChild(pickerHost);
+    const pickerRoot = createRoot(pickerHost);
+    await act(async () => {
+      pickerRoot.render(
+        <LocalDirPickerDialog
+          open
+          onOpenChange={() => {}}
+          onConfirm={(sel) => {
+            pickedDir = sel;
+          }}
+        />
+      );
+      await flush(14);
+    });
+    const pickerInput = document.body.querySelector(
+      '[data-testid="draft-dir-picker-dialog"] input[aria-label="本机目录路径"]'
+    ) as HTMLInputElement;
+    await act(async () => {
+      setInput(pickerInput, '~/projects/eri');
+      await flush(4);
+    });
+    await act(async () => {
+      (document.body.querySelector('[data-testid="draft-dir-picker-confirm"]') as HTMLButtonElement).click();
+      await flush(16);
+    });
+    expect(pickedDir).toEqual({ path: '/Users/me/projects/eri', isGitRepo: true });
+    await act(async () => {
+      pickerRoot.unmount();
+    });
+    pickerHost.remove();
+
+    await act(async () => {
+      ctxBox.current?.startDraftSession?.('prj_top');
+      await flush(10);
+    });
+    await act(async () => {
+      (container.querySelector('[data-testid="workspace-header-capsule"]') as HTMLButtonElement).click();
+      await flush(12);
+    });
+    const topBarInput = document.body.querySelector('#eri-workspace-root-path') as HTMLInputElement;
+    await act(async () => {
+      setInput(topBarInput, '~/projects/eri');
+      await flush(4);
+    });
+    const topBarSubmit = topBarInput
+      .closest('form')
+      ?.querySelector('button[type="submit"]') as HTMLButtonElement | null;
+    expect(topBarSubmit).toBeTruthy();
+    await act(async () => {
+      topBarSubmit?.click();
+      await flush(20);
+    });
+    expect(boundPaths).toContain('/api/projects/prj_top/workspace:/Users/me/projects/eri');
+  });
+
+  it('keeps failed draft isolated from other sessions when switching mid-flight and does not lock unrelated sessions', async () => {
+    const instanceId = `eb_ux_draft_iso_${++uxInstanceCounter}`;
+    let resolveWorktree!: (res: Response) => void;
+    let deletedTempId = '';
+    installBaseFetch(instanceId, (url, method) => {
+      if (url.pathname === '/api/projects' && method === 'GET') return jsonRes(pageBody([makeProjectDTO('prj_wt', 'Repo')]), instanceId);
+      if (url.pathname === '/api/projects/prj_wt/workspace' && method === 'GET') {
+        return jsonRes({ project_id: 'prj_wt', bound: true, source: 'project', root_path: '/Users/me/repo', dir_ready: true, dedicated: false, blocking_reason: '', binding: null }, instanceId);
+      }
+      if (url.pathname === '/api/sessions' && method === 'GET') {
+        return jsonRes(pageBody([makeSessionDTO('ses_other', 'prj_wt', '已有会话 B')]), instanceId);
+      }
+      if (url.pathname === '/api/sessions/ses_other/workspace' && method === 'GET') {
+        return jsonRes({ session_id: 'ses_other', bound: true, source: 'project', root_path: '/Users/me/repo', dir_ready: true, dedicated: false, blocking_reason: '', binding: null }, instanceId);
+      }
+      if (url.pathname === '/api/fs/dirs' && method === 'GET') {
+        return jsonRes({ path: '/Users/me/repo', parent_path: '/Users/me', home_path: '/Users/me', is_git_repo: true, entries: [], shortcuts: [], truncated: false }, instanceId);
+      }
+      if (url.pathname === '/api/sessions' && method === 'POST') {
+        return jsonRes(makeSessionDTO('ses_tmp_wt', 'prj_wt', '新草稿消息'), instanceId, 201);
+      }
+      if (url.pathname === '/api/sessions/ses_tmp_wt/worktree' && method === 'POST') {
+        return new Promise<Response>((resolve) => {
+          resolveWorktree = resolve;
+        });
+      }
+      if (url.pathname === '/api/sessions/ses_tmp_wt' && method === 'DELETE') {
+        deletedTempId = 'ses_tmp_wt';
+        return jsonRes(null, instanceId, 204);
+      }
+      return undefined;
+    });
+
+    const ctxBox: { current: WorkbenchStateContextValue | null } = { current: null };
+    function Capture() {
+      ctxBox.current = useWorkbench();
+      return null;
+    }
+
+    await act(async () => {
+      root.render(
+        <WorkbenchProvider>
+          <Capture />
+          <ComposerBar />
+        </WorkbenchProvider>
+      );
+      await flush(16);
+    });
+
+    await act(async () => {
+      ctxBox.current?.startDraftSession?.('prj_wt');
+      await flush(8);
+      ctxBox.current?.setDraftWorkspaceTarget?.({ kind: 'project', projectId: 'prj_wt', isGitRepo: true, runMode: 'worktree' });
+      await flush(8);
+    });
+
+    const textarea = container.querySelector('textarea') as HTMLTextAreaElement;
+    await act(async () => {
+      setInput(textarea, '留在草稿里的首条消息');
+      await flush(4);
+    });
+
+    await act(async () => {
+      (container.querySelector('button[aria-label="发送消息"]') as HTMLButtonElement).click();
+      await flush(8);
+    });
+
+    await act(async () => {
+      ctxBox.current?.selectSession('ses_other');
+      await flush(8);
+    });
+
+    const otherTextarea = container.querySelector('textarea') as HTMLTextAreaElement;
+    expect(otherTextarea.value).toBe('');
+    await act(async () => {
+      setInput(otherTextarea, '会话 B 自己的输入');
+      await flush(4);
+    });
+    const otherSendBtn = container.querySelector('button[aria-label="发送消息"]') as HTMLButtonElement;
+    expect(otherSendBtn.disabled).toBe(false);
+
+    await act(async () => {
+      resolveWorktree(jsonRes({ error: { code: 'worktree_exists', message: '分支冲突' } }, instanceId, 409));
+      await flush(20);
+    });
+
+    expect(deletedTempId).toBe('ses_tmp_wt');
+    expect((container.querySelector('textarea') as HTMLTextAreaElement).value).toBe('会话 B 自己的输入');
+
+    await act(async () => {
+      ctxBox.current?.startDraftSession?.('prj_wt');
+      await flush(8);
+    });
+    expect((container.querySelector('textarea') as HTMLTextAreaElement).value).toBe('留在草稿里的首条消息');
+  });
+
+  it('auto-downgrades draft worktree mode back to local when project workspace becomes non-git or unbound', async () => {
+    const instanceId = `eb_ux_downgrade_${++uxInstanceCounter}`;
+    let projectRoot = '/Users/me/git-repo';
+    let worktreeCalls = 0;
+    let messageSent = 0;
+    installBaseFetch(instanceId, (url, method, init) => {
+      if (url.pathname === '/api/projects' && method === 'GET') return jsonRes(pageBody([makeProjectDTO('prj_flip', 'Flip')]), instanceId);
+      if (url.pathname === '/api/sessions' && method === 'GET') return jsonRes(pageBody([]), instanceId);
+      if (url.pathname === '/api/projects/prj_flip/workspace' && method === 'GET') {
+        return jsonRes({ project_id: 'prj_flip', bound: true, source: 'project', root_path: projectRoot, dir_ready: true, dedicated: false, blocking_reason: '', binding: null }, instanceId);
+      }
+      if (url.pathname === '/api/projects/prj_flip/workspace' && method === 'PUT') {
+        projectRoot = (JSON.parse(String(init?.body ?? '{}')) as { root_path: string }).root_path;
+        return jsonRes({ project_id: 'prj_flip', bound: true, source: 'project', root_path: projectRoot, dir_ready: true, dedicated: false, blocking_reason: '', binding: null }, instanceId);
+      }
+      if (url.pathname === '/api/fs/dirs' && method === 'GET') {
+        const p = url.searchParams.get('path') ?? projectRoot;
+        return jsonRes({
+          path: p,
+          parent_path: '/Users/me',
+          home_path: '/Users/me',
+          is_git_repo: p === '/Users/me/git-repo',
+          entries: [],
+          shortcuts: [],
+          truncated: false,
+        }, instanceId);
+      }
+      if (url.pathname === '/api/sessions' && method === 'POST') {
+        return jsonRes(makeSessionDTO('ses_after_downgrade', 'prj_flip', '测试降级'), instanceId, 201);
+      }
+      if (url.pathname === '/api/sessions/ses_after_downgrade/worktree' && method === 'POST') {
+        worktreeCalls += 1;
+        return jsonRes({ error: { code: 'not_git_repo', message: 'not a git repo' } }, instanceId, 422);
+      }
+      if (url.pathname === '/api/sessions/ses_after_downgrade/messages' && method === 'POST') {
+        messageSent += 1;
+        return jsonRes({ message_id: 'msg_1', run_id: 'run_1' }, instanceId, 202);
+      }
+      return undefined;
+    });
+
+    const ctxBox: { current: WorkbenchStateContextValue | null } = { current: null };
+    function Capture() {
+      ctxBox.current = useWorkbench();
+      return null;
+    }
+
+    await act(async () => {
+      root.render(
+        <WorkbenchProvider>
+          <Capture />
+          <ComposerBar />
+        </WorkbenchProvider>
+      );
+      await flush(16);
+    });
+
+    await act(async () => {
+      ctxBox.current?.startDraftSession?.('prj_flip');
+      await flush(14);
+    });
+    await act(async () => {
+      (container.querySelector('[data-testid="draft-mode-worktree"]') as HTMLButtonElement).click();
+      await flush(6);
+    });
+    expect(ctxBox.current?.draftWorkspaceTarget?.runMode).toBe('worktree');
+
+    await act(async () => {
+      await ctxBox.current?.bindProjectWorkspace?.('prj_flip', '/Users/me/plain-dir');
+      await flush(16);
+    });
+    expect(ctxBox.current?.draftWorkspaceTarget?.runMode).toBe('local');
+    expect(container.querySelector('[data-testid="draft-run-mode-toggle"]')).toBeNull();
+
+    const textarea = container.querySelector('textarea') as HTMLTextAreaElement;
+    await act(async () => {
+      setInput(textarea, '降级后首条消息');
+      await flush(4);
+    });
+    await act(async () => {
+      (container.querySelector('button[aria-label="发送消息"]') as HTMLButtonElement).click();
+      await flush(20);
+    });
+    expect(worktreeCalls).toBe(0);
+    expect(messageSent).toBe(1);
+  });
+
+  it('reuses already-created project on retry when bind fails and rollback delete also fails', async () => {
+    const instanceId = `eb_ux_idem_${++uxInstanceCounter}`;
+    let postProjectCalls = 0;
+    let bindCalls = 0;
+    const projects: DTO.Project[] = [];
+    installBaseFetch(instanceId, (url, method, init) => {
+      if (url.pathname === '/api/projects' && method === 'GET') {
+        return jsonRes(pageBody(projects), instanceId);
+      }
+      if (url.pathname === '/api/sessions' && method === 'GET') {
+        return jsonRes(pageBody([]), instanceId);
+      }
+      if (url.pathname === '/api/projects' && method === 'POST') {
+        postProjectCalls += 1;
+        const body = JSON.parse(String(init?.body ?? '{}')) as { name: string };
+        const p = makeProjectDTO(`prj_retry_${postProjectCalls}`, body.name);
+        projects.push(p);
+        return jsonRes(p, instanceId, 201);
+      }
+      if (url.pathname === '/api/projects/prj_retry_1/workspace' && method === 'PUT') {
+        bindCalls += 1;
+        const body = JSON.parse(String(init?.body ?? '{}')) as { root_path: string };
+        if (bindCalls === 1) {
+          return jsonRes({ error: { code: 'workspace_missing', message: '目录不可访问' } }, instanceId, 422);
+        }
+        return jsonRes({
+          project_id: 'prj_retry_1',
+          bound: true,
+          source: 'project',
+          root_path: body.root_path,
+          dir_ready: true,
+          dedicated: false,
+          blocking_reason: '',
+          binding: null,
+        }, instanceId);
+      }
+      if (url.pathname === '/api/projects/prj_retry_1' && method === 'DELETE') {
+        return jsonRes({ error: { code: 'conflict', message: 'delete failed' } }, instanceId, 409);
+      }
+      if (url.pathname === '/api/fs/dirs' && method === 'GET') {
+        const p = url.searchParams.get('path') ?? '/Users/me';
+        if (p === '/Users/me/valid-dir') {
+          return jsonRes({ path: '/Users/me/valid-dir', parent_path: '/Users/me', home_path: '/Users/me', is_git_repo: false, entries: [], shortcuts: [], truncated: false }, instanceId);
+        }
+        return jsonRes({
+          path: '/Users/me',
+          parent_path: '/Users',
+          home_path: '/Users/me',
+          is_git_repo: false,
+          entries: [{ name: 'valid-dir', path: '/Users/me/valid-dir', is_git_repo: false, is_symlink: false, hidden: false }],
+          shortcuts: [],
+          truncated: false,
+        }, instanceId);
+      }
+      return undefined;
+    });
+
+    await act(async () => {
+      root.render(<WorkbenchProvider><LeftNav /></WorkbenchProvider>);
+      await flush(16);
+    });
+
+    await act(async () => {
+      (container.querySelector('[data-testid="left-nav-new-project-btn"]') as HTMLButtonElement).click();
+      await flush(14);
+    });
+    const nameInput = document.body.querySelector('#eri-new-project-name') as HTMLInputElement;
+    await act(async () => {
+      setInput(nameInput, 'IdemProj');
+      await flush(4);
+    });
+    await act(async () => {
+      (document.body.querySelector('[data-testid="new-project-submit-btn"]') as HTMLButtonElement).click();
+      await flush(20);
+    });
+
+    expect(postProjectCalls).toBe(1);
+    expect(document.body.querySelector('[data-testid="new-project-pending-retry-notice"]')).toBeTruthy();
+    expect(document.body.querySelector('[data-testid="new-project-submit-btn"]')?.textContent).toContain('重试绑定目录');
+
+    const rowBtn = document.body.querySelector('[data-dir-path="/Users/me/valid-dir"] button') as HTMLButtonElement;
+    await act(async () => {
+      rowBtn.click();
+      await flush(6);
+    });
+    await act(async () => {
+      (document.body.querySelector('[data-testid="new-project-submit-btn"]') as HTMLButtonElement).click();
+      await flush(20);
+    });
+
+    expect(postProjectCalls).toBe(1);
+    expect(bindCalls).toBe(2);
+    expect(document.body.querySelector('[data-testid="new-project-dialog"]')).toBeNull();
+  });
+
+  it('clears stale missing path on 404 fallback and lets users select an empty current directory', async () => {
+    const instanceId = `eb_ux_miss_clear_${++uxInstanceCounter}`;
+    installBaseFetch(instanceId, (url, method) => {
+      if (url.pathname === '/api/projects' && method === 'GET') return jsonRes(pageBody([makeProjectDTO('prj_miss', 'MissingProj')]), instanceId);
+      if (url.pathname === '/api/projects/prj_miss/workspace' && method === 'GET') {
+        return jsonRes({
+          project_id: 'prj_miss',
+          bound: true,
+          source: 'project',
+          root_path: '/Users/me/empty-parent/gone',
+          dir_ready: false,
+          dedicated: false,
+          blocking_reason: 'workspace_missing',
+          binding: null,
+        }, instanceId);
+      }
+      if (url.pathname === '/api/sessions' && method === 'GET') return jsonRes(pageBody([makeSessionDTO('ses_miss', 'prj_miss', '缺失测试')]), instanceId);
+      if (url.pathname === '/api/sessions/ses_miss/workspace' && method === 'GET') {
+        return jsonRes({
+          session_id: 'ses_miss',
+          bound: true,
+          source: 'project',
+          root_path: '/Users/me/empty-parent/gone',
+          dir_ready: false,
+          dedicated: false,
+          blocking_reason: 'workspace_missing',
+          binding: null,
+        }, instanceId);
+      }
+      if (url.pathname === '/api/fs/dirs' && method === 'GET') {
+        const p = url.searchParams.get('path') ?? '';
+        if (p === '/Users/me/empty-parent/gone') {
+          return jsonRes({ error: { code: 'not_found', message: 'directory not found' } }, instanceId, 404);
+        }
+        return jsonRes({
+          path: '/Users/me/empty-parent',
+          parent_path: '/Users/me',
+          home_path: '/Users/me',
+          is_git_repo: false,
+          entries: [],
+          shortcuts: [],
+          truncated: false,
+        }, instanceId);
+      }
+      return undefined;
+    });
+
+    await act(async () => {
+      root.render(<WorkbenchProvider><WorkspaceHeaderCapsule /></WorkbenchProvider>);
+      await flush(16);
+    });
+
+    await act(async () => {
+      (container.querySelector('[data-testid="workspace-header-capsule"]') as HTMLButtonElement).click();
+      await flush(16);
+    });
+
+    const pathInput = document.body.querySelector('#eri-workspace-root-path') as HTMLInputElement;
+    const submitBtn = pathInput.closest('form')?.querySelector('button[type="submit"]') as HTMLButtonElement;
+    expect(pathInput.value).toBe('');
+    expect(submitBtn.disabled).toBe(true);
+
+    const selectCurrentBtn = document.body.querySelector('[data-testid="dir-browser-select-current-btn"]') as HTMLButtonElement;
+    expect(selectCurrentBtn).toBeTruthy();
+    await act(async () => {
+      selectCurrentBtn.click();
+      await flush(6);
+    });
+    expect(pathInput.value).toBe('/Users/me/empty-parent');
+    expect(submitBtn.disabled).toBe(false);
   });
 });
