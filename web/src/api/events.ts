@@ -37,7 +37,7 @@ type SessionData = { session_id: string } & (
 type RunData = { run_id: string } &
   Pick<Run, 'session_id' | 'status' | 'current_step' | 'epoch' | 'usage_total'> &
   Partial<Pick<Run, 'stop_reason' | 'error_message'>>;
-type MessageData = { message_id: string; usage?: Usage } &
+type MessageData = { message_id: string; usage?: Usage; metadata?: Message['metadata'] } &
   Omit<Message, 'id' | 'created_at' | 'metadata' | 'usage'>;
 type ActionData = { action_id: string } &
   Pick<Action, 'action_index' | 'tool_use_id' | 'tool_name' | 'side_effect' | 'state'> &

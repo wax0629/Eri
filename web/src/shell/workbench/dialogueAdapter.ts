@@ -47,6 +47,12 @@ interface TerminalTaskObservation {
 const EMPTY_LIVE_ACTIONS: LiveAction[] = [];
 const EMPTY_SCOPED_TOOL_RESULTS: ScopedToolResultEntry[] = [];
 
+function parseTimestampMs(iso?: string | null): number | undefined {
+  if (!iso) return undefined;
+  const ms = Date.parse(iso);
+  return Number.isFinite(ms) ? ms : undefined;
+}
+
 function extractUserText(content: DTO.ContentBlock[]): string {
   const parts: string[] = [];
   for (const block of content) {
@@ -325,6 +331,11 @@ export function buildDialogueMessages(
         output.push(cached.adapted);
         continue;
       }
+      const isSynthetic = msg.metadata?.synthetic === true;
+      const syntheticSource =
+        isSynthetic && typeof msg.metadata?.source === 'string' && msg.metadata.source.trim()
+          ? msg.metadata.source.trim()
+          : undefined;
       const adapted: Message = {
         id: msg.id,
         renderKey: msg.id,
@@ -334,8 +345,11 @@ export function buildDialogueMessages(
         seq: msg.seq,
         runId: msg.run_id,
         timestamp: formatShortTimestamp(msg.created_at),
+        createdAtMs: parseTimestampMs(msg.created_at),
+        synthetic: isSynthetic || undefined,
+        syntheticSource,
         content: extractUserText(msg.content ?? []),
-        forkTarget: { up_to_seq: msg.seq },
+        forkTarget: isSynthetic ? undefined : { up_to_seq: msg.seq },
       };
       cache?.set(cacheKey, { kind: 'user', rawMessage: msg, adapted });
       output.push(adapted);
@@ -498,6 +512,7 @@ export function buildDialogueMessages(
       seq: msg.seq,
       runId: msg.run_id,
       timestamp: formatShortTimestamp(msg.created_at),
+      createdAtMs: parseTimestampMs(msg.created_at),
       modelLabel,
       provider: msg.provider,
       stopReason: msg.stop_reason,
@@ -587,6 +602,7 @@ export function buildDialogueMessages(
       stepNumber: draft.step_no,
       runId: draft.run_id,
       timestamp: '生成中',
+      createdAtMs: meta?.startedAtMs,
       modelLabel: resolveModelLabel(modelRef, models) || undefined,
       provider: meta?.provider,
       isStreaming: true,
