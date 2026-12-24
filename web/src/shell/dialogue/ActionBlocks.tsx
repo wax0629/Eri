@@ -417,7 +417,6 @@ export const ReadOnlyActionGroup = memo(function ReadOnlyActionGroup({
   );
 });
 
-// Reserved Wave 4A dispatch point for crash-orphaned side-effect verification (#7 U4).
 export const UnknownActionCard = memo(function UnknownActionCard({
   action,
   theme = 'light',
@@ -457,9 +456,13 @@ export const UnknownActionCard = memo(function UnknownActionCard({
             执行中断（UNKNOWN）· {action.title}
           </div>
           <p className="text-[13px] leading-[1.65]" style={{ color: 'var(--text-secondary)' }}>
-            {action.recoveryHint ??
-              '进程在 side_effect 操作执行期间中断，SQLite WAL 尚未收到完成回执；系统不会自动重跑，请先核对实际状态。'}
+            执行期间进程意外中断，系统未自动重跑，可直接继续对话让模型检查现状。
           </p>
+          {action.recoveryHint && (
+            <div className="break-words text-[12px]" style={{ color: 'var(--text-muted)' }}>
+              {action.recoveryHint}
+            </div>
+          )}
         </div>
 
         <div className="space-y-0.5">
@@ -476,7 +479,7 @@ export const UnknownActionCard = memo(function UnknownActionCard({
 
         <div className="flex flex-wrap items-center justify-between gap-x-3 gap-y-2 pt-0.5">
           <span className="text-[12px]" style={{ color: 'var(--status-warning-text)' }}>
-            只读待核对 · 请先确认本机文件与命令执行结果（核对接口将在 Slice 2 上线，不伪造本地状态）
+            只读中断记录 · 会话未锁死，可直接继续对话
           </span>
 
           <button

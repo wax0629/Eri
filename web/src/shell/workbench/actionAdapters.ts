@@ -772,11 +772,7 @@ export function buildActionItem(
       state === 'BLOCKED'
         ? action?.error_message || action?.result_summary || '已被策略拦截'
         : undefined,
-    recoveryHint:
-      state === 'UNKNOWN'
-        ? action?.error_message ||
-          '进程在 side_effect 执行期间中断，内核不会自动重跑；请核对实际状态后再决定后续操作。'
-        : undefined,
+    recoveryHint: state === 'UNKNOWN' ? (action?.error_message || undefined) : undefined,
     readMeta,
     execMeta,
     webMeta,

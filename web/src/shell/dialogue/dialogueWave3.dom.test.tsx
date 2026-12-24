@@ -80,7 +80,6 @@ function makeWorkbench(overrides: Partial<WorkbenchStateContextValue> = {}): Wor
     abortActiveRun: vi.fn(),
     resumeActiveRun: vi.fn(),
     sendUserMessage: vi.fn(),
-    resolveUnknownAction: vi.fn(),
     forkSessionFromStep: vi.fn(),
     forkSessionAtMessage: vi.fn(async () => null),
     packs: [],

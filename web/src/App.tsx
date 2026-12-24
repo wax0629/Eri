@@ -202,17 +202,6 @@ export function WorkbenchProvider({ children }: { children: ReactNode }) {
     // 真实内核运行控制为 Abort 收敛模型，不再提供本地假暂停/继续。
   }, []);
 
-  const resolveUnknownAction = useCallback(
-    (
-      _sessionId: string,
-      _actionId: string,
-      _resolution: 'verified_accepted' | 'discard_blocked'
-    ) => {
-      notify('UNKNOWN 人工核对写接口将在 Slice 2 上线，当前保持只读展示，不修改本地假状态');
-    },
-    [notify]
-  );
-
   const togglePack = useCallback((packId: PackId, explicit?: boolean) => {
     setEnabledPacks((prev) => {
       const nextVal = explicit !== undefined ? explicit : !prev[packId];
@@ -359,7 +348,9 @@ export function WorkbenchProvider({ children }: { children: ReactNode }) {
       abortActiveRun: controller.abortActiveRun,
       resumeActiveRun,
       sendUserMessage: controller.sendUserMessage,
-      resolveUnknownAction,
+      contextActionBusy: live.contextActionBusy,
+      compactSession: controller.compactSession,
+      handoffSession: controller.handoffSession,
       forkSessionFromStep: controller.forkSessionFromStep,
       forkSessionAtMessage: controller.forkSessionAtMessage,
       packs,
@@ -400,7 +391,6 @@ export function WorkbenchProvider({ children }: { children: ReactNode }) {
       openWorkspaceBinding,
       closeWorkspaceBinding,
       resumeActiveRun,
-      resolveUnknownAction,
       packs,
       enabledPacks,
       togglePack,

@@ -153,6 +153,7 @@ export interface WorkbenchLiveSnapshot {
   isRunActive: boolean;
   isRunPaused: boolean;
   queuedSteers: QueuedSteer[];
+  contextActionBusy: 'compact' | 'handoff' | 'fork' | null;
 }
 
 export interface WorkbenchControllerOptions {
@@ -191,6 +192,8 @@ export class WorkbenchController {
   private stagedDraftSessionIds = new Set<string>();
   private pendingProjectMutations = new Map<string, PendingProjectMutation>();
   private stepMeta: Record<string, StepMeta> = {};
+  private liveRunTimestamp = new Map<string, string>();
+  private contextActionBySession = new Map<string, 'compact' | 'handoff' | 'fork'>();
 
   private activeSessionId = '';
   private draftProjectId = '';
@@ -402,6 +405,7 @@ export class WorkbenchController {
     }
     this.deletedSessionIds.clear();
     this.stepMeta = {};
+    this.liveRunTimestamp.clear();
 
     const uncheckedSteerIds = this.messaging.reconcileSnapshot(
       state,
@@ -518,7 +522,16 @@ export class WorkbenchController {
         };
         break;
       }
+      case 'run.started': {
+        if (event.timestamp && !this.liveRunTimestamp.has(event.run_id)) {
+          this.liveRunTimestamp.set(event.run_id, event.timestamp);
+        }
+        break;
+      }
       case 'run.finished': {
+        if (event.timestamp && !this.liveRunTimestamp.has(event.run_id)) {
+          this.liveRunTimestamp.set(event.run_id, event.timestamp);
+        }
         for (const [key, meta] of Object.entries(this.stepMeta)) {
           if (meta.runId === event.run_id) {
             delete this.stepMeta[key];
@@ -570,6 +583,7 @@ export class WorkbenchController {
     this.hydratedSessionIds.delete(sessionId);
     this.hydratingSessionIds.delete(sessionId);
     this.dialogueMessageCache.delete(sessionId);
+    this.contextActionBySession.delete(sessionId);
     this.messaging.clearSession(sessionId);
     if (this.activeSessionId === sessionId) {
       this.selectFallbackSession();
@@ -612,7 +626,11 @@ export class WorkbenchController {
     }
     if (this.eventState) {
       for (const [id, r] of this.eventState.runs.entries()) {
-        const merged = mergeLiveRun(map.get(id), r);
+        const stamped =
+          !r.created_at && this.liveRunTimestamp.has(id)
+            ? { ...r, created_at: this.liveRunTimestamp.get(id) }
+            : r;
+        const merged = mergeLiveRun(map.get(id), stamped);
         if (merged) map.set(id, merged);
       }
     }
@@ -752,6 +770,9 @@ export class WorkbenchController {
       resolvedActiveId && runStateBySession[resolvedActiveId] === 'running'
     );
     const queuedSteers = this.messaging.getQueuedSteers(resolvedActiveId);
+    const contextActionBusy = resolvedActiveId
+      ? (this.contextActionBySession.get(resolvedActiveId) ?? null)
+      : null;
     const workspaceRecords = this.workspace.getSnapshotRecords();
 
     return {
@@ -776,6 +797,7 @@ export class WorkbenchController {
       isRunActive,
       isRunPaused: false,
       queuedSteers,
+      contextActionBusy,
     };
   }
 
@@ -1461,42 +1483,167 @@ export class WorkbenchController {
 
   abortActiveRun = (): Promise<void> => this.messaging.abortActiveRun();
 
-  forkSessionAtMessage = async (message: Message): Promise<Session | null> => {
+  private guardContextMaintenance(action: 'compact' | 'handoff'): string | null {
     const sid = this.cachedSnapshot.activeSessionId;
-    if (!sid) return null;
-    if (message.sessionId && message.sessionId !== sid) return null;
-
-    let body: DTO.ForkSession | null = null;
-    if (message.forkTarget) {
-      body = message.forkTarget;
-    } else if (message.role === 'assistant' && message.runId && message.stepNumber > 0) {
-      body = { run_id: message.runId, step_no: message.stepNumber };
-    } else if (typeof message.seq === 'number' && message.seq >= 0) {
-      body = { up_to_seq: message.seq };
+    if (!sid) {
+      this.notify(`请先创建或选择一个会话后再执行 /${action}`);
+      return null;
     }
-    if (!body) return null;
+    if (this.cachedSnapshot.runStateBySession[sid] === 'running') {
+      this.notify(`当前会话正在执行中，请等待完成或停止后再${action === 'compact' ? '压缩上下文' : '交接'}`);
+      return null;
+    }
+    if (this.contextActionBySession.has(sid)) {
+      this.notify('当前已有上下文操作正在进行，请稍候完成后再试');
+      return null;
+    }
+    return sid;
+  }
 
-    try {
-      const forked = await this.client.forkSession(sid, body);
-      this.deletedSessionIds.delete(forked.id);
-      this.sessionMutations.set(forked.id, forked);
-      this.selectionEpoch += 1;
-      this.explicitDraft = false;
-      this.draftProjectId = '';
-      this.draftWorkspaceTarget = { ...DEFAULT_DRAFT_TARGET };
-      this.activeSessionId = forked.id;
-      this.sessionLoading = true;
+  private async switchToChildSession(
+    originSessionId: string,
+    selectionEpochAtStart: number,
+    child: DTO.Session,
+    notice: string,
+    backgroundNotice: string
+  ): Promise<Session | null> {
+    this.deletedSessionIds.delete(child.id);
+    this.sessionMutations.set(child.id, child);
+    const stillOnOrigin =
+      this.selectionEpoch === selectionEpochAtStart && this.activeSessionId === originSessionId;
+    if (!stillOnOrigin) {
       this.emit();
-      await this.hydrateSession(forked.id);
-      this.notify('已从此处 Fork 出新会话');
-      return this.cachedSnapshot.sessions.find((s) => s.id === forked.id) ?? null;
+      this.notify(backgroundNotice);
+      return this.cachedSnapshot.sessions.find((s) => s.id === child.id) ?? null;
+    }
+    this.selectionEpoch += 1;
+    this.explicitDraft = false;
+    this.draftProjectId = '';
+    this.draftWorkspaceTarget = { ...DEFAULT_DRAFT_TARGET };
+    this.activeSessionId = child.id;
+    this.sessionLoading = true;
+    this.emit();
+    await this.hydrateSession(child.id);
+    this.notify(notice);
+    return this.cachedSnapshot.sessions.find((s) => s.id === child.id) ?? null;
+  }
+
+  compactSession = async (instructions?: string): Promise<DTO.CompactSessionResponse | null> => {
+    const sid = this.guardContextMaintenance('compact');
+    if (!sid) return null;
+    this.contextActionBySession.set(sid, 'compact');
+    this.emit();
+    try {
+      const trimmed = instructions?.trim();
+      const res = await this.client.compactSession(sid, trimmed ? { instructions: trimmed } : {});
+      if (res.compacted) {
+        const delta =
+          typeof res.before_tokens === 'number' && typeof res.after_tokens === 'number' && res.before_tokens > 0
+            ? `（约 ${res.before_tokens.toLocaleString()} → ${res.after_tokens.toLocaleString()} tokens）`
+            : '';
+        this.notify(`已完成上下文压缩${delta}`);
+      } else if (res.reason === 'nothing_to_compact') {
+        this.notify('当前会话暂无可压缩的历史上下文');
+      } else if (res.reason === 'no_net_gain') {
+        this.notify('本次压缩无净收益，已保留当前上下文');
+      } else {
+        this.notify(res.reason ? `未执行压缩（${res.reason}）` : '当前无需压缩上下文');
+      }
+      return res;
     } catch (error) {
-      if (isApiErrorStatus(error, 409, 'conflict')) {
-        this.notify('当前步骤尚未完成工具调用，暂不可从此位置 Fork');
+      if (isApiErrorStatus(error, 404, 'not_found') && !this.capabilities?.modules?.includes('pkg/modules/context')) {
+        this.notify('当前后端未启用上下文压缩模块');
         return null;
       }
-      this.notify(formatApiError(error, 'Fork 会话失败'));
+      this.notify(
+        formatApiError(error, '压缩上下文失败', {
+          conflict: '当前会话正在执行或存在待处理消息，暂不可压缩',
+          context_exhausted: '上下文已超限无法继续压缩，建议使用 /handoff 交接至新会话或 /fork 分叉',
+        })
+      );
       return null;
+    } finally {
+      this.contextActionBySession.delete(sid);
+      this.emit();
+    }
+  };
+
+  handoffSession = async (options?: DTO.HandoffSessionInput): Promise<Session | null> => {
+    const sid = this.guardContextMaintenance('handoff');
+    if (!sid) return null;
+    const selectionEpochAtStart = this.selectionEpoch;
+    this.contextActionBySession.set(sid, 'handoff');
+    this.emit();
+    try {
+      const body: DTO.HandoffSessionInput = {};
+      if (options?.title?.trim()) body.title = options.title.trim();
+      if (options?.active_model?.trim()) body.active_model = options.active_model.trim();
+      if (options?.thinking_level !== undefined) body.thinking_level = options.thinking_level;
+      if (options?.instructions?.trim()) body.instructions = options.instructions.trim();
+      const res = await this.client.handoffSession(sid, body);
+      return await this.switchToChildSession(
+        sid,
+        selectionEpochAtStart,
+        res.session,
+        '已生成交接摘要并切换至新会话',
+        '原会话已完成交接，新会话已添加到左侧列表'
+      );
+    } catch (error) {
+      if (isApiErrorStatus(error, 404, 'not_found') && !this.capabilities?.modules?.includes('pkg/modules/context')) {
+        this.notify('当前后端未启用上下文交接模块');
+        return null;
+      }
+      this.notify(
+        formatApiError(error, '交接会话失败', {
+          invalid_input: (err) =>
+            /empty|no message/i.test(err.message) ? '当前会话暂无可交接的历史内容' : err.message || '交接参数无效',
+          conflict: '当前会话正在执行或存在待处理消息，暂不可交接',
+          upstream_error: '摘要模型返回异常，请稍后重试或切换模型后再交接',
+          rate_limited: '摘要模型触发限流，请稍后重试',
+        })
+      );
+      return null;
+    } finally {
+      this.contextActionBySession.delete(sid);
+      this.emit();
+    }
+  };
+
+  forkSessionAtMessage = async (message: Message): Promise<Session | null> => {
+    const sid = this.cachedSnapshot.activeSessionId;
+    if (!sid || (message.sessionId && message.sessionId !== sid) || this.contextActionBySession.has(sid)) return null;
+
+    const body: DTO.ForkSession | null =
+      message.forkTarget ??
+      (message.role === 'assistant' && message.runId && message.stepNumber > 0
+        ? { run_id: message.runId, step_no: message.stepNumber }
+        : typeof message.seq === 'number' && message.seq >= 0
+          ? { up_to_seq: message.seq }
+          : null);
+    if (!body) return null;
+
+    const selectionEpochAtStart = this.selectionEpoch;
+    this.contextActionBySession.set(sid, 'fork');
+    this.emit();
+    try {
+      const forked = await this.client.forkSession(sid, body);
+      return await this.switchToChildSession(
+        sid,
+        selectionEpochAtStart,
+        forked,
+        '已从此处 Fork 出新会话',
+        '原会话分叉已完成，新会话已添加到左侧列表'
+      );
+    } catch (error) {
+      this.notify(
+        isApiErrorStatus(error, 409, 'conflict')
+          ? '当前步骤尚未完成工具调用，暂不可从此位置 Fork'
+          : formatApiError(error, 'Fork 会话失败')
+      );
+      return null;
+    } finally {
+      this.contextActionBySession.delete(sid);
+      this.emit();
     }
   };
 

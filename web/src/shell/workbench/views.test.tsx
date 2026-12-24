@@ -63,7 +63,6 @@ function makeWorkbench(
     abortActiveRun: vi.fn(),
     resumeActiveRun: vi.fn(),
     sendUserMessage: vi.fn(),
-    resolveUnknownAction: vi.fn(),
     forkSessionFromStep: vi.fn(),
     packs: [],
     enabledPacks: { coding: false, inspector: false, automation: false },
@@ -149,7 +148,8 @@ describe('Core Shell UI invariants', () => {
     expect(html).toContain('border:1px solid var(--status-warning-border)');
     expect(html).toContain('overflow-x-auto whitespace-nowrap font-mono');
     expect(html).toContain('go test -race ./pkg/core/...');
-    expect(html).toContain('只读待核对');
+    expect(html).toContain('执行期间进程意外中断，系统未自动重跑，可直接继续对话让模型检查现状');
+    expect(html).not.toContain('Slice 2');
     expect(html).not.toContain('已核对正常，标记完成');
     expect(html).not.toContain('放弃并跳过');
   });

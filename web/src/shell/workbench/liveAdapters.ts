@@ -250,6 +250,16 @@ export interface DerivedSessionsRuntime {
   activeRunIdBySession: Record<string, string>;
 }
 
+function normalizeIsoTimestamp(iso?: string | null): string {
+  if (!iso) return '';
+  const trimmed = iso.trim();
+  const m = /^(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2})(?:\.(\d+))?(Z|[+-]\d{2}:\d{2})$/.exec(trimmed);
+  if (!m) return trimmed;
+  if (m[3] === 'Z') return `${m[1]}.${(m[2] ?? '').padEnd(9, '0').slice(0, 9)}Z`;
+  const ms = Date.parse(trimmed);
+  return Number.isFinite(ms) ? new Date(ms).toISOString().replace('Z', '000000Z') : trimmed;
+}
+
 export function adaptSessionsAndRuntime(
   mergedSessions: ReadonlyMap<string, LiveSession>,
   mergedRuns: ReadonlyMap<string, LiveRun>,
@@ -272,7 +282,13 @@ export function adaptSessionsAndRuntime(
   for (const run of mergedRuns.values()) {
     const sid = run.session_id;
     const prevLatest = latestRunBySession.get(sid);
-    if (!prevLatest || (run.created_at ?? '') >= (prevLatest.created_at ?? '')) {
+    const runTime = normalizeIsoTimestamp(run.created_at);
+    const prevTime = normalizeIsoTimestamp(prevLatest?.created_at);
+    if (
+      !prevLatest ||
+      runTime > prevTime ||
+      (runTime === prevTime && run.id >= prevLatest.id)
+    ) {
       latestRunBySession.set(sid, run);
     }
     if (run.status === 'running' || run.status === 'queued') {
@@ -315,6 +331,23 @@ export function adaptSessionsAndRuntime(
     const rawTitle = dto.title ?? '';
     const displayTitle = rawTitle.trim() || '未命名会话';
     const workspaceFields = deriveSessionWorkspaceFields(sessionWorkspaces?.get(dto.id));
+    const latestRun = latestRunBySession.get(dto.id);
+    const forkedUpToSeq =
+      typeof dto.forked_up_to_seq === 'number' && dto.forked_up_to_seq > 0
+        ? dto.forked_up_to_seq
+        : undefined;
+    const rawHandoffParent =
+      typeof dto.metadata?.handoff_parent_session_id === 'string' &&
+      dto.metadata.handoff_parent_session_id.trim()
+        ? dto.metadata.handoff_parent_session_id.trim()
+        : undefined;
+    // Forked children inherit handoff_parent_session_id for blob reads; only treat as handoff when not forked.
+    const handoffParentSessionId =
+      !forkedUpToSeq &&
+      rawHandoffParent &&
+      (!dto.parent_session_id || dto.parent_session_id === rawHandoffParent)
+        ? rawHandoffParent
+        : undefined;
 
     return {
       id: dto.id,
@@ -326,15 +359,15 @@ export function adaptSessionsAndRuntime(
       thinkingLevel: dto.thinking_level ?? '',
       status,
       ...workspaceFields,
-      activeRunId: activeRunIdBySession[dto.id] ?? latestRunBySession.get(dto.id)?.id ?? '',
+      activeRunId: activeRunIdBySession[dto.id] ?? latestRun?.id ?? '',
       version: dto.version ?? 1,
       paused: isPaused,
       archivedAt: dto.archived_at ?? null,
       parentSessionId: dto.parent_session_id || undefined,
-      forkedUpToSeq:
-        typeof dto.forked_up_to_seq === 'number' && dto.forked_up_to_seq > 0
-          ? dto.forked_up_to_seq
-          : undefined,
+      handoffParentSessionId,
+      forkedUpToSeq,
+      latestRunStatus: latestRun?.status,
+      latestRunErrorMessage: latestRun?.error_message || undefined,
     };
   });
 

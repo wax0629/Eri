@@ -16,6 +16,7 @@ import {
   ChevronRight,
   CornerDownLeft,
   CornerDownRight,
+  Loader2,
   Play,
   SlidersHorizontal,
   Star,
@@ -31,9 +32,26 @@ import {
   hasSelectableThinkingLevels,
   type ThinkingCapability,
 } from '../workbench/thinking';
+import {
+  filterSlashCommands,
+  matchSlashQuery,
+  parseDirectSlashSubmission,
+  SlashCommandMenu,
+  type SlashCommandName,
+} from './ContextControls';
 import { DraftWorkspaceBar } from './DraftWorkspaceBar';
 
-export function ComposerBar({ isDocked = false }: { isDocked?: boolean }) {
+export interface ComposerBarProps {
+  isDocked?: boolean;
+  onOpenForkDialog?: () => void;
+  openModelMenuNonce?: number;
+}
+
+export function ComposerBar({
+  isDocked = false,
+  onOpenForkDialog,
+  openModelMenuNonce = 0,
+}: ComposerBarProps) {
   const {
     models,
     groupedModels,
@@ -50,7 +68,11 @@ export function ComposerBar({ isDocked = false }: { isDocked?: boolean }) {
     flushQueuedSteerNow,
     abortActiveRun,
     sendUserMessage,
+    contextActionBusy,
+    compactSession,
+    handoffSession,
     openSettings,
+    notify,
     packs,
     enabledPacks,
   } = useWorkbench();
@@ -58,7 +80,21 @@ export function ComposerBar({ isDocked = false }: { isDocked?: boolean }) {
   const [draftsBySession, setDraftsBySession] = useState<Record<string, string>>({});
   const [submittingByKey, setSubmittingByKey] = useState<Record<string, number>>({});
   const [modelMenuOpen, setModelMenuOpen] = useState(false);
+  const [slashActiveIndex, setSlashActiveIndex] = useState(0);
+  const [slashDismissedDraft, setSlashDismissedDraft] = useState<string | null>(null);
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
+  const lastModelMenuNonceRef = useRef(openModelMenuNonce);
+
+  useEffect(() => {
+    if (openModelMenuNonce > 0 && openModelMenuNonce !== lastModelMenuNonceRef.current) {
+      lastModelMenuNonceRef.current = openModelMenuNonce;
+      if (models.length > 1) {
+        setModelMenuOpen(true);
+      } else {
+        openSettings('models');
+      }
+    }
+  }, [openModelMenuNonce, models.length, openSettings]);
 
   const draftKey = activeSession.id || '__draft__';
   const activeDraftKeyRef = useRef(draftKey);
@@ -67,6 +103,21 @@ export function ComposerBar({ isDocked = false }: { isDocked?: boolean }) {
 
   const draft = draftsBySession[draftKey] ?? '';
   const hasDraft = draft.trim().length > 0;
+  const slashQuery = useMemo(() => matchSlashQuery(draft), [draft]);
+  const slashItems = useMemo(
+    () => (slashQuery !== null ? filterSlashCommands(slashQuery) : []),
+    [slashQuery]
+  );
+  const slashMenuOpen = Boolean(
+    slashQuery !== null && slashItems.length > 0 && slashDismissedDraft !== draft
+  );
+
+  useEffect(() => {
+    setSlashActiveIndex(0);
+    if (slashDismissedDraft !== null && slashDismissedDraft !== draft) {
+      setSlashDismissedDraft(null);
+    }
+  }, [draft, slashDismissedDraft]);
 
   const updateDraftFor = useCallback((key: string, updater: (prev: string) => string) => {
     setDraftsBySession((prevMap) => {
@@ -135,9 +186,50 @@ export function ComposerBar({ isDocked = false }: { isDocked?: boolean }) {
       node: p.renderComposerActions!(),
     }));
 
+  const executeSlashCommand = useCallback(
+    async (command: SlashCommandName, instructions?: string, rawDraft?: string) => {
+      if (!activeSession.id) {
+        notify(`请先创建或选择一个会话后再执行 /${command}`);
+        return;
+      }
+      if (isRunActive) {
+        notify(`当前会话正在执行中，请等待完成或停止后再${command === 'compact' ? '压缩上下文' : command === 'handoff' ? '交接' : '分叉'}`);
+        return;
+      }
+      if (contextActionBusy) {
+        notify('当前已有上下文操作正在进行，请稍候完成后再试');
+        return;
+      }
+
+      const originKey = draftKey;
+      const restoreText = rawDraft ?? (instructions ? `/${command} ${instructions}` : `/${command}`);
+      updateDraftFor(originKey, () => '');
+      setSlashDismissedDraft(null);
+
+      if (command === 'fork') {
+        onOpenForkDialog?.();
+        return;
+      }
+
+      const result =
+        command === 'compact'
+          ? await compactSession?.(instructions || undefined)
+          : await handoffSession?.(instructions ? { instructions } : undefined);
+      if (!result) {
+        updateDraftFor(originKey, (prev) => (prev ? `${restoreText}\n${prev}` : restoreText));
+      }
+    },
+    [draftKey, updateDraftFor, compactSession, handoffSession, activeSession.id, isRunActive, contextActionBusy, onOpenForkDialog, notify]
+  );
+
   const handleDispatch = async () => {
     const text = draft;
     if (!text.trim() || submitting) return;
+    const directSlash = parseDirectSlashSubmission(text);
+    if (directSlash) {
+      await executeSlashCommand(directSlash.command, directSlash.instructions, text);
+      return;
+    }
     const originSessionId = activeSession.id;
     const originKey = draftKey;
     const mode = isRunActive ? 'steer' : 'send';
@@ -186,6 +278,34 @@ export function ComposerBar({ isDocked = false }: { isDocked?: boolean }) {
   };
 
   const handleKeyDown = (e: KeyboardEvent<HTMLTextAreaElement>) => {
+    if (slashMenuOpen && !e.nativeEvent.isComposing) {
+      if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
+        e.preventDefault();
+        const delta = e.key === 'ArrowDown' ? 1 : -1;
+        setSlashActiveIndex((idx) => (idx + delta + slashItems.length) % slashItems.length);
+        return;
+      }
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        setSlashDismissedDraft(draft);
+        return;
+      }
+      if (e.key === 'Tab') {
+        e.preventDefault();
+        const picked = slashItems[slashActiveIndex] ?? slashItems[0];
+        if (picked) {
+          setSlashDismissedDraft(null);
+          updateDraftFor(draftKey, () => `/${picked.name} `);
+        }
+        return;
+      }
+      if (e.key === 'Enter' && !e.shiftKey) {
+        e.preventDefault();
+        const picked = slashItems[slashActiveIndex] ?? slashItems[0];
+        if (picked) void executeSlashCommand(picked.name, undefined, draft);
+        return;
+      }
+    }
     if ((e.metaKey || e.ctrlKey) && e.key === 'Enter') {
       e.preventDefault();
       void handleDispatch();
@@ -477,6 +597,30 @@ export function ComposerBar({ isDocked = false }: { isDocked?: boolean }) {
               <span>恢复队列</span>
             </button>
           </div>
+        )}
+
+        {(contextActionBusy === 'compact' || contextActionBusy === 'handoff') && (
+          <div
+            role="status"
+            data-testid="context-action-status"
+            className="flex items-center gap-2 rounded-xl px-3.5 py-1.5 text-[12px]"
+            style={{ backgroundColor: 'var(--bg-code)', border: '1px solid var(--border-default)', color: 'var(--text-secondary)' }}
+          >
+            <Loader2 size={12} className="eri-run-ring shrink-0" />
+            <span>{contextActionBusy === 'compact' ? '正在压缩当前会话上下文…' : '正在生成交接摘要并创建新会话…'}</span>
+          </div>
+        )}
+
+        {slashMenuOpen && (
+          <SlashCommandMenu
+            items={slashItems}
+            activeIndex={slashActiveIndex}
+            hasSession={Boolean(activeSession.id)}
+            isRunActive={isRunActive}
+            busyAction={contextActionBusy}
+            onHighlight={setSlashActiveIndex}
+            onSelect={(cmd) => void executeSlashCommand(cmd, undefined, draft)}
+          />
         )}
 
         {/* 初始空聊天页输入框上方轻量上下文选择条 */}

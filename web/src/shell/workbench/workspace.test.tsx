@@ -128,7 +128,6 @@ function makeWorkbench(
     abortActiveRun: vi.fn(),
     resumeActiveRun: vi.fn(),
     sendUserMessage: vi.fn(),
-    resolveUnknownAction: vi.fn(),
     forkSessionFromStep: vi.fn(),
     packs: [],
     enabledPacks: { coding: true, inspector: false, automation: false },

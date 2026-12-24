@@ -336,3 +336,27 @@ it('preserves workspace missing and file_too_large API error codes', async () =>
     code: 'file_too_large',
   });
 });
+
+it('calls compactSession and handoffSession with strict snake_case routes and error codes', async () => {
+  const calls: Array<[string, string, unknown]> = [];
+  vi.stubGlobal('fetch', async (path: string, init: RequestInit) => {
+    const body = init.body ? JSON.parse(String(init.body)) : undefined;
+    calls.push([init.method ?? 'GET', path, body]);
+    if (path.endsWith('/compact')) return response('ctx', 1, { compacted: false, reason: 'nothing_to_compact' });
+    if (body?.active_model === 'bad') {
+      return response('ctx', 2, { error: { code: 'context_exhausted', message: 'limit hit' } }, 422);
+    }
+    return response('ctx', 3, { session: { id: 'ses_next', parent_session_id: 'ses_1' }, handoff_summary: 'summary' }, 201);
+  });
+
+  expect(await api.compactSession('ses_1', { instructions: 'keep contracts' })).toEqual({
+    compacted: false, reason: 'nothing_to_compact',
+  });
+  await expect(api.handoffSession('ses_1', { active_model: 'bad' })).rejects.toMatchObject({ status: 422, code: 'context_exhausted' });
+  expect((await api.handoffSession('ses_1', { title: 'Next' })).session.id).toBe('ses_next');
+  expect(calls).toEqual([
+    ['POST', '/api/sessions/ses_1/compact', { instructions: 'keep contracts' }],
+    ['POST', '/api/sessions/ses_1/handoff', { active_model: 'bad' }],
+    ['POST', '/api/sessions/ses_1/handoff', { title: 'Next' }],
+  ]);
+});

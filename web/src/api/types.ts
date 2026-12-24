@@ -168,6 +168,54 @@ export type ForkSession = Pick<CreateSession, 'title' | 'active_model' | 'thinki
   | { up_to_seq: number; run_id?: never; step_no?: never }
 );
 
+export interface CompactionRecord {
+  id: string;
+  session_id: string;
+  up_to_seq: number;
+  parent_compaction_id?: string;
+  summary_text: string;
+  summary_tokens: number;
+  budget_tokens: number;
+  source_estimated_tokens: number;
+  provider?: string;
+  wire_api?: WireAPI;
+  model?: string;
+  metadata?: Record<string, unknown>;
+  created_at: string;
+}
+
+export interface CompactSessionInput {
+  instructions?: string;
+}
+
+export interface CompactSessionResponse {
+  compacted: boolean;
+  reason?: string;
+  compaction?: CompactionRecord;
+  before_tokens?: number;
+  after_tokens?: number;
+  usage?: Usage | null;
+  cost?: Cost | null;
+}
+
+export interface HandoffSessionInput {
+  title?: string;
+  active_model?: string;
+  thinking_level?: ThinkingLevel | '';
+  instructions?: string;
+}
+
+export interface HandoffSessionResponse {
+  session: Session;
+  handoff_summary: string;
+  usage?: Usage | null;
+  cost?: Cost | null;
+}
+
+export interface TelemetrySettings {
+  detail_capture_enabled: boolean;
+}
+
 export interface Media {
   mime?: string;
   url?: string;
