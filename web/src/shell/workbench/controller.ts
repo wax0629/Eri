@@ -19,6 +19,9 @@ import {
   type WorktreeApi,
 } from '../../api/worktree';
 import type {
+  CreateProjectWithWorkspaceInput,
+  CreateProjectWithWorkspaceResult,
+  DraftWorkspaceTarget,
   Message,
   ModelOption,
   Project,
@@ -102,6 +105,29 @@ function isSameSessionSnapshot(a: Session, b: Session): boolean {
   return true;
 }
 
+const DEFAULT_DRAFT_TARGET: DraftWorkspaceTarget = {
+  kind: 'standalone',
+  runMode: 'local',
+};
+
+function unboundProjectWorkspace(projectId: string): DTO.WorkspaceStatus {
+  return {
+    project_id: projectId,
+    bound: false,
+    source: '',
+    root_path: '',
+    dir_ready: false,
+    dedicated: false,
+    blocking_reason: 'workspace_unbound',
+    binding: null,
+  };
+}
+
+function getDirBasename(dirPath: string): string {
+  const parts = dirPath.trim().replace(/\\/g, '/').split('/').filter(Boolean);
+  return parts[parts.length - 1] ?? '新项目';
+}
+
 export interface WorkbenchLiveSnapshot {
   runtimeCapabilities: DTO.RuntimeCapabilities | null;
   runtimeConnected: boolean;
@@ -115,6 +141,7 @@ export interface WorkbenchLiveSnapshot {
   activeSessionId: string;
   activeSession: Session;
   draftProjectId: string;
+  draftWorkspaceTarget: DraftWorkspaceTarget;
   projectWorkspaces: Record<string, DTO.WorkspaceStatus>;
   sessionWorkspaces: Record<string, DTO.WorkspaceStatus>;
   sessionGitStatuses: Record<string, GitStatus>;
@@ -161,11 +188,13 @@ export class WorkbenchController {
   private hydratingSessionIds = new Set<string>();
   private sessionMutations = new Map<string, DTO.Session>();
   private deletedSessionIds = new Set<string>();
+  private stagedDraftSessionIds = new Set<string>();
   private pendingProjectMutations = new Map<string, PendingProjectMutation>();
   private stepMeta: Record<string, StepMeta> = {};
 
   private activeSessionId = '';
   private draftProjectId = '';
+  private draftWorkspaceTarget: DraftWorkspaceTarget = { ...DEFAULT_DRAFT_TARGET };
   private explicitDraft = false;
   private draftModelId = '';
   private draftThinkingLevel: DTO.ThinkingLevel | '' = '';
@@ -213,6 +242,7 @@ export class WorkbenchController {
       getActiveRunId: (sid) => this.activeRunIdBySession[sid],
       getMergedSessions: () => this.collectMergedSessions(),
       createSession: (opts) => this.createSession(opts),
+      prepareDraftSession: (opts) => this.prepareDraftSession(opts),
       patchSessionWithRetry: (sid, patch) => this.patchSessionWithRetry(sid, patch),
       emit: () => this.emit(),
       notify: (msg) => this.notify(msg),
@@ -381,6 +411,13 @@ export class WorkbenchController {
 
     if (this.draftProjectId && !nextProjectMap.has(this.draftProjectId)) {
       this.draftProjectId = '';
+    }
+    if (
+      this.draftWorkspaceTarget.kind === 'project' &&
+      this.draftWorkspaceTarget.projectId &&
+      !nextProjectMap.has(this.draftWorkspaceTarget.projectId)
+    ) {
+      this.draftWorkspaceTarget = { ...DEFAULT_DRAFT_TARGET };
     }
 
     const selectionChangedDuringSnapshot = this.selectionEpoch !== snap.selectionEpochAtStart;
@@ -627,12 +664,17 @@ export class WorkbenchController {
     const mergedRuns = this.collectMergedRuns();
     const mergedActions = this.collectMergedActions();
 
+    const hiddenSessionIds =
+      this.stagedDraftSessionIds.size > 0
+        ? new Set([...this.deletedSessionIds, ...this.stagedDraftSessionIds])
+        : this.deletedSessionIds;
+
     const { sessions, runStateBySession, inboxPausedBySession, activeRunIdBySession } =
       adaptSessionsAndRuntime(
         mergedSessions,
         mergedRuns,
         mergedActions,
-        this.deletedSessionIds,
+        hiddenSessionIds,
         this.workspace.getSessionWorkspacesMap()
       );
     this.activeRunIdBySession = activeRunIdBySession;
@@ -641,10 +683,21 @@ export class WorkbenchController {
       ? sessions.find((s) => s.id === this.activeSessionId)
       : undefined;
 
+    const resolvedDraftTarget: DraftWorkspaceTarget =
+      this.draftWorkspaceTarget.kind === 'project' &&
+      this.draftWorkspaceTarget.projectId &&
+      projects.some((p) => p.id === this.draftWorkspaceTarget.projectId)
+        ? this.draftWorkspaceTarget
+        : this.draftWorkspaceTarget.kind === 'local_dir' && this.draftWorkspaceTarget.localDirPath
+          ? this.draftWorkspaceTarget
+          : DEFAULT_DRAFT_TARGET;
+
     const resolvedDraftProjectId =
-      this.draftProjectId && projects.some((p) => p.id === this.draftProjectId)
-        ? this.draftProjectId
-        : '';
+      resolvedDraftTarget.kind === 'project' && resolvedDraftTarget.projectId
+        ? resolvedDraftTarget.projectId
+        : this.draftProjectId && projects.some((p) => p.id === this.draftProjectId)
+          ? this.draftProjectId
+          : '';
 
     const draftWorkspaceFields = resolvedDraftProjectId
       ? deriveSessionWorkspaceFields(this.workspace.getProjectWorkspace(resolvedDraftProjectId))
@@ -714,6 +767,7 @@ export class WorkbenchController {
       activeSessionId: resolvedActiveId,
       activeSession,
       draftProjectId: resolvedActiveId ? '' : resolvedDraftProjectId,
+      draftWorkspaceTarget: resolvedActiveId ? DEFAULT_DRAFT_TARGET : resolvedDraftTarget,
       ...workspaceRecords,
       messagesBySession,
       activeMessages,
@@ -761,7 +815,54 @@ export class WorkbenchController {
     this.explicitDraft = true;
     this.activeSessionId = '';
     this.draftProjectId = normalizedProjectId;
+    this.draftWorkspaceTarget = normalizedProjectId
+      ? { kind: 'project', projectId: normalizedProjectId, runMode: 'local' }
+      : { ...DEFAULT_DRAFT_TARGET };
     this.sessionLoading = false;
+    this.emit();
+  };
+
+  setDraftWorkspaceTarget = (target: DraftWorkspaceTarget): void => {
+    if (target.kind === 'project' && target.projectId) {
+      if (!this.rawProjects.some((p) => p.id === target.projectId)) {
+        this.draftProjectId = '';
+        this.draftWorkspaceTarget = { ...DEFAULT_DRAFT_TARGET };
+      } else {
+        this.draftProjectId = target.projectId;
+        this.draftWorkspaceTarget = {
+          kind: 'project',
+          projectId: target.projectId,
+          isGitRepo: target.isGitRepo,
+          runMode: target.isGitRepo ? target.runMode : 'local',
+          worktreeBranch: target.worktreeBranch,
+        };
+      }
+    } else if (target.kind === 'local_dir' && target.localDirPath?.trim()) {
+      const cleanedPath = target.localDirPath.trim();
+      const existingProjectId = this.workspace.findProjectIdByRootPath(cleanedPath);
+      if (existingProjectId && this.rawProjects.some((p) => p.id === existingProjectId)) {
+        this.draftProjectId = existingProjectId;
+        this.draftWorkspaceTarget = {
+          kind: 'project',
+          projectId: existingProjectId,
+          isGitRepo: target.isGitRepo,
+          runMode: target.isGitRepo ? target.runMode : 'local',
+          worktreeBranch: target.worktreeBranch,
+        };
+      } else {
+        this.draftProjectId = '';
+        this.draftWorkspaceTarget = {
+          kind: 'local_dir',
+          localDirPath: cleanedPath,
+          isGitRepo: target.isGitRepo,
+          runMode: target.isGitRepo ? target.runMode : 'local',
+          worktreeBranch: target.worktreeBranch,
+        };
+      }
+    } else {
+      this.draftProjectId = '';
+      this.draftWorkspaceTarget = { ...DEFAULT_DRAFT_TARGET };
+    }
     this.emit();
   };
 
@@ -842,36 +943,84 @@ export class WorkbenchController {
     }
   }
 
-  createProject = async (name: string, repoRef = ''): Promise<Project | null> => {
-    const trimmed = name.trim();
-    if (!trimmed) return null;
-    try {
-      const created = await this.client.createProject({
-        name: trimmed,
-        repo_ref: repoRef.trim() || undefined,
-      });
-      const epoch = ++this.projectMutationEpoch;
-      this.pendingProjectMutations.set(created.id, { type: 'upsert', project: created, epoch });
-      this.rawProjects = [...this.rawProjects.filter((p) => p.id !== created.id), created];
-      if (this.hasWorkspaceModule()) {
-        this.workspace.setProjectWorkspace(created.id, {
-          project_id: created.id,
-          bound: false,
-          source: '',
-          root_path: '',
-          dir_ready: false,
-          dedicated: false,
-          blocking_reason: 'workspace_unbound',
-          binding: null,
-        });
-      }
-      this.emit();
-      this.notify(`已创建项目「${created.name}」`);
-      return adaptProject(created, this.workspace.getProjectWorkspace(created.id));
-    } catch (error) {
-      this.notify(formatApiError(error, '创建项目失败'));
-      return null;
+  private recordProjectUpsert(created: DTO.Project, wsStatus?: DTO.WorkspaceStatus): void {
+    const epoch = ++this.projectMutationEpoch;
+    this.pendingProjectMutations.set(created.id, { type: 'upsert', project: created, epoch });
+    this.rawProjects = [...this.rawProjects.filter((p) => p.id !== created.id), created];
+    if (wsStatus) {
+      this.workspace.recordProjectWorkspaceBound(created.id, wsStatus);
+    } else if (this.hasWorkspaceModule()) {
+      this.workspace.setProjectWorkspace(created.id, unboundProjectWorkspace(created.id));
     }
+  }
+
+  createProjectWithWorkspace = async (
+    input: CreateProjectWithWorkspaceInput
+  ): Promise<CreateProjectWithWorkspaceResult> => {
+    const trimmedName = input.name.trim();
+    if (!trimmedName) return { project: null, error: '请输入项目名称' };
+    const trimmedPath = input.rootPath?.trim() || '';
+    const enterDraft = input.enterDraft !== false;
+
+    let created: DTO.Project;
+    try {
+      created = await this.client.createProject({
+        name: trimmedName,
+        repo_ref: input.repoRef?.trim() || undefined,
+      });
+    } catch (error) {
+      const msg = formatApiError(error, '创建项目失败');
+      this.notify(msg);
+      return { project: null, error: msg };
+    }
+
+    if (trimmedPath) {
+      try {
+        const wsStatus = await this.client.bindProjectWorkspace(created.id, { root_path: trimmedPath });
+        this.recordProjectUpsert(created, wsStatus);
+        if (enterDraft) this.startDraftSession(created.id);
+        else this.emit();
+        this.notify(`已创建项目「${created.name}」并绑定目录`);
+        return { project: adaptProject(created, wsStatus), workspaceStatus: wsStatus };
+      } catch (bindErr) {
+        const bindMessage = formatApiError(bindErr, '绑定项目目录失败');
+        try {
+          await this.client.deleteProject(created.id);
+          const epoch = ++this.projectMutationEpoch;
+          this.pendingProjectMutations.set(created.id, { type: 'delete', epoch });
+          this.rawProjects = this.rawProjects.filter((p) => p.id !== created.id);
+          this.workspace.deleteProjectWorkspace(created.id);
+          this.emit();
+          this.notify(bindMessage);
+          return { project: null, error: bindMessage, rolledBack: true };
+        } catch {
+          this.recordProjectUpsert(created);
+          this.emit();
+          const msg = `项目「${created.name}」已创建，但绑定目录失败且自动回滚未完成：${bindMessage}`;
+          this.notify(msg);
+          return {
+            project: adaptProject(created, this.workspace.getProjectWorkspace(created.id)),
+            error: msg,
+            rolledBack: false,
+          };
+        }
+      }
+    }
+
+    this.recordProjectUpsert(created);
+    if (enterDraft) this.startDraftSession(created.id);
+    else this.emit();
+    this.notify(`已创建项目「${created.name}」`);
+    return { project: adaptProject(created, this.workspace.getProjectWorkspace(created.id)) };
+  };
+
+  createProject = async (name: string, repoRef = ''): Promise<Project | null> => {
+    const res = await this.createProjectWithWorkspace({
+      name,
+      repoRef,
+      enterDraft: false,
+    });
+    return res.project;
   };
 
   renameProject = async (projectId: string, name: string): Promise<Project | null> => {
@@ -900,6 +1049,12 @@ export class WorkbenchController {
       this.workspace.deleteProjectWorkspace(projectId);
       if (this.draftProjectId === projectId) {
         this.draftProjectId = '';
+      }
+      if (
+        this.draftWorkspaceTarget.kind === 'project' &&
+        this.draftWorkspaceTarget.projectId === projectId
+      ) {
+        this.draftWorkspaceTarget = { ...DEFAULT_DRAFT_TARGET };
       }
       const affectedSessionIds: string[] = [];
       for (const [id, sess] of this.collectMergedSessions().entries()) {
@@ -950,6 +1105,7 @@ export class WorkbenchController {
       this.selectionEpoch += 1;
       this.explicitDraft = false;
       this.draftProjectId = '';
+      this.draftWorkspaceTarget = { ...DEFAULT_DRAFT_TARGET };
       this.draftThinkingLevel = '';
       this.activeSessionId = created.id;
       this.sessionLoading = false;
@@ -962,6 +1118,121 @@ export class WorkbenchController {
       this.notify(formatApiError(error, '创建会话失败'));
       return null;
     }
+  };
+
+  private prepareDraftSession = async (options: {
+    title?: string;
+    modelId?: string;
+    thinkingLevel?: DTO.ThinkingLevel | '';
+  }): Promise<Session | null> => {
+    const target = { ...this.draftWorkspaceTarget };
+    const selectionEpochAtStart = this.selectionEpoch;
+    let projectId = '';
+
+    if (target.kind === 'project' && target.projectId) {
+      if (!this.rawProjects.some((p) => p.id === target.projectId)) {
+        this.draftProjectId = '';
+        this.draftWorkspaceTarget = { ...DEFAULT_DRAFT_TARGET };
+        this.emit();
+        this.notify('所选项目已不存在，请重新选择');
+        return null;
+      }
+      projectId = target.projectId;
+    } else if (target.kind === 'local_dir' && target.localDirPath) {
+      const existingId = this.workspace.findProjectIdByRootPath(target.localDirPath);
+      if (existingId && this.rawProjects.some((p) => p.id === existingId)) {
+        projectId = existingId;
+      } else {
+        const res = await this.createProjectWithWorkspace({
+          name: getDirBasename(target.localDirPath),
+          rootPath: target.localDirPath,
+          enterDraft: false,
+        });
+        if (!res.project || res.error) {
+          return null;
+        }
+        projectId = res.project.id;
+      }
+      if (this.selectionEpoch === selectionEpochAtStart) {
+        this.draftProjectId = projectId;
+        this.draftWorkspaceTarget = {
+          kind: 'project',
+          projectId,
+          isGitRepo: target.isGitRepo,
+          runMode: target.runMode,
+          worktreeBranch: target.worktreeBranch,
+        };
+        this.emit();
+      }
+    } else if (this.draftProjectId && this.rawProjects.some((p) => p.id === this.draftProjectId)) {
+      projectId = this.draftProjectId;
+    }
+
+    const wantWorktree =
+      target.runMode === 'worktree' && Boolean(projectId) && this.hasWorkspaceModule();
+
+    const modelId =
+      options.modelId ??
+      (this.cachedSnapshot.activeSession.modelId || this.draftModelId || undefined);
+    const body: DTO.CreateSession = {};
+    if (projectId) body.project_id = projectId;
+    if (options.title?.trim()) body.title = options.title.trim();
+    if (modelId) body.active_model = modelId;
+    if (options.thinkingLevel !== undefined) body.thinking_level = options.thinkingLevel;
+
+    let created: DTO.Session;
+    try {
+      created = await this.client.createSession(body);
+    } catch (error) {
+      this.notify(formatApiError(error, '创建会话失败'));
+      return null;
+    }
+
+    if (wantWorktree) {
+      // Keep session hidden from sidebar until managed Worktree provisioning settles.
+      this.stagedDraftSessionIds.add(created.id);
+      const branch = target.worktreeBranch?.trim();
+      const wtRes = await this.workspace.createSessionWorktree(
+        created.id,
+        branch ? { branch } : {}
+      );
+      if (!wtRes.ok) {
+        try {
+          await this.client.deleteSession(created.id);
+          this.stagedDraftSessionIds.delete(created.id);
+          this.cleanupDeletedSession(created.id);
+          this.emit();
+        } catch {
+          this.stagedDraftSessionIds.delete(created.id);
+          this.sessionMutations.set(created.id, created);
+          this.hydratedBySession.set(created.id, { messages: [], runs: [], actions: [] });
+          this.hydratedSessionIds.add(created.id);
+          this.emit();
+          this.notify('创建 Worktree 失败，且自动回滚临时会话未成功，请在左栏手动清理');
+        }
+        return null;
+      }
+      this.stagedDraftSessionIds.delete(created.id);
+    }
+
+    this.deletedSessionIds.delete(created.id);
+    this.sessionMutations.set(created.id, created);
+    this.hydratedBySession.set(created.id, { messages: [], runs: [], actions: [] });
+    this.hydratedSessionIds.add(created.id);
+    if (this.selectionEpoch === selectionEpochAtStart) {
+      this.selectionEpoch += 1;
+      this.explicitDraft = false;
+      this.draftProjectId = '';
+      this.draftWorkspaceTarget = { ...DEFAULT_DRAFT_TARGET };
+      this.draftThinkingLevel = '';
+      this.activeSessionId = created.id;
+      this.sessionLoading = false;
+    }
+    this.emit();
+    if (!wantWorktree && this.hasWorkspaceModule()) {
+      void this.workspace.refreshSessionWorkspace(created.id);
+    }
+    return this.cachedSnapshot.sessions.find((s) => s.id === created.id) ?? null;
   };
 
   private async patchSessionWithRetry(
@@ -1190,6 +1461,7 @@ export class WorkbenchController {
       this.selectionEpoch += 1;
       this.explicitDraft = false;
       this.draftProjectId = '';
+      this.draftWorkspaceTarget = { ...DEFAULT_DRAFT_TARGET };
       this.activeSessionId = forked.id;
       this.sessionLoading = true;
       this.emit();

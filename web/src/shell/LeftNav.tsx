@@ -11,7 +11,6 @@ import {
   AlertTriangle,
   Archive,
   ChevronRight,
-  FolderPlus,
   MoreHorizontal,
   Pencil,
   Plus,
@@ -19,6 +18,7 @@ import {
   Trash2,
 } from 'lucide-react';
 import { useWorkbench, type Session } from '../types/eri';
+import { NewProjectDialog } from './NewProjectDialog';
 
 export interface LeftNavProps {
   collapsedProjects?: Record<string, boolean>;
@@ -91,6 +91,7 @@ export function LeftNav({
     selectSession,
     startDraftSession,
     createProject,
+    createProjectWithWorkspace,
     renameProject,
     deleteProject,
     createSession,
@@ -105,8 +106,7 @@ export function LeftNav({
 
   const [localCollapsed, setLocalCollapsed] = useState<Record<string, boolean>>({});
   const [localAnimated, setLocalAnimated] = useState<Record<string, boolean>>({});
-  const [creatingProject, setCreatingProject] = useState(false);
-  const [newProjectName, setNewProjectName] = useState('');
+  const [newProjectOpen, setNewProjectOpen] = useState(false);
   const [renamingProjectId, setRenamingProjectId] = useState<string | null>(null);
   const [renameProjectDraft, setRenameProjectDraft] = useState('');
   const [renamingSessionId, setRenamingSessionId] = useState<string | null>(null);
@@ -148,23 +148,6 @@ export function LeftNav({
     void createSession({ projectId: projectId || undefined }).finally(() => {
       setBusyAction(false);
     });
-  };
-
-  const handleCreateProjectSubmit = async () => {
-    const trimmed = newProjectName.trim();
-    if (!trimmed || !createProject || busyAction) {
-      setCreatingProject(false);
-      setNewProjectName('');
-      return;
-    }
-    setBusyAction(true);
-    try {
-      await createProject(trimmed);
-      setCreatingProject(false);
-      setNewProjectName('');
-    } finally {
-      setBusyAction(false);
-    }
   };
 
   const handleRenameProjectSubmit = async (projectId: string) => {
@@ -349,28 +332,16 @@ export function LeftNav({
       </div>
 
       {/* 1px border + px-[9px] aligns the icon at x=22px and label at x=44px */}
-      <div className="flex items-center gap-1.5 px-[12px] pb-[12px]">
+      <div className="px-[12px] pb-[12px]">
         <button
           type="button"
           onClick={() => handleStartDraftSession('')}
-          className="eri-pressable eri-btn-new-chat flex h-8 flex-1 min-w-0 items-center gap-[8px] rounded-lg px-[9px] text-[13px] font-medium"
+          data-testid="left-nav-new-session-btn"
+          className="eri-pressable eri-btn-new-chat flex h-8 w-full min-w-0 items-center gap-[8px] rounded-lg px-[9px] text-[13px] font-medium"
         >
           <Plus size={14} className="shrink-0" style={{ color: 'var(--text-secondary)' }} />
           <span className="truncate leading-none">新建会话</span>
         </button>
-
-        {!isOverlay && createProject && (
-          <button
-            type="button"
-            onClick={() => setCreatingProject(true)}
-            className="eri-pressable-icon inline-flex h-8 w-8 shrink-0 items-center justify-center rounded-lg hover:bg-[var(--bg-hover)]"
-            style={{ color: 'var(--text-muted)' }}
-            title="新建项目"
-            aria-label="新建项目"
-          >
-            <FolderPlus size={14} />
-          </button>
-        )}
       </div>
 
       <div
@@ -380,25 +351,32 @@ export function LeftNav({
             scrollTopRef.current = e.currentTarget.scrollTop;
           }
         }}
-        className="flex-1 overflow-y-auto px-[12px] py-1 space-y-3.5"
+        className="flex-1 overflow-y-auto px-[12px] py-1 space-y-3"
       >
-        {!isOverlay && creatingProject && (
-          <InlineRenameInput
-            value={newProjectName}
-            onChange={setNewProjectName}
-            onCommit={() => void handleCreateProjectSubmit()}
-            onCancel={() => {
-              setCreatingProject(false);
-              setNewProjectName('');
-            }}
-            ariaLabel="新项目名称"
-            placeholder="输入项目名称，回车创建..."
-            wrapperClassName="px-[2px] pb-1"
-            inputClassName="rounded-lg px-2.5 py-1.5 text-[12.5px]"
-          />
-        )}
+        <div className="space-y-1.5">
+          <div className="flex items-center justify-between pl-[10px] pr-[4px]">
+            <span
+              className="text-[12px] font-medium tracking-[0.01em]"
+              style={{ color: 'var(--text-muted)' }}
+            >
+              项目
+            </span>
+            {!isOverlay && (createProjectWithWorkspace || createProject) && (
+              <button
+                type="button"
+                onClick={() => setNewProjectOpen(true)}
+                className="eri-pressable-icon inline-flex h-6 w-6 items-center justify-center rounded-md hover:bg-[var(--bg-hover)]"
+                style={{ color: 'var(--text-muted)' }}
+                title="新建项目"
+                aria-label="新建项目"
+                data-testid="left-nav-new-project-btn"
+              >
+                <Plus size={14} />
+              </button>
+            )}
+          </div>
 
-        {projects.map((project) => {
+          {projects.map((project) => {
           const isCollapsed = !!collapsedProjects[project.id];
           const projectSessions = sessions.filter((s) => s.projectId === project.id);
           const isRenaming = !isOverlay && renamingProjectId === project.id;
@@ -547,6 +525,13 @@ export function LeftNav({
           );
         })}
 
+        {projects.length === 0 && (
+            <div className="px-[10px] py-1 text-[12px]" style={{ color: 'var(--text-muted)' }}>
+              暂无项目
+            </div>
+          )}
+        </div>
+
         {unassignedSessions.length > 0 && (
           <div className="space-y-0.5">
             <div className="group relative flex items-center rounded-md hover:bg-[var(--bg-hover)]">
@@ -600,11 +585,6 @@ export function LeftNav({
           </div>
         )}
 
-        {projects.length === 0 && unassignedSessions.length === 0 && !creatingProject && (
-          <div className="px-[10px] py-1 text-[12.5px]" style={{ color: 'var(--text-muted)' }}>
-            暂无会话
-          </div>
-        )}
       </div>
 
       <div className="px-[12px] py-[10px] eri-hairline-t flex items-center">
@@ -618,6 +598,10 @@ export function LeftNav({
           <span className="leading-none">工作台设置</span>
         </button>
       </div>
+
+      {!isOverlay && (
+        <NewProjectDialog open={newProjectOpen} onOpenChange={setNewProjectOpen} />
+      )}
     </aside>
   );
 }

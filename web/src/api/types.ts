@@ -409,3 +409,53 @@ export interface WorkspaceFileContentQuery {
 export interface ProjectWorkspaceFileContentQuery extends WorkspaceFileContentQuery {
   session_id?: string;
 }
+
+export type HostDirShortcutKind =
+  | 'home'
+  | 'desktop'
+  | 'documents'
+  | 'downloads'
+  | 'recent_parent';
+
+export interface HostDirShortcut {
+  label: string;
+  path: string;
+  kind: HostDirShortcutKind;
+}
+
+export interface HostDirEntry {
+  name: string;
+  path: string;
+  is_git_repo: boolean;
+  is_symlink: boolean;
+  hidden: boolean;
+}
+
+export interface HostDirsResponse {
+  path: string;
+  parent_path: string;
+  home_path: string;
+  is_git_repo: boolean;
+  shortcuts: HostDirShortcut[];
+  entries: HostDirEntry[];
+  truncated: boolean;
+}
+
+export interface HostDirsQuery {
+  path?: string;
+  show_hidden?: boolean;
+  prefix?: string;
+  limit?: number;
+}
+
+export interface CreateHostDirInput {
+  parent_path: string;
+  name: string;
+}
+
+export interface CreateHostDirResponse {
+  name: string;
+  path: string;
+  parent_path: string;
+  is_git_repo: boolean;
+}

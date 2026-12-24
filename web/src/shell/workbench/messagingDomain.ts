@@ -29,6 +29,11 @@ export interface MessagingHost {
     modelId?: string;
     thinkingLevel?: DTO.ThinkingLevel | '';
   }) => Promise<Session | null>;
+  prepareDraftSession?: (options: {
+    title?: string;
+    modelId?: string;
+    thinkingLevel?: DTO.ThinkingLevel | '';
+  }) => Promise<Session | null>;
   patchSessionWithRetry: (
     sessionId: string,
     patch: Omit<DTO.SessionPatch, 'version'>
@@ -68,6 +73,7 @@ function deriveInitialTitle(text: string): string {
 export class MessagingDomain {
   private trackedSteers = new Map<string, QueuedSteer[]>();
   private pendingRetrySubmission = new Map<string, PendingRetrySubmission>();
+  private draftDispatchInFlight = false;
 
   constructor(private readonly host: MessagingHost) {}
 
@@ -248,14 +254,25 @@ export class MessagingDomain {
 
     let sid = this.host.getActiveSessionId();
     if (!sid) {
-      const created = await this.host.createSession({
-        projectId: this.host.getDraftProjectId() || undefined,
-        title: deriveInitialTitle(trimmed),
-        modelId: this.host.getDraftModelId() || this.host.getModels()[0]?.id || undefined,
-        thinkingLevel: this.host.getDraftThinkingLevel() || undefined,
-      });
-      if (!created) return false;
-      sid = created.id;
+      if (this.draftDispatchInFlight) return false;
+      this.draftDispatchInFlight = true;
+      try {
+        const draftOptions = {
+          title: deriveInitialTitle(trimmed),
+          modelId: this.host.getDraftModelId() || this.host.getModels()[0]?.id || undefined,
+          thinkingLevel: this.host.getDraftThinkingLevel() || undefined,
+        };
+        const created = this.host.prepareDraftSession
+          ? await this.host.prepareDraftSession(draftOptions)
+          : await this.host.createSession({
+              projectId: this.host.getDraftProjectId() || undefined,
+              ...draftOptions,
+            });
+        if (!created) return false;
+        sid = created.id;
+      } finally {
+        this.draftDispatchInFlight = false;
+      }
     } else {
       // Persist fallback model onto blank sessions created before any model existed.
       const existing = this.host.getMergedSessions().get(sid);

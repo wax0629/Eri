@@ -31,12 +31,14 @@ import {
   hasSelectableThinkingLevels,
   type ThinkingCapability,
 } from '../workbench/thinking';
+import { DraftWorkspaceBar } from './DraftWorkspaceBar';
 
 export function ComposerBar({ isDocked = false }: { isDocked?: boolean }) {
   const {
     models,
     groupedModels,
     activeSession,
+    activeMessages,
     setSessionModel,
     setSessionThinkingLevel,
     setSessionModelAndThinking,
@@ -184,6 +186,7 @@ export function ComposerBar({ isDocked = false }: { isDocked?: boolean }) {
 
   const showAbortButton = isRunActive && !hasDraft;
   const showCronPauseBanner = isInboxPaused;
+  const showDraftContextBar = !activeSession.id && activeMessages.length === 0 && !isRunActive;
 
   const favorites = groupedModels?.favorites ?? [];
   const providerGroups = (groupedModels?.providers ?? []).filter(
@@ -464,6 +467,9 @@ export function ComposerBar({ isDocked = false }: { isDocked?: boolean }) {
             </button>
           </div>
         )}
+
+        {/* 初始空聊天页输入框上方轻量上下文选择条 */}
+        {showDraftContextBar && <DraftWorkspaceBar />}
 
         {/* 紧凑单层建筑感输入框：文本左起点 (14px) 与底栏模型文字左起点 (6px + 8px = 14px) 精准对齐 */}
         <div

@@ -28,6 +28,12 @@ export interface WorkspaceHost {
   notify: (message: string) => void;
 }
 
+function normalizeDirPath(p: string): string {
+  const normalized = p.trim().replace(/\\/g, '/');
+  if (normalized.length > 1) return normalized.replace(/\/+$/, '');
+  return normalized;
+}
+
 export class WorkspaceDomain {
   private projectWorkspaces = new Map<string, DTO.WorkspaceStatus>();
   private sessionWorkspaces = new Map<string, DTO.WorkspaceStatus>();
@@ -61,6 +67,24 @@ export class WorkspaceDomain {
 
   setProjectWorkspace(projectId: string, status: DTO.WorkspaceStatus): void {
     this.projectWorkspaces.set(projectId, status);
+  }
+
+  recordProjectWorkspaceBound(projectId: string, status: DTO.WorkspaceStatus): void {
+    this.workspaceMutationEpoch += 1;
+    this.bumpProjectWorkspaceReqSeq(projectId);
+    this.projectWorkspaces.set(projectId, status);
+    this.workspaceRevision += 1;
+  }
+
+  findProjectIdByRootPath(rootPath: string): string | null {
+    const target = normalizeDirPath(rootPath);
+    if (!target) return null;
+    for (const [projectId, status] of this.projectWorkspaces.entries()) {
+      if (status.bound && status.root_path && normalizeDirPath(status.root_path) === target) {
+        return projectId;
+      }
+    }
+    return null;
   }
 
   deleteProjectWorkspace(projectId: string): void {
