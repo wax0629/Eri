@@ -333,13 +333,15 @@ function createIdempotentReaper(releaseFlag: string, exitedFlag: string, pidFile
 
 export async function createUnknownActionFixture(
   onCleanup: RegisterCleanup,
-  prefixTurn?: { userText: string; assistantText: string }
+  prefixTurn?: { userText: string; assistantText: string },
+  followUpSteps?: ScriptStep[]
 ) {
   const waitScript = `const fs=require('fs');fs.writeFileSync('child.pid',String(process.pid));fs.writeFileSync('started.flag','1');const t=setInterval(()=>{if(fs.existsSync('release.flag')){clearInterval(t);fs.writeFileSync('exited.flag','1');process.exit(0);}},50);setTimeout(()=>process.exit(0),30000);`;
   const cmd = `node -e "${waitScript}"`;
   const steps: ScriptStep[] = [
     ...(prefixTurn ? [{ text: prefixTurn.assistantText }] : []),
     { toolCalls: [{ id: 'call_crash_1', name: 'bash', args: { command: cmd, foreground_timeout_ms: 25_000, timeout_ms: 30_000 } }] },
+    ...(followUpSteps ?? []),
   ];
   const llm = await startMockLLM(steps, onCleanup);
   const home = createIsolatedHome(llm.url, onCleanup);
@@ -372,6 +374,6 @@ export async function createUnknownActionFixture(
   if (recovered.length !== 1 || recovered[0].id !== actionId || recovered[0].state !== 'UNKNOWN') {
     throw new Error(`expected 1 UNKNOWN action after restart, got ${JSON.stringify(recovered)}`);
   }
-  llm.assertDrained();
-  return { server: srv2, sessionId, runId, actionId };
+  if (!followUpSteps?.length) llm.assertDrained();
+  return { server: srv2, sessionId, runId, actionId, llm };
 }

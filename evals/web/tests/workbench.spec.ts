@@ -259,8 +259,7 @@ test.describe('Eri Web 1440x900 Black-Box Evals (#192)', () => {
     assertClean(m);
   });
 
-  test('[target:192-3] W4: multi-step tool run renders ordered tools and 1 Eri header above first tool', async ({ page, onCleanup }) => {
-    test.skip(!isTargetEnabled(['192', '192-3', '192-4a', '192-4b']), 'target:192-3 not enabled (set ERI_EVAL_TARGET=192 or 192-3)');
+  test('[required] W4: multi-step tool run renders ordered tools and 1 Eri header above first tool', async ({ page, onCleanup }) => {
     const { server, home, llm } = await startEvalServer(onCleanup, [
       { toolCalls: [{ id: 'call_bash_1', name: 'bash', args: { command: 'echo step-one-done' } }] },
       { toolCalls: [{ id: 'call_read_2', name: 'read', args: { path: 'sample.txt' } }] },
@@ -325,8 +324,7 @@ test.describe('Eri Web 1440x900 Black-Box Evals (#192)', () => {
     assertClean(m);
   });
 
-  test('[target:192-3] W5: synthetic length_continue renders as collapsed note, never right-aligned user bubble', async ({ page, onCleanup }) => {
-    test.skip(!isTargetEnabled(['192', '192-3', '192-4a', '192-4b']), 'target:192-3 not enabled (set ERI_EVAL_TARGET=192 or 192-3)');
+  test('[required] W5: synthetic length_continue renders as collapsed note, never right-aligned user bubble', async ({ page, onCleanup }) => {
     const { server, llm } = await startEvalServer(onCleanup, [
       { text: 'Normal first answer.' },
       { text: 'First truncated part...', finishReason: 'length' },
@@ -428,8 +426,7 @@ test.describe('Eri Web 1440x900 Black-Box Evals (#192)', () => {
     assertClean(m);
   });
 
-  test('[target:192-3] W6a: search HTTP 202 anti-bot surfaces real HTTP 202 cause and never displays Web 能力未启用', async ({ page, onCleanup }) => {
-    test.skip(!isTargetEnabled(['192', '192-3', '192-4a', '192-4b']), 'target:192-3 not enabled (set ERI_EVAL_TARGET=192 or 192-3)');
+  test('[required] W6a: search HTTP 202 anti-bot surfaces real HTTP 202 cause and never displays Web 能力未启用', async ({ page, onCleanup }) => {
     const stub = await startStubSearchServer(onCleanup, 202);
     const { server, llm } = await startEvalServer(onCleanup, [
       { toolCalls: [{ id: 'call_search_antibot', name: 'search', args: { query: 'eri antibot challenge check' } }] },
@@ -472,65 +469,49 @@ test.describe('Eri Web 1440x900 Black-Box Evals (#192)', () => {
     assertClean(m);
   });
 
-  test('[target:192-4a] W6b: crash-orphaned UNKNOWN card verifies accept and discard flows with persisted terminal UI', async ({ page, onCleanup }) => {
+  test('[target:192-4a] W6b: crash-orphaned UNKNOWN card stays clean read-only and session resumes follow-up chat without bricking', async ({ page, onCleanup }) => {
     test.skip(!isTargetEnabled(['192', '192-4a', '192-4b']), 'target:192-4a not enabled (set ERI_EVAL_TARGET=192 or 192-4a)');
 
-    const runResolveFlow = async (mode: 'accepted' | 'discarded') => {
-      const fx = await createUnknownActionFixture(onCleanup);
-      const m = await preparePage(page, fx.server.baseURL);
-      await page.goto(fx.server.baseURL, { waitUntil: 'networkidle' });
-      const card = page.locator(`main [data-action-id="${fx.actionId}"][data-action-state="UNKNOWN"]`).first();
-      await expect(card, `UNKNOWN card rendered (${mode})`).toBeVisible();
+    const fx = await createUnknownActionFixture(onCleanup, undefined, [
+      { text: 'Checked workspace after crash: ready to proceed.' },
+    ]);
+    const m = await preparePage(page, fx.server.baseURL);
+    await page.goto(fx.server.baseURL, { waitUntil: 'networkidle' });
+    const card = page.locator(`main [data-action-id="${fx.actionId}"][data-action-state="UNKNOWN"]`).first();
+    await expect(card, 'UNKNOWN interruption card rendered').toBeVisible();
 
-      const acceptBtn = card.locator('button', { hasText: /已核对正常|标记完成|确认正常/ }).first();
-      const discardBtn = card.locator('button', { hasText: /放弃|跳过/ }).first();
-      for (const theme of ['light', 'dark'] as const) {
-        await switchTheme(page, theme);
-        await expect(acceptBtn, `accept button visible (${mode}/${theme})`).toBeVisible();
-        await expect(acceptBtn, `accept button enabled (${mode}/${theme})`).toBeEnabled();
-        await expect(discardBtn, `discard button visible (${mode}/${theme})`).toBeVisible();
-        await expect(discardBtn, `discard button enabled (${mode}/${theme})`).toBeEnabled();
-        const isDistinct = await acceptBtn.evaluate((a, b) => a !== b, await discardBtn.elementHandle());
-        expect(isDistinct, `accept and discard must be two distinct buttons (${mode}/${theme})`).toBe(true);
-      }
+    for (const theme of ['light', 'dark'] as const) {
+      await switchTheme(page, theme);
+      const cardText = await card.innerText();
+      expect(cardText, `no stale Slice 2 placeholder (${theme})`).not.toMatch(/核对接口将在|将在\s*Slice\s*2\s*上线|不伪造本地状态/);
+      await expect(
+        card.locator('button', { hasText: /已核对正常|标记完成|确认正常|放弃并跳过|放弃|跳过/ }),
+        `no manual confirm/discard buttons on UNKNOWN card (${theme})`
+      ).toHaveCount(0);
+    }
 
-      const resolveResp = page.waitForResponse(
-        (res) => res.request().method() === 'POST' && res.url().includes(`/api/actions/${fx.actionId}/resolve`)
-      );
-      await (mode === 'accepted' ? acceptBtn : discardBtn).click();
-      expect((await resolveResp).status()).toBe(200);
-      await expect(page.locator(`[data-action-id="${fx.actionId}"][data-action-state="UNKNOWN"]`)).toHaveCount(0);
+    const composer = page.locator('main textarea').first();
+    await expect(composer, 'composer remains enabled after UNKNOWN crash').toBeVisible();
+    const postResp = page.waitForResponse(
+      (res) => res.request().method() === 'POST' && res.url().includes(`/api/sessions/${fx.sessionId}/messages`)
+    );
+    await composer.fill('请检查刚才中断命令的当前状态');
+    await composer.press('Enter');
+    expect((await postResp).status()).toBe(202);
 
-      const assertTerminalUI = async (stage: string) => {
-        const node = page.locator(`main [data-action-id="${fx.actionId}"]`).first();
-        await expect(node, `resolved action node remains visible (${mode}/${stage})`).toBeVisible();
-        const stateAttr = await node.getAttribute('data-action-state');
-        const text = await node.innerText();
-        expect(stateAttr, `not UNKNOWN (${mode}/${stage})`).not.toBe('UNKNOWN');
-        if (mode === 'accepted') {
-          expect(stateAttr, `accepted must not render BLOCKED (${stage})`).not.toBe('BLOCKED');
-          expect(text, `accepted UI must not claim discarded/blocked (${stage})`).not.toMatch(/放弃|跳过|BLOCKED/);
-        } else {
-          expect(stateAttr, `discarded must not render ACCEPTED (${stage})`).not.toBe('ACCEPTED');
-          expect(
-            stateAttr === 'BLOCKED' || /放弃|跳过|拦截|失败|BLOCKED/.test(text),
-            `discarded UI must reflect blocked/discarded state (${stage}): attr=${stateAttr} text=${text}`
-          ).toBe(true);
-        }
-      };
+    const followUpReply = page.locator('main').getByText('Checked workspace after crash: ready to proceed.');
+    await expect(followUpReply, 'follow-up assistant reply renders cleanly').toBeVisible({ timeout: 15_000 });
+    await expect.poll(
+      async () => (await fx.server.listMessages(fx.sessionId)).some(
+        (msg) => msg.role === 'assistant' && normalizeWs(msgText(msg.content)).includes('Checked workspace after crash: ready to proceed.')
+      ),
+      { message: 'follow-up assistant reply persisted before reload' }
+    ).toBe(true);
+    fx.llm.assertDrained();
 
-      await assertTerminalUI('live');
-      const persisted = await fx.server.listActions(fx.runId);
-      expect(persisted[0].state).toBe(mode === 'accepted' ? 'ACCEPTED' : 'BLOCKED');
-      expect(persisted[0].result_metadata?.resolution_decision).toBe(mode);
-
-      await page.reload({ waitUntil: 'networkidle' });
-      await expect(page.locator(`[data-action-id="${fx.actionId}"][data-action-state="UNKNOWN"]`)).toHaveCount(0);
-      await assertTerminalUI('after reload');
-      assertClean(m);
-    };
-
-    await runResolveFlow('accepted');
-    await runResolveFlow('discarded');
+    await page.reload({ waitUntil: 'networkidle' });
+    await expect(page.locator(`main [data-action-id="${fx.actionId}"][data-action-state="UNKNOWN"]`).first()).toBeVisible();
+    await expect(followUpReply, 'follow-up assistant reply persists after reload').toBeVisible();
+    assertClean(m);
   });
 });
