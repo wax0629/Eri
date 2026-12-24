@@ -12,10 +12,8 @@ import {
 } from '../../types/eri';
 import { TopBar } from '../TopBar';
 import {
-  describeWorktreeCapsule,
-  WorkspaceBindingDialog,
+  describeWorkspaceCapsule,
   WorkspaceHeaderCapsule,
-  WorktreeHeaderCapsule,
 } from '../WorkspaceControls';
 import { WorkbenchController } from './controller';
 import { DEFAULT_SIDEBAR_PREFS, EMPTY_GROUPED_MODELS } from './defaults';
@@ -344,30 +342,29 @@ function WorktreeWorkbenchHarness() {
         availableSidebarCount={0}
         visibleSidebarCount={0}
       />
-      <WorkspaceBindingDialog />
     </WorkbenchProvider>
   );
 }
 
 describe('Managed Git Worktree end-to-end UI flows (Issue #174)', () => {
-  it('hides worktree capsule in non-managed/pure-chat states, creates a managed worktree, and renders compact topbar branch capsule', async () => {
-    // Pure descriptor check: pure chat / scratch / unbound must never occupy extra header space
-    expect(
-      describeWorktreeCapsule({
-        hasWorkspaceModule: true,
-        sessionId: 'ses_scratch',
-        status: {
-          session_id: 'ses_scratch',
-          bound: false,
-          source: 'scratch',
-          root_path: '/tmp/eri/scratch/ses_scratch',
-          dir_ready: false,
-          dedicated: false,
-          blocking_reason: '',
-          binding: null,
-        },
-      }).visible
-    ).toBe(false);
+  it('shows unbound capsule in scratch state, creates a managed worktree, and renders compact topbar dir + branch capsule', async () => {
+    const scratchDesc = describeWorkspaceCapsule({
+      sessionId: 'ses_scratch',
+      hasLiveSession: true,
+      hasProject: false,
+      status: {
+        session_id: 'ses_scratch',
+        bound: false,
+        source: 'scratch',
+        root_path: '/tmp/eri/scratch/ses_scratch',
+        dir_ready: false,
+        dedicated: false,
+        blocking_reason: '',
+        binding: null,
+      },
+    });
+    expect(scratchDesc.label).toBe('无目录');
+    expect(scratchDesc.worktreeState).toBe('none');
 
     const state: MockRepoState = {
       projectRoot: '/Users/dev/demo-repo',
@@ -383,15 +380,13 @@ describe('Managed Git Worktree end-to-end UI flows (Issue #174)', () => {
       await flushMicrotasks(16);
     });
 
-    // Initially on project repo: workspace capsule visible, worktree capsule absent
     const wsCapsule = container.querySelector(
       '[data-testid="workspace-header-capsule"]'
     ) as HTMLButtonElement;
     expect(wsCapsule).toBeTruthy();
     expect(wsCapsule.textContent).toContain('demo-repo');
-    expect(container.querySelector('[data-testid="worktree-header-capsule"]')).toBeNull();
+    expect(wsCapsule.getAttribute('data-worktree-state')).toBe('none');
 
-    // Open dialog from TopBar capsule
     await act(async () => {
       wsCapsule.click();
       await flushMicrotasks(14);
@@ -418,15 +413,17 @@ describe('Managed Git Worktree end-to-end UI flows (Issue #174)', () => {
 
     expect(state.createBodies).toEqual([{ branch: 'feat/fix-calc' }]);
 
-    // TopBar now shows single compact branch capsule without duplicating directory path capsule
-    const wtCapsule = container.querySelector(
-      '[data-testid="worktree-header-capsule"]'
+    const updatedCapsule = container.querySelector(
+      '[data-testid="workspace-header-capsule"]'
     ) as HTMLButtonElement;
-    expect(wtCapsule).toBeTruthy();
-    expect(wtCapsule.textContent).toContain('feat/fix-calc');
-    expect(wtCapsule.getAttribute('data-worktree-state')).toBe('clean');
-    expect(wtCapsule.className).toContain('eri-capsule-neutral');
-    expect(container.querySelector('[data-testid="workspace-header-capsule"]')).toBeNull();
+    expect(updatedCapsule).toBeTruthy();
+    expect(updatedCapsule.textContent).toContain('demo-repo');
+    expect(updatedCapsule.textContent).toContain('feat/fix-calc');
+    expect(updatedCapsule.querySelector('[data-testid="workspace-branch-badge"]')?.textContent).toBe(
+      'feat/fix-calc'
+    );
+    expect(updatedCapsule.getAttribute('data-worktree-state')).toBe('clean');
+    expect(updatedCapsule.className).toContain('eri-capsule-neutral');
   });
 
   it('surfaces clear localized errors for 409 worktree_exists, 422 not_git_repo, and 503 git_unavailable', async () => {
@@ -474,7 +471,9 @@ describe('Managed Git Worktree end-to-end UI flows (Issue #174)', () => {
     state.createError = { status: 503, code: 'git_unavailable', message: 'git unavailable' };
     expect(await submitCreate()).toContain('Git 环境');
 
-    expect(container.querySelector('[data-testid="worktree-header-capsule"]')).toBeNull();
+    expect(
+      container.querySelector('[data-testid="workspace-header-capsule"]')?.getAttribute('data-worktree-state')
+    ).toBe('none');
   });
 
   it('requires explicit second confirmation with ?force=true when DELETE returns 409 worktree_dirty', async () => {
@@ -497,9 +496,8 @@ describe('Managed Git Worktree end-to-end UI flows (Issue #174)', () => {
       await flushMicrotasks(18);
     });
 
-    // TopBar shows dirty branch capsule
     const wtCapsule = container.querySelector(
-      '[data-testid="worktree-header-capsule"]'
+      '[data-testid="workspace-header-capsule"]'
     ) as HTMLButtonElement;
     expect(wtCapsule).toBeTruthy();
     expect(wtCapsule.textContent).toContain('feat/dirty-wt');
@@ -576,10 +574,9 @@ describe('Managed Git Worktree end-to-end UI flows (Issue #174)', () => {
     ]);
     expect(state.worktree).toBeNull();
 
-    // TopBar cleanly returns to project directory capsule
-    expect(container.querySelector('[data-testid="worktree-header-capsule"]')).toBeNull();
     const restoredWsCapsule = container.querySelector('[data-testid="workspace-header-capsule"]');
     expect(restoredWsCapsule?.textContent).toContain('demo-repo');
+    expect(restoredWsCapsule?.getAttribute('data-worktree-state')).toBe('none');
   });
 
   it('shows restrained warning for dedicated_workspace_missing without falling back to main repo and allows prune-unbind', async () => {
@@ -602,9 +599,8 @@ describe('Managed Git Worktree end-to-end UI flows (Issue #174)', () => {
       await flushMicrotasks(16);
     });
 
-    // TopBar shows restrained warning capsule and NEVER falls back to project repo label
     const wtCapsule = container.querySelector(
-      '[data-testid="worktree-header-capsule"]'
+      '[data-testid="workspace-header-capsule"]'
     ) as HTMLButtonElement;
     expect(wtCapsule).toBeTruthy();
     expect(wtCapsule.textContent).toContain('Worktree 缺失');
@@ -633,10 +629,101 @@ describe('Managed Git Worktree end-to-end UI flows (Issue #174)', () => {
     });
 
     expect(state.deleteCalls).toEqual([{ url: '/api/sessions/ses_1/worktree', force: false }]);
-    expect(container.querySelector('[data-testid="worktree-header-capsule"]')).toBeNull();
-    expect(
-      container.querySelector('[data-testid="workspace-header-capsule"]')?.textContent
-    ).toContain('demo-repo');
+    const restored = container.querySelector('[data-testid="workspace-header-capsule"]');
+    expect(restored?.textContent).toContain('demo-repo');
+    expect(restored?.getAttribute('data-worktree-state')).toBe('none');
+    expect(document.activeElement).not.toBe(document.body);
+  });
+
+  it('falls back to manual missing recovery form when worktree prune returns 422 worktree_not_managed', async () => {
+    const instanceId = `eb_wt_not_managed_${++instanceCounter}`;
+    const state: MockRepoState = {
+      projectRoot: '/Users/dev/demo-repo',
+      worktree: {
+        path: '/Users/dev/custom/worktrees/ses_1/manual-dir',
+        branch: 'manual',
+        dirty: false,
+        missing: true,
+      },
+      createError: null,
+      deleteCalls: [],
+      createBodies: [],
+    };
+    const baseFetch = installWorktreeBackendMock(state, instanceId);
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = new URL(String(input), 'http://127.0.0.1:8080');
+        const method = (init?.method ?? 'GET').toUpperCase();
+        if (url.pathname === '/api/sessions/ses_1/worktree' && method === 'DELETE') {
+          return jsonResponse(
+            { error: { code: 'worktree_not_managed', message: 'not a managed worktree' } },
+            { status: 422, instanceId, seq: 3 }
+          );
+        }
+        return baseFetch(input, init);
+      })
+    );
+
+    await act(async () => {
+      root.render(<WorktreeWorkbenchHarness />);
+      await flushMicrotasks(16);
+    });
+
+    const capsule = container.querySelector('[data-testid="workspace-header-capsule"]') as HTMLButtonElement;
+    await act(async () => {
+      capsule.click();
+      await flushMicrotasks(14);
+    });
+
+    const pruneBtn = document.body.querySelector(
+      '[data-testid="worktree-prune-remove-btn"]'
+    ) as HTMLButtonElement;
+    expect(pruneBtn).toBeTruthy();
+
+    await act(async () => {
+      pruneBtn.click();
+      await flushMicrotasks(14);
+    });
+
+    expect(document.body.querySelector('[data-testid="worktree-missing-section"]')).toBeNull();
+    expect(document.body.querySelector('#eri-workspace-root-path')).toBeTruthy();
+    expect(document.body.textContent).toContain('解绑专用目录');
+  });
+
+  it('never borrows a rebound project repo name for a managed worktree whose origin repo_root is unknown', () => {
+    const desc = describeWorkspaceCapsule({
+      sessionId: 'ses_rebound',
+      hasProject: true,
+      status: {
+        session_id: 'ses_rebound',
+        bound: true,
+        source: 'session',
+        root_path: '/tmp/eri/worktrees/ses_rebound/feat-demo',
+        dir_ready: true,
+        dedicated: true,
+        blocking_reason: '',
+        binding: null,
+      },
+      gitStatus: {
+        session_id: 'ses_rebound',
+        is_git_repo: true,
+        root_path: '/tmp/eri/worktrees/ses_rebound/feat-demo',
+        repo_root: '/tmp/eri/worktrees/ses_rebound/feat-demo',
+        branch: 'feat/demo',
+        head_sha: 'abc1234',
+        detached: false,
+        is_worktree: true,
+        managed_worktree: true,
+        ahead: 0,
+        behind: 0,
+        clean: true,
+        entries: [],
+      },
+    });
+    expect(desc.label).toBe('feat/demo');
+    expect(desc.branchBadge).toBeUndefined();
+    expect(desc.tooltip).toContain('/tmp/eri/worktrees/ses_rebound/feat-demo');
   });
 
   it('refreshes worktree dirty indicator after ACCEPTED bash action SSE (#185 integration)', async () => {
@@ -661,13 +748,12 @@ describe('Managed Git Worktree end-to-end UI flows (Issue #174)', () => {
     });
 
     const wtCapsule = container.querySelector(
-      '[data-testid="worktree-header-capsule"]'
+      '[data-testid="workspace-header-capsule"]'
     ) as HTMLButtonElement;
     expect(wtCapsule).toBeTruthy();
     expect(wtCapsule.getAttribute('data-worktree-state')).toBe('clean');
     expect(wtCapsule.querySelector('[data-testid="worktree-dirty-dot"]')).toBeNull();
 
-    // Simulate bash tool modifying files in the managed worktree
     state.worktree!.dirty = true;
     const es = FakeEventSource.instances[FakeEventSource.instances.length - 1];
     expect(es).toBeTruthy();
@@ -695,7 +781,7 @@ describe('Managed Git Worktree end-to-end UI flows (Issue #174)', () => {
     });
 
     const updatedCapsule = container.querySelector(
-      '[data-testid="worktree-header-capsule"]'
+      '[data-testid="workspace-header-capsule"]'
     ) as HTMLButtonElement;
     expect(updatedCapsule.getAttribute('data-worktree-state')).toBe('dirty');
     expect(updatedCapsule.querySelector('[data-testid="worktree-dirty-dot"]')).toBeTruthy();
@@ -887,15 +973,12 @@ describe('Managed Git Worktree end-to-end UI flows (Issue #174)', () => {
     function Bridge() {
       ctxRef.current = useWorkbench();
       return (
-        <>
-          <TopBar
-            leftCollapsed={false}
-            onToggleLeft={vi.fn()}
-            availableSidebarCount={0}
-            visibleSidebarCount={0}
-          />
-          <WorkspaceBindingDialog />
-        </>
+        <TopBar
+          leftCollapsed={false}
+          onToggleLeft={vi.fn()}
+          availableSidebarCount={0}
+          visibleSidebarCount={0}
+        />
       );
     }
 
@@ -1062,16 +1145,15 @@ describe('Managed Git Worktree end-to-end UI flows (Issue #174)', () => {
       root.render(
         <WorkbenchStateContext.Provider value={ctx}>
           <WorkspaceHeaderCapsule />
-          <WorktreeHeaderCapsule />
         </WorkbenchStateContext.Provider>
       );
       await flushMicrotasks(8);
     });
 
-    expect(container.querySelector('[data-testid="workspace-header-capsule"]')).toBeNull();
-    const wtCapsule = container.querySelector('[data-testid="worktree-header-capsule"]');
-    expect(wtCapsule).toBeTruthy();
-    expect(wtCapsule?.textContent).toContain('feat/ctx');
+    const capsule = container.querySelector('[data-testid="workspace-header-capsule"]');
+    expect(capsule).toBeTruthy();
+    expect(capsule?.textContent).toContain('feat/ctx');
+    expect(capsule?.getAttribute('data-worktree-state')).toBe('clean');
     expect(fetchSpy).not.toHaveBeenCalled();
   });
 
@@ -1213,8 +1295,6 @@ describe('Managed Git Worktree end-to-end UI flows (Issue #174)', () => {
       root.render(
         <WorkbenchStateContext.Provider value={ctx}>
           <WorkspaceHeaderCapsule />
-          <WorktreeHeaderCapsule />
-          <WorkspaceBindingDialog />
         </WorkbenchStateContext.Provider>
       );
       await flushMicrotasks(12);
@@ -1224,9 +1304,9 @@ describe('Managed Git Worktree end-to-end UI flows (Issue #174)', () => {
       '/api/sessions/ses_switch/git/status',
       expect.anything()
     );
-    expect(container.querySelector('[data-testid="worktree-header-capsule"]')).toBeNull();
     const wsCapsule = container.querySelector('[data-testid="workspace-header-capsule"]');
     expect(wsCapsule).toBeTruthy();
+    expect(wsCapsule?.getAttribute('data-worktree-state')).toBe('none');
     expect(wsCapsule?.textContent).not.toContain('feat/old');
     expect(document.body.querySelector('[data-testid="worktree-remove-btn"]')).toBeNull();
   });

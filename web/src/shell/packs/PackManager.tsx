@@ -1,201 +1,19 @@
 import { useMemo } from 'react';
 import * as Popover from '@radix-ui/react-popover';
-import * as Switch from '@radix-ui/react-switch';
 import {
   ArrowLeft,
   ArrowRight,
-  Blocks,
   Eye,
   EyeOff,
   PanelRightClose,
+  PanelRightOpen,
   SlidersHorizontal,
 } from 'lucide-react';
-import { isPackReady } from '../../modules/packAvailability';
-import { useWorkbench, type PackId } from '../../types/eri';
-
-const CANONICAL_PACK_TITLES: Record<PackId, string> = {
-  coding: 'Coding Pack',
-  inspector: 'Inspector Pack',
-  automation: 'Automation Pack',
-};
+import { useWorkbench } from '../../types/eri';
 
 const CANONICAL_VIEW_TITLES: Record<string, string> = {
   files: 'Files',
-  trace: 'Trace',
-  context: 'Context',
-  inbox: 'Inbox',
 };
-
-export function PackManagerPopover() {
-  const {
-    theme,
-    packs,
-    runtimeCapabilities,
-    enabledPacks,
-    togglePack,
-    applyPackPreset,
-    openSettings,
-  } = useWorkbench();
-
-  const modules = runtimeCapabilities?.modules;
-  const canEnableAll = packs.every((pack) => isPackReady(pack, modules));
-  const unavailable = modules ? '后端模块未装载' : '尚未确认后端能力';
-
-  const currentPreset = useMemo(() => {
-    const c = enabledPacks.coding;
-    const i = enabledPacks.inspector;
-    const a = enabledPacks.automation;
-    if (!c && !i && !a) return 'minimal_core';
-    if (c && i && a) return 'developer_workbench';
-    return null;
-  }, [enabledPacks]);
-
-  return (
-    <Popover.Root>
-      <Popover.Trigger asChild>
-        <button
-          type="button"
-          className="eri-pressable inline-flex h-7 items-center gap-1.5 rounded-md px-2.5 text-[13px] hover:bg-[var(--bg-hover)]"
-          style={{ color: 'var(--text-secondary)' }}
-          aria-label="扩展 Packs 管理"
-        >
-          <Blocks size={14} />
-          <span>扩展 Packs</span>
-        </button>
-      </Popover.Trigger>
-
-      <Popover.Portal>
-        <Popover.Content
-          align="end"
-          sideOffset={8}
-          collisionPadding={14}
-          className="eri-popover-surface w-[364px] max-w-[92vw] max-h-[82vh] overflow-y-auto focus:outline-none"
-        >
-          {/* 标题与场景预设 */}
-          <div className="px-4 pt-3.5 pb-3 eri-hairline-b space-y-3">
-            <div>
-              <div
-                className="text-[13.5px] font-medium"
-                style={{ color: 'var(--text-primary)' }}
-              >
-                扩展 Packs
-              </div>
-              <p
-                className="mt-0.5 text-[12px]"
-                style={{ color: 'var(--text-muted)' }}
-              >
-                各 Pack 独立自包含（零跨包依赖），关闭后对应 Slot 一并收起。
-              </p>
-            </div>
-
-            <div
-              className="grid grid-cols-2 gap-1 rounded-lg p-1"
-              style={{ backgroundColor: 'var(--bg-subtle)' }}
-            >
-              <button
-                type="button"
-                data-active={currentPreset === 'minimal_core'}
-                onClick={() => applyPackPreset('minimal_core')}
-                className="eri-pressable eri-segment-btn rounded-md px-2.5 py-1.5 text-[12.5px] font-medium"
-              >
-                极简 Core 纯对话
-              </button>
-
-              <button
-                type="button"
-                disabled={!canEnableAll}
-                title={canEnableAll ? undefined : unavailable}
-                data-active={currentPreset === 'developer_workbench'}
-                onClick={() => applyPackPreset('developer_workbench')}
-                className="disabled:opacity-50 disabled:cursor-not-allowed eri-pressable eri-segment-btn rounded-md px-2.5 py-1.5 text-[12.5px] font-medium"
-              >
-                研发工作台
-              </button>
-            </div>
-          </div>
-
-          {/* 扁平分隔的独立 Pack 列表（零嵌套卡片） */}
-          <div className="divide-y" style={{ borderColor: 'var(--border-subtle)' }}>
-            {packs.map((pack) => {
-              const ready = isPackReady(pack, modules);
-              const isEnabled = ready && Boolean(enabledPacks[pack.id]);
-              const displayTitle = CANONICAL_PACK_TITLES[pack.id] ?? pack.name;
-
-              return (
-                <div
-                  key={pack.id}
-                  className="flex items-start justify-between gap-3.5 px-4 py-3"
-                >
-                  <div className="min-w-0 space-y-0.5">
-                    <div className="flex items-center gap-2">
-                      <span
-                        className="text-[13.5px] font-medium"
-                        style={{
-                          color: isEnabled ? 'var(--text-primary)' : 'var(--text-secondary)',
-                        }}
-                      >
-                        {displayTitle}
-                      </span>
-                      {!ready && (
-                        <span className="text-[11px]" style={{ color: 'var(--text-muted)' }}>
-                          {unavailable}
-                        </span>
-                      )}
-                      {isEnabled && pack.id === 'automation' && (
-                        <button
-                          type="button"
-                          onClick={() => openSettings('automation-timers')}
-                          className="eri-text-action-accent text-[11.5px]"
-                        >
-                          设置
-                        </button>
-                      )}
-                    </div>
-                    <p
-                      className="text-[12px] leading-relaxed"
-                      style={{ color: 'var(--text-muted)' }}
-                    >
-                      {pack.tagline}
-                    </p>
-                  </div>
-
-                  <Switch.Root
-                    disabled={!ready}
-                    checked={isEnabled}
-                    onCheckedChange={(checked) => togglePack(pack.id, checked)}
-                    aria-label={`切换 ${displayTitle}`}
-                    className="disabled:opacity-50 disabled:cursor-not-allowed eri-switch-root relative mt-0.5 h-5 w-9 shrink-0 rounded-full"
-                    style={{
-                      backgroundColor: isEnabled
-                        ? 'var(--btn-primary-bg)'
-                        : 'var(--bg-subtle)',
-                      border: `1px solid ${
-                        isEnabled ? 'var(--btn-primary-bg)' : 'var(--border-default)'
-                      }`,
-                    }}
-                  >
-                    <Switch.Thumb
-                      className="eri-switch-thumb block h-3.5 w-3.5 rounded-full"
-                      style={{
-                        backgroundColor: isEnabled
-                          ? 'var(--btn-primary-text)'
-                          : theme === 'dark'
-                          ? 'var(--text-secondary)'
-                          : '#FFFFFF',
-                        boxShadow: '0 1px 2px rgba(15, 23, 42, 0.2)',
-                        transform: isEnabled ? 'translateX(17px)' : 'translateX(2px)',
-                      }}
-                    />
-                  </Switch.Root>
-                </div>
-              );
-            })}
-          </div>
-        </Popover.Content>
-      </Popover.Portal>
-    </Popover.Root>
-  );
-}
 
 export function SidebarViewControls() {
   const {
@@ -234,6 +52,38 @@ export function SidebarViewControls() {
     setRightSidebarCollapsed(false);
   };
 
+  if (activePackPrefs.length <= 1) {
+    if (renderedInTopBar) {
+      const onlyPref = activePackPrefs[0];
+      const title = onlyPref ? (CANONICAL_VIEW_TITLES[onlyPref.viewId] ?? onlyPref.title) : '侧栏';
+      return (
+        <button
+          type="button"
+          onClick={handleShowAll}
+          className="eri-pressable inline-flex h-7 items-center gap-1.5 rounded-md px-2.5 text-[12.5px] hover:bg-[var(--bg-hover)]"
+          style={{ color: 'var(--text-secondary)' }}
+          title={`展开 ${title}`}
+        >
+          <PanelRightOpen size={14} />
+          <span className="leading-none">{title}</span>
+        </button>
+      );
+    }
+
+    return (
+      <button
+        type="button"
+        onClick={() => setRightSidebarCollapsed(true)}
+        className="eri-pressable-icon inline-flex h-7 w-7 items-center justify-center rounded-md hover:bg-[var(--bg-hover)]"
+        style={{ color: 'var(--text-muted)' }}
+        title="收起右侧面板"
+        aria-label="收起右侧面板"
+      >
+        <PanelRightClose size={14} />
+      </button>
+    );
+  }
+
   return (
     <div className="inline-flex items-center gap-0.5">
       <Popover.Root>
@@ -246,7 +96,7 @@ export function SidebarViewControls() {
               title="Views 显示与排序"
             >
               <EyeOff size={14} />
-              <span>Views</span>
+              <span className="leading-none">Views</span>
             </button>
           ) : (
             <button
@@ -313,10 +163,7 @@ export function SidebarViewControls() {
                         {viewTitle}
                       </span>
                       {!packActive && (
-                        <span
-                          className="text-[11px]"
-                          style={{ color: 'var(--text-muted)' }}
-                        >
+                        <span className="text-[11px]" style={{ color: 'var(--text-muted)' }}>
                           Pack 已关
                         </span>
                       )}
@@ -357,7 +204,7 @@ export function SidebarViewControls() {
                         title={pref.visible ? `隐藏 ${viewTitle}` : `显示 ${viewTitle}`}
                         aria-label={pref.visible ? `隐藏 ${viewTitle}` : `显示 ${viewTitle}`}
                       >
-                        {pref.visible ? <Eye size={13} /> : <EyeOff size={13} />}
+                        {pref.visible ? <Eye size={14} /> : <EyeOff size={14} />}
                       </button>
                     </div>
                   </div>
