@@ -171,6 +171,25 @@ func TestBrowseHostDirsCoreBehaviors(t *testing.T) {
 			t.Fatalf("root path/parent = (%q, %q), want (/, empty)", res.Path, res.ParentPath)
 		}
 	})
+
+	t.Run("unix tilde preserves literal backslash in directory name", func(t *testing.T) {
+		if runtime.GOOS == "windows" {
+			t.Skip("backslash is a separator on windows")
+		}
+		bsDir := filepath.Join(home, `foo\bar`)
+		if err := os.Mkdir(bsDir, 0o755); err != nil {
+			t.Fatalf("Mkdir backslash dir: %v", err)
+		}
+		t.Cleanup(func() { _ = os.Remove(bsDir) })
+
+		res, err := env.mgr.BrowseHostDirs(ctx, workspace.BrowseHostDirsRequest{Path: `~/foo\bar`})
+		if err != nil {
+			t.Fatalf("BrowseHostDirs(~/foo\\bar): %v", err)
+		}
+		if res.Path != bsDir {
+			t.Fatalf("path = %q, want %q", res.Path, bsDir)
+		}
+	})
 }
 
 func TestBrowseHostDirsFallbackToCWDWhenHomeUnavailable(t *testing.T) {
@@ -209,12 +228,15 @@ func TestBrowseHostDirsErrors(t *testing.T) {
 		{"relative path", workspace.BrowseHostDirsRequest{Path: "relative/dir"}, workspace.ErrInvalidInput},
 		{"other user tilde", workspace.BrowseHostDirsRequest{Path: "~other/dir"}, workspace.ErrInvalidInput},
 		{"nul in path", workspace.BrowseHostDirsRequest{Path: filepath.Join(home, "bad\x00dir")}, workspace.ErrInvalidInput},
+		{"newline in path", workspace.BrowseHostDirsRequest{Path: filepath.Join(home, "bad\ndir")}, workspace.ErrInvalidInput},
+		{"cr in path", workspace.BrowseHostDirsRequest{Path: filepath.Join(home, "bad\rdir")}, workspace.ErrInvalidInput},
+		{"invalid utf8 in path", workspace.BrowseHostDirsRequest{Path: filepath.Join(home, string([]byte{0xff, 0xfe}))}, workspace.ErrInvalidInput},
 		{"nul in prefix", workspace.BrowseHostDirsRequest{Path: home, Prefix: "a\x00b"}, workspace.ErrInvalidInput},
+		{"invalid utf8 in prefix", workspace.BrowseHostDirsRequest{Path: home, Prefix: string([]byte{0xff})}, workspace.ErrInvalidInput},
 		{"negative limit", workspace.BrowseHostDirsRequest{Path: home, Limit: -1}, workspace.ErrInvalidInput},
 		{"over max limit", workspace.BrowseHostDirsRequest{Path: home, Limit: workspace.MaxBrowseDirsLimit + 1}, workspace.ErrInvalidInput},
 		{"not found", workspace.BrowseHostDirsRequest{Path: filepath.Join(home, "missing")}, workspace.ErrFileNotFound},
 		{"regular file", workspace.BrowseHostDirsRequest{Path: filePath}, workspace.ErrNotDirectory},
-		{"file as parent", workspace.BrowseHostDirsRequest{Path: filepath.Join(filePath, "child")}, workspace.ErrNotDirectory},
 	}
 
 	for _, tc := range cases {
@@ -225,6 +247,19 @@ func TestBrowseHostDirsErrors(t *testing.T) {
 			}
 		})
 	}
+
+	t.Run("file as parent", func(t *testing.T) {
+		_, err := env.mgr.BrowseHostDirs(ctx, workspace.BrowseHostDirsRequest{Path: filepath.Join(filePath, "child")})
+		if runtime.GOOS == "windows" {
+			if !errors.Is(err, workspace.ErrFileNotFound) && !errors.Is(err, workspace.ErrNotDirectory) {
+				t.Fatalf("err = %v, want ErrFileNotFound or ErrNotDirectory", err)
+			}
+			return
+		}
+		if !errors.Is(err, workspace.ErrNotDirectory) {
+			t.Fatalf("err = %v, want ErrNotDirectory", err)
+		}
+	})
 
 	t.Run("permission denied on unreadable directory", func(t *testing.T) {
 		if runtime.GOOS == "windows" || os.Geteuid() == 0 {
@@ -312,6 +347,8 @@ func TestCreateHostDir(t *testing.T) {
 		{"empty parent", workspace.CreateHostDirRequest{ParentPath: "", Name: "ok"}, workspace.ErrInvalidInput},
 		{"relative parent", workspace.CreateHostDirRequest{ParentPath: "rel/parent", Name: "ok"}, workspace.ErrInvalidInput},
 		{"nul in parent", workspace.CreateHostDirRequest{ParentPath: filepath.Join(home, "x\x00y"), Name: "ok"}, workspace.ErrInvalidInput},
+		{"newline in parent", workspace.CreateHostDirRequest{ParentPath: filepath.Join(home, "x\ny"), Name: "ok"}, workspace.ErrInvalidInput},
+		{"invalid utf8 parent", workspace.CreateHostDirRequest{ParentPath: filepath.Join(home, string([]byte{0xff})), Name: "ok"}, workspace.ErrInvalidInput},
 		{"non-existent parent forbids recursive mkdir", workspace.CreateHostDirRequest{ParentPath: filepath.Join(home, "no-such-parent"), Name: "ok"}, workspace.ErrFileNotFound},
 		{"file parent", workspace.CreateHostDirRequest{ParentPath: existingFile, Name: "ok"}, workspace.ErrNotDirectory},
 		{"existing directory conflict", workspace.CreateHostDirRequest{ParentPath: home, Name: "existing"}, workspace.ErrAlreadyExists},

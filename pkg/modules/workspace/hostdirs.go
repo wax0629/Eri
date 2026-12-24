@@ -82,6 +82,9 @@ func (m *Manager) BrowseHostDirs(ctx context.Context, req BrowseHostDirsRequest)
 	if err := c.Err(); err != nil {
 		return BrowseHostDirsResult{}, err
 	}
+	if !utf8.ValidString(req.Prefix) {
+		return BrowseHostDirsResult{}, fmt.Errorf("%w: prefix must be valid UTF-8", ErrInvalidInput)
+	}
 	if strings.ContainsRune(req.Prefix, '\x00') {
 		return BrowseHostDirsResult{}, fmt.Errorf("%w: prefix contains NUL byte", ErrInvalidInput)
 	}
@@ -244,8 +247,11 @@ func (m *Manager) resolveHostDirPath(raw string, allowEmpty bool, homePath strin
 		}
 		return filepath.Clean(cwd), nil
 	}
-	if strings.ContainsRune(raw, '\x00') {
-		return "", fmt.Errorf("%w: path contains NUL byte", ErrInvalidInput)
+	if !utf8.ValidString(raw) {
+		return "", fmt.Errorf("%w: path must be valid UTF-8", ErrInvalidInput)
+	}
+	if strings.ContainsAny(raw, "\x00\r\n") {
+		return "", fmt.Errorf("%w: path contains forbidden control characters", ErrInvalidInput)
 	}
 	if isHomeRelative(raw) {
 		home, err := m.homeDir()
@@ -265,7 +271,14 @@ func (m *Manager) resolveHostDirPath(raw string, allowEmpty bool, homePath strin
 }
 
 func expandHomeDirPath(home, raw string) string {
-	rest := strings.ReplaceAll(raw[1:], `\`, "/")
+	return expandHomeDirPathForSep(home, raw, filepath.Separator)
+}
+
+func expandHomeDirPathForSep(home, raw string, sep rune) string {
+	rest := raw[1:]
+	if sep == '\\' {
+		rest = strings.ReplaceAll(rest, `\`, "/")
+	}
 	trimmed := strings.TrimLeft(rest, "/")
 	if trimmed == "" {
 		return filepath.Clean(home)
@@ -274,7 +287,10 @@ func expandHomeDirPath(home, raw string) string {
 	if cleaned == "." || cleaned == "" {
 		return filepath.Clean(home)
 	}
-	return filepath.Clean(filepath.Join(home, filepath.FromSlash(cleaned)))
+	if sep == '\\' {
+		return filepath.Clean(filepath.Join(home, filepath.FromSlash(cleaned)))
+	}
+	return filepath.Clean(filepath.Join(home, cleaned))
 }
 
 func validateSingleDirName(name string) error {
@@ -302,8 +318,11 @@ func validateSingleDirName(name string) error {
 }
 
 func isGitRepoDir(dir string) bool {
-	_, err := os.Stat(filepath.Join(dir, ".git"))
-	return err == nil
+	info, err := os.Stat(filepath.Join(dir, ".git"))
+	if err != nil {
+		return false
+	}
+	return info.IsDir() || info.Mode().IsRegular()
 }
 
 func sortHostDirCandidates(candidates []hostDirCandidate) {
@@ -333,9 +352,16 @@ func classifyHostFSErr(err error) error {
 	case errors.Is(err, os.ErrExist):
 		return fmt.Errorf("%w: %w", ErrAlreadyExists, err)
 	}
+	if mapped := classifyHostPlatformErr(err); mapped != nil {
+		return mapped
+	}
 	msg := strings.ToLower(err.Error())
 	switch {
-	case strings.Contains(msg, "not a directory"):
+	case strings.Contains(msg, "read-only file system"),
+		strings.Contains(msg, "write protected"):
+		return fmt.Errorf("%w: %w", ErrPermissionDenied, err)
+	case strings.Contains(msg, "not a directory"),
+		strings.Contains(msg, "directory name is invalid"):
 		return fmt.Errorf("%w: %w", ErrNotDirectory, err)
 	case strings.Contains(msg, "file name too long"),
 		strings.Contains(msg, "too many levels of symbolic links"),

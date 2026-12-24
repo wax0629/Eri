@@ -180,6 +180,8 @@ func TestWriteAPIErrorRedactsSecretsAndInternalDetails(t *testing.T) {
 		fmt.Errorf("%w: /home/user/.eri/worktrees/sess/wt-%s", workspace.ErrWorktreeExists, secret),
 		fmt.Errorf("%w: /home/user/secret-task-%s", workspace.ErrTaskNotFound, secret),
 		fmt.Errorf("%w: /home/user/secret-task-%s", workspace.ErrTaskNotRunning, secret),
+		fmt.Errorf("%w: /home/user/private-dir-%s", workspace.ErrPermissionDenied, secret),
+		fmt.Errorf("%w: /home/user/existing-dir-%s", workspace.ErrAlreadyExists, secret),
 	}
 
 	for i, err := range errs {
@@ -241,6 +243,7 @@ func TestDecodeJSONBody(t *testing.T) {
 		{name: "nil body", nilBody: true, wantStatus: http.StatusBadRequest, wantCode: ErrCodeInvalidInput},
 		{name: "truncated JSON", body: `{"name":"eri"`, wantStatus: http.StatusBadRequest, wantCode: ErrCodeInvalidInput},
 		{name: "malformed syntax", body: `{bad}`, wantStatus: http.StatusBadRequest, wantCode: ErrCodeInvalidInput},
+		{name: "invalid UTF-8 bytes", body: "{\"name\":\"a\xffb\"}", wantStatus: http.StatusBadRequest, wantCode: ErrCodeInvalidInput},
 		{name: "wrong field type", body: `{"name":"eri","count":"not-int"}`, wantStatus: http.StatusBadRequest, wantCode: ErrCodeInvalidInput},
 	}
 

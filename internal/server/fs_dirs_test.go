@@ -169,6 +169,14 @@ func TestFSDirsBrowseAndShortcuts(t *testing.T) {
 		}
 	})
 
+	t.Run("explicit empty path falls back to home", func(t *testing.T) {
+		rec := doWorkspaceReq(t, env.handler, http.MethodGet, "/api/fs/dirs?path=", nil)
+		got := decodeBody[fsDirsRespDTO](t, rec, http.StatusOK)
+		if got.Path != filepath.Clean(home) {
+			t.Fatalf("path = %q, want %q", got.Path, filepath.Clean(home))
+		}
+	})
+
 	t.Run("show_hidden prefix and limit query filters", func(t *testing.T) {
 		rec := doWorkspaceReq(t, env.handler, http.MethodGet, "/api/fs/dirs?show_hidden=true&prefix=.SE", nil)
 		got := decodeBody[fsDirsRespDTO](t, rec, http.StatusOK)
@@ -214,7 +222,11 @@ func TestFSDirsBrowseValidationAndSanitization(t *testing.T) {
 		{"malformed query", "/api/fs/dirs?limit=%ZZ", http.StatusBadRequest, server.ErrCodeInvalidInput},
 		{"relative path", "/api/fs/dirs?path=relative/dir", http.StatusBadRequest, server.ErrCodeInvalidInput},
 		{"nul in path", "/api/fs/dirs?path=" + url.QueryEscape(home+"\x00x"), http.StatusBadRequest, server.ErrCodeInvalidInput},
+		{"newline in path", "/api/fs/dirs?path=" + url.QueryEscape(home+"\nx"), http.StatusBadRequest, server.ErrCodeInvalidInput},
+		{"cr in path", "/api/fs/dirs?path=" + url.QueryEscape(home+"\rx"), http.StatusBadRequest, server.ErrCodeInvalidInput},
+		{"invalid utf8 in path", "/api/fs/dirs?path=%FF", http.StatusBadRequest, server.ErrCodeInvalidInput},
 		{"nul in prefix", "/api/fs/dirs?prefix=" + url.QueryEscape("a\x00b"), http.StatusBadRequest, server.ErrCodeInvalidInput},
+		{"invalid utf8 in prefix", "/api/fs/dirs?prefix=%FF", http.StatusBadRequest, server.ErrCodeInvalidInput},
 		{"not found", "/api/fs/dirs?path=" + url.QueryEscape(missingPath), http.StatusNotFound, server.ErrCodeNotFound},
 		{"regular file", "/api/fs/dirs?path=" + url.QueryEscape(filePath), http.StatusBadRequest, server.ErrCodeInvalidInput},
 	}
@@ -275,6 +287,17 @@ func TestFSDirsCreateAndHardening(t *testing.T) {
 		}
 	})
 
+	t.Run("valid UTF-16 surrogate pair emoji succeeds", func(t *testing.T) {
+		req := httptest.NewRequest(http.MethodPost, "/api/fs/dirs", strings.NewReader(`{"parent_path":"~","name":"emoji-\ud83d\ude00"}`))
+		req.Header.Set("Content-Type", "application/json")
+		rec := httptest.NewRecorder()
+		env.handler.ServeHTTP(rec, req)
+		got := decodeBody[createFSDirRespDTO](t, rec, http.StatusCreated)
+		if got.Name != "emoji-😀" {
+			t.Fatalf("name = %q, want emoji-😀", got.Name)
+		}
+	})
+
 	t.Run("conflict on existing directory or file returns 409", func(t *testing.T) {
 		for _, dupName := range []string{"new-repo", "regular.txt"} {
 			rec := doWorkspaceReq(t, env.handler, http.MethodPost, "/api/fs/dirs", map[string]any{
@@ -305,6 +328,11 @@ func TestFSDirsCreateAndHardening(t *testing.T) {
 		{"slash in name", `{"parent_path":"~","name":"a/b"}`, http.StatusBadRequest, server.ErrCodeInvalidInput},
 		{"backslash in name", `{"parent_path":"~","name":"a\\b"}`, http.StatusBadRequest, server.ErrCodeInvalidInput},
 		{"control char in name", `{"parent_path":"~","name":"a\nb"}`, http.StatusBadRequest, server.ErrCodeInvalidInput},
+		{"raw invalid utf8 in name", "{\"parent_path\":\"~\",\"name\":\"a\xffb\"}", http.StatusBadRequest, server.ErrCodeInvalidInput},
+		{"lone high surrogate in name", `{"parent_path":"~","name":"a\ud800b"}`, http.StatusBadRequest, server.ErrCodeInvalidInput},
+		{"lone low surrogate in name", `{"parent_path":"~","name":"a\udc00b"}`, http.StatusBadRequest, server.ErrCodeInvalidInput},
+		{"lone surrogate in parent_path", `{"parent_path":"/tmp/\ud800","name":"ok"}`, http.StatusBadRequest, server.ErrCodeInvalidInput},
+		{"newline in parent_path", `{"parent_path":"/tmp/a\nb","name":"ok"}`, http.StatusBadRequest, server.ErrCodeInvalidInput},
 		{"over 255 bytes", `{"parent_path":"~","name":"` + strings.Repeat("a", 256) + `"}`, http.StatusBadRequest, server.ErrCodeInvalidInput},
 		{"relative parent", `{"parent_path":"rel/dir","name":"ok"}`, http.StatusBadRequest, server.ErrCodeInvalidInput},
 		{"file parent", `{"parent_path":` + mustJSON(t, filePath) + `,"name":"ok"}`, http.StatusBadRequest, server.ErrCodeInvalidInput},
@@ -405,6 +433,20 @@ func TestFSDirsDisabledWithoutWithWorkspace(t *testing.T) {
 		"parent_path": "/tmp",
 		"name":        "x",
 	}), http.StatusNotFound, server.ErrCodeNotFound)
+}
+
+func TestFSDirsClosedRuntimeReturns503(t *testing.T) {
+	t.Parallel()
+
+	env := newWorkspaceTestEnv(t, workspace.WithUserHomeDir(t.TempDir()))
+	if err := env.rt.Close(); err != nil {
+		t.Fatalf("rt.Close: %v", err)
+	}
+	assertWorkspaceError(t, doWorkspaceReq(t, env.handler, http.MethodGet, "/api/fs/dirs", nil), http.StatusServiceUnavailable, server.ErrCodeRuntimeClosed)
+	assertWorkspaceError(t, doWorkspaceReq(t, env.handler, http.MethodPost, "/api/fs/dirs", map[string]any{
+		"parent_path": "~",
+		"name":        "x",
+	}), http.StatusServiceUnavailable, server.ErrCodeRuntimeClosed)
 }
 
 func mustJSON(t *testing.T, v any) string {

@@ -14,7 +14,7 @@
 | **生命周期门控** | 所有 `/api/*` 请求在进入路由与业务 handler 前统一校验 `Runtime` 活性；当 `Runtime` 为空或已关闭（含注入外部 Store 场景）时统一返回 `503 runtime_closed`。 |
 | **时间格式** | 所有时间戳字段统一使用 **RFC 3339 UTC** 字符串（如 `2026-12-10T14:00:00Z`）。 |
 | **请求体上限** | JSON 请求体硬上限 **`1 MiB`（`1,048,576` 字节）**；超限统一返回 `413 request_too_large`。 |
-| **严格 JSON 解析** | 拒绝空请求体、畸形 JSON、未声明的未知字段（`DisallowUnknownFields`）以及单请求体内的尾随非空白 token，一律返回 `400 invalid_input`。 |
+| **严格 JSON 解析** | 拒绝空请求体、非 UTF-8 字节、畸形 JSON、未声明的未知字段（`DisallowUnknownFields`）以及单请求体内的尾随非空白 token，一律返回 `400 invalid_input`。 |
 | **`/api` 路由兜底** | 未匹配路由的 `/api` 与 `/api/*` 请求统一返回 JSON `404 not_found`（不返回纯文本 404）；路径匹配但方法不支持时返回 JSON `405 method_not_allowed` 并附带标准 `Allow` 响应头。 |
 
 ---

@@ -341,14 +341,14 @@
 面向本地 Web 工作台目录选择器与路径输入框补全，挂载在 `server.WithWorkspace` 门控下（未注入时走 `/api/*` 兜底返回 `404 not_found`）。仅列举子目录，绝不列普通文件、绝不读取文件内容、绝不拉起 `git` 子进程。
 
 * **查询参数**：
-  * `path`（可选 `string`）：目标绝对路径，支持 `~` 与 `~/...` 展开；省略或空串默认解析为当前用户主目录（`os.UserHomeDir()`，不可得时回退进程 cwd）。相对路径或含 NUL 字节返回 `400 invalid_input`。
+  * `path`（可选 `string`）：目标绝对路径，支持 `~` 与 `~/...` 展开；省略或空串默认解析为当前用户主目录（`os.UserHomeDir()`，不可得时回退进程 cwd）。相对路径、含 NUL/换行符或非法 UTF-8 返回 `400 invalid_input`。
   * `show_hidden`（可选 `bool`，严格接受 `"true"` / `"false"`，默认 `false`）：是否包含以 `.` 开头的隐藏子目录。
-  * `prefix`（可选 `string`）：目录名前缀过滤（不区分大小写），用于前端路径输入框实时联想补全；含 NUL 字节返回 `400 invalid_input`。
+  * `prefix`（可选 `string`）：目录名前缀过滤（不区分大小写），用于前端路径输入框实时联想补全；含 NUL 字节或非法 UTF-8 返回 `400 invalid_input`。
   * `limit`（可选 `int`，默认 `200`，范围 `1..500`）：返回子目录条目上限；超限时返回 `truncated: true`。
   * 任何查询参数重复传入或类型/范围非法一律返回 `400 invalid_input`。
 * **成功响应 (`200 OK`)**：返回 `HostDirsResponse`（`shortcuts` 与 `entries` 永不为 `null`）。
 * **典型错误**：
-  * `400 invalid_input`：查询参数重复/非法、相对路径、路径含 NUL，或目标路径指向非目录；
+  * `400 invalid_input`：查询参数重复/非法、相对路径、路径含 NUL/换行符或非法 UTF-8，或目标路径指向非目录；
   * `403 forbidden`：目标目录无读取/遍历权限（`workspace.ErrPermissionDenied`）；
   * `404 not_found`：目标路径不存在，或服务端未注入 `WithWorkspace`。
 
@@ -359,8 +359,8 @@
 在已存在的本机父目录下以 `0755` 权限创建单层空子目录（底层仅调用 `os.Mkdir`，严禁递归 `MkdirAll`），遵循全站跨站写防护、`Content-Type: application/json` 校验与 `1 MiB` 严格 JSON 解析。
 
 * **请求体（JSON Object，拒绝未知字段）**：
-  * `parent_path`（`string`，**必填**）：已存在的本机绝对父目录（支持 `~` / `~/...` 展开）；空/纯空白、相对路径、含 NUL 或指向非目录返回 `400 invalid_input`；不存在返回 `404 not_found`；无权访问返回 `403 forbidden`。
-  * `name`（`string`，**必填**）：单层目录名；拒绝空/纯空白、`.`、`..`、`/`、`\`、任意控制字符/NUL、非法 UTF-8 及超过 255 字节（不合规返回 `400 invalid_input`）。
+  * `parent_path`（`string`，**必填**）：已存在的本机绝对父目录（支持 `~` / `~/...` 展开）；空/纯空白、相对路径、含 NUL/换行符、非法 UTF-8 或指向非目录返回 `400 invalid_input`；不存在返回 `404 not_found`；无权访问或位于只读文件系统返回 `403 forbidden`。
+  * `name`（`string`，**必填**）：单层目录名；拒绝空/纯空白、`.`、`..`、`/`、`\`、任意控制字符/NUL、非法 UTF-8（含 JSON 孤立 UTF-16 代理转义）及超过 255 字节（不合规返回 `400 invalid_input`）。
 * **请求示例**：
   ```json
   {

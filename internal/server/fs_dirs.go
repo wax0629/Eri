@@ -1,8 +1,11 @@
 package server
 
 import (
+	"bytes"
 	"cmp"
 	"context"
+	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/url"
@@ -12,6 +15,7 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/wax0629/eri/pkg/modules/workspace"
 )
@@ -42,9 +46,81 @@ type hostDirsResponse struct {
 	Truncated  bool                 `json:"truncated"`
 }
 
+var errLoneSurrogateEscape = errors.New("invalid lone UTF-16 surrogate escape")
+
+// strictStringField rejects unpaired UTF-16 surrogate escapes that encoding/json would silently turn into U+FFFD.
+type strictStringField struct {
+	set   bool
+	null  bool
+	value string
+}
+
+func (f *strictStringField) UnmarshalJSON(data []byte) error {
+	f.set = true
+	trimmed := bytes.TrimSpace(data)
+	if bytes.Equal(trimmed, []byte("null")) {
+		f.null = true
+		f.value = ""
+		return nil
+	}
+	if len(trimmed) >= 2 && trimmed[0] == '"' && trimmed[len(trimmed)-1] == '"' {
+		if hasLoneJSONSurrogate(trimmed[1 : len(trimmed)-1]) {
+			return errLoneSurrogateEscape
+		}
+	}
+	f.null = false
+	return json.Unmarshal(trimmed, &f.value)
+}
+
+func hasLoneJSONSurrogate(inner []byte) bool {
+	for i := 0; i < len(inner); i++ {
+		if inner[i] != '\\' {
+			continue
+		}
+		if i+1 >= len(inner) {
+			return false
+		}
+		if inner[i+1] != 'u' {
+			i++
+			continue
+		}
+		u1, ok := parseJSONHex4(inner[i+2:])
+		if !ok {
+			i++
+			continue
+		}
+		i += 5
+		if u1 >= 0xDC00 && u1 <= 0xDFFF {
+			return true
+		}
+		if u1 >= 0xD800 && u1 <= 0xDBFF {
+			if i+6 >= len(inner) || inner[i+1] != '\\' || inner[i+2] != 'u' {
+				return true
+			}
+			u2, ok2 := parseJSONHex4(inner[i+3:])
+			if !ok2 || u2 < 0xDC00 || u2 > 0xDFFF {
+				return true
+			}
+			i += 6
+		}
+	}
+	return false
+}
+
+func parseJSONHex4(b []byte) (uint16, bool) {
+	if len(b) < 4 {
+		return 0, false
+	}
+	v, err := strconv.ParseUint(string(b[:4]), 16, 16)
+	if err != nil {
+		return 0, false
+	}
+	return uint16(v), true
+}
+
 type createHostDirRequest struct {
-	ParentPath patchField[string] `json:"parent_path"`
-	Name       patchField[string] `json:"name"`
+	ParentPath strictStringField `json:"parent_path"`
+	Name       strictStringField `json:"name"`
 }
 
 type createHostDirResponse struct {
@@ -158,8 +234,8 @@ func parseBrowseHostDirsQuery(r *http.Request) (browseHostDirsQuery, error) {
 	if val, ok, err := singleQueryValue(q, "path"); err != nil {
 		return browseHostDirsQuery{}, err
 	} else if ok {
-		if strings.ContainsRune(val, '\x00') {
-			return browseHostDirsQuery{}, invalidFieldError("path", "path must not contain NUL bytes")
+		if !utf8.ValidString(val) || strings.ContainsAny(val, "\x00\r\n") {
+			return browseHostDirsQuery{}, invalidFieldError("path", "path contains invalid encoding or control characters")
 		}
 		out.path = val
 	}
@@ -178,8 +254,8 @@ func parseBrowseHostDirsQuery(r *http.Request) (browseHostDirsQuery, error) {
 	if val, ok, err := singleQueryValue(q, "prefix"); err != nil {
 		return browseHostDirsQuery{}, err
 	} else if ok {
-		if strings.ContainsRune(val, '\x00') {
-			return browseHostDirsQuery{}, invalidFieldError("prefix", "prefix must not contain NUL bytes")
+		if !utf8.ValidString(val) || strings.ContainsRune(val, '\x00') {
+			return browseHostDirsQuery{}, invalidFieldError("prefix", "prefix contains invalid encoding or NUL bytes")
 		}
 		out.prefix = val
 	}
@@ -242,6 +318,11 @@ func buildHostDirShortcuts(ctx context.Context, mgr *workspace.Manager, homePath
 	if err != nil {
 		return nil, err
 	}
+	type parentProbe struct {
+		key string
+		ok  bool
+	}
+	probeByParent := make(map[string]parentProbe)
 	aggByKey := make(map[string]*recentParentAgg)
 	for _, b := range bindings {
 		cleanRoot := filepath.Clean(b.RootPath)
@@ -249,17 +330,22 @@ func buildHostDirShortcuts(ctx context.Context, mgr *workspace.Manager, homePath
 		if parent == cleanRoot {
 			continue
 		}
-		info, statErr := os.Stat(parent)
-		if statErr != nil || !info.IsDir() {
+		probe, cached := probeByParent[parent]
+		if !cached {
+			if info, statErr := os.Stat(parent); statErr == nil && info.IsDir() {
+				probe = parentProbe{key: canonicalShortcutKey(parent), ok: true}
+			}
+			probeByParent[parent] = probe
+		}
+		if !probe.ok {
 			continue
 		}
-		key := canonicalShortcutKey(parent)
-		if _, dup := seen[key]; dup {
+		if _, dup := seen[probe.key]; dup {
 			continue
 		}
-		agg, ok := aggByKey[key]
+		agg, ok := aggByKey[probe.key]
 		if !ok {
-			aggByKey[key] = &recentParentAgg{
+			aggByKey[probe.key] = &recentParentAgg{
 				path:      parent,
 				count:     1,
 				latestMod: b.UpdatedAt,
@@ -311,6 +397,9 @@ func canonicalShortcutKey(cleanPath string) string {
 }
 
 func shortcutBaseLabel(cleanPath string) string {
+	if filepath.Dir(cleanPath) == cleanPath {
+		return cleanPath
+	}
 	base := filepath.Base(cleanPath)
 	if base == "" || base == "." {
 		return cleanPath

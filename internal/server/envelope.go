@@ -11,6 +11,7 @@ import (
 	"net/url"
 	"strconv"
 	"strings"
+	"unicode/utf8"
 
 	"github.com/wax0629/eri/pkg/core"
 	"github.com/wax0629/eri/pkg/core/model"
@@ -315,6 +316,9 @@ func decodeJSONBody(w http.ResponseWriter, r *http.Request, dst any) error {
 			return requestTooLargeError(maxBytesErr.Limit)
 		}
 		return newAPIError(http.StatusBadRequest, ErrCodeInvalidInput, "failed to read request body", nil)
+	}
+	if !utf8.Valid(raw) {
+		return newAPIError(http.StatusBadRequest, ErrCodeInvalidInput, "request body must be valid UTF-8", nil)
 	}
 	dec := json.NewDecoder(bytes.NewReader(raw))
 	dec.DisallowUnknownFields()
