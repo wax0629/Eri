@@ -1,8 +1,10 @@
 import { useEffect, useRef, useState } from 'react';
 import * as Dialog from '@radix-ui/react-dialog';
-import { Clock, Cpu, SlidersHorizontal, X } from 'lucide-react';
+import { BookOpen, Clock, Cpu, SlidersHorizontal, X } from 'lucide-react';
+import type { KnowledgeApi } from '../api/knowledge';
 import { isPackReady } from '../modules/packAvailability';
 import { useWorkbench, type PackDefinition } from '../types/eri';
+import { KnowledgeSettingsTab } from './settings/KnowledgeSettingsTab';
 import { ModelsSettingsTab } from './settings/ModelsSettingsTab';
 import { StorageSettingsTab } from './settings/StorageSettingsTab';
 import type { RuntimeProbeClient, SettingsApi } from './settings/controller';
@@ -39,12 +41,14 @@ export interface SettingsModalProps {
   onModelsChanged?: () => void;
   apiClient?: SettingsApi;
   probeClient?: RuntimeProbeClient;
+  knowledgeClient?: KnowledgeApi;
 }
 
 export function SettingsModal({
   onModelsChanged,
   apiClient,
   probeClient,
+  knowledgeClient,
 }: SettingsModalProps = {}) {
   const {
     theme,
@@ -53,6 +57,11 @@ export function SettingsModal({
     closeSettings,
     packs,
     enabledPacks,
+    projects = [],
+    activeSessionId = '',
+    activeSession,
+    draftProjectId = '',
+    draftWorkspaceTarget,
     runtimeCapabilities,
     runtimeConnected,
     notify,
@@ -71,7 +80,7 @@ export function SettingsModal({
   useEffect(() => {
     if (settingsOpen) {
       const normalized = settingsInitialTab === 'general' ? 'storage' : settingsInitialTab;
-      const validIds = ['models', 'storage', ...packSettingsTabs.map((t) => t.id)];
+      const validIds = ['models', 'storage', 'knowledge', ...packSettingsTabs.map((t) => t.id)];
       setActiveTab(validIds.includes(normalized) ? normalized : 'models');
     }
   }, [settingsOpen, settingsInitialTab, packSettingsTabs.length]);
@@ -160,6 +169,20 @@ export function SettingsModal({
                 <SlidersHorizontal size={14} className="shrink-0" />
                 <span className="leading-none">常规与连接</span>
               </button>
+              <button
+                type="button"
+                onClick={() => setActiveTab('knowledge')}
+                data-selected={activeTab === 'knowledge' ? 'true' : undefined}
+                className="eri-pressable eri-selectable-row flex h-8 w-full items-center gap-2 rounded-lg px-2.5 text-left text-[13px]"
+                style={{
+                  color:
+                    activeTab === 'knowledge' ? 'var(--text-primary)' : 'var(--text-secondary)',
+                  fontWeight: activeTab === 'knowledge' ? 500 : 400,
+                }}
+              >
+                <BookOpen size={14} className="shrink-0" />
+                <span className="leading-none">记忆与技能</span>
+              </button>
 
               {packSettingsTabs.map((tab) => (
                 <button
@@ -198,6 +221,24 @@ export function SettingsModal({
                     probeClient={probeClient}
                   />
                 </div>
+              )}
+
+              {activeTab === 'knowledge' && (
+                <KnowledgeSettingsTab
+                  open={settingsOpen}
+                  activeSessionId={activeSessionId}
+                  activeSessionTitle={activeSession?.title}
+                  activeProjectId={
+                    activeSession?.projectId ||
+                    draftProjectId ||
+                    draftWorkspaceTarget?.projectId ||
+                    ''
+                  }
+                  projects={projects}
+                  runtimeCapabilities={runtimeCapabilities}
+                  knowledgeClient={knowledgeClient}
+                  notify={notify}
+                />
               )}
 
               {packSettingsTabs.map(
