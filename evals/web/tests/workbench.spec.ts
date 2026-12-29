@@ -3,7 +3,6 @@ import path from 'node:path';
 import { test as base, expect, type Locator, type Page } from '@playwright/test';
 import {
   createUnknownActionFixture,
-  isTargetEnabled,
   startEvalServer,
   startStubSearchServer,
   type CleanupFn,
@@ -469,8 +468,7 @@ test.describe('Eri Web 1440x900 Black-Box Evals (#192)', () => {
     assertClean(m);
   });
 
-  test('[target:192-4a] W6b: crash-orphaned UNKNOWN card stays clean read-only and session resumes follow-up chat without bricking', async ({ page, onCleanup }) => {
-    test.skip(!isTargetEnabled(['192', '192-4a', '192-4b']), 'target:192-4a not enabled (set ERI_EVAL_TARGET=192 or 192-4a)');
+  test('[required] W6b: crash-orphaned UNKNOWN card stays clean read-only and session resumes follow-up chat without bricking', async ({ page, onCleanup }) => {
 
     const fx = await createUnknownActionFixture(onCleanup, undefined, [
       { text: 'Checked workspace after crash: ready to proceed.' },

@@ -8,14 +8,11 @@
 npm --prefix evals/web ci
 npx --prefix evals/web playwright install chromium
 
-# 默认仅运行 required 底线（W1–W6a）
+# 默认运行全部 required 底线（W1–W6b）
 npm --prefix evals/web test
 
-# 运行全部 6 条冻结断言（required + #192 Wave 4A target）
-npm --prefix evals/web run test:192
-
-# 按波次单跑 target（支持 192 / 192-4a / 192-4b / all）
-ERI_EVAL_TARGET=192-4a npm --prefix evals/web test
+# 按切片单跑新增 target（支持 all 或后续切片标签）
+ERI_EVAL_TARGET=all npm --prefix evals/web test
 
 # 复用已编译的 -tags embedweb 二进制（跳过前端与 Go 重新编译）
 ERI_EVAL_BIN=./bin/eri ERI_EVAL_TARGET=192 npm --prefix evals/web test
@@ -33,4 +30,4 @@ ERI_EVAL_BIN=./bin/eri ERI_EVAL_TARGET=192 npm --prefix evals/web test
 | `W4` | `required` | 同 Run 两步工具按序非重叠渲染在总结上方，且首个工具上方仅渲染 1 个含模型名的 `Eri` 标题头 |
 | `W5` | `required` | 真实截断产生的 `length_continue` 合成消息零用户气泡、默认折叠且点开阅读流轻注记可见完整原文且无用户 Fork |
 | `W6a` | `required` | 搜索反爬 `HTTP 202`（查询词与正文零 `202` 干扰）必须可展开工具披露，折叠与展开态均无「Web 能力未启用」且呈现真实 `HTTP 202` 原因 |
-| `W6b` | `target:192-4a` | 崩溃遗留 `UNKNOWN` 卡在浅/深色下保持清爽只读提示（无过时占位文案与人工确认按钮），且会话不砖可直接续聊并持久渲染回复 |
+| `W6b` | `required` | 崩溃遗留 `UNKNOWN` 卡在浅/深色下保持清爽只读提示（无过时占位文案与人工确认按钮），且会话不砖可直接续聊并持久渲染回复 |
