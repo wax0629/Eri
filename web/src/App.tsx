@@ -19,16 +19,17 @@ import {
 import { AppShell } from './shell/AppShell';
 import { automationPack } from './shell/SettingsModal';
 import { codingPack } from './modules/coding';
+import { inspectorPack } from './modules/inspector';
 import { DEFAULT_SIDEBAR_PREFS } from './shell/workbench/defaults';
 import { WorkbenchController } from './shell/workbench/controller';
 
 export function WorkbenchProvider({ children }: { children: ReactNode }) {
   const [theme, setThemeState] = useState<ThemeMode>('light');
-  const packs = useMemo(() => [codingPack, automationPack], []);
+  const packs = useMemo(() => [codingPack, inspectorPack, automationPack], []);
 
   const [enabledPacks, setEnabledPacks] = useState<Record<PackId, boolean>>({
     coding: true,
-    inspector: false,
+    inspector: true,
     automation: true,
   });
 
@@ -223,7 +224,7 @@ export function WorkbenchProvider({ children }: { children: ReactNode }) {
       }
       setEnabledPacks({
         coding: true,
-        inspector: false,
+        inspector: true,
         automation: true,
       });
       setRightSidebarCollapsed(false);

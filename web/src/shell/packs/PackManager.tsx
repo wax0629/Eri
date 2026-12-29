@@ -13,6 +13,7 @@ import { useWorkbench } from '../../types/eri';
 
 const CANONICAL_VIEW_TITLES: Record<string, string> = {
   files: 'Files',
+  inspector: 'Inspector',
 };
 
 export function SidebarViewControls() {

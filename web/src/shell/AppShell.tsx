@@ -553,6 +553,10 @@ function WorkbenchLayout() {
                 collapsedSidebarLabel={
                   visibleSidebarTabs.length === 1 ? visibleSidebarTabs[0].title : '侧栏'
                 }
+                collapsedSidebarTabs={visibleSidebarTabs.map((t) => ({
+                  id: t.id,
+                  title: t.title,
+                }))}
               />
 
               <div ref={stageRegionRef} className="relative flex-1 min-h-0 overflow-hidden">
