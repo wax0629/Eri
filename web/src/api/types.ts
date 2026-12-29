@@ -222,6 +222,13 @@ export interface Media {
   data?: string;
 }
 
+export interface UploadedAttachment {
+  id: string;
+  url: string;
+  mime: string;
+  size_bytes: number;
+}
+
 export type InputBlock =
   | { type: 'text'; text: string }
   | { type: 'media'; media: Media & ({ url: string } | { data: string }) };

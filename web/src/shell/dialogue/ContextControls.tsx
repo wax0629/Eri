@@ -100,6 +100,9 @@ const canForkMessage = (msg: Message) =>
 function summarizeForkPreview(msg: Message): string {
   const collapsed = msg.content.replace(/\s+/g, ' ').trim();
   if (collapsed) return collapsed.length > 96 ? `${collapsed.slice(0, 96)}…` : collapsed;
+  if (msg.attachments?.length) {
+    return `[${msg.attachments.length} 张图片]`;
+  }
   if (msg.actions?.length) {
     const names = [...new Set(msg.actions.map((a) => a.toolName))].slice(0, 3).join('、');
     return `执行了 ${msg.actions.length} 项工具操作（${names}）`;
