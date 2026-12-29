@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"time"
 
 	"github.com/wax0629/eri/pkg/core/model"
 )
@@ -28,14 +29,17 @@ type StreamStepInput struct {
 	Events           *EventBus
 	SessionID, RunID string
 	StepNo           int
+	// Clock optionally overrides the time source used to measure TTFTMs (defaults to time.Now).
+	Clock func() time.Time
 }
 
 // StreamStepResult holds the aggregated assistant message, 5-bucket Cost, frozen UsageRecord,
-// and terminal error chain (for StopReasonAborted / StopReasonError) produced by one step.
+// optional time-to-first-token latency in milliseconds, and terminal error chain produced by one step.
 type StreamStepResult struct {
 	Message     model.Message
 	Cost        model.Cost
 	UsageRecord model.UsageRecord
+	TTFTMs      *int64
 	Err         error
 }
 
@@ -92,13 +96,27 @@ func ConsumeProviderStream(ctx context.Context, in StreamStepInput) (StreamStepR
 	}
 
 	acc := NewStreamAccumulator(in.Request)
+	var ttftMs *int64
+	finalize := func() StreamStepResult {
+		res := acc.Finalize()
+		if ttftMs != nil {
+			v := *ttftMs
+			res.TTFTMs = &v
+		}
+		return res
+	}
 	fail := func(ctxErr, err error, msg string) (StreamStepResult, error) {
 		acc.applyFailure(ctxErr, err, msg)
-		return acc.Finalize(), nil
+		return finalize(), nil
 	}
 	if err := ctx.Err(); err != nil {
 		return fail(err, nil, "")
 	}
+	now := in.Clock
+	if now == nil {
+		now = time.Now
+	}
+	startedAt := now()
 	ch, err := in.Provider.Stream(ctx, in.Request)
 	if err != nil {
 		return fail(ctx.Err(), err, "")
@@ -122,13 +140,17 @@ func ConsumeProviderStream(ctx context.Context, in StreamStepInput) (StreamStepR
 				}
 				return fail(nil, ErrStreamClosedBeforeDone, "")
 			}
+			if ttftMs == nil && isFirstTokenDelta(ev) {
+				ms := max(int64(0), now().Sub(startedAt).Milliseconds())
+				ttftMs = &ms
+			}
 			if !busClosed {
 				busClosed = publishStreamEvent(in, ev)
 			}
 			acc.apply(ev, ctx.Err())
 			if acc.terminated {
 				drainClosedOrCanceled(ctx, ch)
-				return acc.Finalize(), nil
+				return finalize(), nil
 			}
 		}
 	}
@@ -348,6 +370,21 @@ func drainClosedOrCanceled(ctx context.Context, ch <-chan model.StreamEvent) {
 		case <-ctx.Done():
 			return
 		}
+	}
+}
+
+func isFirstTokenDelta(ev model.StreamEvent) bool {
+	switch ev.Type {
+	case model.StreamEventTextDelta, model.StreamEventThinkingDelta:
+		return ev.Delta != ""
+	case model.StreamEventToolUseStart:
+		return true
+	case model.StreamEventToolUseDelta:
+		return ev.Delta != "" || ev.ToolUseID != "" || ev.ToolName != ""
+	case model.StreamEventToolUseEnd:
+		return ev.ToolUseID != "" || ev.ToolName != "" || len(bytes.TrimSpace(ev.ToolInput)) > 0
+	default:
+		return false
 	}
 }
 

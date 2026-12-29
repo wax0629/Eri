@@ -78,6 +78,7 @@ func (s *Server) registerContextRoutes(mux *http.ServeMux) {
 func (s *Server) registerTelemetryRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("GET /api/telemetry/settings", s.handleGetTelemetrySettings)
 	mux.HandleFunc("PATCH /api/telemetry/settings", s.handlePatchTelemetrySettings)
+	s.registerInspectorRoutes(mux)
 }
 
 func (s *Server) tryBeginSessionMaintenance(sessionID string) (func(), bool) {

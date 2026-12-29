@@ -8,6 +8,7 @@ import (
 	"math"
 	"reflect"
 	"testing"
+	"time"
 
 	"github.com/wax0629/eri/internal/testkit"
 	"github.com/wax0629/eri/pkg/core"
@@ -628,4 +629,96 @@ func TestConsumeProviderStream_EventBusResilienceAndRecordingRoundTrip(t *testin
 			t.Fatalf("ParseReplayJSONL = (%+v, %v), want 1 recorded turn with 2 events", turns, err)
 		}
 	})
+}
+
+func TestConsumeProviderStream_TTFTMs(t *testing.T) {
+	t.Parallel()
+	spec := testkit.Spec("openai", model.WireAPIOpenAICompletions, "gpt-5")
+	base := time.Date(2026, 12, 29, 12, 0, 0, 0, time.UTC)
+
+	cases := []struct {
+		name     string
+		provider model.Provider
+		offsets  []time.Duration
+		wantNil  bool
+		wantMs   int64
+	}{
+		{
+			name:     "first_nonempty_text_delta_skips_usage_and_empty_delta",
+			provider: evReplay(evUsage(testkit.UsageNoCache(10, 0, 0)), evText(""), evText("hello"), evText(" world"), evDone(model.StopReasonStop, nil)),
+			offsets:  []time.Duration{0, 145 * time.Millisecond, 500 * time.Millisecond}, wantMs: 145,
+		},
+		{
+			name:     "first_nonempty_thinking_delta_wins_before_text",
+			provider: evReplay(evThink(""), evThink("plan"), evText("answer"), evDone(model.StopReasonStop, nil)),
+			offsets:  []time.Duration{0, 82 * time.Millisecond, 300 * time.Millisecond}, wantMs: 82,
+		},
+		{
+			name:     "tool_use_start_records_ttft",
+			provider: evReplay(evToolStart("call_1", "read", ""), evToolDelta("call_1", `{"path":"a.go"}`), evToolEnd("call_1", "read", "", ""), evDone(model.StopReasonToolUse, nil)),
+			offsets:  []time.Duration{0, 210 * time.Millisecond}, wantMs: 210,
+		},
+		{
+			name:     "tool_use_end_without_start_records_ttft",
+			provider: evReplay(evToolEnd("call_2", "ping", `{}`, ""), evDone(model.StopReasonToolUse, nil)),
+			offsets:  []time.Duration{0, 64 * time.Millisecond}, wantMs: 64,
+		},
+		{
+			name:     "negative_clock_skew_clamped_to_zero",
+			provider: evReplay(evText("hi"), evDone(model.StopReasonStop, nil)),
+			offsets:  []time.Duration{0, -50 * time.Millisecond}, wantMs: 0,
+		},
+		{
+			name:     "mid_stream_error_after_delta_preserves_ttft",
+			provider: evReplay(evText("partial"), model.StreamEvent{Type: model.StreamEventError, Error: "boom"}),
+			offsets:  []time.Duration{0, 95 * time.Millisecond}, wantMs: 95,
+		},
+		{
+			name:     "done_without_deltas_yields_nil",
+			provider: evReplay(evUsage(testkit.UsageNoCache(10, 0, 0)), evDone(model.StopReasonStop, nil)),
+			offsets:  []time.Duration{0, 100 * time.Millisecond}, wantNil: true,
+		},
+		{
+			name:     "immediate_stream_error_yields_nil",
+			provider: evReplay(model.StreamEvent{Type: model.StreamEventError, Error: "upstream fail"}),
+			offsets:  []time.Duration{0, 100 * time.Millisecond}, wantNil: true,
+		},
+		{
+			name:     "provider_stream_error_yields_nil",
+			provider: model.NewReplayProvider([]model.ReplayTurn{{Err: model.ErrProviderRateLimited}}),
+			offsets:  []time.Duration{0, 100 * time.Millisecond}, wantNil: true,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			idx := 0
+			clock := func() time.Time {
+				if idx < len(tc.offsets) {
+					off := tc.offsets[idx]
+					idx++
+					return base.Add(off)
+				}
+				return base.Add(tc.offsets[len(tc.offsets)-1])
+			}
+			res, err := core.ConsumeProviderStream(context.Background(), core.StreamStepInput{
+				Provider: tc.provider,
+				Request:  newTestRequest(spec, "", nil),
+				Clock:    clock,
+			})
+			if err != nil {
+				t.Fatalf("ConsumeProviderStream: %v", err)
+			}
+			if tc.wantNil {
+				if res.TTFTMs != nil {
+					t.Fatalf("TTFTMs = %d, want nil", *res.TTFTMs)
+				}
+				return
+			}
+			if res.TTFTMs == nil || *res.TTFTMs != tc.wantMs {
+				t.Fatalf("TTFTMs = %v, want %d", res.TTFTMs, tc.wantMs)
+			}
+		})
+	}
 }

@@ -2032,3 +2032,107 @@ drainLoop:
 	}
 	assertRawMeta("Fork", "length_continue", forkLast.Metadata, true, "length_continue")
 }
+
+func TestExecuteRun_PersistsAssistantTTFTMetadata(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	spec := testkit.Spec("anthropic", model.WireAPIAnthropicMessages, "claude-sonnet-4-5")
+
+	t.Run("records_ttft_ms_in_sqlite_and_event_bus", func(t *testing.T) {
+		t.Parallel()
+		prov := model.NewReplayProvider([]model.ReplayTurn{{
+			Events: []model.StreamEvent{
+				{Type: model.StreamEventTextDelta, Delta: "hello"},
+				{Type: model.StreamEventDone, StopReason: model.StopReasonStop, Usage: testkit.UsageNoCache(12, 4, 0)},
+			},
+		}})
+		rt := newTestRuntime(t,
+			core.WithDefaultModel("anthropic/claude-sonnet-4-5"),
+			core.WithModelSpec("anthropic/claude-sonnet-4-5", spec),
+			core.WithProvider("anthropic", prov),
+		)
+		sess, run := seedLoopSessionAndRun(t, rt, "", store.RunStatusQueued, "hi")
+		sub, err := rt.Events().Subscribe(ctx, core.SubscribeOptions{SessionID: sess.ID, BufferSize: 32})
+		if err != nil {
+			t.Fatalf("Subscribe: %v", err)
+		}
+		t.Cleanup(func() { _ = sub.Close() })
+
+		out, err := rt.ExecuteRun(ctx, run, core.RunExecOptions{})
+		if err != nil || out.Status != store.RunStatusCompleted {
+			t.Fatalf("ExecuteRun = (%+v, %v), want completed", out, err)
+		}
+		msgs, err := rt.Store().ListMessages(ctx, sess.ID)
+		if err != nil {
+			t.Fatalf("ListMessages: %v", err)
+		}
+		var asst store.StoredMessage
+		for _, m := range msgs {
+			if m.Role == model.RoleAssistant {
+				asst = m
+			}
+		}
+		var storedMeta map[string]any
+		if err := json.Unmarshal(asst.Metadata, &storedMeta); err != nil {
+			t.Fatalf("unmarshal assistant metadata %s: %v", string(asst.Metadata), err)
+		}
+		val, ok := storedMeta[core.MessageMetadataKeyTTFTMs].(float64)
+		if !ok || val < 0 {
+			t.Fatalf("stored metadata ttft_ms = %#v (raw=%s), want non-negative number", storedMeta[core.MessageMetadataKeyTTFTMs], string(asst.Metadata))
+		}
+
+		sawEventTTFT := false
+		for _, ev := range drainSubEvents(sub) {
+			if ev.Type != core.EventMessageAppended {
+				continue
+			}
+			var data core.MessageEventData
+			if err := json.Unmarshal(ev.Data, &data); err == nil && data.Role == model.RoleAssistant {
+				var evMeta map[string]any
+				if json.Unmarshal(data.Metadata, &evMeta) == nil {
+					if _, exists := evMeta[core.MessageMetadataKeyTTFTMs]; exists {
+						sawEventTTFT = true
+					}
+				}
+			}
+		}
+		if !sawEventTTFT {
+			t.Fatal("expected EventMessageAppended assistant metadata to contain ttft_ms")
+		}
+	})
+
+	t.Run("omits_ttft_ms_when_no_stream_delta_received", func(t *testing.T) {
+		t.Parallel()
+		prov := model.NewReplayProvider([]model.ReplayTurn{{
+			Events: []model.StreamEvent{
+				{Type: model.StreamEventDone, StopReason: model.StopReasonStop},
+			},
+		}})
+		rt := newTestRuntime(t,
+			core.WithDefaultModel("anthropic/claude-sonnet-4-5"),
+			core.WithModelSpec("anthropic/claude-sonnet-4-5", spec),
+			core.WithProvider("anthropic", prov),
+		)
+		sess, run := seedLoopSessionAndRun(t, rt, "", store.RunStatusQueued, "hi")
+		out, err := rt.ExecuteRun(ctx, run, core.RunExecOptions{})
+		if err != nil || out.Status != store.RunStatusCompleted {
+			t.Fatalf("ExecuteRun = (%+v, %v), want completed", out, err)
+		}
+		msgs, err := rt.Store().ListMessages(ctx, sess.ID)
+		if err != nil {
+			t.Fatalf("ListMessages: %v", err)
+		}
+		for _, m := range msgs {
+			if m.Role != model.RoleAssistant {
+				continue
+			}
+			var meta map[string]any
+			if err := json.Unmarshal(m.Metadata, &meta); err != nil {
+				t.Fatalf("unmarshal metadata %s: %v", string(m.Metadata), err)
+			}
+			if _, exists := meta[core.MessageMetadataKeyTTFTMs]; exists {
+				t.Fatalf("unexpected ttft_ms in metadata %s when no stream delta emitted", string(m.Metadata))
+			}
+		}
+	})
+}

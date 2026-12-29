@@ -15,6 +15,9 @@ import (
 )
 
 const (
+	// MessageMetadataKeyTTFTMs is the integer metadata key storing streaming time-to-first-token latency in milliseconds.
+	MessageMetadataKeyTTFTMs = "ttft_ms"
+
 	defaultTerminalPersistTimeout = 5 * time.Second
 	truncatedToolUseFeedback      = "Output truncated due to max_tokens limit before tool execution completed; tools were not executed. Please retry with shorter or fewer tool calls."
 	truncatedTextContinue         = "Your previous response was truncated due to the token limit. Please continue cleanly from where you left off."
@@ -1058,12 +1061,33 @@ func steerContentBlocks(s SteerInput) []model.ContentBlock {
 
 func assistantStoredMsg(run store.Run, stepNo int, res StreamStepResult) store.StoredMessage {
 	m := res.Message.Clone()
-	return store.StoredMessage{
+	msg := store.StoredMessage{
 		SessionID: run.SessionID, RunID: run.ID, StepNo: stepNo, Role: model.RoleAssistant,
 		Content: m.Content, Provider: m.Provider, WireAPI: m.WireAPI, Model: m.Model,
 		ThinkingLevel: m.ThinkingLevel, StopReason: m.StopReason, ErrorMessage: m.ErrorMessage,
 		Usage: m.Usage, Cost: res.Cost.Clone(),
 	}
+	if res.TTFTMs != nil {
+		msg.Metadata = mergeMessageMetadataInt64(msg.Metadata, MessageMetadataKeyTTFTMs, *res.TTFTMs)
+	}
+	return msg
+}
+
+func mergeMessageMetadataInt64(existing json.RawMessage, key string, value int64) json.RawMessage {
+	obj := make(map[string]json.RawMessage)
+	if trimmed := bytes.TrimSpace(existing); len(trimmed) > 0 && !bytes.Equal(trimmed, []byte("null")) {
+		_ = json.Unmarshal(trimmed, &obj)
+	}
+	rawVal, err := json.Marshal(value)
+	if err != nil {
+		return existing
+	}
+	obj[key] = rawVal
+	out, err := json.Marshal(obj)
+	if err != nil {
+		return existing
+	}
+	return out
 }
 
 func extractToolUseBlocks(blocks []model.ContentBlock) []model.ContentBlock {

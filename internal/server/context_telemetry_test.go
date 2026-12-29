@@ -195,6 +195,10 @@ func TestContextAndTelemetryOptionalMounting(t *testing.T) {
 		{http.MethodPost, "/api/sessions/ses_1/handoff", `{}`},
 		{http.MethodGet, "/api/telemetry/settings", ""},
 		{http.MethodPatch, "/api/telemetry/settings", `{"detail_capture_enabled":false}`},
+		{http.MethodGet, "/api/telemetry/usage", ""},
+		{http.MethodGet, "/api/telemetry/calls", ""},
+		{http.MethodGet, "/api/telemetry/calls/wcl_0123456789abcdef01234567", ""},
+		{http.MethodGet, "/api/telemetry/calls/wcl_0123456789abcdef01234567/raw", ""},
 	} {
 		req := httptest.NewRequest(tc.method, tc.path, strings.NewReader(tc.body))
 		if tc.body != "" {
