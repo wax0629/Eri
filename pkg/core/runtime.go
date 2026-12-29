@@ -43,6 +43,7 @@ type Runtime struct {
 
 	store         *store.Store
 	ownedStore    bool
+	attachments   *AttachmentStore
 	models        *model.ModelRegistry
 	auth          *model.AuthStore
 	tools         *Registry
@@ -251,8 +252,17 @@ func New(opts ...Option) (*Runtime, error) {
 	if err != nil {
 		return nil, fmt.Errorf("init action executor: %w", err)
 	}
+	attachments := cfg.attachments
+	if attachments == nil && homeDir != "" {
+		attachments, err = NewAttachmentStore(filepath.Join(homeDir, "attachments"))
+		if err != nil {
+			return nil, fmt.Errorf("init attachment store: %w", err)
+		}
+	}
+
 	ctxBuilder, err := NewContextBuilder(ContextBuilderConfig{
 		Store:        st,
+		Attachments:  attachments,
 		Tools:        toolsReg,
 		FilterOpts:   cfg.toolFilterOpts,
 		SystemPrompt: cfg.systemPrompt,
@@ -266,6 +276,7 @@ func New(opts ...Option) (*Runtime, error) {
 		homeDir:             homeDir,
 		store:               st,
 		ownedStore:          ownedStore,
+		attachments:         attachments,
 		models:              models,
 		auth:                auth,
 		tools:               toolsReg,

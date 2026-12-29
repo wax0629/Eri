@@ -20,6 +20,7 @@ const contextSectionSeparator = "\n\n"
 // Store is required; Tools, FilterOpts, SystemPrompt, and Hooks are optional.
 type ContextBuilderConfig struct {
 	Store        *store.Store
+	Attachments  AttachmentReader
 	Tools        *Registry
 	FilterOpts   []FilterOption
 	SystemPrompt string
@@ -58,6 +59,7 @@ type BuildRequestResult struct {
 // ContextBuilder is immutable after construction and safe for concurrent use.
 type ContextBuilder struct {
 	store        *store.Store
+	attachments  AttachmentReader
 	tools        *Registry
 	filterOpts   []FilterOption
 	systemPrompt string
@@ -84,8 +86,14 @@ func NewContextBuilder(cfg ContextBuilderConfig) (*ContextBuilder, error) {
 		}
 	}
 
+	var attachments AttachmentReader
+	if !isNilValue(cfg.Attachments) {
+		attachments = cfg.Attachments
+	}
+
 	return &ContextBuilder{
 		store:        cfg.Store,
+		attachments:  attachments,
 		tools:        cfg.Tools,
 		filterOpts:   filterOpts,
 		systemPrompt: cfg.SystemPrompt,
@@ -185,6 +193,9 @@ func (b *ContextBuilder) BuildWithResult(ctx context.Context, in BuildRequestInp
 	layer4 = appendNonEmpty(layer4, in.Layer4Prompts...)
 
 	transformed := model.TransformMessages(layer3, targetSpec)
+	if err := b.hydrateAttachments(ctx, transformed); err != nil {
+		return BuildRequestResult{ExtraUsageRecords: extraUsage}, err
+	}
 	messages := make([]model.Message, 0, len(transformed)+2)
 	messageLayers := make([]model.MessageLayerSpan, 0, len(transformed)+2)
 	if len(layer2) > 0 {
@@ -306,6 +317,47 @@ func appendLayer4PromptsToRequest(req *model.GenerateRequest, spans []model.Mess
 	if rawLayerMap := encodeMessageLayerMap(updatedSpans); rawLayerMap != "" {
 		req.Metadata[model.MetadataKeyLayerMap] = rawLayerMap
 	}
+}
+
+func (b *ContextBuilder) hydrateAttachments(ctx context.Context, msgs []model.Message) error {
+	type cachedAttachment struct {
+		data []byte
+		mime string
+	}
+	var cache map[string]cachedAttachment
+	for i := range msgs {
+		for j := range msgs[i].Content {
+			blk := &msgs[i].Content[j]
+			if blk.Type != model.BlockTypeMedia || blk.Media == nil || !isAttachmentURI(blk.Media.URL) {
+				continue
+			}
+			id, err := ParseAttachmentURI(blk.Media.URL)
+			if err != nil {
+				return err
+			}
+			if cached, ok := cache[id]; ok {
+				blk.Media.Data = bytes.Clone(cached.data)
+				blk.Media.MIME = cached.mime
+				blk.Media.URL = ""
+				continue
+			}
+			if b.attachments == nil {
+				return fmt.Errorf("%w: attachment reader is required to hydrate %s", ErrInvalidConfig, blk.Media.URL)
+			}
+			data, meta, err := b.attachments.Read(ctx, id)
+			if err != nil {
+				return fmt.Errorf("hydrate attachment %s: %w", id, err)
+			}
+			if cache == nil {
+				cache = make(map[string]cachedAttachment)
+			}
+			cache[id] = cachedAttachment{data: data, mime: meta.MIME}
+			blk.Media.Data = bytes.Clone(data)
+			blk.Media.MIME = meta.MIME
+			blk.Media.URL = ""
+		}
+	}
+	return nil
 }
 
 func (b *ContextBuilder) filterTools(profile ToolProfile) ([]model.ToolDefinition, error) {

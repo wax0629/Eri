@@ -78,6 +78,9 @@ func (r *Runtime) Steer(ctx context.Context, req SteerRequest) (SteerResult, err
 	if err != nil {
 		return SteerResult{}, err
 	}
+	if err := r.validateUserMediaInput(ctx, req.SessionID, blocks); err != nil {
+		return SteerResult{}, err
+	}
 
 	inboxIn := store.InboxEvent{
 		IdempotencyKey: req.IdempotencyKey,
