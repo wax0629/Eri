@@ -1,6 +1,8 @@
 name: Tracking Sync
 
 on:
+  push:
+    branches: [main]
   issues:
     types: [opened, closed, reopened]
   pull_request:
@@ -18,10 +20,12 @@ concurrency:
 jobs:
   sync:
     name: Sync Parent Issue Progress, Alerts, Native Status & Project Status
+    if: >-
+      (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) &&
+      (github.event_name != 'pull_request' || github.event.action != 'closed' || github.event.pull_request.merged == true)
     runs-on: ubuntu-latest
     steps:
       - name: Sync auto-progress blocks, acceptance alerts, and Native Issue Status
-        if: github.event_name != 'pull_request' || github.event.action != 'closed' || github.event.pull_request.merged == true
         uses: actions/github-script@v7
         with:
           script: |
