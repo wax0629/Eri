@@ -5,6 +5,7 @@ import { AppShell } from '../shell/AppShell';
 import { automationPack } from '../shell/SettingsModal';
 import { DEFAULT_SIDEBAR_PREFS } from '../shell/workbench/defaults';
 import { codingPack } from './coding';
+import { inspectorPack } from './inspector';
 import { gateWorkbench, isPackReady } from './packAvailability';
 
 vi.mock('../shell/LeftNav', () => ({ LeftNav: () => null }));
@@ -40,10 +41,11 @@ function render(state, children) {
 }
 
 describe('Pack availability', () => {
-  it('declares migrated pkg/modules/* backend capability identifiers and excludes deprecated 3-tab inspector views', () => {
+  it('declares migrated pkg/modules/* backend capability identifiers and registers single-tab inspector without deprecated 3-tab views', () => {
     expect(codingPack.backendModules).toEqual(['pkg/modules/workspace']);
+    expect(inspectorPack.backendModules).toEqual(['pkg/modules/telemetry']);
     expect(automationPack.backendModules).toEqual(['pkg/modules/automation']);
-    expect(DEFAULT_SIDEBAR_PREFS.map((p) => p.viewId)).toEqual(['files']);
+    expect(DEFAULT_SIDEBAR_PREFS.map((p) => p.viewId)).toEqual(['files', 'inspector']);
   });
 
   it.each(

@@ -1,5 +1,6 @@
 import { Fragment, useEffect, useState, type KeyboardEvent } from 'react';
 import {
+  Activity,
   Moon,
   PanelLeft,
   PanelRightOpen,
@@ -17,6 +18,7 @@ interface TopBarProps {
   availableSidebarCount: number;
   visibleSidebarCount: number;
   collapsedSidebarLabel?: string;
+  collapsedSidebarTabs?: Array<{ id: string; title: string }>;
 }
 
 export function TopBar({
@@ -25,6 +27,7 @@ export function TopBar({
   availableSidebarCount,
   visibleSidebarCount,
   collapsedSidebarLabel = '侧栏',
+  collapsedSidebarTabs,
 }: TopBarProps) {
   const {
     theme,
@@ -37,6 +40,7 @@ export function TopBar({
     setActiveStageMode,
     rightSidebarCollapsed,
     setRightSidebarCollapsed,
+    setActiveSidebarTabId,
     openSettings,
   } = useWorkbench();
 
@@ -205,18 +209,43 @@ export function TopBar({
         )}
 
         {rightPanelHiddenButHasPackViews && (
-          <div className="flex items-center mr-0.5">
+          <div className="flex items-center gap-1 mr-0.5">
             {rightSidebarCollapsed && visibleSidebarCount > 0 ? (
-              <button
-                type="button"
-                onClick={() => setRightSidebarCollapsed(false)}
-                className="eri-pressable inline-flex items-center gap-1.5 rounded-md px-2.5 py-1 text-[12.5px] hover:bg-[var(--bg-hover)]"
-                style={{ color: 'var(--text-secondary)' }}
-                title="展开右侧面板"
-              >
-                <PanelRightOpen size={14} />
-                <span className="leading-none">{collapsedSidebarLabel}</span>
-              </button>
+              collapsedSidebarTabs && collapsedSidebarTabs.length > 0 ? (
+                collapsedSidebarTabs.map((tab) => (
+                  <button
+                    key={tab.id}
+                    type="button"
+                    data-testid={`topbar-sidebar-open-${tab.id}`}
+                    onClick={() => {
+                      setActiveSidebarTabId(tab.id);
+                      setRightSidebarCollapsed(false);
+                    }}
+                    className="eri-pressable inline-flex h-7 items-center gap-1.5 rounded-md px-2 text-[12.5px] hover:bg-[var(--bg-hover)]"
+                    style={{ color: 'var(--text-secondary)' }}
+                    title={`展开 ${tab.title}`}
+                    aria-label={`展开 ${tab.title}`}
+                  >
+                    {tab.id === 'inspector' ? (
+                      <Activity size={14} />
+                    ) : (
+                      <PanelRightOpen size={14} />
+                    )}
+                    <span className="leading-none">{tab.title}</span>
+                  </button>
+                ))
+              ) : (
+                <button
+                  type="button"
+                  onClick={() => setRightSidebarCollapsed(false)}
+                  className="eri-pressable inline-flex h-7 items-center gap-1.5 rounded-md px-2.5 text-[12.5px] hover:bg-[var(--bg-hover)]"
+                  style={{ color: 'var(--text-secondary)' }}
+                  title="展开右侧面板"
+                >
+                  <PanelRightOpen size={14} />
+                  <span className="leading-none">{collapsedSidebarLabel}</span>
+                </button>
+              )
             ) : (
               <SidebarViewControls />
             )}
