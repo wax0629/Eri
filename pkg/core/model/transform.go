@@ -8,6 +8,9 @@ import (
 )
 
 const (
+	// OmittedHistoryImagePlaceholder replaces historical media blocks when targeting a text-only model.
+	OmittedHistoryImagePlaceholder = "[历史图片已省略：当前模型不支持图像输入]"
+
 	maxToolUseIDLenOpenAICompletions = 40
 	maxToolUseIDLenDefault           = 64
 	toolUseIDHashBytes               = 4
@@ -51,6 +54,7 @@ func TransformMessages(msgs []Message, target ModelSpec) []Message {
 	}
 
 	out := make([]Message, 0, len(msgs))
+	supportsImage := target.SupportsImageInput()
 	normalizer := newToolUseIDNormalizer(target.WireAPI)
 	lastMapped := make(map[string]string)
 	skippedToolUseIDs := make(map[string]struct{})
@@ -90,7 +94,7 @@ func TransformMessages(msgs []Message, target ModelSpec) []Message {
 			pending = append(pending, newPending...)
 
 		case RoleToolResult:
-			transformed, keep := transformToolResultMessage(msg, pending, skippedToolUseIDs, normalizer, lastMapped)
+			transformed, keep := transformToolResultMessage(msg, supportsImage, pending, skippedToolUseIDs, normalizer, lastMapped)
 			if !keep {
 				continue
 			}
@@ -99,7 +103,7 @@ func TransformMessages(msgs []Message, target ModelSpec) []Message {
 		default:
 			flushPending()
 			clear(skippedToolUseIDs)
-			out = append(out, msg.Clone())
+			out = append(out, transformUserMessage(msg, supportsImage))
 		}
 	}
 
@@ -203,8 +207,25 @@ func transformAssistantMessage(
 	return cp, pending, true
 }
 
+func transformUserMessage(msg Message, supportsImage bool) Message {
+	cp := msg.Clone()
+	if supportsImage {
+		return cp
+	}
+	for i := range cp.Content {
+		if cp.Content[i].Type == BlockTypeMedia {
+			cp.Content[i] = ContentBlock{
+				Type: BlockTypeText,
+				Text: OmittedHistoryImagePlaceholder,
+			}
+		}
+	}
+	return cp
+}
+
 func transformToolResultMessage(
 	msg Message,
+	supportsImage bool,
 	pending []pendingToolCall,
 	skippedToolUseIDs map[string]struct{},
 	normalizer *toolUseIDNormalizer,
@@ -214,11 +235,19 @@ func transformToolResultMessage(
 
 	for i := range msg.Content {
 		b := msg.Content[i].Clone()
-		if b.Type == BlockTypeToolResult {
+		switch b.Type {
+		case BlockTypeToolResult:
 			var keep bool
 			b, keep = remapToolResultBlock(b, pending, skippedToolUseIDs, normalizer, lastMapped)
 			if !keep {
 				continue
+			}
+		case BlockTypeMedia:
+			if !supportsImage {
+				b = ContentBlock{
+					Type: BlockTypeText,
+					Text: OmittedHistoryImagePlaceholder,
+				}
 			}
 		}
 		cleaned = append(cleaned, b)

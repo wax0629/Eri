@@ -49,6 +49,7 @@ type Config struct {
 	HomeDir string
 
 	store              *store.Store
+	attachments        *AttachmentStore
 	storeMigrations    []storeMigration
 	forkHooks          []store.ForkHook
 	models             *model.ModelRegistry
@@ -104,6 +105,17 @@ func WithStore(st *store.Store) Option {
 			return fmt.Errorf("%w: store is nil", ErrInvalidConfig)
 		}
 		c.store = st
+		return nil
+	}
+}
+
+// WithAttachmentStore injects a caller-managed *AttachmentStore instead of using <HomeDir>/attachments.
+func WithAttachmentStore(st *AttachmentStore) Option {
+	return func(c *Config) error {
+		if st == nil {
+			return fmt.Errorf("%w: attachment store is nil", ErrInvalidConfig)
+		}
+		c.attachments = st
 		return nil
 	}
 }

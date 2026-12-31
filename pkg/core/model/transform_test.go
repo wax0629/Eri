@@ -710,3 +710,95 @@ func TestTransformMessagesAliasIsolationAndConcurrency(t *testing.T) {
 		t.Fatalf("original backing buffers/usage mutated")
 	}
 }
+
+func TestModelSpecSupportsImageInput(t *testing.T) {
+	t.Parallel()
+
+	cases := []struct {
+		name   string
+		inputs []string
+		want   bool
+	}{
+		{name: "nil inputs defaults true for stub compatibility", inputs: nil, want: true},
+		{name: "empty inputs defaults true for stub compatibility", inputs: []string{}, want: true},
+		{name: "text only returns false", inputs: []string{"text"}, want: false},
+		{name: "text and image returns true", inputs: []string{"text", "image"}, want: true},
+		{name: "case insensitive image returns true", inputs: []string{"text", " IMAGE "}, want: true},
+		{name: "audio only returns false", inputs: []string{"text", "audio"}, want: false},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			spec := model.ModelSpec{Inputs: tc.inputs}
+			if got := spec.SupportsImageInput(); got != tc.want {
+				t.Fatalf("SupportsImageInput(%v) = %v, want %v", tc.inputs, got, tc.want)
+			}
+		})
+	}
+}
+
+func TestTransformMessagesHistoryMediaDowngrade(t *testing.T) {
+	t.Parallel()
+
+	vision := testkit.Spec("anthropic", model.WireAPIAnthropicMessages, "claude-sonnet-4-5")
+	vision.Inputs = []string{"text", "image"}
+
+	textOnly := testkit.Spec("deepseek", model.WireAPIOpenAICompletions, "deepseek-chat")
+	textOnly.Inputs = []string{"text"}
+
+	stub := testkit.Spec("stub", model.WireAPIOpenAICompletions, "stub-model")
+
+	orig := []model.Message{
+		testkit.UserMsg(
+			testkit.TextBlock("compare these"),
+			testkit.MediaBlock("image/png", "eri-attachment://aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", nil),
+		),
+		testkit.UserMsg(
+			testkit.MediaBlock("image/jpeg", "eri-attachment://bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", nil),
+		),
+		testkit.AssistantMsg(vision, model.StopReasonToolUse,
+			testkit.ToolUseBlock("call_1", "capture", `{}`),
+		),
+		testkit.ToolResultMsg(
+			testkit.ToolResultBlock("call_1", "capture", "screenshot taken"),
+			testkit.MediaBlock("image/webp", "eri-attachment://cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc", nil),
+		),
+	}
+
+	t.Run("text-only model downgrades user and tool_result media without mutating source", func(t *testing.T) {
+		got := assertPureTransform(t, orig, textOnly)
+		if len(got) != 4 {
+			t.Fatalf("len(got) = %d, want 4", len(got))
+		}
+		if got[0].Content[0].Text != "compare these" ||
+			got[0].Content[1].Type != model.BlockTypeText ||
+			got[0].Content[1].Text != model.OmittedHistoryImagePlaceholder ||
+			got[0].Content[1].Media != nil {
+			t.Fatalf("user mixed blocks = %#v", got[0].Content)
+		}
+		if len(got[1].Content) != 1 ||
+			got[1].Content[0].Type != model.BlockTypeText ||
+			got[1].Content[0].Text != model.OmittedHistoryImagePlaceholder {
+			t.Fatalf("pure-image user blocks = %#v", got[1].Content)
+		}
+		if len(got[3].Content) != 2 ||
+			got[3].Content[0].Type != model.BlockTypeToolResult ||
+			got[3].Content[1].Type != model.BlockTypeText ||
+			got[3].Content[1].Text != model.OmittedHistoryImagePlaceholder {
+			t.Fatalf("tool_result blocks = %#v", got[3].Content)
+		}
+	})
+
+	t.Run("switching back to multimodal or empty-inputs stub preserves original media", func(t *testing.T) {
+		for _, target := range []model.ModelSpec{vision, stub} {
+			got := assertPureTransform(t, orig, target)
+			if got[0].Content[1].Type != model.BlockTypeMedia || got[0].Content[1].Media == nil || got[0].Content[1].Media.MIME != "image/png" {
+				t.Fatalf("target=%s user media = %#v", target.Model, got[0].Content[1])
+			}
+			if got[3].Content[1].Type != model.BlockTypeMedia || got[3].Content[1].Media == nil || got[3].Content[1].Media.MIME != "image/webp" {
+				t.Fatalf("target=%s tool media = %#v", target.Model, got[3].Content[1])
+			}
+		}
+	})
+}

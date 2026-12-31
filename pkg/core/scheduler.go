@@ -174,7 +174,11 @@ func (r *Runtime) SubmitInboxEvent(ctx context.Context, req SubmitEventRequest) 
 	if req.Type == InboxEventTypeTaskCompleted {
 		return store.InboxEvent{}, false, fmt.Errorf("%w: %s events must be submitted via NotifyTaskCompleted", store.ErrInvalidInput, InboxEventTypeTaskCompleted)
 	}
-	if err := validateInboxEventPayload(req.Type, req.Payload); err != nil {
+	blocks, err := validateInboxEventPayload(req.Type, req.Payload)
+	if err != nil {
+		return store.InboxEvent{}, false, err
+	}
+	if err := r.validateUserMediaInput(ctx, req.SessionID, blocks); err != nil {
 		return store.InboxEvent{}, false, err
 	}
 
@@ -701,31 +705,34 @@ func validateUserBlocks(blocks []model.ContentBlock) error {
 			return fmt.Errorf("%w: invalid content block type %q", store.ErrInvalidInput, blk.Type)
 		}
 	}
-	return nil
+	return validateMediaBlocks(blocks)
 }
 
-func validateInboxEventPayload(evType string, payload json.RawMessage) error {
+func validateInboxEventPayload(evType string, payload json.RawMessage) ([]model.ContentBlock, error) {
 	if evType != InboxEventTypeUserMessage && evType != InboxEventTypeSteer {
-		return nil
+		return nil, nil
 	}
 	trimmed := bytes.TrimSpace(payload)
 	if len(trimmed) == 0 {
-		return fmt.Errorf("%w: %s requires non-empty JSON payload", store.ErrInvalidInput, evType)
+		return nil, fmt.Errorf("%w: %s requires non-empty JSON payload", store.ErrInvalidInput, evType)
 	}
 	var p inboxUserPayload
 	if err := json.Unmarshal(trimmed, &p); err != nil {
-		return fmt.Errorf("%w: decode %s payload: %w", store.ErrInvalidInput, evType, err)
+		return nil, fmt.Errorf("%w: decode %s payload: %w", store.ErrInvalidInput, evType, err)
 	}
 	if p.ThinkingLevel != "" && !p.ThinkingLevel.IsValid() {
-		return fmt.Errorf("%w: invalid thinking_level %q", store.ErrInvalidInput, p.ThinkingLevel)
+		return nil, fmt.Errorf("%w: invalid thinking_level %q", store.ErrInvalidInput, p.ThinkingLevel)
 	}
 	if len(p.Blocks) > 0 {
-		return validateUserBlocks(p.Blocks)
+		if err := validateUserBlocks(p.Blocks); err != nil {
+			return nil, err
+		}
+		return p.Blocks, nil
 	}
 	if strings.TrimSpace(p.Text) == "" {
-		return fmt.Errorf("%w: %s requires non-empty text or blocks", store.ErrInvalidInput, evType)
+		return nil, fmt.Errorf("%w: %s requires non-empty text or blocks", store.ErrInvalidInput, evType)
 	}
-	return nil
+	return nil, nil
 }
 
 // inboxEventToStoredMessage converts a persisted event_inbox row into a non-empty user message.

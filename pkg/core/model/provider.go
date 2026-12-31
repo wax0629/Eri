@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"net/http"
+	"strings"
 )
 
 // Pricing defines per-million-token rates in USD across the 5 mutually exclusive usage buckets.
@@ -87,6 +88,20 @@ func (s ModelSpec) Clone() ModelSpec {
 	cp.Pricing = s.Pricing.Clone()
 	cp.Compat = s.Compat.Clone()
 	return cp
+}
+
+// SupportsImageInput reports whether s accepts image inputs.
+// An empty Inputs slice defaults to true to preserve compatibility with minimal test stubs.
+func (s ModelSpec) SupportsImageInput() bool {
+	if len(s.Inputs) == 0 {
+		return true
+	}
+	for _, in := range s.Inputs {
+		if strings.EqualFold(strings.TrimSpace(in), "image") {
+			return true
+		}
+	}
+	return false
 }
 
 func cloneThinkingLevelMap(src map[ThinkingLevel]*string) map[ThinkingLevel]*string {

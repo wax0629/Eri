@@ -17,6 +17,14 @@ func (r *Runtime) Store() *store.Store {
 	return r.store
 }
 
+// Attachments returns the runtime's content-addressed AttachmentStore.
+func (r *Runtime) Attachments() *AttachmentStore {
+	if r == nil {
+		return nil
+	}
+	return r.attachments
+}
+
 // Tools returns the runtime's stateless tool registry.
 func (r *Runtime) Tools() *Registry {
 	if r == nil {
