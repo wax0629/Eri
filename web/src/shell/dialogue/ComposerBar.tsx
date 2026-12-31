@@ -6,7 +6,10 @@ import {
   useMemo,
   useRef,
   useState,
+  type ChangeEvent,
+  type ClipboardEvent,
   type KeyboardEvent,
+  type MutableRefObject,
 } from 'react';
 import * as DropdownMenu from '@radix-ui/react-dropdown-menu';
 import {
@@ -16,13 +19,21 @@ import {
   ChevronRight,
   CornerDownLeft,
   CornerDownRight,
+  ImagePlus,
   Loader2,
   Play,
   SlidersHorizontal,
   Star,
   X,
 } from 'lucide-react';
-import { useWorkbench, type QueuedSteer } from '../../types/eri';
+import {
+  IMAGE_FILE_ACCEPT,
+  IMAGE_INPUT_UNSUPPORTED_CODE,
+  IMAGE_INPUT_UNSUPPORTED_MESSAGE,
+  modelSupportsImageInput,
+} from '../../api/attachments';
+import { isApiErrorCode } from '../../api/client';
+import { useWorkbench, type ImageAttachmentInput, type QueuedSteer } from '../../types/eri';
 import { formatContextWindow, formatWireAPI } from '../workbench/adapters';
 import {
   clampThinkingLevel,
@@ -40,17 +51,33 @@ import {
   type SlashCommandName,
 } from './ContextControls';
 import { DraftWorkspaceBar } from './DraftWorkspaceBar';
+import {
+  ComposerImageStrip,
+  extractPastedImageFiles,
+  ImageLightboxDialog,
+  ImageNoticeBanner,
+  revokeAttachmentUrls,
+  useDraftImageAttachments,
+  useFileDropZone,
+  type LightboxImageItem,
+} from './ImageAttachments';
 
 export interface ComposerBarProps {
   isDocked?: boolean;
   onOpenForkDialog?: () => void;
   openModelMenuNonce?: number;
+  stageDraggingFiles?: boolean;
+  onStageDragReset?: () => void;
+  dropFilesHandlerRef?: MutableRefObject<((files: File[]) => void) | null>;
 }
 
 export function ComposerBar({
   isDocked = false,
   onOpenForkDialog,
   openModelMenuNonce = 0,
+  stageDraggingFiles = false,
+  onStageDragReset,
+  dropFilesHandlerRef,
 }: ComposerBarProps) {
   const {
     models,
@@ -82,7 +109,13 @@ export function ComposerBar({
   const [modelMenuOpen, setModelMenuOpen] = useState(false);
   const [slashActiveIndex, setSlashActiveIndex] = useState(0);
   const [slashDismissedDraft, setSlashDismissedDraft] = useState<string | null>(null);
+  const [lightbox, setLightbox] = useState<{ open: boolean; images: LightboxImageItem[]; index: number }>({
+    open: false,
+    images: [],
+    index: 0,
+  });
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
+  const fileInputRef = useRef<HTMLInputElement | null>(null);
   const lastModelMenuNonceRef = useRef(openModelMenuNonce);
 
   useEffect(() => {
@@ -100,10 +133,40 @@ export function ComposerBar({
   const activeDraftKeyRef = useRef(draftKey);
   activeDraftKeyRef.current = draftKey;
   const submitting = (submittingByKey[draftKey] ?? 0) > 0;
+  const currentModelId = activeSession.modelId || models[0]?.id || '';
+
+  const imgDraft = useDraftImageAttachments(draftKey, currentModelId);
+  const { addFiles: addImageFiles } = imgDraft;
+  const composerDrop = useFileDropZone(addImageFiles, {
+    stopPropagation: true,
+    onReset: onStageDragReset,
+  });
+
+  useEffect(() => {
+    if (!dropFilesHandlerRef) return;
+    dropFilesHandlerRef.current = addImageFiles;
+    return () => {
+      if (dropFilesHandlerRef.current === addImageFiles) dropFilesHandlerRef.current = null;
+    };
+  }, [dropFilesHandlerRef, addImageFiles]);
 
   const draft = draftsBySession[draftKey] ?? '';
   const hasDraft = draft.trim().length > 0;
-  const slashQuery = useMemo(() => matchSlashQuery(draft), [draft]);
+  const hasAttachments = imgDraft.attachments.length > 0;
+  const hasUploadingAttachments = imgDraft.attachments.some((a) => a.status === 'uploading');
+  const hasErroredAttachments = imgDraft.attachments.some((a) => a.status === 'error');
+  const hasSendableContent = hasDraft || hasAttachments;
+  const isDraggingFiles = stageDraggingFiles || composerDrop.dragging;
+  const modelAllowsImages = useMemo(
+    () => modelSupportsImageInput(currentModelId, groupedModels, models),
+    [currentModelId, groupedModels, models]
+  );
+  const isModelImageUnsupported = hasAttachments && (!modelAllowsImages || imgDraft.serverUnsupported);
+
+  const slashQuery = useMemo(() => (hasAttachments ? null : matchSlashQuery(draft)), [
+    draft,
+    hasAttachments,
+  ]);
   const slashItems = useMemo(
     () => (slashQuery !== null ? filterSlashCommands(slashQuery) : []),
     [slashQuery]
@@ -155,7 +218,6 @@ export function ComposerBar({
     return () => ro.disconnect();
   }, [syncTextareaHeight]);
 
-  const currentModelId = activeSession.modelId || models[0]?.id || '';
   const currentModelLabel = useMemo(() => {
     const match = models.find((m) => m.id === currentModelId);
     if (match) return match.label;
@@ -224,28 +286,69 @@ export function ComposerBar({
 
   const handleDispatch = async () => {
     const text = draft;
-    if (!text.trim() || submitting) return;
-    const directSlash = parseDirectSlashSubmission(text);
+    const pendingAttachments = imgDraft.attachments;
+    if ((!text.trim() && pendingAttachments.length === 0) || submitting) return;
+    const directSlash = pendingAttachments.length === 0 ? parseDirectSlashSubmission(text) : null;
     if (directSlash) {
       await executeSlashCommand(directSlash.command, directSlash.instructions, text);
       return;
     }
-    const originSessionId = activeSession.id;
+
     const originKey = draftKey;
+    if (pendingAttachments.length > 0) {
+      if (hasUploadingAttachments) {
+        imgDraft.setNoticeFor(originKey, '图片正在上传，请等待上传完成后发送');
+        return;
+      }
+      if (hasErroredAttachments) {
+        imgDraft.setNoticeFor(originKey, '存在上传失败的图片，请重试或移除后再发送');
+        return;
+      }
+      if (!modelAllowsImages) {
+        notify(IMAGE_INPUT_UNSUPPORTED_MESSAGE);
+        return;
+      }
+    }
+
+    const readyAttachments: ImageAttachmentInput[] = pendingAttachments.flatMap((a) =>
+      a.uploaded ? [{ id: a.uploaded.id, url: a.uploaded.url, mime: a.uploaded.mime }] : []
+    );
+    if (pendingAttachments.length > 0 && readyAttachments.length !== pendingAttachments.length) {
+      imgDraft.setNoticeFor(originKey, '图片尚未准备就绪，请稍候重试');
+      return;
+    }
+
+    const originSessionId = activeSession.id;
     const mode = isRunActive ? 'steer' : 'send';
     let resolvedSessionId = originSessionId;
+    let imageUnsupportedRejected = false;
     setSubmittingByKey((prev) => ({ ...prev, [originKey]: (prev[originKey] ?? 0) + 1 }));
     updateDraftFor(originKey, () => '');
+    if (pendingAttachments.length > 0) {
+      imgDraft.updateFor(originKey, () => []);
+      imgDraft.setNoticeFor(originKey, '');
+    }
     try {
       const ok = await sendUserMessage(text, mode, {
+        attachments: readyAttachments.length > 0 ? readyAttachments : undefined,
         onResolvedSession: (sid) => {
           resolvedSessionId = sid;
         },
+        onError: (err) => {
+          if (isApiErrorCode(err, IMAGE_INPUT_UNSUPPORTED_CODE)) imageUnsupportedRejected = true;
+        },
       });
       if (ok === false) {
-        // Restore failed draft to the created session if one exists, otherwise back to the originating key.
+        // Restore failed draft and attachments without revoking Object URLs.
         const targetKey = resolvedSessionId || originKey;
-        updateDraftFor(targetKey, (prev) => (prev ? `${text}\n${prev}` : text));
+        if (text) updateDraftFor(targetKey, (prev) => (prev ? `${text}\n${prev}` : text));
+        if (pendingAttachments.length > 0) {
+          imgDraft.updateFor(targetKey, (prev) => [...pendingAttachments, ...prev]);
+        }
+        if (imageUnsupportedRejected) imgDraft.setServerUnsupportedFor(targetKey, true);
+      } else if (pendingAttachments.length > 0) {
+        revokeAttachmentUrls(pendingAttachments);
+        imgDraft.setServerUnsupportedFor(originKey, false);
       }
     } finally {
       setSubmittingByKey((prev) => {
@@ -256,6 +359,34 @@ export function ComposerBar({
         return copy;
       });
     }
+  };
+
+  const handlePaste = (e: ClipboardEvent<HTMLTextAreaElement>) => {
+    const pastedImages = extractPastedImageFiles(e.clipboardData);
+    if (pastedImages.length === 0) return;
+    if (!e.clipboardData.getData('text/plain')) e.preventDefault();
+    addImageFiles(pastedImages);
+  };
+
+  const handleFileInputChange = (e: ChangeEvent<HTMLInputElement>) => {
+    const picked = Array.from(e.target.files ?? []);
+    e.target.value = '';
+    if (picked.length > 0) addImageFiles(picked);
+  };
+
+  const handlePreviewDraftImage = (localId: string) => {
+    const previewable = imgDraft.attachments.filter((a) => Boolean(a.previewUrl));
+    const idx = previewable.findIndex((a) => a.localId === localId);
+    if (idx < 0) return;
+    setLightbox({
+      open: true,
+      index: idx,
+      images: previewable.map((a, i) => ({
+        src: a.previewUrl,
+        alt: a.name || `待发送图片 ${i + 1}`,
+        mime: a.mime,
+      })),
+    });
   };
 
   const handleCancelSteer = async (steer: QueuedSteer) => {
@@ -315,7 +446,7 @@ export function ComposerBar({
     }
   };
 
-  const showAbortButton = isRunActive && !hasDraft;
+  const showAbortButton = isRunActive && !hasSendableContent;
   const showCronPauseBanner = isInboxPaused;
   const showDraftContextBar = !activeSession.id && activeMessages.length === 0 && !isRunActive;
 
@@ -539,9 +670,16 @@ export function ComposerBar({
                     <span
                       className="min-w-0 truncate text-[12.5px]"
                       style={{ color: 'var(--text-primary)' }}
-                      title={steer.content}
+                      title={
+                        steer.content ||
+                        (steer.attachments?.length ? `${steer.attachments.length} 张图片` : '')
+                      }
                     >
-                      {steer.content}
+                      {steer.attachments?.length
+                        ? steer.content
+                          ? `[${steer.attachments.length} 张图片] ${steer.content}`
+                          : `${steer.attachments.length} 张图片`
+                        : steer.content}
                     </span>
                   </div>
 
@@ -626,21 +764,63 @@ export function ComposerBar({
         {/* 初始空聊天页输入框上方轻量上下文选择条 */}
         {showDraftContextBar && <DraftWorkspaceBar />}
 
+        {isModelImageUnsupported && (
+          <ImageNoticeBanner
+            testId="image-unsupported-notice"
+            tone="warning"
+            message={IMAGE_INPUT_UNSUPPORTED_MESSAGE}
+            actionLabel="切换模型"
+            onAction={() => (models.length > 1 ? setModelMenuOpen(true) : openSettings('models'))}
+            secondaryActionLabel="移除图片"
+            onSecondaryAction={imgDraft.clearCurrent}
+          />
+        )}
+
+        {imgDraft.notice && (
+          <ImageNoticeBanner
+            testId="image-validation-notice"
+            tone="danger"
+            message={imgDraft.notice}
+            onDismiss={() => imgDraft.setNoticeFor(draftKey, '')}
+          />
+        )}
+
+        {isDraggingFiles && (
+          <ImageNoticeBanner
+            testId="image-drop-hint"
+            tone="neutral"
+            message="松开以添加图片（支持 PNG / JPEG / WebP / GIF，单张 ≤ 10 MiB，最多 5 张）"
+          />
+        )}
+
         {/* 紧凑单层建筑感输入框：文本左起点 (14px) 与底栏模型文字左起点 (6px + 8px = 14px) 精准对齐 */}
         <div
+          data-testid="composer-dropzone"
+          data-dragging={isDraggingFiles ? 'true' : undefined}
+          {...composerDrop.handlers}
           className="eri-composer-shell rounded-2xl"
           style={{
             backgroundColor: 'var(--bg-input)',
-            border: isRunActive
-              ? '1px solid var(--accent-border)'
-              : '1px solid var(--border-default)',
+            border: isDraggingFiles
+              ? '1px solid var(--accent-primary)'
+              : isRunActive
+                ? '1px solid var(--accent-border)'
+                : '1px solid var(--border-default)',
           }}
         >
+          <ComposerImageStrip
+            attachments={imgDraft.attachments}
+            onRemove={imgDraft.remove}
+            onRetry={imgDraft.retry}
+            onPreview={handlePreviewDraftImage}
+          />
+
           <textarea
             ref={textareaRef}
             value={draft}
             onChange={(e) => updateDraftFor(draftKey, () => e.target.value)}
             onKeyDown={handleKeyDown}
+            onPaste={handlePaste}
             rows={2}
             placeholder={
               isRunActive
@@ -649,6 +829,16 @@ export function ComposerBar({
             }
             className="block max-h-[180px] min-h-[54px] w-full resize-none bg-transparent px-3.5 pt-3 pb-1 text-[14.5px] leading-[1.6] focus:outline-none"
             style={{ color: 'var(--text-primary)' }}
+          />
+
+          <input
+            ref={fileInputRef}
+            type="file"
+            multiple
+            accept={IMAGE_FILE_ACCEPT}
+            onChange={handleFileInputChange}
+            className="hidden"
+            data-testid="composer-image-input"
           />
 
           {/* 底部控制栏：左下真实模型选择器与挂件，右下单一纯图标按钮（发送 ↑ ⇄ 运行中停止 ■） */}
@@ -802,6 +992,19 @@ export function ComposerBar({
                 </DropdownMenu.Portal>
               </DropdownMenu.Root>
 
+              <button
+                type="button"
+                data-testid="composer-image-picker-btn"
+                disabled={submitting}
+                onClick={() => fileInputRef.current?.click()}
+                className="eri-pressable-icon inline-flex h-7 w-7 items-center justify-center rounded-lg hover:bg-[var(--bg-hover)]"
+                style={{ color: 'var(--text-secondary)' }}
+                title="添加图片（PNG / JPEG / WebP / GIF，单张 ≤ 10 MiB，最多 5 张）"
+                aria-label="添加图片"
+              >
+                <ImagePlus size={16} />
+              </button>
+
               {packComposerNodes.map((item) => (
                 <Fragment key={item.packId}>{item.node}</Fragment>
               ))}
@@ -847,7 +1050,12 @@ export function ComposerBar({
                 <button
                   type="button"
                   onClick={() => void handleDispatch()}
-                  disabled={!hasDraft || submitting}
+                  disabled={
+                    !hasSendableContent ||
+                    submitting ||
+                    hasUploadingAttachments ||
+                    hasErroredAttachments
+                  }
                   className="eri-btn-primary inline-flex h-7 w-7 items-center justify-center rounded-full"
                   title={isRunActive ? '发送 Steer 插话' : '发送消息'}
                   aria-label={isRunActive ? '发送 Steer 插话' : '发送消息'}
@@ -859,6 +1067,14 @@ export function ComposerBar({
           </div>
         </div>
       </div>
+
+      <ImageLightboxDialog
+        open={lightbox.open}
+        images={lightbox.images}
+        index={lightbox.index}
+        onIndexChange={(index) => setLightbox((prev) => ({ ...prev, index }))}
+        onOpenChange={(open) => setLightbox((prev) => ({ ...prev, open }))}
+      />
     </div>
   );
 }

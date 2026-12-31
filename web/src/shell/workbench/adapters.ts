@@ -1,4 +1,5 @@
 export { formatApiError } from '../../api/client';
+export { modelSupportsImageInput, parseAttachmentId, resolveAttachmentUrl } from '../../api/attachments';
 export { stripWorkspaceTargetPrefix } from './actionAdapters';
 export {
   buildDialogueMessages,

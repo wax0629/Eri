@@ -3,6 +3,7 @@ import { AlertCircle, ArrowRightLeft, ChevronRight, GitFork } from 'lucide-react
 import {
   useWorkbench,
   type Message,
+  type MessageAttachment,
   type PackDefinition,
   type PackId,
   type Session,
@@ -17,6 +18,12 @@ import {
 } from './ActionBlocks';
 import { formatDuration } from './actionSummary';
 import { ComposerBar } from './ComposerBar';
+import {
+  ImageLightboxDialog,
+  MessageImageGrid,
+  useFileDropZone,
+  type LightboxImageItem,
+} from './ImageAttachments';
 import {
   ContextExhaustedCard,
   ForkSessionDialog,
@@ -60,6 +67,7 @@ export interface MessageTurnViewProps {
   actionTheme?: ThemeMode;
   actionPacks?: PackDefinition[];
   actionEnabledPacks?: Record<PackId, boolean>;
+  onPreviewMessageImages?: (attachments: MessageAttachment[], index: number) => void;
   forkSessionAtMessage?: (message: Message) => Promise<Session | null>;
   forkSessionFromStep: (stepNumber: number) => Session | Promise<Session | null>;
 }
@@ -74,6 +82,7 @@ export const MessageTurnView = memo(function MessageTurnView({
   actionTheme,
   actionPacks,
   actionEnabledPacks,
+  onPreviewMessageImages,
   forkSessionAtMessage,
   forkSessionFromStep,
 }: MessageTurnViewProps) {
@@ -110,27 +119,39 @@ export const MessageTurnView = memo(function MessageTurnView({
           .replace('**[Steer Injected Mid-Run]**', '')
           .trim()
       : message.content;
+    const attachments = message.attachments ?? [];
+    const hasAttachments = attachments.length > 0;
+    const hasText = displayContent.length > 0 || isSteer;
 
     return (
       <article className="group flex flex-col items-end">
         <div
-          className="max-w-[84%] rounded-2xl px-4 py-2.5 text-[15px] leading-[1.72]"
+          className={`max-w-[84%] rounded-2xl text-[15px] leading-[1.72] ${hasText ? 'px-4 py-2.5' : 'p-2'}`}
           style={{
             backgroundColor: 'var(--bg-subtle)',
             color: 'var(--text-primary)',
           }}
         >
-          {isSteer && (
-            <span
-              className="mr-1.5 text-[13px] font-medium"
-              style={{ color: 'var(--accent-text)' }}
-            >
-              Steer 插话 ·
-            </span>
+          {hasAttachments && (
+            <div className={hasText ? 'mb-2' : undefined}>
+              <MessageImageGrid
+                attachments={attachments}
+                onPreview={(idx) => onPreviewMessageImages?.(attachments, idx)}
+              />
+            </div>
           )}
-          <span className="whitespace-pre-wrap break-words">
-            {renderUserInline(displayContent)}
-          </span>
+          {hasText && (
+            <div>
+              {isSteer && (
+                <span className="mr-1.5 text-[13px] font-medium" style={{ color: 'var(--accent-text)' }}>
+                  Steer 插话 ·
+                </span>
+              )}
+              {displayContent && (
+                <span className="whitespace-pre-wrap break-words">{renderUserInline(displayContent)}</span>
+              )}
+            </div>
+          )}
         </div>
 
         {canFork && (
@@ -448,6 +469,26 @@ export function DialogueView() {
 
   const [forkDialogOpen, setForkDialogOpen] = useState(false);
   const [openModelMenuNonce, setOpenModelMenuNonce] = useState(0);
+  const [lightbox, setLightbox] = useState<{ open: boolean; images: LightboxImageItem[]; index: number }>({
+    open: false,
+    images: [],
+    index: 0,
+  });
+  const composerDropFilesRef = useRef<((files: File[]) => void) | null>(null);
+  const stageDrop = useFileDropZone((files) => composerDropFilesRef.current?.(files));
+
+  const handlePreviewMessageImages = useCallback((attachments: MessageAttachment[], index: number) => {
+    if (attachments.length === 0) return;
+    setLightbox({
+      open: true,
+      index,
+      images: attachments.map((att, i) => ({
+        src: att.src,
+        alt: att.name || `消息图片 ${i + 1}`,
+        mime: att.mime,
+      })),
+    });
+  }, []);
 
   useEffect(() => {
     setForkDialogOpen(false);
@@ -793,6 +834,8 @@ export function DialogueView() {
 
   return (
     <div
+      data-testid="dialogue-stage"
+      {...stageDrop.handlers}
       className="flex h-full w-full flex-col overflow-hidden"
       style={{ backgroundColor: 'var(--bg-canvas)' }}
     >
@@ -983,6 +1026,7 @@ export function DialogueView() {
                       forkBlockedFromStep={
                         firstForkBlockingIndex >= 0 && msgIdx >= firstForkBlockingIndex ? 0 : undefined
                       }
+                      onPreviewMessageImages={handlePreviewMessageImages}
                       forkSessionAtMessage={forkSessionAtMessage}
                       forkSessionFromStep={forkSessionFromStep}
                     />
@@ -1034,6 +1078,17 @@ export function DialogueView() {
         isDocked={isDocked}
         onOpenForkDialog={() => setForkDialogOpen(true)}
         openModelMenuNonce={openModelMenuNonce}
+        stageDraggingFiles={stageDrop.dragging}
+        onStageDragReset={stageDrop.reset}
+        dropFilesHandlerRef={composerDropFilesRef}
+      />
+
+      <ImageLightboxDialog
+        open={lightbox.open}
+        images={lightbox.images}
+        index={lightbox.index}
+        onIndexChange={(index) => setLightbox((prev) => ({ ...prev, index }))}
+        onOpenChange={(open) => setLightbox((prev) => ({ ...prev, open }))}
       />
 
       <ForkSessionDialog

@@ -1,4 +1,5 @@
 import type * as DTO from './types';
+import { uploadAttachment } from './attachments';
 import {
   ApiError,
   buildQueryString,
@@ -148,6 +149,8 @@ function client(signal?: AbortSignal, observe?: (cursor: DTO.Cursor) => void) {
       send<DTO.HandoffSessionResponse>('POST', session(id) + '/handoff', body),
     listMessages: (id: string, params?: DTO.PageQuery) =>
       get<DTO.Page<DTO.Message>>(session(id) + '/messages' + query(params)),
+    uploadAttachment: (body: Blob | ArrayBuffer, options?: { mime?: string }) =>
+      uploadAttachment(body, { ...options, signal }),
     sendMessage: (id: string, body: DTO.UserInput) =>
       send<DTO.SendMessageResponse>('POST', session(id) + '/messages', body),
     steer: (id: string, body: DTO.UserInput) =>

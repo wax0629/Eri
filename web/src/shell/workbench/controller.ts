@@ -22,6 +22,7 @@ import type {
   CreateProjectWithWorkspaceInput,
   CreateProjectWithWorkspaceResult,
   DraftWorkspaceTarget,
+  ImageAttachmentInput,
   Message,
   ModelOption,
   Project,
@@ -239,6 +240,7 @@ export class WorkbenchController {
       getDraftProjectId: () => this.cachedSnapshot.draftProjectId,
       getDraftModelId: () => this.draftModelId,
       getDraftThinkingLevel: () => this.draftThinkingLevel,
+      getGroupedModels: () => this.groupedModels,
       getModels: () => this.cachedSnapshot.models,
       getRunStateBySession: () => this.cachedSnapshot.runStateBySession,
       getInboxPausedBySession: () => this.cachedSnapshot.inboxPausedBySession,
@@ -1471,7 +1473,9 @@ export class WorkbenchController {
     mode: 'send' | 'steer' = 'send',
     options?: {
       thinkingLevel?: DTO.ThinkingLevel | '';
+      attachments?: ImageAttachmentInput[];
       onResolvedSession?: (sessionId: string) => void;
+      onError?: (error: unknown) => void;
     }
   ): Promise<boolean> => this.messaging.sendUserMessage(content, mode, options);
 

@@ -1,9 +1,11 @@
+import { parseAttachmentId, resolveAttachmentUrl } from '../../api/attachments';
 import { stepKey, type Draft } from '../../api/sync';
 import type * as DTO from '../../api/types';
 import type {
   ActionItem,
   ExecTaskStatus,
   Message,
+  MessageAttachment,
   MessageForkTarget,
   ModelOption,
 } from '../../types/eri';
@@ -53,16 +55,31 @@ function parseTimestampMs(iso?: string | null): number | undefined {
   return Number.isFinite(ms) ? ms : undefined;
 }
 
-function extractUserText(content: DTO.ContentBlock[]): string {
+function extractUserContent(content: DTO.ContentBlock[]): {
+  text: string;
+  attachments: MessageAttachment[];
+} {
   const parts: string[] = [];
+  const attachments: MessageAttachment[] = [];
   for (const block of content) {
     if (block.type === 'text' && block.text) {
       parts.push(block.text);
     } else if (block.type === 'media') {
-      parts.push(block.media?.url ? `[媒体附件: ${block.media.url}]` : '[媒体附件]');
+      const id = parseAttachmentId(block.media?.url);
+      const src = resolveAttachmentUrl(block.media?.url);
+      if (id && src && block.media?.url) {
+        attachments.push({
+          id,
+          url: block.media.url,
+          src,
+          mime: block.media.mime,
+        });
+      } else {
+        parts.push(block.media?.url ? `[媒体附件: ${block.media.url}]` : '[媒体附件]');
+      }
     }
   }
-  return parts.join('\n\n');
+  return { text: parts.join('\n\n'), attachments };
 }
 
 function extractThinkingAndText(content: DTO.ContentBlock[]): {
@@ -336,6 +353,7 @@ export function buildDialogueMessages(
         isSynthetic && typeof msg.metadata?.source === 'string' && msg.metadata.source.trim()
           ? msg.metadata.source.trim()
           : undefined;
+      const userContent = extractUserContent(msg.content ?? []);
       const adapted: Message = {
         id: msg.id,
         renderKey: msg.id,
@@ -348,7 +366,8 @@ export function buildDialogueMessages(
         createdAtMs: parseTimestampMs(msg.created_at),
         synthetic: isSynthetic || undefined,
         syntheticSource,
-        content: extractUserText(msg.content ?? []),
+        content: userContent.text,
+        attachments: userContent.attachments.length > 0 ? userContent.attachments : undefined,
         forkTarget: isSynthetic ? undefined : { up_to_seq: msg.seq },
       };
       cache?.set(cacheKey, { kind: 'user', rawMessage: msg, adapted });

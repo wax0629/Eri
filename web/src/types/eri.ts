@@ -109,6 +109,7 @@ export interface ModelOption {
   provider: string;
   wireProtocol: string;
   contextWindow: string;
+  inputs?: string[];
   isFavorite?: boolean;
   reasoning?: boolean;
   defaultThinking?: ThinkingLevel;
@@ -342,6 +343,20 @@ export type MessageForkTarget =
   | { run_id: string; step_no: number }
   | { up_to_seq: number };
 
+export interface MessageAttachment {
+  id: string;
+  url: string;
+  src: string;
+  mime?: string;
+  name?: string;
+}
+
+export interface ImageAttachmentInput {
+  id: string;
+  url: string;
+  mime: string;
+}
+
 export interface Message {
   id: string;
   renderKey?: string;
@@ -365,6 +380,7 @@ export interface Message {
     content: string;
   };
   content: string;
+  attachments?: MessageAttachment[];
   actions?: ActionItem[];
   metrics?: {
     latencyMs?: number;
@@ -582,6 +598,7 @@ export interface QueuedSteer {
   id: string;
   sessionId: string;
   content: string;
+  attachments?: ImageAttachmentInput[];
   createdAt: string;
   runId?: string;
   status?: 'pending' | 'expediting' | 'canceling';
@@ -677,7 +694,9 @@ export interface WorkbenchStateContextValue {
     mode?: 'send' | 'steer',
     options?: {
       thinkingLevel?: ThinkingLevel | '';
+      attachments?: ImageAttachmentInput[];
       onResolvedSession?: (sessionId: string) => void;
+      onError?: (error: unknown) => void;
     }
   ) => void | Promise<boolean>;
   contextActionBusy?: 'compact' | 'handoff' | 'fork' | null;

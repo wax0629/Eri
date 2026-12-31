@@ -1,11 +1,25 @@
-import { ApiError, formatApiError, isApiErrorStatus, type ApiClient } from '../../api/client';
+import {
+  IMAGE_INPUT_UNSUPPORTED_CODE,
+  IMAGE_INPUT_UNSUPPORTED_MESSAGE,
+  MAX_ATTACHMENTS_PER_MESSAGE,
+  modelSupportsImageInput,
+  parseAttachmentId,
+} from '../../api/attachments';
+import {
+  ApiError,
+  formatApiError,
+  isApiErrorStatus,
+  type ApiClient,
+  type ApiErrorCode,
+} from '../../api/client';
 import type { EventState } from '../../api/sync';
 import type * as DTO from '../../api/types';
-import type { ModelOption, QueuedSteer, Session } from '../../types/eri';
+import type { ImageAttachmentInput, ModelOption, QueuedSteer, Session } from '../../types/eri';
 import type { LiveSession } from './liveAdapters';
 
 interface PendingRetrySubmission {
   text: string;
+  attachmentSig: string;
   mode: 'send' | 'steer';
   idempotencyKey: string;
   thinkingLevel?: DTO.ThinkingLevel | '';
@@ -18,6 +32,7 @@ export interface MessagingHost {
   getDraftProjectId: () => string;
   getDraftModelId: () => string;
   getDraftThinkingLevel: () => DTO.ThinkingLevel | '';
+  getGroupedModels?: () => DTO.GroupedModels;
   getModels: () => ModelOption[];
   getRunStateBySession: () => Record<string, 'idle' | 'running' | 'paused'>;
   getInboxPausedBySession: () => Record<string, boolean>;
@@ -64,10 +79,33 @@ function createIdempotencyKey(prefix: string): string {
   return `${prefix}-${randomUuid}`;
 }
 
-function deriveInitialTitle(text: string): string {
+function deriveInitialTitle(text: string, attachmentCount = 0): string {
   const firstLine = text.split(/\r?\n/, 1)[0]?.trim() ?? '';
-  if (!firstLine) return '';
-  return firstLine.length > 36 ? `${firstLine.slice(0, 36)}…` : firstLine;
+  if (firstLine) return firstLine.length > 36 ? `${firstLine.slice(0, 36)}…` : firstLine;
+  return attachmentCount > 0 ? '图片对话' : '';
+}
+
+function buildUserInputPayload(
+  trimmedText: string,
+  attachments: ImageAttachmentInput[],
+  idempotencyKey: string,
+  thinkingLevel?: DTO.ThinkingLevel | ''
+): DTO.UserInput {
+  const base = {
+    idempotency_key: idempotencyKey,
+    ...(thinkingLevel !== undefined ? { thinking_level: thinkingLevel } : {}),
+  };
+  if (attachments.length === 0) {
+    return { ...base, text: trimmedText };
+  }
+  const blocks: DTO.InputBlock[] = attachments.map((att) => ({
+    type: 'media',
+    media: { url: att.url, mime: att.mime },
+  }));
+  if (trimmedText) {
+    blocks.push({ type: 'text', text: trimmedText });
+  }
+  return { ...base, blocks };
 }
 
 export class MessagingDomain {
@@ -249,20 +287,51 @@ export class MessagingDomain {
     mode: 'send' | 'steer' = 'send',
     options?: {
       thinkingLevel?: DTO.ThinkingLevel | '';
+      attachments?: ImageAttachmentInput[];
       onResolvedSession?: (sessionId: string) => void;
+      onError?: (error: unknown) => void;
     }
   ): Promise<boolean> => {
     const trimmed = content.trim();
-    if (!trimmed) return false;
+    const attachments = (options?.attachments ?? []).filter((att) =>
+      Boolean(parseAttachmentId(att.url))
+    );
+    if (!trimmed && attachments.length === 0) return false;
+    if (attachments.length > MAX_ATTACHMENTS_PER_MESSAGE) {
+      this.host.notify(`单条消息最多附加 ${MAX_ATTACHMENTS_PER_MESSAGE} 张图片`);
+      return false;
+    }
 
     let sid = this.host.getActiveSessionId();
+    const fallbackModel = this.host.getDraftModelId() || this.host.getModels()[0]?.id || '';
+    const existingSession = sid ? this.host.getMergedSessions().get(sid) : undefined;
+    const effectiveModelId = existingSession?.active_model || fallbackModel;
+
+    if (
+      attachments.length > 0 &&
+      !modelSupportsImageInput(
+        effectiveModelId,
+        this.host.getGroupedModels?.(),
+        this.host.getModels()
+      )
+    ) {
+      const err = new ApiError(
+        422,
+        IMAGE_INPUT_UNSUPPORTED_CODE as ApiErrorCode,
+        IMAGE_INPUT_UNSUPPORTED_MESSAGE
+      );
+      options?.onError?.(err);
+      this.host.notify(IMAGE_INPUT_UNSUPPORTED_MESSAGE);
+      return false;
+    }
+
     if (!sid) {
       if (this.draftDispatchInFlight) return false;
       this.draftDispatchInFlight = true;
       try {
         const draftOptions = {
-          title: deriveInitialTitle(trimmed),
-          modelId: this.host.getDraftModelId() || this.host.getModels()[0]?.id || undefined,
+          title: deriveInitialTitle(trimmed, attachments.length),
+          modelId: fallbackModel || undefined,
           thinkingLevel: this.host.getDraftThinkingLevel() || undefined,
         };
         const created = this.host.prepareDraftSession
@@ -279,9 +348,7 @@ export class MessagingDomain {
       }
     } else {
       // Persist fallback model onto blank sessions created before any model existed.
-      const existing = this.host.getMergedSessions().get(sid);
-      const fallbackModel = this.host.getDraftModelId() || this.host.getModels()[0]?.id || '';
-      if (existing && !existing.active_model && fallbackModel) {
+      if (existingSession && !existingSession.active_model && fallbackModel) {
         try {
           await this.host.patchSessionWithRetry(sid, { active_model: fallbackModel });
         } catch (error) {
@@ -293,12 +360,14 @@ export class MessagingDomain {
 
     const isRunning = this.host.getRunStateBySession()[sid] === 'running';
     const savedRetry = this.pendingRetrySubmission.get(sid);
+    const attachmentSig = attachments.map((att) => `${att.url}|${att.mime}`).join(',');
     let effectiveMode: 'send' | 'steer';
     let idempotencyKey: string;
     let effectiveThinkingLevel = options?.thinkingLevel;
     if (
       savedRetry &&
       savedRetry.text === trimmed &&
+      savedRetry.attachmentSig === attachmentSig &&
       savedRetry.thinkingLevel === options?.thinkingLevel
     ) {
       effectiveMode = savedRetry.mode;
@@ -310,10 +379,14 @@ export class MessagingDomain {
       idempotencyKey = createIdempotencyKey(effectiveMode === 'steer' ? 'web-steer' : 'web-msg');
     }
 
-    const inputPayload: DTO.UserInput = {
-      text: trimmed,
-      idempotency_key: idempotencyKey,
-      ...(effectiveThinkingLevel !== undefined ? { thinking_level: effectiveThinkingLevel } : {}),
+    const inputPayload = buildUserInputPayload(
+      trimmed,
+      attachments,
+      idempotencyKey,
+      effectiveThinkingLevel
+    );
+    const sendErrorOverrides = {
+      [IMAGE_INPUT_UNSUPPORTED_CODE]: IMAGE_INPUT_UNSUPPORTED_MESSAGE,
     };
 
     if (effectiveMode === 'steer') {
@@ -333,6 +406,7 @@ export class MessagingDomain {
                 id: res.event_id,
                 sessionId: sid,
                 content: trimmed,
+                attachments: attachments.length > 0 ? attachments : undefined,
                 createdAt: '待并入',
                 runId: res.run_id || undefined,
                 status: 'pending',
@@ -346,6 +420,7 @@ export class MessagingDomain {
         if (isAmbiguousSubmitError(error)) {
           this.pendingRetrySubmission.set(sid, {
             text: trimmed,
+            attachmentSig,
             mode: effectiveMode,
             idempotencyKey,
             thinkingLevel: effectiveThinkingLevel,
@@ -353,7 +428,8 @@ export class MessagingDomain {
         } else {
           this.pendingRetrySubmission.delete(sid);
         }
-        this.host.notify(formatApiError(error, '发送 Steer 插话失败'));
+        options?.onError?.(error);
+        this.host.notify(formatApiError(error, '发送 Steer 插话失败', sendErrorOverrides));
         return false;
       }
     }
@@ -369,6 +445,7 @@ export class MessagingDomain {
       if (isAmbiguousSubmitError(error)) {
         this.pendingRetrySubmission.set(sid, {
           text: trimmed,
+          attachmentSig,
           mode: effectiveMode,
           idempotencyKey,
           thinkingLevel: effectiveThinkingLevel,
@@ -376,7 +453,8 @@ export class MessagingDomain {
       } else {
         this.pendingRetrySubmission.delete(sid);
       }
-      this.host.notify(formatApiError(error, '发送消息失败'));
+      options?.onError?.(error);
+      this.host.notify(formatApiError(error, '发送消息失败', sendErrorOverrides));
       return false;
     }
   };
