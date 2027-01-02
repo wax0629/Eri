@@ -97,6 +97,7 @@ export function KnowledgeSettingsTab({
   const [draftContent, setDraftContent] = useState('');
   const [isCreating, setIsCreating] = useState(false);
   const [newPath, setNewPath] = useState('');
+  const [createInitialPath, setCreateInitialPath] = useState('');
   const [busy, setBusy] = useState<'idle' | 'saving' | 'deleting'>('idle');
   const [fb, setFb] = useState<EditorFeedback>(EMPTY_FB);
   const [skillsData, setSkillsData] = useState<ListSkillsResponse | null>(null);
@@ -251,6 +252,7 @@ export function KnowledgeSettingsTab({
     setIsCreating(true);
     resetSelection();
     setNewPath(presetPath);
+    setCreateInitialPath(presetPath);
     setFb(EMPTY_FB);
   };
 
@@ -274,11 +276,11 @@ export function KnowledgeSettingsTab({
           : { scope, project_id: scope === 'project' ? effectiveProjectId : undefined, path: loadedFile!.path, content: submittedDraft, expected_version: loadedFile!.version, save_conflict_draft: saveConflictDraft || undefined },
       );
       if (opEpochRef.current !== epoch) return;
-      if (creating) { setIsCreating(false); setNewPath(''); }
+      if (creating) { setIsCreating(false); setNewPath(''); setCreateInitialPath(''); }
       notify?.(`${creating ? '已创建记忆文件' : '已保存'} ${res.path}`);
       await loadMemoryList({ selectPath: res.path });
       if (opEpochRef.current !== epoch) return;
-      setFb({ ...EMPTY_FB, notice: `${creating ? `已创建 ${res.path}` : '已保存'}（新会话生效，不破坏当前会话缓存）` });
+      setFb({ ...EMPTY_FB, notice: creating ? `已创建 ${res.path}` : `已保存 ${res.path}` });
     } catch (error) {
       if (opEpochRef.current !== epoch) return;
       const secret = getSecretDetectedDetails(error);
@@ -358,7 +360,9 @@ export function KnowledgeSettingsTab({
     );
   }
 
-  const isDirty = isCreating ? Boolean(newPath.trim() || draftContent) : loadedFile !== null && draftContent !== loadedFile.content;
+  const isDirty = isCreating
+    ? Boolean(draftContent || newPath.trim() !== createInitialPath.trim())
+    : loadedFile !== null && draftContent !== loadedFile.content;
   const hasIndexFile = memoryItems.some((item) => item.is_index);
   const saving = busy === 'saving';
   const deleting = busy === 'deleting';
@@ -477,10 +481,10 @@ export function KnowledgeSettingsTab({
 
                   {!isCreating && fb.confirmDelete && loadedFile && (
                     <Banner tone="danger" className="flex flex-wrap items-center justify-between gap-2">
-                      <span>确认彻底删除「{loadedFile.path}」？将从磁盘真删遗忘且无法恢复。</span>
+                      <span>确认永久删除「{loadedFile.path}」？将从磁盘彻底移除且无法恢复。</span>
                       <div className="flex items-center gap-1.5">
                         <button type="button" onClick={() => setFb((prev) => ({ ...prev, confirmDelete: false }))} disabled={deleting} className="eri-pressable inline-flex h-6 items-center rounded-md px-2 text-[11.5px] hover:bg-[var(--bg-hover)]" style={STYLES.outlinePrimary}>取消</button>
-                        <button type="button" onClick={() => void handleConfirmDelete()} disabled={deleting} className="eri-pressable eri-btn-danger-soft inline-flex h-6 items-center rounded-md px-2.5 text-[11.5px] font-medium" style={{ border: '1px solid var(--status-danger-border)' }}>{deleting ? '删除中…' : '确认真删'}</button>
+                        <button type="button" onClick={() => void handleConfirmDelete()} disabled={deleting} className="eri-pressable eri-btn-danger-soft inline-flex h-6 items-center rounded-md px-2.5 text-[11.5px] font-medium" style={{ border: '1px solid var(--status-danger-border)' }}>{deleting ? '删除中…' : '确认删除'}</button>
                       </div>
                     </Banner>
                   )}
@@ -512,7 +516,7 @@ export function KnowledgeSettingsTab({
                 </div>
 
                 <div className="flex shrink-0 items-center justify-between gap-3 px-5 py-2.5 eri-hairline-t">
-                  <span className="text-[11.5px]" style={{ color: isDirty ? 'var(--status-warning-text)' : 'var(--text-muted)' }}>{isCreating ? '新建 Markdown 记忆' : isDirty ? '有未保存更改' : '已与磁盘同步'}</span>
+                  <span className="text-[11.5px]" style={{ color: isDirty ? 'var(--status-warning-text)' : 'var(--text-muted)' }}>{isDirty ? '有未保存更改' : isCreating ? '新建 Markdown 记忆' : '已与磁盘同步'}</span>
                   <div className="flex items-center gap-2">
                     <button type="button" onClick={() => { if (isCreating) { setIsCreating(false); setFb(EMPTY_FB); if (memoryItems[0]) void loadMemoryFile(scope, effectiveProjectId, memoryItems[0].path); } else if (loadedFile) { setDraftContent(loadedFile.content); setFb(EMPTY_FB); } }} disabled={locked || (!isCreating && !isDirty)} className="eri-pressable inline-flex h-7 items-center rounded-md px-2.5 text-[12px] hover:bg-[var(--bg-hover)]" style={STYLES.outline}>{isCreating ? '取消' : '还原'}</button>
                     <button type="button" onClick={() => void handleSave(false)} disabled={locked || (isCreating ? !newPath.trim() : !isDirty)} className="eri-btn-primary inline-flex h-7 items-center rounded-md px-3 text-[12px] font-medium">{saving ? (isCreating ? '创建中…' : '保存中…') : isCreating ? '创建并保存' : '保存'}</button>

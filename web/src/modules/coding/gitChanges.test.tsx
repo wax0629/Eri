@@ -364,6 +364,7 @@ describe('filesModel git helpers', () => {
     ]);
 
     expect(groups.map((g) => g.key)).toEqual(['staged', 'unstaged', 'untracked']);
+    expect(groups.map((g) => g.label)).toEqual(['已暂存', '未暂存', '未跟踪']);
     expect(groups[0].items.map((i) => [i.path, i.badge, i.staged])).toEqual([
       ['src/both.ts', 'M', true],
       ['src/staged-only.ts', 'A', true],
@@ -519,6 +520,9 @@ describe('FilesPanel Git 变更 integration', () => {
 
     // While on tree-editor tab, git API is never called
     expect(gitApi.getSessionGitStatus).not.toHaveBeenCalled();
+    expect(container.textContent).toContain('L1–1 / 1');
+    expect(container.textContent).toContain('·');
+    expect(container.textContent).toContain('22 B');
 
     // Switch to Git 变更 tab (first render resolves React.lazy dynamic import)
     await act(async () => {
@@ -536,9 +540,10 @@ describe('FilesPanel Git 变更 integration', () => {
     expect(container.querySelector('[data-testid="git-ahead-behind"]')?.textContent).toContain('↓1');
 
     // All three groups present
-    expect(container.querySelector('[data-testid="git-group-staged"]')).toBeTruthy();
-    expect(container.querySelector('[data-testid="git-group-unstaged"]')).toBeTruthy();
-    expect(container.querySelector('[data-testid="git-group-untracked"]')).toBeTruthy();
+    expect(container.querySelector('[data-testid="git-group-staged"]')?.textContent).toContain('已暂存');
+    expect(container.querySelector('[data-testid="git-group-unstaged"]')?.textContent).toContain('未暂存');
+    expect(container.querySelector('[data-testid="git-group-untracked"]')?.textContent).toContain('未跟踪');
+    expect(container.querySelector('[data-testid="git-diff-subheader"]')?.textContent).toContain('已暂存');
 
     // First item (Staged src/staged.ts) auto-selected and fetched with staged=true
     expect(gitApi.getSessionGitDiff).toHaveBeenCalledWith(
@@ -895,7 +900,7 @@ describe('FilesPanel Git 变更 integration', () => {
     expect(container.querySelector('[data-testid="mock-pierre-diff"]')).toBeTruthy();
   });
 
-  it('switches repeatedly across 文件树 ↔ Git 变更 ↔ Action Diff with zero infinite re-renders', async () => {
+  it('switches repeatedly across 文件树 ↔ Git 变更 ↔ 本轮改动 with zero infinite re-renders', async () => {
     const workspaceApi = makeWorkspaceApi();
     const gitApi: GitApi = {
       getProjectGitStatus: vi.fn(),
@@ -984,7 +989,7 @@ describe('FilesPanel Git 变更 integration', () => {
       expect(container.querySelector('[data-testid="git-clean-state"]')).toBeTruthy();
 
       await act(async () => {
-        clickTab('Action Diff');
+        clickTab('本轮改动');
         await flushMicrotasks();
       });
       expect(container.querySelector('[data-testid="mock-pierre-diff"]')).toBeTruthy();

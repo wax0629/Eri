@@ -97,8 +97,30 @@ export function messageBlocksFork(msg: Message): boolean {
 const canForkMessage = (msg: Message) =>
   Boolean(msg.forkTarget || (msg.role === 'assistant' && msg.runId && msg.stepNumber > 0) || (typeof msg.seq === 'number' && msg.seq >= 0));
 
+function stripMarkdownPreview(raw: string): string {
+  return raw
+    .replace(/`{3,}[a-zA-Z0-9_-]*\s*/g, ' ')
+    .replace(/~{3,}[a-zA-Z0-9_-]*\s*/g, ' ')
+    .replace(/!\[([^\]]*)\]\([^)]*\)/g, '$1')
+    .replace(/\[([^\]]+)\]\([^)]*\)/g, '$1')
+    .replace(/^\s*#{1,6}\s+/gm, '')
+    .replace(/^\s*(?:>\s*)+/gm, '')
+    .replace(/^\s*[-*+]\s+/gm, '')
+    .replace(/`([^`]+)`/g, '$1')
+    .replace(/`/g, '')
+    .replace(/\*\*([^*]+)\*\*/g, '$1')
+    .replace(/__([^_]+)__/g, '$1')
+    .replace(/~~([^~]+)~~/g, '$1')
+    .replace(/\*{2,}/g, '')
+    .replace(/(^|[\s(])\*([^*\n]+)\*(?=[\s).,!?:;]|$)/g, '$1$2')
+    .replace(/(^|[\s(])_([^_\n]+)_(?=[\s).,!?:;]|$)/g, '$1$2')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
 function summarizeForkPreview(msg: Message): string {
-  const collapsed = msg.content.replace(/\s+/g, ' ').trim();
+  const plain = stripMarkdownPreview(msg.content);
+  const collapsed = plain || msg.content.replace(/\s+/g, ' ').trim();
   if (collapsed) return collapsed.length > 96 ? `${collapsed.slice(0, 96)}…` : collapsed;
   if (msg.actions?.length) {
     const names = [...new Set(msg.actions.map((a) => a.toolName))].slice(0, 3).join('、');
@@ -119,9 +141,11 @@ export function buildForkCandidates(messages: Message[]): { candidates: ForkCand
   const candidates: ForkCandidate[] = [];
   let filteredCount = 0;
   let blockedByEarlierIncomplete = false;
+  let userTurn = 0;
 
   for (const msg of messages) {
     if (msg.role === 'user' && msg.synthetic) continue;
+    const currentUserTurn = msg.role === 'user' ? ++userTurn : 0;
     // SQLite ValidateForkBoundary rejects any cut_seq >= an unfinished/UNKNOWN action's seq.
     if (messageBlocksFork(msg) || blockedByEarlierIncomplete) {
       blockedByEarlierIncomplete = true;
@@ -133,7 +157,12 @@ export function buildForkCandidates(messages: Message[]): { candidates: ForkCand
       key: msg.renderKey ?? msg.id,
       message: msg,
       roleLabel: msg.role === 'user' ? '用户' : 'Eri',
-      stepTag: msg.role === 'assistant' && msg.stepNumber > 0 ? `第 ${msg.stepNumber} 步` : typeof msg.seq === 'number' ? `#${msg.seq}` : '',
+      stepTag:
+        msg.role === 'user'
+          ? `第 ${currentUserTurn} 轮`
+          : msg.stepNumber > 0
+            ? `第 ${msg.stepNumber} 步`
+            : '',
       preview: summarizeForkPreview(msg),
     });
   }

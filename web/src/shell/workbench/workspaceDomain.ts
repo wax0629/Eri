@@ -154,9 +154,9 @@ export class WorkspaceDomain {
       if (
         !validSessionIds.has(sid) ||
         (ws &&
-          (ws.source !== 'session' ||
+          ((ws.source !== 'session' && ws.source !== 'project') ||
             !ws.dir_ready ||
-            ws.blocking_reason === 'dedicated_workspace_missing'))
+            Boolean(ws.blocking_reason)))
       ) {
         this.sessionGitStatuses.delete(sid);
         this.bumpGitStatusRequestSeq(sid);
@@ -286,9 +286,9 @@ export class WorkspaceDomain {
       const rootChanged = Boolean(prev && prev.root_path !== status.root_path);
       if (
         rootChanged ||
-        status.source !== 'session' ||
+        (status.source !== 'session' && status.source !== 'project') ||
         !status.dir_ready ||
-        status.blocking_reason === 'dedicated_workspace_missing'
+        Boolean(status.blocking_reason)
       ) {
         this.sessionGitStatuses.delete(sessionId);
         this.bumpGitStatusRequestSeq(sessionId);

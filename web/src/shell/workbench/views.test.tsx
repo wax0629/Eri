@@ -8,7 +8,7 @@ import {
   type WorkbenchStateContextValue,
 } from '../../types/eri';
 import { GenericActionCard } from '../dialogue/ActionBlocks';
-import { ComposerBar } from '../dialogue/ComposerBar';
+import { ComposerBar, buildCatalogProviderGroups } from '../dialogue/ComposerBar';
 import { DialogueView } from '../dialogue/DialogueView';
 import { LeftNav } from '../LeftNav';
 import { TopBar } from '../TopBar';
@@ -668,5 +668,72 @@ describe('Core Shell UI invariants', () => {
     expect(html).toContain('Uma Musume');
     expect(html).toContain('<code');
     expect(html).not.toContain('**Analyzing Classifications**');
+  });
+
+  it('merges favorited models back into owning provider groups without hiding all-favorited providers', () => {
+    const claudeFav = {
+      ref: 'anthropic/claude-sonnet-4-5',
+      provider_id: 'anthropic',
+      spec: {
+        provider: 'anthropic',
+        model: 'claude-sonnet-4-5',
+        display_name: 'Claude Sonnet 4.5',
+        wire_api: 'anthropic-messages' as const,
+      },
+    };
+    const o3Fav = {
+      ref: 'openai/o3',
+      provider_id: 'openai',
+      spec: {
+        provider: 'openai',
+        model: 'o3',
+        display_name: 'o3',
+        wire_api: 'openai-responses' as const,
+      },
+    };
+    const gpt5Fav = {
+      ref: 'openai/gpt-5',
+      provider_id: 'openai',
+      spec: {
+        provider: 'openai',
+        model: 'gpt-5',
+        display_name: 'GPT-5',
+        wire_api: 'openai-responses' as const,
+      },
+    };
+    const gpt4oMini = {
+      ref: 'openai/gpt-4o-mini',
+      provider_id: 'openai',
+      spec: {
+        provider: 'openai',
+        model: 'gpt-4o-mini',
+        display_name: 'GPT-4o mini',
+        wire_api: 'openai-responses' as const,
+      },
+    };
+
+    const groups = buildCatalogProviderGroups({
+      favorites: [claudeFav, o3Fav, gpt5Fav],
+      providers: [
+        {
+          provider_id: 'openai',
+          provider_name: 'OpenAI',
+          models: [gpt4oMini, gpt5Fav],
+        },
+      ],
+    });
+
+    expect(groups).toEqual([
+      {
+        provider_id: 'openai',
+        provider_name: 'OpenAI',
+        models: [o3Fav, gpt4oMini, gpt5Fav],
+      },
+      {
+        provider_id: 'anthropic',
+        provider_name: 'anthropic',
+        models: [claudeFav],
+      },
+    ]);
   });
 });

@@ -612,7 +612,7 @@ function SessionFiles({
             [
               { id: 'tree-editor', label: '文件树' },
               { id: 'git-changes', label: 'Git 变更' },
-              { id: 'action-diffs', label: 'Action Diff' },
+              { id: 'action-diffs', label: '本轮改动' },
             ] as const
           ).map((tab) => {
             const active = subMode === tab.id;
@@ -855,7 +855,7 @@ function SessionFiles({
                         {activeFilePath}
                       </span>
                       <div
-                        className="flex items-center gap-2 font-mono text-[11.5px] tabular-nums shrink-0"
+                        className="flex items-center gap-1.5 font-mono text-[11.5px] tabular-nums shrink-0"
                         style={{ color: 'var(--text-muted)' }}
                       >
                         {fileContent && !fileContent.is_binary && fileContent.total_lines > 0 && (
@@ -864,6 +864,14 @@ function SessionFiles({
                             {fileContent.total_lines}
                           </span>
                         )}
+                        {fileContent &&
+                          !fileContent.is_binary &&
+                          fileContent.total_lines > 0 &&
+                          (fileContent?.size_bytes ?? activeFileEntry?.size_bytes) !== undefined && (
+                            <span style={{ color: 'var(--text-faint)' }} aria-hidden="true">
+                              ·
+                            </span>
+                          )}
                         {(fileContent?.size_bytes ?? activeFileEntry?.size_bytes) !== undefined && (
                           <span>
                             {formatByteSize(

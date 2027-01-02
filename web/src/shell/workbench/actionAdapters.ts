@@ -295,6 +295,24 @@ function resolveExecBlobRef(
   return undefined;
 }
 
+export function sanitizeExecErrorMessage(
+  rawError: string | undefined,
+  rawOutput?: string
+): string | undefined {
+  if (!rawError) return undefined;
+  const parsedErr = parseExecOutputBlock(rawError);
+  if (Object.keys(parsedErr.headers).length > 0) {
+    return parsedErr.headers.error || undefined;
+  }
+  if (rawOutput && rawError === rawOutput) {
+    const parsedOut = parseExecOutputBlock(rawOutput);
+    if (Object.keys(parsedOut.headers).length > 0) {
+      return parsedOut.headers.error || undefined;
+    }
+  }
+  return rawError;
+}
+
 function buildExecMeta(
   toolName: 'bash' | 'task',
   argsJson: Record<string, unknown>,
@@ -304,7 +322,15 @@ function buildExecMeta(
   isError: boolean
 ): ExecActionMeta {
   const meta = action?.result_metadata;
-  const parsed = parseExecOutputBlock(rawOutput);
+  const fallbackRawFromError =
+    !rawOutput &&
+    state !== 'UNKNOWN' &&
+    action?.error_message &&
+    Object.keys(parseExecOutputBlock(action.error_message).headers).length > 0
+      ? action.error_message
+      : '';
+  const effectiveRaw = rawOutput || fallbackRawFromError;
+  const parsed = parseExecOutputBlock(effectiveRaw);
   const headers = parsed.headers;
   const hasHeaders = Object.keys(headers).length > 0;
 
@@ -391,15 +417,18 @@ function buildExecMeta(
     output = parsed.body;
   } else if (hasHeaders) {
     output = parsed.body || undefined;
-  } else if (rawOutput) {
-    output = rawOutput;
+  } else if (effectiveRaw) {
+    output = effectiveRaw;
   }
+
+  const sanitizedActionError =
+    state !== 'UNKNOWN' ? sanitizeExecErrorMessage(action?.error_message, effectiveRaw) : undefined;
 
   const errorMessage =
     meta?.error ||
     headers.error ||
-    (isError && !hasHeaders && rawOutput ? rawOutput : undefined) ||
-    (state !== 'UNKNOWN' && action?.error_message ? action.error_message : undefined);
+    (isError && !hasHeaders && effectiveRaw ? effectiveRaw : undefined) ||
+    sanitizedActionError;
 
   return {
     tool: toolName,

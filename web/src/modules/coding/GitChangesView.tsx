@@ -856,10 +856,10 @@ export function GitChangesView({
                 >
                   <span className="shrink-0 text-[11px]" style={{ color: 'var(--text-muted)' }}>
                     {activeItem.group === 'staged'
-                      ? 'Staged'
+                      ? '已暂存'
                       : activeItem.group === 'untracked'
-                        ? 'Untracked'
-                        : 'Unstaged'}
+                        ? '未跟踪'
+                        : '未暂存'}
                   </span>
                   <span className="shrink-0" style={{ color: 'var(--text-faint)' }}>
                     ·

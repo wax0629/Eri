@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState, type FormEvent, type ReactNode } from 'react';
+import { Fragment, useEffect, useRef, useState, type FormEvent, type ReactNode } from 'react';
 import * as Popover from '@radix-ui/react-popover';
 import {
   AlertTriangle,
@@ -11,6 +11,7 @@ import {
   Unlink2,
 } from 'lucide-react';
 import { fsApi, type FsApi } from '../api/fs';
+import { getProjectGitStatus } from '../api/git';
 import type { WorkspaceStatus } from '../api/types';
 import {
   formatWorktreeError,
@@ -134,20 +135,32 @@ export function describeWorkspaceCapsule(params: {
   }
 
   if (status?.source === 'session') {
+    const branchBadge = status.dir_ready
+      ? resolveNonWorktreeBranchBadge(gitStatus, status.root_path)
+      : undefined;
     return {
       ...base,
-      label: formatCompactPath(status.root_path),
-      tooltip: `会话专用目录 · ${status.root_path}`,
+      label: getPathBasename(status.root_path) || formatCompactPath(status.root_path),
+      branchBadge,
+      tooltip: branchBadge
+        ? `会话专用目录 · ${branchBadge} · ${status.root_path}`
+        : `会话专用目录 · ${status.root_path}`,
       kind: 'session',
       defaultScope: 'session',
     };
   }
 
   if (status?.source === 'project') {
+    const branchBadge = status.dir_ready
+      ? resolveNonWorktreeBranchBadge(gitStatus, status.root_path)
+      : undefined;
     return {
       ...base,
-      label: formatCompactPath(status.root_path),
-      tooltip: `项目默认目录 · ${status.root_path}`,
+      label: getPathBasename(status.root_path) || formatCompactPath(status.root_path),
+      branchBadge,
+      tooltip: branchBadge
+        ? `项目默认目录 · ${branchBadge} · ${status.root_path}`
+        : `项目默认目录 · ${status.root_path}`,
       kind: 'project',
       defaultScope: 'project',
     };
@@ -175,7 +188,7 @@ export function describeWorkspaceCapsule(params: {
 }
 
 interface LocalGitStatusCache {
-  sessionId: string;
+  scopeKey: string;
   rootPath: string;
   status: GitStatus;
 }
@@ -186,6 +199,30 @@ function matchGitStatusForRoot(
 ): GitStatus | undefined {
   if (!gitStatus) return undefined;
   return !expectedRootPath || gitStatus.root_path === expectedRootPath ? gitStatus : undefined;
+}
+
+function resolveNonWorktreeBranchBadge(
+  gitStatus: GitStatus | undefined,
+  rootPath: string | undefined
+): string | undefined {
+  const matched = matchGitStatusForRoot(gitStatus, rootPath || undefined);
+  if (!matched || matched.managed_worktree || !matched.is_git_repo) return undefined;
+  if (!matched.branch && !(matched.detached && matched.head_sha)) return undefined;
+  return formatWorktreeBranch(matched);
+}
+
+function renderSlashBreakPath(text: string): ReactNode {
+  if (!text || !text.includes('/')) return text;
+  const segments = text.split('/');
+  return segments.map((seg, idx) =>
+    idx < segments.length - 1 ? (
+      <Fragment key={idx}>
+        {seg}/{idx === 0 && seg === '' ? null : <wbr />}
+      </Fragment>
+    ) : (
+      <Fragment key={idx}>{seg}</Fragment>
+    )
+  );
 }
 
 function describeEffectiveSummary(
@@ -389,40 +426,42 @@ export function WorkspacePopoverBody({
   return (
     <div className="flex flex-col">
       <div
-        className={`px-3.5 py-2.5 ${showPathForm || showWorktreeSection ? 'eri-hairline-b' : ''} space-y-1`}
+        className={`px-3.5 py-2.5 ${showPathForm || showWorktreeSection ? 'eri-hairline-b' : ''} space-y-1.5`}
         style={{ backgroundColor: 'var(--bg-panel)' }}
         data-testid="workspace-effective-summary"
       >
-        <div className="flex items-center justify-between gap-2 text-[11.5px] min-w-0">
-          <span className="truncate min-w-0 flex-1" style={{ color: 'var(--text-muted)' }}>
-            {session ? session.title : `项目 · ${project?.name ?? ''}`}
+        <div
+          className="truncate text-[11.5px]"
+          style={{ color: 'var(--text-muted)' }}
+          title={session ? session.title : `项目 · ${project?.name ?? ''}`}
+        >
+          {session ? session.title : `项目 · ${project?.name ?? ''}`}
+        </div>
+        <div className="flex items-center justify-between gap-2 min-w-0">
+          <span
+            className="min-w-0 truncate text-[12px] font-medium"
+            style={{ color: effectiveSummary.isWarning ? 'var(--status-warning-text)' : 'var(--text-secondary)' }}
+            title={effectiveSummary.badge}
+          >
+            {effectiveSummary.badge}
           </span>
-          <div className="flex items-center gap-1.5 shrink-0 max-w-[65%] min-w-0">
-            <span
-              className="font-medium truncate"
-              style={{ color: effectiveSummary.isWarning ? 'var(--status-warning-text)' : 'var(--text-secondary)' }}
-              title={effectiveSummary.badge}
+          {showChangeToggle && (
+            <button
+              type="button"
+              data-testid="workspace-edit-path-toggle"
+              disabled={anyBusy}
+              onClick={() => onToggleEditingPath(!editingPath)}
+              className="eri-pressable inline-flex h-6 shrink-0 items-center rounded px-1.5 text-[11.5px] whitespace-nowrap text-[var(--text-muted)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
             >
-              {effectiveSummary.badge}
-            </span>
-            {showChangeToggle && (
-              <button
-                type="button"
-                data-testid="workspace-edit-path-toggle"
-                disabled={anyBusy}
-                onClick={() => onToggleEditingPath(!editingPath)}
-                className="eri-pressable inline-flex h-6 shrink-0 items-center rounded px-1.5 text-[11.5px] whitespace-nowrap text-[var(--text-muted)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
-              >
-                {editingPath ? '收起' : '更改'}
-              </button>
-            )}
-          </div>
+              {editingPath ? '收起' : '更改'}
+            </button>
+          )}
         </div>
         <div
-          className="font-mono text-[11.5px] break-all"
+          className="font-mono text-[11.5px] leading-[1.55] break-words"
           style={{ color: effectiveSummary.isWarning ? 'var(--status-warning-text)' : 'var(--text-primary)' }}
         >
-          {effectiveSummary.path}
+          {renderSlashBreakPath(effectiveSummary.path)}
         </div>
       </div>
 
@@ -788,10 +827,17 @@ export function WorkspaceHeaderCapsule({
     const ctx = matchGitStatusForRoot(sessionGitStatuses?.[sid], rootPath || undefined);
     if (refreshSessionWorktreeStatus) return ctx;
     const cached =
-      localGitCache && localGitCache.sessionId === sid && localGitCache.rootPath === rootPath
+      localGitCache && localGitCache.scopeKey === `session:${sid}` && localGitCache.rootPath === rootPath
         ? localGitCache.status
         : undefined;
     return ctx ?? cached;
+  };
+
+  const resolveProjectGit = (pid: string, rootPath: string): GitStatus | undefined => {
+    if (!pid) return undefined;
+    return localGitCache && localGitCache.scopeKey === `project:${pid}` && localGitCache.rootPath === rootPath
+      ? localGitCache.status
+      : undefined;
   };
 
   const hasLiveSession = Boolean(activeSession.id);
@@ -820,49 +866,80 @@ export function WorkspaceHeaderCapsule({
       : draftLocalDirStatus;
 
   const inspectRootPath = effectiveStatus?.root_path ?? '';
-  const shouldInspectDedicated = Boolean(
+  const shouldInspectSessionGit = Boolean(
     !gitStatusOverride &&
       hasWorkspaceModule &&
       activeSessionId &&
-      effectiveStatus?.source === 'session' &&
-      effectiveStatus.dir_ready
+      effectiveStatus?.dir_ready &&
+      !effectiveStatus.blocking_reason &&
+      (effectiveStatus.source === 'session' ||
+        (effectiveStatus.source === 'project' && Boolean(refreshSessionWorktreeStatus)))
+  );
+  const shouldInspectProjectGit = Boolean(
+    !gitStatusOverride &&
+      hasWorkspaceModule &&
+      !activeSessionId &&
+      effectiveProjectId &&
+      Boolean(refreshSessionWorktreeStatus) &&
+      effectiveStatus?.source === 'project' &&
+      effectiveStatus.project_id === effectiveProjectId &&
+      effectiveStatus.dir_ready &&
+      !effectiveStatus.blocking_reason
   );
   const skipLocalGitFetch =
     !refreshSessionWorktreeStatus &&
     matchGitStatusForRoot(sessionGitStatuses?.[activeSessionId], inspectRootPath || undefined) !== undefined;
 
   useEffect(() => {
-    if (!shouldInspectDedicated || !activeSessionId) {
-      if (!refreshSessionWorktreeStatus) setLocalGitCache(undefined);
-      return;
+    if (shouldInspectSessionGit && activeSessionId) {
+      if (refreshSessionWorktreeStatus) {
+        void refreshSessionWorktreeStatus(activeSessionId);
+        return;
+      }
+      if (skipLocalGitFetch) return;
+      const ac = new AbortController();
+      worktreeApi
+        .getSessionGitStatus(activeSessionId, ac.signal)
+        .then((res) => {
+          if (!ac.signal.aborted) {
+            setLocalGitCache({ scopeKey: `session:${activeSessionId}`, rootPath: inspectRootPath, status: res });
+          }
+        })
+        .catch(() => {
+          if (!ac.signal.aborted) setLocalGitCache(undefined);
+        });
+      return () => ac.abort();
     }
-    if (refreshSessionWorktreeStatus) {
-      void refreshSessionWorktreeStatus(activeSessionId);
-      return;
+    if (shouldInspectProjectGit && effectiveProjectId) {
+      const ac = new AbortController();
+      getProjectGitStatus(effectiveProjectId, undefined, ac.signal)
+        .then((res) => {
+          if (!ac.signal.aborted) {
+            setLocalGitCache({ scopeKey: `project:${effectiveProjectId}`, rootPath: inspectRootPath, status: res });
+          }
+        })
+        .catch(() => {
+          if (!ac.signal.aborted) setLocalGitCache(undefined);
+        });
+      return () => ac.abort();
     }
-    if (skipLocalGitFetch) return;
-    const ac = new AbortController();
-    worktreeApi
-      .getSessionGitStatus(activeSessionId, ac.signal)
-      .then((res) => {
-        if (!ac.signal.aborted) {
-          setLocalGitCache({ sessionId: activeSessionId, rootPath: inspectRootPath, status: res });
-        }
-      })
-      .catch(() => {
-        if (!ac.signal.aborted) setLocalGitCache(undefined);
-      });
-    return () => ac.abort();
+    setLocalGitCache(undefined);
   }, [
-    shouldInspectDedicated,
+    shouldInspectSessionGit,
+    shouldInspectProjectGit,
     activeSessionId,
+    effectiveProjectId,
     inspectRootPath,
     workspaceRevision,
     skipLocalGitFetch,
     refreshSessionWorktreeStatus,
   ]);
 
-  const activeGitStatus = gitStatusOverride ?? resolveSessionGit(activeSessionId, inspectRootPath);
+  const activeGitStatus =
+    gitStatusOverride ??
+    (activeSessionId
+      ? resolveSessionGit(activeSessionId, inspectRootPath)
+      : resolveProjectGit(effectiveProjectId, inspectRootPath));
   const desc = describeWorkspaceCapsule({
     status: effectiveStatus,
     gitStatus: activeGitStatus,
@@ -1039,7 +1116,12 @@ export function WorkspaceHeaderCapsule({
           : null;
       if (canceled || !latest.session) return;
       const nextStatus = refreshed ?? latest.sessionStatus;
-      if (nextStatus?.source === 'session' && nextStatus.dir_ready) {
+      if (
+        nextStatus?.dir_ready &&
+        !nextStatus.blocking_reason &&
+        (nextStatus.source === 'session' ||
+          (nextStatus.source === 'project' && Boolean(latest.refreshSessionWorktreeStatus)))
+      ) {
         if (latest.refreshSessionWorktreeStatus) {
           await latest.refreshSessionWorktreeStatus(latest.session.id);
         } else if (
@@ -1048,7 +1130,7 @@ export function WorkspaceHeaderCapsule({
           try {
             const git = await worktreeApi.getSessionGitStatus(latest.session.id, ac.signal);
             if (!canceled && !ac.signal.aborted) {
-              setLocalGitCache({ sessionId: latest.session.id, rootPath: nextStatus.root_path || '', status: git });
+              setLocalGitCache({ scopeKey: `session:${latest.session.id}`, rootPath: nextStatus.root_path || '', status: git });
             }
           } catch {
             if (!canceled && !ac.signal.aborted) setLocalGitCache(undefined);

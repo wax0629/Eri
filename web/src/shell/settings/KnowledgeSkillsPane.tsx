@@ -1,3 +1,4 @@
+import { Fragment, type ReactNode } from 'react';
 import type { ListSkillsResponse } from '../../api/knowledge';
 
 export interface KnowledgeSkillsPaneProps {
@@ -23,6 +24,20 @@ function skillSourceBadge(source: string) {
   if (source === 'pack' || source.startsWith('pack:')) return { label: `扩展包 · ${source}`, style: TONE.success };
   if (source === 'builtin') return { label: '内置 · builtin', style: TONE.neutral };
   return { label: source || '未知来源', style: TONE.neutral };
+}
+
+function renderSlashBreakPath(text: string): ReactNode {
+  if (!text || !text.includes('/')) return text;
+  const segments = text.split('/');
+  return segments.map((seg, idx) =>
+    idx < segments.length - 1 ? (
+      <Fragment key={idx}>
+        {seg}/{idx === 0 && seg === '' ? null : <wbr />}
+      </Fragment>
+    ) : (
+      <Fragment key={idx}>{seg}</Fragment>
+    )
+  );
 }
 
 export function KnowledgeSkillsPane({ scopeSummary, loading, error, data }: KnowledgeSkillsPaneProps) {
@@ -65,7 +80,7 @@ export function KnowledgeSkillsPane({ scopeSummary, loading, error, data }: Know
                 <>
                   <div className="flex items-start justify-between gap-4 py-2.5">
                     <span className="shrink-0" style={{ color: 'var(--text-secondary)' }}>磁盘路径</span>
-                    <code className="min-w-0 break-all text-right font-mono text-[12px]" style={{ color: 'var(--text-primary)' }}>{agents.path}</code>
+                    <code className="min-w-0 break-words text-right font-mono text-[12px]" style={{ color: 'var(--text-primary)' }}>{renderSlashBreakPath(agents.path)}</code>
                   </div>
                   <div className="flex items-center justify-between gap-4 py-2.5">
                     <span style={{ color: 'var(--text-secondary)' }}>注入行数</span>
@@ -77,7 +92,7 @@ export function KnowledgeSkillsPane({ scopeSummary, loading, error, data }: Know
                 <>
                   <div className="flex items-start justify-between gap-4 py-2.5">
                     <span className="shrink-0" style={{ color: 'var(--text-secondary)' }}>磁盘路径</span>
-                    <code className="min-w-0 break-all text-right font-mono text-[12px]" style={{ color: 'var(--text-primary)' }}>{agents.path}</code>
+                    <code className="min-w-0 break-words text-right font-mono text-[12px]" style={{ color: 'var(--text-primary)' }}>{renderSlashBreakPath(agents.path)}</code>
                   </div>
                   <div className="py-2.5 text-[12px]" style={{ color: 'var(--text-muted)' }}>文件内容为空。</div>
                 </>
@@ -107,7 +122,7 @@ export function KnowledgeSkillsPane({ scopeSummary, loading, error, data }: Know
                         {item.archived && <><span className="inline-flex items-center rounded-xs px-1.5 py-0.5 text-[11px] leading-none" style={TONE.warning}>archived</span><span className="text-[11.5px]" style={{ color: 'var(--text-muted)' }}>已归档 · 不进入 L0 索引</span></>}
                       </div>
                       {item.description && <p className="text-[12.5px] leading-relaxed" style={{ color: 'var(--text-secondary)' }}>{item.description}</p>}
-                      <code className="block break-all font-mono text-[11.5px]" style={{ color: 'var(--text-muted)' }}>{item.path}</code>
+                      <code className="block break-words font-mono text-[11.5px]" style={{ color: 'var(--text-muted)' }}>{renderSlashBreakPath(item.path)}</code>
                     </li>
                   );
                 })}

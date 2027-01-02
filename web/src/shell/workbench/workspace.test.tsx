@@ -572,6 +572,64 @@ describe('Core Shell workspace UI & missing directory guidance (#7 §2.3 / U2 / 
       kind: 'missing',
       defaultScope: 'project',
     });
+
+    const boundProjectDesc = describeWorkspaceCapsule({
+      status: {
+        project_id: 'prj_1',
+        bound: true,
+        source: 'project',
+        root_path: '/Users/dev/nested/eri-demo',
+        dir_ready: true,
+        dedicated: false,
+        blocking_reason: '',
+        binding: null,
+      },
+      gitStatus: {
+        project_id: 'prj_1',
+        is_git_repo: true,
+        root_path: '/Users/dev/nested/eri-demo',
+        repo_root: '/Users/dev/nested/eri-demo',
+        branch: 'main',
+        head_sha: 'abc1234',
+        detached: false,
+        is_worktree: false,
+        managed_worktree: false,
+        ahead: 0,
+        behind: 0,
+        clean: true,
+        entries: [],
+      },
+      hasLiveSession: true,
+      hasProject: true,
+    });
+    expect(boundProjectDesc).toMatchObject({
+      label: 'eri-demo',
+      branchBadge: 'main',
+      kind: 'project',
+      worktreeState: 'none',
+    });
+    expect(boundProjectDesc.tooltip).toContain('/Users/dev/nested/eri-demo');
+
+    const boundSessionPlainDesc = describeWorkspaceCapsule({
+      status: {
+        session_id: 'ses_plain',
+        bound: true,
+        source: 'session',
+        root_path: '/Users/dev/deep/custom-folder',
+        dir_ready: true,
+        dedicated: true,
+        blocking_reason: '',
+        binding: null,
+      },
+      hasLiveSession: true,
+      hasProject: false,
+    });
+    expect(boundSessionPlainDesc).toMatchObject({
+      label: 'custom-folder',
+      branchBadge: undefined,
+      kind: 'session',
+    });
+    expect(boundSessionPlainDesc.tooltip).toContain('/Users/dev/deep/custom-folder');
   });
 
   it('renders WorkspacePopoverBody cleanly across bound, edit, missing, and worktree states', () => {
@@ -715,8 +773,9 @@ describe('Core Shell workspace UI & missing directory guidance (#7 §2.3 / U2 / 
     expect(worktreeHtml).not.toContain('解绑专用目录');
     expect(worktreeHtml).not.toContain('workspace-edit-path-toggle');
     expect(worktreeHtml).not.toContain('eri-workspace-root-path');
-    expect(worktreeHtml).toContain('max-w-[65%]');
     expect(worktreeHtml).toContain('title="Worktree · feat/x"');
+    expect(worktreeHtml).toContain('/tmp/<wbr/>eri/<wbr/>worktrees/<wbr/>ses_1/<wbr/>feat-x');
+    expect(worktreeHtml).not.toContain('break-all');
   });
 });
 

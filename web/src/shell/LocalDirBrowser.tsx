@@ -746,11 +746,11 @@ export function LocalDirBrowser({
 
         <div
           ref={listRef}
-          className={`${compact ? 'max-h-[176px]' : 'max-h-[244px]'} overflow-y-auto p-1`}
+          className={`${compact ? 'h-[176px]' : 'h-[224px]'} overflow-y-auto p-1`}
           data-testid="dir-browser-list"
         >
           {loading ? (
-            <div className="px-2.5 py-6 text-center text-[12px]" style={{ color: 'var(--text-muted)' }}>
+            <div className="flex h-full items-center justify-center px-2.5 text-center text-[12px]" style={{ color: 'var(--text-muted)' }}>
               正在读取本机目录...
             </div>
           ) : browseError ? (
@@ -767,7 +767,7 @@ export function LocalDirBrowser({
               {browseError}
             </div>
           ) : !dirData || dirData.entries.length === 0 ? (
-            <div className="flex flex-col items-center justify-center gap-2 px-2.5 py-6 text-center text-[12px]" style={{ color: 'var(--text-muted)' }}>
+            <div className="flex h-full flex-col items-center justify-center gap-2 px-2.5 text-center text-[12px]" style={{ color: 'var(--text-muted)' }}>
               <span>
                 {dirData && effectiveSelectedPath === dirData.path
                   ? '当前目录下没有子文件夹，已选中当前目录'
@@ -799,14 +799,16 @@ export function LocalDirBrowser({
                     key={entry.path}
                     data-dir-path={entry.path}
                     data-selected={isSelected ? 'true' : undefined}
-                    className="eri-selectable-row flex items-center gap-1 rounded-md pr-1"
+                    className={`eri-selectable-row flex items-center gap-1 rounded-md pr-1.5 ${
+                      interactionDisabled ? 'pointer-events-none opacity-50' : ''
+                    }`}
                   >
                     <button
                       type="button"
                       disabled={interactionDisabled}
                       onClick={() => handleSelectEntry(entry)}
                       onDoubleClick={() => handleNavigate(entry.path)}
-                      className="eri-pressable flex min-w-0 flex-1 items-center gap-2 rounded-md px-2 py-1.5 text-left text-[12.5px]"
+                      className="flex min-w-0 flex-1 items-center gap-2 rounded-xs bg-transparent py-1.5 pl-2.5 pr-1 text-left text-[12.5px]"
                       title={entry.path}
                     >
                       <DirIcon isGitRepo={entry.is_git_repo} />
@@ -824,8 +826,7 @@ export function LocalDirBrowser({
                       type="button"
                       disabled={interactionDisabled}
                       onClick={() => handleNavigate(entry.path)}
-                      className="eri-pressable-icon inline-flex h-6 w-6 shrink-0 items-center justify-center rounded-md hover:bg-[var(--bg-subtle)]"
-                      style={{ color: 'var(--text-muted)' }}
+                      className="eri-pressable-icon inline-flex h-6 w-6 shrink-0 items-center justify-center rounded-sm text-[var(--text-muted)] hover:bg-[var(--bg-subtle)] hover:text-[var(--text-primary)]"
                       aria-label={`进入 ${entry.name}`}
                       title={`进入 ${entry.name}`}
                     >

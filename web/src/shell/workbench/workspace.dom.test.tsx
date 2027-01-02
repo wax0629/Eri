@@ -1167,7 +1167,7 @@ describe('FilesPanel cross-slot navigation & Toast isolation via real WorkbenchP
       ) as HTMLButtonElement | undefined;
 
     expect(ctxRef.current?.toastMessage).toContain('act_edit_1');
-    expect(getTab('Action Diff')?.getAttribute('aria-selected')).toBe('true');
+    expect(getTab('本轮改动')?.getAttribute('aria-selected')).toBe('true');
 
     // 2. Switch to 「文件树」 tab and select src/other.ts
     await act(async () => {
@@ -1232,7 +1232,7 @@ describe('FilesPanel cross-slot navigation & Toast isolation via real WorkbenchP
       ctxRef.current?.inspectActionInFiles('act_edit_1', 'src/app.ts');
       await flushMicrotasks(10);
     });
-    expect(getTab('Action Diff')?.getAttribute('aria-selected')).toBe('true');
+    expect(getTab('本轮改动')?.getAttribute('aria-selected')).toBe('true');
   });
 });
 
