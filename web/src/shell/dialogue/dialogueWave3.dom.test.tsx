@@ -17,6 +17,7 @@ import {
 import { buildWebReadMeta, buildWebSearchMeta } from '../workbench/webActionAdapter';
 import { ActionSlotDispatcher, ThinkingBlock, TurnActionsList } from './ActionBlocks';
 import { deriveFallbackExecMeta, summarizeActionRow } from './actionSummary';
+import { buildForkCandidates, ForkSessionDialog } from './ContextControls';
 import { DialogueView } from './DialogueView';
 import { groupDialogueTurns } from './turnGrouper';
 
@@ -132,7 +133,7 @@ describe('Wave 3 dialogue aggregation, unified disclosure, synthetic notes & web
     container.remove();
   });
 
-  it('aggregates multi-step Run under 1 Eri header, folds process while preserving final prose & UNKNOWN, and supports per-step Fork', () => {
+  it('aggregates multi-step Run under 1 Eri header, nests process steps in indented tree with trailing chevron, keeps UNKNOWN full-width, and routes per-step Fork via /fork', async () => {
     const forkSpy = vi.fn(async () => null);
     const msgs: Message[] = [
       {
@@ -246,27 +247,64 @@ describe('Wave 3 dialogue aggregation, unified disclosure, synthetic notes & web
     expect(container.textContent).toContain('Multi-step tools aggregated cleanly.');
     expect(container.querySelector('[data-assistant-footer="true"]')?.textContent).toContain('$0.0030');
 
-    const step1ForkBtn = [...container.querySelectorAll('button')].find(
-      (b) => b.textContent?.includes('从第 1 步 Fork')
-    );
-    expect(step1ForkBtn).toBeTruthy();
-    act(() => {
-      step1ForkBtn!.click();
-    });
-    expect(forkSpy).toHaveBeenCalledWith(msgs[1]);
+    expect(
+      [...container.querySelectorAll('button')].some((b) =>
+        b.textContent?.includes('从第 1 步 Fork')
+      )
+    ).toBe(false);
 
     const processToggle = container.querySelector('[data-testid="turn-process-toggle"]') as HTMLButtonElement;
     expect(processToggle).toBeTruthy();
     expect(processToggle.getAttribute('aria-expanded')).toBe('true');
+    expect(processToggle.textContent).toBe('已工作 2.5s · 3 项操作');
+    expect(processToggle.firstElementChild?.tagName).toBe('SPAN');
+    expect(processToggle.lastElementChild?.tagName.toLowerCase()).toBe('svg');
+
+    const processTree = container.querySelector('[data-testid="turn-process-tree"]');
+    expect(processTree).toBeTruthy();
+    expect(processTree?.querySelector('[data-action-id="act_bash"]')).toBeTruthy();
+    expect(processTree?.querySelector('[data-action-id="act_read"]')).toBeTruthy();
+    expect(processTree?.querySelector('[data-action-id="act_unknown"]')).toBeNull();
+    expect(container.querySelector('[data-action-id="act_unknown"][data-action-state="UNKNOWN"]')).toBeTruthy();
 
     act(() => {
       processToggle.click();
     });
     expect(processToggle.getAttribute('aria-expanded')).toBe('false');
+    expect(container.querySelector('[data-testid="turn-process-tree"]')).toBeNull();
     expect(container.querySelector('[data-action-id="act_bash"]')).toBeNull();
     expect(container.querySelector('[data-action-id="act_read"]')).toBeNull();
     expect(container.querySelector('[data-action-id="act_unknown"][data-action-state="UNKNOWN"]')).toBeTruthy();
     expect(container.textContent).toContain('Multi-step tools aggregated cleanly.');
+
+    const forkCandidates = buildForkCandidates(msgs);
+    expect(forkCandidates.candidates.map((c) => [c.message.id, c.stepTag])).toEqual([
+      ['m_u1', '第 1 轮'],
+      ['m_a1', '第 1 步'],
+    ]);
+    expect(forkCandidates.filteredCount).toBe(2);
+
+    act(() => {
+      root.render(
+        <ForkSessionDialog
+          open
+          onOpenChange={vi.fn()}
+          sessionTitle="Wave 3 Session"
+          messages={msgs}
+          busy={false}
+          onFork={forkSpy}
+        />
+      );
+    });
+    const step1DialogItem = document.querySelector(
+      '[data-fork-candidate-id="m_a1"]'
+    ) as HTMLButtonElement;
+    expect(step1DialogItem).toBeTruthy();
+    expect(document.querySelector('[data-fork-candidate-id="m_a2"]')).toBeNull();
+    await act(async () => {
+      step1DialogItem.click();
+    });
+    expect(forkSpy).toHaveBeenCalledWith(msgs[1]);
   });
 
   it('keeps mid-run human Steer as a separate user bubble and preserves historical turn references', () => {
@@ -960,7 +998,7 @@ describe('Wave 3 dialogue aggregation, unified disclosure, synthetic notes & web
     }
   });
 
-  it('keeps step Fork buttons non-overlapping and hides Fork on incomplete or UNKNOWN steps', () => {
+  it('omits mid-tree step Fork rows while exposing completed Step 1 and blocking UNKNOWN Step 2 in ForkSessionDialog', () => {
     const messages: Message[] = [
       {
         id: 'a_unk_1',
@@ -1034,18 +1072,18 @@ describe('Wave 3 dialogue aggregation, unified disclosure, synthetic notes & web
       );
     });
 
-    const step1Fork = [...container.querySelectorAll('button')].find((b) =>
-      b.textContent?.includes('从第 1 步 Fork')
-    );
-    const step2Fork = [...container.querySelectorAll('button')].find((b) =>
-      b.textContent?.includes('从第 2 步 Fork')
-    );
-    const footerFork = container.querySelector('[data-assistant-footer="true"] button');
+    const processToggle = container.querySelector('[data-testid="turn-process-toggle"]');
+    expect(processToggle?.textContent).toBe('已执行 2 项操作');
+    expect(
+      [...container.querySelectorAll('button')].some(
+        (b) => b.textContent?.includes('从第 1 步 Fork') || b.textContent?.includes('从第 2 步 Fork')
+      )
+    ).toBe(false);
+    expect(container.querySelector('[data-assistant-footer="true"] button')).toBeNull();
 
-    expect(step1Fork).toBeTruthy();
-    expect(step1Fork?.className).not.toContain('absolute');
-    expect(step2Fork).toBeUndefined();
-    expect(footerFork).toBeNull();
+    const { candidates, filteredCount } = buildForkCandidates(messages);
+    expect(candidates.map((c) => [c.message.id, c.stepTag])).toEqual([['a_unk_1', '第 1 步']]);
+    expect(filteredCount).toBe(2);
   });
 
   it('preserves step 1 disclosure state across single-to-multi-step live transition and auto-collapses ThinkingBlock when streaming ends', () => {
@@ -1112,7 +1150,9 @@ describe('Wave 3 dialogue aggregation, unified disclosure, synthetic notes & web
       );
     });
 
-    expect(container.querySelector('[data-testid="turn-process-toggle"]')).toBeTruthy();
+    const streamingToggle = container.querySelector('[data-testid="turn-process-toggle"]');
+    expect(streamingToggle).toBeTruthy();
+    expect(streamingToggle?.textContent).toBe('正在执行 · 1 项操作');
     const toggle1After = container.querySelector(
       '[data-action-id="act_live_1"] button[aria-expanded]'
     ) as HTMLButtonElement;
