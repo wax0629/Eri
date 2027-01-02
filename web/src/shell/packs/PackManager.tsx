@@ -15,7 +15,11 @@ const CANONICAL_VIEW_TITLES: Record<string, string> = {
   files: 'Files',
 };
 
-export function SidebarViewControls() {
+export function SidebarViewControls({
+  placement,
+}: {
+  placement?: 'topbar' | 'sidebar';
+} = {}) {
   const {
     enabledPacks,
     sidebarPrefs,
@@ -41,7 +45,9 @@ export function SidebarViewControls() {
   );
 
   const renderedInTopBar =
-    activePackPrefs.length > 0 && (visibleActiveCount === 0 || rightSidebarCollapsed);
+    placement !== undefined
+      ? placement === 'topbar'
+      : activePackPrefs.length > 0 && (visibleActiveCount === 0 || rightSidebarCollapsed);
 
   const handleShowAll = () => {
     for (const pref of activePackPrefs) {

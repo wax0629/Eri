@@ -7,9 +7,11 @@ import { ApiError, type ApiErrorCode } from '../../api/transport';
 import {
   WorkbenchStateContext,
   type Message,
+  type PackDefinition,
   type Session,
   type WorkbenchStateContextValue,
 } from '../../types/eri';
+import { AppShell } from '../../shell/AppShell';
 import { DEFAULT_SIDEBAR_PREFS, EMPTY_DRAFT_SESSION, EMPTY_GROUPED_MODELS } from '../../shell/workbench/defaults';
 import {
   buildGitChangeGroups,
@@ -518,13 +520,23 @@ describe('FilesPanel Git 变更 integration', () => {
       await flushMicrotasks();
     });
 
-    // While on tree-editor tab, git API is never called
     expect(gitApi.getSessionGitStatus).not.toHaveBeenCalled();
+    expect(container.querySelector('[data-testid="mock-file-tree"]')).toBeTruthy();
+    expect(container.querySelector('[data-testid="mock-pierre-file"]')).toBeNull();
+
+    const treeFileBtn = Array.from(
+      container.querySelectorAll<HTMLButtonElement>('[data-testid="mock-file-tree"] button'),
+    ).find((b) => b.textContent === 'src/app.ts');
+    expect(treeFileBtn).toBeTruthy();
+    await act(async () => {
+      treeFileBtn!.click();
+      await flushMicrotasks();
+    });
+    expect(container.querySelector('[data-testid="mock-file-tree"]')).toBeNull();
     expect(container.textContent).toContain('L1–1 / 1');
     expect(container.textContent).toContain('·');
     expect(container.textContent).toContain('22 B');
 
-    // Switch to Git 变更 tab (first render resolves React.lazy dynamic import)
     await act(async () => {
       clickTab('Git 变更');
     });
@@ -534,18 +546,10 @@ describe('FilesPanel Git 变更 integration', () => {
     });
     expect(gitApi.getSessionGitStatus).toHaveBeenCalledTimes(1);
 
-    expect(container.querySelector('[data-testid="git-branch-name"]')?.textContent).toBe('feat/git-panel');
-    expect(container.querySelector('[data-testid="git-head-sha"]')?.textContent).toBe('a1b2c3d');
-    expect(container.querySelector('[data-testid="git-ahead-behind"]')?.textContent).toContain('↑2');
-    expect(container.querySelector('[data-testid="git-ahead-behind"]')?.textContent).toContain('↓1');
-
-    // All three groups present
-    expect(container.querySelector('[data-testid="git-group-staged"]')?.textContent).toContain('已暂存');
-    expect(container.querySelector('[data-testid="git-group-unstaged"]')?.textContent).toContain('未暂存');
-    expect(container.querySelector('[data-testid="git-group-untracked"]')?.textContent).toContain('未跟踪');
+    expect(container.querySelector('[data-testid="git-change-list"]')).toBeNull();
+    expect(container.querySelector('[data-testid="git-diff-subheader"]')?.textContent).toContain('3 项变更');
     expect(container.querySelector('[data-testid="git-diff-subheader"]')?.textContent).toContain('已暂存');
 
-    // First item (Staged src/staged.ts) auto-selected and fetched with staged=true
     expect(gitApi.getSessionGitDiff).toHaveBeenCalledWith(
       'ses_A',
       { path: 'src/staged.ts', staged: true },
@@ -555,7 +559,6 @@ describe('FilesPanel Git 变更 integration', () => {
     expect(diffViewer?.getAttribute('data-render-mode')).toBe('diff');
     expect(container.querySelector('[data-testid="mock-pierre-diff"]')).toBeTruthy();
 
-    // Toggle Split and Wrap from FilesPanel header
     const splitBtn = Array.from(container.querySelectorAll('button')).find(
       (b) => b.textContent?.trim() === 'Split',
     );
@@ -580,7 +583,21 @@ describe('FilesPanel Git 变更 integration', () => {
       'wrap',
     );
 
-    // Click Unstaged item -> fetches staged=false and renders MultiFileDiff
+    const toggleListBtn = container.querySelector<HTMLButtonElement>('[data-testid="git-toggle-list"]');
+    expect(toggleListBtn).toBeTruthy();
+    await act(async () => {
+      toggleListBtn!.click();
+      await flushMicrotasks();
+    });
+
+    expect(container.querySelector('[data-testid="git-branch-name"]')?.textContent).toBe('feat/git-panel');
+    expect(container.querySelector('[data-testid="git-head-sha"]')?.textContent).toBe('a1b2c3d');
+    expect(container.querySelector('[data-testid="git-ahead-behind"]')?.textContent).toContain('↑2');
+    expect(container.querySelector('[data-testid="git-ahead-behind"]')?.textContent).toContain('↓1');
+    expect(container.querySelector('[data-testid="git-group-staged"]')?.textContent).toContain('已暂存');
+    expect(container.querySelector('[data-testid="git-group-unstaged"]')?.textContent).toContain('未暂存');
+    expect(container.querySelector('[data-testid="git-group-untracked"]')?.textContent).toContain('未跟踪');
+
     const unstagedBtn = container.querySelector<HTMLButtonElement>(
       '[data-testid="git-change-item"][data-group="unstaged"][data-path="src/unstaged.ts"]',
     );
@@ -589,6 +606,7 @@ describe('FilesPanel Git 变更 integration', () => {
       unstagedBtn!.click();
       await flushMicrotasks();
     });
+    expect(container.querySelector('[data-testid="git-change-list"]')).toBeNull();
     expect(gitApi.getSessionGitDiff).toHaveBeenCalledWith(
       'ses_A',
       { path: 'src/unstaged.ts', staged: false },
@@ -596,7 +614,10 @@ describe('FilesPanel Git 变更 integration', () => {
     );
     expect(container.querySelector('[data-testid="diff-new"]')?.textContent).toContain('newUnstaged');
 
-    // Click Untracked item -> fetches staged=false and renders silent <File /> (no MultiFileDiff, no Split button)
+    await act(async () => {
+      container.querySelector<HTMLButtonElement>('[data-testid="git-toggle-list"]')!.click();
+      await flushMicrotasks();
+    });
     const untrackedBtn = container.querySelector<HTMLButtonElement>(
       '[data-testid="git-change-item"][data-group="untracked"][data-path="src/newfile.ts"]',
     );
@@ -605,6 +626,7 @@ describe('FilesPanel Git 变更 integration', () => {
       untrackedBtn!.click();
       await flushMicrotasks();
     });
+    expect(container.querySelector('[data-testid="git-change-list"]')).toBeNull();
     expect(gitApi.getSessionGitDiff).toHaveBeenCalledWith(
       'ses_A',
       { path: 'src/newfile.ts', staged: false },
@@ -623,7 +645,6 @@ describe('FilesPanel Git 变更 integration', () => {
       ),
     ).toBe(false);
 
-    // Click manual refresh button -> re-fetches status
     const refreshBtn = container.querySelector<HTMLButtonElement>('button[aria-label="刷新 Git 状态"]');
     expect(refreshBtn).toBeTruthy();
     await act(async () => {
@@ -888,6 +909,10 @@ describe('FilesPanel Git 变更 integration', () => {
     expect(container.querySelector('[data-testid="git-diff-binary"]')).toBeTruthy();
     expect(container.textContent).toContain('二进制文件');
 
+    await act(async () => {
+      container.querySelector<HTMLButtonElement>('[data-testid="git-toggle-list"]')!.click();
+      await flushMicrotasks();
+    });
     const hugeBtn = container.querySelector<HTMLButtonElement>(
       '[data-testid="git-change-item"][data-path="huge.log"]',
     );
@@ -1224,7 +1249,10 @@ describe('FilesPanel Git 变更 integration', () => {
       expect.any(AbortSignal),
     );
 
-    // Immediately click Unstaged src/dual.ts (staged=false) before staged diff resolves
+    await act(async () => {
+      container.querySelector<HTMLButtonElement>('[data-testid="git-toggle-list"]')!.click();
+      await flushMicrotasks();
+    });
     const unstagedDualBtn = container.querySelector<HTMLButtonElement>(
       '[data-testid="git-change-item"][data-group="unstaged"][data-path="src/dual.ts"]',
     );
@@ -1290,6 +1318,10 @@ describe('FilesPanel Git 变更 integration', () => {
     expect(container.textContent).toContain('transient git timeout');
     expect(container.querySelector('[data-testid="diff-new"]')?.textContent).toContain('worktree');
 
+    await act(async () => {
+      container.querySelector<HTMLButtonElement>('[data-testid="git-toggle-list"]')!.click();
+      await flushMicrotasks();
+    });
     const otherBtn = container.querySelector<HTMLButtonElement>(
       '[data-testid="git-change-item"][data-path="src/other.ts"]',
     );
@@ -1414,5 +1446,256 @@ describe('FilesPanel Git 变更 integration', () => {
 
     expect(container.querySelector('[data-testid="git-branch-name"]')?.textContent).toBe('branch-new');
     expect(container.textContent).not.toContain('branch-old-leaked');
+  });
+
+  it('supports full-height tree ⇄ reader cycling (including same-file re-click), quick file switcher Popover, inline truncated hint, multi-diff Popover, and AppShell single-header merge', async () => {
+    const makeEntry = (rel_path: string, size_bytes: number) => ({
+      rel_path,
+      resolved_target: `workspace:${rel_path}`,
+      name: rel_path.split('/').at(-1)!,
+      is_dir: false,
+      is_symlink: false,
+      size_bytes,
+      mod_time: '2026-12-17T08:00:00Z',
+    });
+    const workspaceApi: FilesWorkspaceApi = {
+      listProjectWorkspaceFiles: vi.fn(),
+      readProjectWorkspaceFileContent: vi.fn(),
+      listSessionWorkspaceFiles: vi.fn(async () => ({
+        session_id: 'ses_A',
+        source: 'project' as const,
+        root_path: '/tmp/repo',
+        rel_path: '.',
+        resolved_target: 'workspace:.',
+        entries: [makeEntry('src/app.ts', 42), makeEntry('src/utils/math.ts', 64)],
+        truncated: true,
+      })),
+      readSessionWorkspaceFileContent: vi.fn(async (_sid, q) => ({
+        session_id: 'ses_A',
+        source: 'project' as const,
+        root_path: '/tmp/repo',
+        rel_path: q.path,
+        resolved_target: `workspace:${q.path}`,
+        content: `// file: ${q.path}\n`,
+        start_line: 1,
+        end_line: 1,
+        total_lines: 1,
+        truncated: false,
+        next_offset: 0,
+        size_bytes: q.path.includes('math') ? 64 : 42,
+        is_binary: false,
+        version: `sha256:${q.path}`,
+      })),
+    };
+
+    const makeDiffAct = (
+      id: string,
+      operation: 'edit' | 'write',
+      filePath: string,
+      stepNumber: number,
+      oldContent: string,
+      newContent: string,
+    ) => ({
+      id,
+      toolName: operation,
+      category: 'side_effect' as const,
+      title: `${operation} ${filePath}`,
+      argsSummary: filePath,
+      argsJson: { path: filePath },
+      state: 'ACCEPTED' as const,
+      diff: {
+        actionId: id,
+        filePath,
+        language: 'typescript',
+        operation,
+        stepNumber,
+        summary: `${operation} ${filePath}`,
+        addedLines: 2,
+        removedLines: oldContent ? 1 : 0,
+        oldContent,
+        newContent,
+        unifiedPatch: '',
+        timestamp: '10:00',
+      },
+    });
+
+    const twoDiffMsg: Message = {
+      id: 'msg_diffs',
+      sessionId: 'ses_A',
+      role: 'assistant',
+      stepNumber: 1,
+      timestamp: '10:00',
+      content: 'edited two files',
+      actions: [
+        makeDiffAct('act_d1', 'edit', 'src/app.ts', 1, 'const a = 1;\n', 'const a = 2;\n'),
+        makeDiffAct('act_d2', 'write', 'src/utils/math.ts', 2, '', 'export const add = 1;\n'),
+      ],
+    };
+
+    const filesPack: PackDefinition = {
+      id: 'coding',
+      name: 'Coding Pack',
+      tagline: '',
+      description: '',
+      category: 'builtin',
+      backendModules: ['pkg/modules/workspace'],
+      contributedSlots: ['sidebar'],
+      sidebarViews: [
+        {
+          id: 'files',
+          title: 'Files',
+          render: () => <FilesPanel workspaceApi={workspaceApi} />,
+        },
+      ],
+    };
+
+    if (typeof globalThis.ResizeObserver === 'undefined') {
+      vi.stubGlobal(
+        'ResizeObserver',
+        class {
+          observe() {}
+          unobserve() {}
+          disconnect() {}
+        },
+      );
+    }
+
+    await act(async () => {
+      root.render(
+        <WorkbenchStateContext.Provider
+          value={makeBaseContext({
+            packs: [filesPack],
+            activeMessages: [twoDiffMsg],
+          })}
+        >
+          <AppShell />
+        </WorkbenchStateContext.Provider>,
+      );
+      await flushMicrotasks(12);
+    });
+
+    const sidebarAside = container.querySelector('aside[aria-label="侧栏视图"]')!;
+    expect(sidebarAside).toBeTruthy();
+    expect(sidebarAside.querySelectorAll('[role="tablist"]')).toHaveLength(1);
+    expect(sidebarAside.querySelectorAll('button[aria-label="收起右侧面板"]')).toHaveLength(1);
+
+    expect(container.querySelector('[data-testid="files-truncated-hint"]')?.textContent).toBe('前 2 项');
+    expect(container.textContent).not.toContain('目录条目较多，已展示前');
+    expect(container.querySelector('[data-testid="mock-file-tree"]')).toBeTruthy();
+    expect(container.querySelector('[data-testid="mock-pierre-file"]')).toBeNull();
+
+    const clickTreeFile = async (path: string) => {
+      const btn = Array.from(
+        container.querySelectorAll<HTMLButtonElement>('[data-testid="mock-file-tree"] button'),
+      ).find((b) => b.textContent === path);
+      expect(btn).toBeTruthy();
+      await act(async () => {
+        btn!.click();
+        await flushMicrotasks();
+      });
+    };
+
+    await clickTreeFile('src/app.ts');
+    expect(container.querySelector('[data-testid="mock-file-tree"]')).toBeNull();
+    expect(
+      container.querySelector('[data-testid="mock-pierre-file"]')?.getAttribute('data-file-name'),
+    ).toBe('src/app.ts');
+
+    await act(async () => {
+      container.querySelector<HTMLButtonElement>('[data-testid="files-back-to-tree"]')!.click();
+      await flushMicrotasks();
+    });
+    expect(container.querySelector('[data-testid="mock-file-tree"]')).toBeTruthy();
+    expect(container.querySelector('[data-testid="files-return-to-reader"]')?.textContent).toContain(
+      '返回 app.ts',
+    );
+
+    await clickTreeFile('src/app.ts');
+    expect(container.querySelector('[data-testid="mock-file-tree"]')).toBeNull();
+    expect(
+      container.querySelector('[data-testid="mock-pierre-file"]')?.getAttribute('data-file-name'),
+    ).toBe('src/app.ts');
+
+    await act(async () => {
+      container.querySelector<HTMLButtonElement>('[data-testid="files-quick-switcher-trigger"]')!.click();
+      await flushMicrotasks();
+    });
+    const switcherPopover = document.body.querySelector('[data-testid="files-quick-switcher-popover"]');
+    expect(switcherPopover).toBeTruthy();
+    const mathOption = document.body.querySelector<HTMLButtonElement>(
+      '[data-testid="files-quick-switcher-item"][data-path="src/utils/math.ts"]',
+    );
+    expect(mathOption).toBeTruthy();
+    await act(async () => {
+      mathOption!.click();
+      await flushMicrotasks();
+    });
+    expect(
+      container.querySelector('[data-testid="mock-pierre-file"]')?.getAttribute('data-file-name'),
+    ).toBe('src/utils/math.ts');
+
+    await act(async () => {
+      clickTab('本轮改动');
+      await flushMicrotasks();
+    });
+    const actionSwitcherTrigger = container.querySelector<HTMLButtonElement>(
+      '[data-testid="action-diffs-switcher-trigger"]',
+    );
+    expect(actionSwitcherTrigger?.textContent).toContain('2 处改动');
+    await act(async () => {
+      actionSwitcherTrigger!.click();
+      await flushMicrotasks();
+    });
+    const secondDiffOpt = document.body.querySelector<HTMLButtonElement>(
+      '[data-testid="action-diff-option"][data-action-id="act_d2"]',
+    );
+    expect(secondDiffOpt).toBeTruthy();
+    await act(async () => {
+      secondDiffOpt!.click();
+      await flushMicrotasks();
+    });
+    expect(
+      container.querySelector('[data-testid="mock-pierre-file"]')?.getAttribute('data-file-name'),
+    ).toBe('src/utils/math.ts');
+
+    const openCurrentBtn = Array.from(container.querySelectorAll('button')).find((b) =>
+      b.textContent?.includes('打开当前文件'),
+    );
+    expect(openCurrentBtn).toBeTruthy();
+    await act(async () => {
+      openCurrentBtn!.click();
+      await flushMicrotasks();
+    });
+    expect(container.querySelector('[data-testid="files-reader-header"]')).toBeTruthy();
+    expect(
+      container.querySelector('[data-testid="mock-pierre-file"]')?.getAttribute('data-file-name'),
+    ).toBe('src/utils/math.ts');
+
+    const multiViewPack: PackDefinition = {
+      ...filesPack,
+      sidebarViews: [
+        ...filesPack.sidebarViews!,
+        { id: 'extra', title: 'Extra', render: () => <div>extra</div> },
+      ],
+    };
+    await act(async () => {
+      root.render(
+        <WorkbenchStateContext.Provider
+          value={makeBaseContext({
+            packs: [multiViewPack],
+            sidebarPrefs: [
+              ...DEFAULT_SIDEBAR_PREFS,
+              { viewId: 'extra', packId: 'coding', title: 'Extra', visible: true, order: 1 },
+            ],
+          })}
+        >
+          <AppShell />
+        </WorkbenchStateContext.Provider>,
+      );
+      await flushMicrotasks(8);
+    });
+    const multiAside = container.querySelector('aside[aria-label="侧栏视图"]')!;
+    expect(multiAside.querySelectorAll('[role="tablist"]')).toHaveLength(2);
+    expect(multiAside.querySelectorAll('button[aria-label="收起右侧面板"]')).toHaveLength(1);
   });
 });

@@ -186,6 +186,8 @@ function WorkbenchLayout() {
 
   const currentRightTab =
     visibleSidebarTabs.find((t) => t.id === activeSidebarTabId) ?? visibleSidebarTabs[0] ?? null;
+  const mergeSingleFilesHeader =
+    visibleSidebarTabs.length === 1 && currentRightTab?.id === 'files';
 
   /* 持续零开销记录中栏锚点与右栏宽度，确保任何外部触发都能精确 FLIP */
   useEffect(() => {
@@ -590,41 +592,43 @@ function WorkbenchLayout() {
                               style={{ backgroundColor: 'var(--bg-panel)' }}
                               aria-label="侧栏视图"
                             >
-                              <div
-                                className="flex h-10 items-center justify-between gap-2 px-3.5 shrink-0 eri-hairline-b"
-                                style={{ backgroundColor: 'var(--bg-panel)' }}
-                              >
+                              {!mergeSingleFilesHeader && (
                                 <div
-                                  className="flex items-center gap-5 overflow-x-auto no-scrollbar min-w-0 h-full"
-                                  role="tablist"
+                                  className="flex h-10 items-center justify-between gap-2 px-3.5 shrink-0 eri-hairline-b"
+                                  style={{ backgroundColor: 'var(--bg-panel)' }}
                                 >
-                                  {visibleSidebarTabs.map((tab) => {
-                                    const isSelected = tab.id === currentRightTab.id;
-                                    return (
-                                      <button
-                                        key={tab.id}
-                                        type="button"
-                                        role="tab"
-                                        aria-selected={isSelected}
-                                        onClick={() => setActiveSidebarTabId(tab.id)}
-                                        className="eri-pressable eri-tab-item relative inline-flex h-full items-center px-0.5 text-[13px] shrink-0"
-                                      >
-                                        <span>{tab.title}</span>
-                                        {isSelected && (
-                                          <span
-                                            className="absolute bottom-0 left-0 right-0 h-[1.5px] rounded-full"
-                                            style={{ backgroundColor: 'var(--text-primary)' }}
-                                          />
-                                        )}
-                                      </button>
-                                    );
-                                  })}
-                                </div>
+                                  <div
+                                    className="flex items-center gap-5 overflow-x-auto no-scrollbar min-w-0 h-full"
+                                    role="tablist"
+                                  >
+                                    {visibleSidebarTabs.map((tab) => {
+                                      const isSelected = tab.id === currentRightTab.id;
+                                      return (
+                                        <button
+                                          key={tab.id}
+                                          type="button"
+                                          role="tab"
+                                          aria-selected={isSelected}
+                                          onClick={() => setActiveSidebarTabId(tab.id)}
+                                          className="eri-pressable eri-tab-item relative inline-flex h-full items-center px-0.5 text-[13px] shrink-0"
+                                        >
+                                          <span>{tab.title}</span>
+                                          {isSelected && (
+                                            <span
+                                              className="absolute bottom-0 left-0 right-0 h-[1.5px] rounded-full"
+                                              style={{ backgroundColor: 'var(--text-primary)' }}
+                                            />
+                                          )}
+                                        </button>
+                                      );
+                                    })}
+                                  </div>
 
-                                <div className="shrink-0">
-                                  <SidebarViewControls />
+                                  <div className="shrink-0">
+                                    <SidebarViewControls placement="sidebar" />
+                                  </div>
                                 </div>
-                              </div>
+                              )}
 
                               <div
                                 className="flex-1 min-h-0 overflow-hidden flex flex-col"
@@ -708,36 +712,40 @@ function WorkbenchLayout() {
                       backgroundColor: 'var(--bg-panel)',
                     }}
                   >
-                    <div
-                      className="flex h-10 items-center justify-between gap-2 px-3.5 shrink-0 eri-hairline-b"
-                      style={{ backgroundColor: 'var(--bg-panel)' }}
-                    >
-                      <div className="flex items-center gap-5 min-w-0 h-full">
-                        {rightClosing.tabs.map((tab) => {
-                          const isSelected = tab.id === rightClosing.activeTabId;
-                          return (
-                            <span
-                              key={tab.id}
-                              className="relative inline-flex h-full items-center px-0.5 text-[13px] shrink-0"
-                              style={{
-                                color: isSelected
-                                  ? 'var(--text-primary)'
-                                  : 'var(--text-muted)',
-                                fontWeight: isSelected ? 500 : 400,
-                              }}
-                            >
-                              <span>{tab.title}</span>
-                              {isSelected && (
-                                <span
-                                  className="absolute bottom-0 left-0 right-0 h-[1.5px] rounded-full"
-                                  style={{ backgroundColor: 'var(--text-primary)' }}
-                                />
-                              )}
-                            </span>
-                          );
-                        })}
+                    {!(
+                      rightClosing.tabs.length === 1 && rightClosing.tabs[0]?.id === 'files'
+                    ) && (
+                      <div
+                        className="flex h-10 items-center justify-between gap-2 px-3.5 shrink-0 eri-hairline-b"
+                        style={{ backgroundColor: 'var(--bg-panel)' }}
+                      >
+                        <div className="flex items-center gap-5 min-w-0 h-full">
+                          {rightClosing.tabs.map((tab) => {
+                            const isSelected = tab.id === rightClosing.activeTabId;
+                            return (
+                              <span
+                                key={tab.id}
+                                className="relative inline-flex h-full items-center px-0.5 text-[13px] shrink-0"
+                                style={{
+                                  color: isSelected
+                                    ? 'var(--text-primary)'
+                                    : 'var(--text-muted)',
+                                  fontWeight: isSelected ? 500 : 400,
+                                }}
+                              >
+                                <span>{tab.title}</span>
+                                {isSelected && (
+                                  <span
+                                    className="absolute bottom-0 left-0 right-0 h-[1.5px] rounded-full"
+                                    style={{ backgroundColor: 'var(--text-primary)' }}
+                                  />
+                                )}
+                              </span>
+                            );
+                          })}
+                        </div>
                       </div>
-                    </div>
+                    )}
                   </aside>
                 )}
               </div>

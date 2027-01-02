@@ -3,9 +3,11 @@ import { File as PierreFile, MultiFileDiff } from '@pierre/diffs/react';
 import type { FileContents } from '@pierre/diffs';
 import {
   AlertTriangle,
+  ArrowRight,
   ChevronRight,
   Folder,
   GitBranch,
+  List,
   RefreshCw,
 } from 'lucide-react';
 import {
@@ -159,6 +161,7 @@ export function GitChangesView({
     unstaged: false,
     untracked: false,
   });
+  const [listOpen, setListOpen] = useState(false);
   const [selectedKey, setSelectedKey] = useState<string | null>(null);
 
   const [diffState, setDiffState] = useState<{
@@ -188,6 +191,10 @@ export function GitChangesView({
 
   const statusScopeKey = `${targetKind}:${targetId}:${targetRootPath}:${targetSource}`;
   const statusFetchKey = `${statusScopeKey}:${workspaceRevision}:${manualRefreshNonce}`;
+
+  useEffect(() => {
+    setListOpen(false);
+  }, [statusScopeKey]);
   const isStatusForCurrentScope =
     statusState !== null && statusState.scopeKey === statusScopeKey;
   const isStatusCurrent = statusState?.fetchKey === statusFetchKey;
@@ -659,92 +666,116 @@ export function GitChangesView({
   const hasAheadBehind = status.ahead > 0 || status.behind > 0;
   const totalChanges = allItems.length;
 
-  return (
-    <div data-testid="git-changes-view" className="flex flex-1 min-h-0 flex-col overflow-hidden">
-      <div
-        data-testid="git-status-header"
-        className="flex h-8 items-center justify-between gap-2 px-3 shrink-0 eri-hairline-b"
-        style={{ backgroundColor: 'var(--bg-panel)' }}
-      >
-        <div className="flex items-center gap-2 min-w-0">
-          <GitBranch size={12} className="shrink-0" style={{ color: 'var(--text-secondary)' }} />
-          <span
-            data-testid="git-branch-name"
-            className="font-mono text-[12px] font-medium truncate"
-            style={{ color: 'var(--text-primary)' }}
-            title={
-              status.managed_worktree
-                ? `${branchLabel}（托管 Worktree）`
-                : status.is_worktree
-                  ? `${branchLabel}（Worktree）`
-                  : branchLabel
-            }
-          >
-            {branchLabel}
-          </span>
-          {shortSha && (
-            <span
-              data-testid="git-head-sha"
-              className="font-mono text-[11.5px] tabular-nums shrink-0"
-              style={{ color: 'var(--text-muted)' }}
-              title={status.head_sha}
-            >
-              {shortSha}
-            </span>
-          )}
-          {hasAheadBehind && (
-            <span
-              data-testid="git-ahead-behind"
-              className="inline-flex items-center gap-1 font-mono text-[11.5px] tabular-nums shrink-0"
-              style={{ color: 'var(--text-secondary)' }}
-              title={`领先上游 ${status.ahead} 个提交，落后上游 ${status.behind} 个提交`}
-            >
-              {status.ahead > 0 && <span>↑{status.ahead}</span>}
-              {status.behind > 0 && <span>↓{status.behind}</span>}
-            </span>
-          )}
-        </div>
+  const branchTitle = status.managed_worktree
+    ? `${branchLabel}（托管 Worktree）`
+    : status.is_worktree
+      ? `${branchLabel}（Worktree）`
+      : branchLabel;
 
-        <div className="flex items-center gap-1.5 shrink-0">
-          {totalChanges > 0 && (
-            <span
-              className="font-mono text-[11px] tabular-nums"
-              style={{ color: 'var(--text-muted)' }}
-            >
-              {totalChanges} 项
-            </span>
-          )}
-          <button
-            type="button"
-            onClick={triggerManualRefresh}
-            className="eri-pressable-icon inline-flex h-6 w-6 items-center justify-center rounded-md hover:bg-[var(--bg-hover)]"
+  const renderStatusHeader = (showReturnToDiff: boolean) => (
+    <div
+      data-testid="git-status-header"
+      className="flex h-8.5 items-center justify-between gap-2 px-3 shrink-0 eri-hairline-b"
+      style={{ backgroundColor: 'var(--bg-panel)' }}
+    >
+      <div className="flex items-center gap-2 min-w-0">
+        <GitBranch size={12} className="shrink-0" style={{ color: 'var(--text-secondary)' }} />
+        <span
+          data-testid="git-branch-name"
+          className="font-mono text-[12px] font-medium truncate"
+          style={{ color: 'var(--text-primary)' }}
+          title={branchTitle}
+        >
+          {branchLabel}
+        </span>
+        {shortSha && (
+          <span
+            data-testid="git-head-sha"
+            className="font-mono text-[11.5px] tabular-nums shrink-0"
             style={{ color: 'var(--text-muted)' }}
-            title="刷新 Git 状态"
-            aria-label="刷新 Git 状态"
+            title={status.head_sha}
           >
-            <RefreshCw size={12} className={statusLoading ? 'animate-spin' : undefined} />
-          </button>
-        </div>
+            {shortSha}
+          </span>
+        )}
+        {hasAheadBehind && (
+          <span
+            data-testid="git-ahead-behind"
+            className="inline-flex items-center gap-1 font-mono text-[11.5px] tabular-nums shrink-0"
+            style={{ color: 'var(--text-secondary)' }}
+            title={`领先上游 ${status.ahead} 个提交，落后上游 ${status.behind} 个提交`}
+          >
+            {status.ahead > 0 && <span>↑{status.ahead}</span>}
+            {status.behind > 0 && <span>↓{status.behind}</span>}
+          </span>
+        )}
       </div>
 
-      {statusFailure && (
-        <div
-          className="px-3 py-1 text-[11.5px] shrink-0 eri-hairline-b"
-          style={{ backgroundColor: 'var(--bg-panel)', color: 'var(--status-warning-text)' }}
+      <div className="flex items-center gap-1.5 shrink-0">
+        {totalChanges > 0 && (
+          <span
+            className="font-mono text-[11px] tabular-nums"
+            style={{ color: 'var(--text-muted)' }}
+          >
+            {totalChanges} 项
+          </span>
+        )}
+        {showReturnToDiff && activeItem && (
+          <button
+            type="button"
+            data-testid="git-back-to-diff"
+            onClick={() => setListOpen(false)}
+            className="eri-pressable eri-capsule-neutral inline-flex h-6 items-center gap-1 rounded-md px-2 text-[11.5px]"
+            title={`返回 ${activeItem.path}`}
+          >
+            <span className="leading-none">返回 Diff</span>
+            <ArrowRight size={12} className="shrink-0" />
+          </button>
+        )}
+        <button
+          type="button"
+          onClick={triggerManualRefresh}
+          className="eri-pressable-icon inline-flex h-6 w-6 items-center justify-center rounded-md text-[var(--text-muted)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+          title="刷新 Git 状态"
+          aria-label="刷新 Git 状态"
         >
-          {statusFailure.message}
-        </div>
-      )}
+          <RefreshCw size={12} className={statusLoading ? 'animate-spin' : undefined} />
+        </button>
+      </div>
+    </div>
+  );
 
+  return (
+    <div data-testid="git-changes-view" className="flex flex-1 min-h-0 flex-col overflow-hidden">
       {groups.length === 0 ? (
-        <div data-testid="git-clean-state" className="flex flex-1 min-h-0">
-          <PanelEmpty>工作区干净，暂无未提交变更</PanelEmpty>
-        </div>
-      ) : (
         <>
+          {renderStatusHeader(false)}
+          {statusFailure && (
+            <div
+              className="px-3 py-1 text-[11.5px] shrink-0 eri-hairline-b"
+              style={{ backgroundColor: 'var(--bg-panel)', color: 'var(--status-warning-text)' }}
+            >
+              {statusFailure.message}
+            </div>
+          )}
+          <div data-testid="git-clean-state" className="flex flex-1 min-h-0">
+            <PanelEmpty>工作区干净，暂无未提交变更</PanelEmpty>
+          </div>
+        </>
+      ) : listOpen || !activeItem ? (
+        <>
+          {renderStatusHeader(true)}
+          {statusFailure && (
+            <div
+              className="px-3 py-1 text-[11.5px] shrink-0 eri-hairline-b"
+              style={{ backgroundColor: 'var(--bg-panel)', color: 'var(--status-warning-text)' }}
+            >
+              {statusFailure.message}
+            </div>
+          )}
           <div
             data-testid="git-change-list"
-            className="flex max-h-[204px] flex-col shrink-0 overflow-y-auto eri-hairline-b"
+            className="flex flex-1 min-h-0 flex-col overflow-y-auto"
             style={{ backgroundColor: 'var(--bg-panel)' }}
           >
             {groups.map((group) => {
@@ -798,7 +829,10 @@ export function GitChangesView({
                           data-path={item.path}
                           data-staged={String(item.staged)}
                           data-selected={selected ? 'true' : undefined}
-                          onClick={() => setSelectedKey(item.key)}
+                          onClick={() => {
+                            setSelectedKey(item.key);
+                            setListOpen(false);
+                          }}
                           className="eri-pressable eri-selectable-row flex w-full items-center justify-between gap-2 pl-6 pr-3 py-1.5 text-left"
                           title={tooltip}
                         >
@@ -838,144 +872,179 @@ export function GitChangesView({
               );
             })}
           </div>
-
-          {activeItem && (
-            <div className="flex flex-1 min-h-0 flex-col overflow-hidden">
-              <div
-                data-testid="git-diff-subheader"
-                className="flex h-8 items-center justify-between gap-2 px-3 shrink-0 eri-hairline-b"
-                style={{ backgroundColor: 'var(--bg-panel)' }}
+        </>
+      ) : (
+        <div className="flex flex-1 min-h-0 flex-col overflow-hidden">
+          <div
+            data-testid="git-diff-subheader"
+            className="flex h-8.5 items-center justify-between gap-2 px-3 shrink-0 eri-hairline-b"
+            style={{ backgroundColor: 'var(--bg-panel)' }}
+          >
+            <div className="flex items-center gap-1.5 min-w-0">
+              <button
+                type="button"
+                data-testid="git-toggle-list"
+                onClick={() => setListOpen(true)}
+                className="eri-pressable eri-text-action inline-flex h-6 shrink-0 items-center gap-1 rounded-md px-1.5 text-[12px] hover:bg-[var(--bg-hover)]"
+                title={`${branchTitle}${shortSha ? ` · ${shortSha}` : ''} · 查看全部 ${totalChanges} 项变更`}
               >
-                <div
-                  className="flex items-center gap-1.5 min-w-0"
-                  title={
-                    activeDiff?.old_path
-                      ? `${activeDiff.old_path} → ${activeItem.path}`
-                      : activeItem.path
-                  }
-                >
-                  <span className="shrink-0 text-[11px]" style={{ color: 'var(--text-muted)' }}>
-                    {activeItem.group === 'staged'
-                      ? '已暂存'
-                      : activeItem.group === 'untracked'
-                        ? '未跟踪'
-                        : '未暂存'}
-                  </span>
-                  <span className="shrink-0" style={{ color: 'var(--text-faint)' }}>
-                    ·
-                  </span>
-                  <span
-                    className="font-mono text-[12px] truncate min-w-0"
-                    style={{ color: 'var(--text-primary)' }}
-                  >
-                    {activeItem.path}
-                  </span>
-                </div>
+                <List size={12} className="shrink-0" />
+                <span className="tabular-nums leading-none">{totalChanges} 项变更</span>
+              </button>
 
-                <div className="flex items-center gap-2.5 shrink-0 font-mono text-[11.5px] tabular-nums">
-                  {activeDiff &&
-                    !activeDiff.is_binary &&
-                    (activeDiff.added_lines > 0 || activeDiff.removed_lines > 0) && (
-                      <span>
-                        {activeDiff.added_lines > 0 && (
-                          <span style={{ color: 'var(--diff-add-text)' }}>
-                            +{activeDiff.added_lines}
-                          </span>
-                        )}
-                        {activeDiff.removed_lines > 0 && (
-                          <span
-                            className={activeDiff.added_lines > 0 ? 'ml-1' : undefined}
-                            style={{ color: 'var(--diff-del-text)' }}
-                          >
-                            -{activeDiff.removed_lines}
-                          </span>
-                        )}
+              <span
+                className="h-3.5 w-[1px] shrink-0"
+                style={{ backgroundColor: 'var(--border-subtle)' }}
+                aria-hidden="true"
+              />
+
+              <div
+                className="flex items-center gap-1.5 min-w-0"
+                title={
+                  activeDiff?.old_path
+                    ? `${activeDiff.old_path} → ${activeItem.path}`
+                    : activeItem.path
+                }
+              >
+                <span className="shrink-0 text-[11.5px]" style={{ color: 'var(--text-muted)' }}>
+                  {activeItem.group === 'staged'
+                    ? '已暂存'
+                    : activeItem.group === 'untracked'
+                      ? '未跟踪'
+                      : '未暂存'}
+                </span>
+                <span className="shrink-0" style={{ color: 'var(--text-faint)' }} aria-hidden="true">
+                  ·
+                </span>
+                <span
+                  className="font-mono text-[12px] truncate min-w-0"
+                  style={{ color: 'var(--text-primary)' }}
+                >
+                  {activeItem.path}
+                </span>
+              </div>
+            </div>
+
+            <div className="flex items-center gap-2 shrink-0 font-mono text-[11.5px] tabular-nums">
+              {activeDiff &&
+                !activeDiff.is_binary &&
+                (activeDiff.added_lines > 0 || activeDiff.removed_lines > 0) && (
+                  <span>
+                    {activeDiff.added_lines > 0 && (
+                      <span style={{ color: 'var(--diff-add-text)' }}>
+                        +{activeDiff.added_lines}
                       </span>
                     )}
-                  {onOpenFileInTree && activeDiff && !activeDiff.is_deleted && (
-                    <button
-                      type="button"
-                      onClick={() => onOpenFileInTree(activeItem.path)}
-                      className="eri-text-action-accent font-sans text-[12px] font-medium whitespace-nowrap"
-                    >
-                      打开文件
-                    </button>
-                  )}
-                </div>
-              </div>
-
-              {activeDiff?.truncated && (
-                <div
-                  data-testid="git-diff-truncated"
-                  className="flex items-center gap-1.5 px-3 py-1.5 text-[11.5px] shrink-0 eri-hairline-b"
-                  style={{
-                    backgroundColor: 'var(--bg-panel)',
-                    color: 'var(--text-secondary)',
-                  }}
-                >
-                  <AlertTriangle
-                    size={12}
-                    className="shrink-0"
-                    style={{ color: 'var(--status-warning-text)' }}
-                  />
-                  <span>
-                    文件内容或 Diff 超过单文件 1 MiB 预览预算，已按 UTF-8 边界截断展示
+                    {activeDiff.removed_lines > 0 && (
+                      <span
+                        className={activeDiff.added_lines > 0 ? 'ml-1' : undefined}
+                        style={{ color: 'var(--diff-del-text)' }}
+                      >
+                        -{activeDiff.removed_lines}
+                      </span>
+                    )}
                   </span>
-                </div>
-              )}
-
-              {diffLoading && !activeDiff ? (
-                <PanelEmpty>正在加载 Diff...</PanelEmpty>
-              ) : diffError ? (
-                <PanelEmpty>{diffError}</PanelEmpty>
-              ) : !activeDiff || !renderMode ? (
-                <PanelEmpty>选择变更文件查看 Diff</PanelEmpty>
-              ) : renderMode === 'binary' ? (
-                <div data-testid="git-diff-binary" className="flex flex-1 min-h-0">
-                  <PanelEmpty>二进制文件，暂不支持文本 Diff 预览</PanelEmpty>
-                </div>
-              ) : renderMode === 'empty-file' ? (
-                <div data-testid="git-diff-empty-file" className="flex flex-1 min-h-0">
-                  <PanelEmpty>空文件（0 字节）</PanelEmpty>
-                </div>
-              ) : renderMode === 'deleted-empty' ? (
-                <div data-testid="git-diff-deleted-empty" className="flex flex-1 min-h-0">
-                  <PanelEmpty>已删除空文件（0 字节）</PanelEmpty>
-                </div>
-              ) : renderMode === 'no-text-diff' ? (
-                <div data-testid="git-diff-no-text" className="flex flex-1 min-h-0">
-                  <PanelEmpty>该文件暂无文本内容差异（可能仅发生权限或元数据变更）</PanelEmpty>
-                </div>
-              ) : (
-                <div
-                  data-testid="git-diff-viewer"
-                  data-render-mode={renderMode === 'silent-file' ? 'file' : 'diff'}
-                  data-diff-style={renderMode === 'diff' ? diffStyle : undefined}
-                  className="flex-1 min-h-0 overflow-auto"
-                  style={{ backgroundColor: 'var(--bg-code)' }}
+                )}
+              {onOpenFileInTree && activeDiff && !activeDiff.is_deleted && (
+                <button
+                  type="button"
+                  onClick={() => onOpenFileInTree(activeItem.path)}
+                  className="eri-text-action-accent font-sans text-[12px] font-medium whitespace-nowrap"
                 >
-                  {renderMode === 'silent-file' && newFile ? (
-                    <PierreFile
-                      file={newFile}
-                      options={pierreFileOptions}
-                      style={diffHostStyle}
-                    />
-                  ) : (
-                    oldFile &&
-                    newFile && (
-                      <MultiFileDiff
-                        oldFile={oldFile}
-                        newFile={newFile}
-                        options={pierreDiffOptions}
-                        style={diffHostStyle}
-                      />
-                    )
-                  )}
-                </div>
+                  打开文件
+                </button>
+              )}
+              <button
+                type="button"
+                onClick={triggerManualRefresh}
+                className="eri-pressable-icon inline-flex h-6 w-6 items-center justify-center rounded-md text-[var(--text-muted)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+                title="刷新 Git 状态"
+                aria-label="刷新 Git 状态"
+              >
+                <RefreshCw size={12} className={statusLoading ? 'animate-spin' : undefined} />
+              </button>
+            </div>
+          </div>
+
+          {statusFailure && (
+            <div
+              className="px-3 py-1 text-[11.5px] shrink-0 eri-hairline-b"
+              style={{ backgroundColor: 'var(--bg-panel)', color: 'var(--status-warning-text)' }}
+            >
+              {statusFailure.message}
+            </div>
+          )}
+
+          {activeDiff?.truncated && (
+            <div
+              data-testid="git-diff-truncated"
+              className="flex items-center gap-1.5 px-3 py-1.5 text-[11.5px] shrink-0 eri-hairline-b"
+              style={{
+                backgroundColor: 'var(--bg-panel)',
+                color: 'var(--text-secondary)',
+              }}
+            >
+              <AlertTriangle
+                size={12}
+                className="shrink-0"
+                style={{ color: 'var(--status-warning-text)' }}
+              />
+              <span>
+                文件内容或 Diff 超过单文件 1 MiB 预览预算，已按 UTF-8 边界截断展示
+              </span>
+            </div>
+          )}
+
+          {diffLoading && !activeDiff ? (
+            <PanelEmpty>正在加载 Diff...</PanelEmpty>
+          ) : diffError ? (
+            <PanelEmpty>{diffError}</PanelEmpty>
+          ) : !activeDiff || !renderMode ? (
+            <PanelEmpty>选择变更文件查看 Diff</PanelEmpty>
+          ) : renderMode === 'binary' ? (
+            <div data-testid="git-diff-binary" className="flex flex-1 min-h-0">
+              <PanelEmpty>二进制文件，暂不支持文本 Diff 预览</PanelEmpty>
+            </div>
+          ) : renderMode === 'empty-file' ? (
+            <div data-testid="git-diff-empty-file" className="flex flex-1 min-h-0">
+              <PanelEmpty>空文件（0 字节）</PanelEmpty>
+            </div>
+          ) : renderMode === 'deleted-empty' ? (
+            <div data-testid="git-diff-deleted-empty" className="flex flex-1 min-h-0">
+              <PanelEmpty>已删除空文件（0 字节）</PanelEmpty>
+            </div>
+          ) : renderMode === 'no-text-diff' ? (
+            <div data-testid="git-diff-no-text" className="flex flex-1 min-h-0">
+              <PanelEmpty>该文件暂无文本内容差异（可能仅发生权限或元数据变更）</PanelEmpty>
+            </div>
+          ) : (
+            <div
+              data-testid="git-diff-viewer"
+              data-render-mode={renderMode === 'silent-file' ? 'file' : 'diff'}
+              data-diff-style={renderMode === 'diff' ? diffStyle : undefined}
+              className="flex-1 min-h-0 overflow-auto"
+              style={{ backgroundColor: 'var(--bg-code)' }}
+            >
+              {renderMode === 'silent-file' && newFile ? (
+                <PierreFile
+                  file={newFile}
+                  options={pierreFileOptions}
+                  style={diffHostStyle}
+                />
+              ) : (
+                oldFile &&
+                newFile && (
+                  <MultiFileDiff
+                    oldFile={oldFile}
+                    newFile={newFile}
+                    options={pierreDiffOptions}
+                    style={diffHostStyle}
+                  />
+                )
               )}
             </div>
           )}
-        </>
+        </div>
       )}
     </div>
   );

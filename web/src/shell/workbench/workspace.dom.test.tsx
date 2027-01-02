@@ -1351,13 +1351,21 @@ describe('FilesPanel pagination, 422 recovery & multi-tool SSE error (P1-2, P1-3
       await flushMicrotasks(10);
     });
 
-    // P2-1: async resetPaths synced highlight to the auto-previewed file
+    expect(container.querySelector('[data-testid="mock-file-tree"]')).toBeTruthy();
+    expect(readCalls).toEqual([]);
+
+    const bigNode = container.querySelector('[data-testid="tree-node-big.ts"]') as HTMLButtonElement;
+    expect(bigNode).toBeTruthy();
+    await act(async () => {
+      bigNode.click();
+      await flushMicrotasks(10);
+    });
+
     expect(selectSpy).toHaveBeenCalledWith('big.ts');
     expect(container.querySelector('[data-testid="mock-pierre-file"]')?.textContent).toContain(
       'v1-line-1'
     );
 
-    // Click 「加载更多」 -> encounters version v2 -> must auto-reload from offset 1
     const loadMoreBtn = Array.from(container.querySelectorAll('button')).find((b) =>
       b.textContent?.includes('加载更多')
     ) as HTMLButtonElement;
