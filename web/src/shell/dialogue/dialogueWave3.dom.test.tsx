@@ -524,6 +524,123 @@ describe('Wave 3 dialogue aggregation, unified disclosure, synthetic notes & web
     expect(bgNode.textContent).toContain('已停止');
   });
 
+  it('strips structured exec protocol headers when failed bash error_message equals result_content while keeping plain executor errors', () => {
+    const rawFailedEnvelope = [
+      'status: failed',
+      'target: bash:go test ./pkg/core/...',
+      'task_id: tsk_fail_01',
+      'exit_code: 1',
+      'duration_ms: 420',
+      'cwd: /workspace/eri',
+      '---',
+      '--- FAIL: TestBroken (0.01s)',
+      'FAIL\tgithub.com/wax0629/eri/pkg/core\t0.123s',
+    ].join('\n');
+
+    const adapted = buildDialogueMessages(
+      'ses_w3',
+      [
+        {
+          id: 'm_bash_err',
+          session_id: 'ses_w3',
+          seq: 1,
+          run_id: 'run_err',
+          step_no: 1,
+          role: 'assistant',
+          content: [
+            {
+              type: 'tool_use',
+              tool_use_id: 'tu_bash_fail',
+              tool_name: 'bash',
+              tool_input: { command: 'go test ./pkg/core/...', description: '运行核心单测' },
+            },
+            {
+              type: 'tool_use',
+              tool_use_id: 'tu_bash_perm',
+              tool_name: 'bash',
+              tool_input: { command: './deploy.sh' },
+            },
+          ],
+          metadata: {},
+          usage: null,
+          cost: { status: 'unknown', cost_usd: null },
+          created_at: '2026-12-20T10:00:00Z',
+        },
+      ],
+      [
+        {
+          id: 'act_bash_envelope_fail',
+          session_id: 'ses_w3',
+          run_id: 'run_err',
+          step_no: 1,
+          message_id: 'm_bash_err',
+          action_index: 0,
+          tool_use_id: 'tu_bash_fail',
+          tool_name: 'bash',
+          side_effect: true,
+          state: 'ACCEPTED',
+          resolved_target: 'bash:go test ./pkg/core/...',
+          result_is_error: true,
+          result_content: rawFailedEnvelope,
+          error_message: rawFailedEnvelope,
+        },
+        {
+          id: 'act_bash_plain_fail',
+          session_id: 'ses_w3',
+          run_id: 'run_err',
+          step_no: 1,
+          message_id: 'm_bash_err',
+          action_index: 1,
+          tool_use_id: 'tu_bash_perm',
+          tool_name: 'bash',
+          side_effect: true,
+          state: 'ACCEPTED',
+          resolved_target: 'bash:./deploy.sh',
+          result_is_error: true,
+          result_content: '',
+          error_message: 'permission denied: dedicated workspace is missing',
+        },
+      ],
+      [],
+      {},
+      []
+    );
+
+    const actions = adapted[0]?.actions ?? [];
+    expect(actions).toHaveLength(2);
+    expect(actions[0].execMeta?.errorMessage).toBeUndefined();
+    expect(actions[1].execMeta?.errorMessage).toBe('permission denied: dedicated workspace is missing');
+
+    const ctx = makeWorkbench();
+    act(() => {
+      root.render(
+        <WorkbenchStateContext.Provider value={ctx}>
+          <TurnActionsList actions={actions} session={ctx.activeSession} />
+        </WorkbenchStateContext.Provider>
+      );
+    });
+
+    const failNode = container.querySelector('[data-action-id="act_bash_envelope_fail"]')!;
+    act(() => {
+      (failNode.querySelector('button[aria-expanded]') as HTMLButtonElement).click();
+    });
+    const outputPre = failNode.querySelector('[data-testid="exec-output-pre"]');
+    expect(outputPre?.textContent).toContain('--- FAIL: TestBroken');
+    expect(outputPre?.textContent).not.toContain('status: failed');
+    expect(outputPre?.textContent).not.toContain('task_id:');
+    expect(failNode.querySelector('[data-testid="exec-error-message"]')).toBeNull();
+    expect(failNode.textContent).not.toContain('status: failed');
+    expect(failNode.textContent).not.toContain('tsk_fail_01');
+
+    const plainNode = container.querySelector('[data-action-id="act_bash_plain_fail"]')!;
+    act(() => {
+      (plainNode.querySelector('button[aria-expanded]') as HTMLButtonElement).click();
+    });
+    expect(plainNode.querySelector('[data-testid="exec-empty-output"]')?.textContent).toBe(
+      'permission denied: dedicated workspace is missing'
+    );
+  });
+
   it('never stops a running background task on unmount (#7 U6)', () => {
     const bgAction: ActionItem = {
       id: 'act_bg_keep',

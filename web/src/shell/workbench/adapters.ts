@@ -1,5 +1,5 @@
 export { formatApiError } from '../../api/client';
-export { stripWorkspaceTargetPrefix } from './actionAdapters';
+export { sanitizeExecErrorMessage, stripWorkspaceTargetPrefix } from './actionAdapters';
 export {
   buildDialogueMessages,
   type CommittedMessageCacheEntry,

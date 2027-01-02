@@ -338,9 +338,12 @@ describe('Unified New Project, Draft Workspace Bar & TopBar Q4 flows', () => {
     });
 
     const dialog = document.body.querySelector('[data-testid="new-project-dialog"]')!;
+    expect(dialog.querySelector('[data-testid="new-project-selected-path"]')).toBeNull();
+    expect(dialog.querySelector('[data-testid="dir-browser-list"]')?.className).toContain('h-[224px]');
     const folderBtn = Array.from(dialog.querySelectorAll('button')).find((b) => b.textContent?.includes('alpha-repo'))!;
     await act(async () => { folderBtn.click(); await flush(6); });
     expect((document.body.querySelector('#eri-new-project-name') as HTMLInputElement).value).toBe('alpha-repo');
+    expect(dialog.querySelector('[data-testid="new-project-selected-path"]')).toBeNull();
 
     const submitBtn = document.body.querySelector('[data-testid="new-project-submit-btn"]') as HTMLButtonElement;
     await act(async () => { submitBtn.click(); await flush(16); });
@@ -449,6 +452,8 @@ describe('Unified New Project, Draft Workspace Bar & TopBar Q4 flows', () => {
       await flush(6);
     });
 
+    const draftBar = container.querySelector('[data-testid="draft-workspace-bar"]') as HTMLElement;
+    expect(draftBar.className).not.toContain('px-0.5');
     expect(container.querySelector('[data-testid="draft-run-mode-toggle"]')).toBeTruthy();
     const textarea = container.querySelector('textarea') as HTMLTextAreaElement;
     await act(async () => { setInput(textarea, '在隔离分支上排查问题'); await flush(4); });

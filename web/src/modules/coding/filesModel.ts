@@ -366,9 +366,9 @@ export function buildGitChangeGroups(entries: GitStatusEntry[]): GitChangeGroup[
   }
 
   const groups: GitChangeGroup[] = [
-    { key: 'staged', label: 'Staged', items: staged },
-    { key: 'unstaged', label: 'Unstaged', items: unstaged },
-    { key: 'untracked', label: 'Untracked', items: untracked },
+    { key: 'staged', label: '已暂存', items: staged },
+    { key: 'unstaged', label: '未暂存', items: unstaged },
+    { key: 'untracked', label: '未跟踪', items: untracked },
   ];
   return groups.filter((group) => group.items.length > 0);
 }

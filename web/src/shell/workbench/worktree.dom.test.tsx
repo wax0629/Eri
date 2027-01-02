@@ -385,6 +385,7 @@ describe('Managed Git Worktree end-to-end UI flows (Issue #174)', () => {
     ) as HTMLButtonElement;
     expect(wsCapsule).toBeTruthy();
     expect(wsCapsule.textContent).toContain('demo-repo');
+    expect(wsCapsule.querySelector('[data-testid="workspace-branch-badge"]')?.textContent).toBe('main');
     expect(wsCapsule.getAttribute('data-worktree-state')).toBe('none');
 
     await act(async () => {

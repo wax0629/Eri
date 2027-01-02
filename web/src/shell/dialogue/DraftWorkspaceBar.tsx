@@ -191,7 +191,7 @@ export function DraftWorkspaceBar({ fsClient = fsApi }: DraftWorkspaceBarProps =
         : '';
 
   return (
-    <div className="flex flex-wrap items-center justify-between gap-2 px-0.5" data-testid="draft-workspace-bar">
+    <div className="flex flex-wrap items-center justify-between gap-2" data-testid="draft-workspace-bar">
       <div className="flex flex-wrap items-center gap-1.5 min-w-0">
         <Popover.Root open={menuOpen} onOpenChange={setMenuOpen}>
           <Popover.Trigger asChild>
@@ -344,60 +344,60 @@ export function DraftWorkspaceBar({ fsClient = fsApi }: DraftWorkspaceBarProps =
             <span className="leading-none">目录已缺失 · 重新选择</span>
           </button>
         )}
-
-        {effectiveIsGitRepo && (
-          <div className="flex items-center gap-1.5">
-            <div
-              className="inline-flex h-7 items-center rounded-lg p-0.5"
-              style={{ backgroundColor: 'var(--bg-subtle)' }}
-              role="radiogroup"
-              aria-label="运行模式"
-              data-testid="draft-run-mode-toggle"
-            >
-              <button
-                type="button"
-                role="radio"
-                aria-checked={target.runMode === 'local'}
-                data-active={target.runMode === 'local' ? 'true' : undefined}
-                onClick={() => handleRunModeChange('local')}
-                data-testid="draft-mode-local"
-                className="eri-pressable eri-segment-btn inline-flex h-6 items-center gap-1 rounded-md px-2 text-[11.5px] font-medium"
-              >
-                <Laptop size={12} className="shrink-0" />
-                <span className="leading-none">Local</span>
-              </button>
-              <button
-                type="button"
-                role="radio"
-                aria-checked={target.runMode === 'worktree'}
-                data-active={target.runMode === 'worktree' ? 'true' : undefined}
-                onClick={() => handleRunModeChange('worktree')}
-                data-testid="draft-mode-worktree"
-                className="eri-pressable eri-segment-btn inline-flex h-6 items-center gap-1 rounded-md px-2 text-[11.5px] font-medium"
-              >
-                <GitBranch size={12} className="shrink-0" />
-                <span className="leading-none">Worktree</span>
-              </button>
-            </div>
-
-            {target.runMode === 'worktree' && (
-              <input
-                type="text"
-                value={target.worktreeBranch ?? ''}
-                onChange={(e) =>
-                  updateTarget({ ...target, isGitRepo: true, runMode: 'worktree', worktreeBranch: e.target.value })
-                }
-                placeholder="分支名（留空自动）"
-                aria-label="Worktree 分支名（可选）"
-                data-testid="draft-worktree-branch-input"
-                autoComplete="off"
-                spellCheck={false}
-                className="eri-search-input h-7 w-[148px] rounded-md px-2 font-mono text-[11.5px] outline-none"
-              />
-            )}
-          </div>
-        )}
       </div>
+
+      {effectiveIsGitRepo && (
+        <div className="ml-auto flex items-center gap-1.5">
+          {target.runMode === 'worktree' && (
+            <input
+              type="text"
+              value={target.worktreeBranch ?? ''}
+              onChange={(e) =>
+                updateTarget({ ...target, isGitRepo: true, runMode: 'worktree', worktreeBranch: e.target.value })
+              }
+              placeholder="分支名（留空自动）"
+              aria-label="Worktree 分支名（可选）"
+              data-testid="draft-worktree-branch-input"
+              autoComplete="off"
+              spellCheck={false}
+              className="eri-search-input h-7 w-[148px] rounded-md px-2 font-mono text-[11.5px] outline-none"
+            />
+          )}
+
+          <div
+            className="inline-flex h-7 items-center rounded-lg p-0.5"
+            style={{ backgroundColor: 'var(--bg-subtle)' }}
+            role="radiogroup"
+            aria-label="运行模式"
+            data-testid="draft-run-mode-toggle"
+          >
+            <button
+              type="button"
+              role="radio"
+              aria-checked={target.runMode === 'local'}
+              data-active={target.runMode === 'local' ? 'true' : undefined}
+              onClick={() => handleRunModeChange('local')}
+              data-testid="draft-mode-local"
+              className="eri-pressable eri-segment-btn inline-flex h-6 items-center gap-1 rounded-md px-2 text-[11.5px] font-medium"
+            >
+              <Laptop size={12} className="shrink-0" />
+              <span className="leading-none">Local</span>
+            </button>
+            <button
+              type="button"
+              role="radio"
+              aria-checked={target.runMode === 'worktree'}
+              data-active={target.runMode === 'worktree' ? 'true' : undefined}
+              onClick={() => handleRunModeChange('worktree')}
+              data-testid="draft-mode-worktree"
+              className="eri-pressable eri-segment-btn inline-flex h-6 items-center gap-1 rounded-md px-2 text-[11.5px] font-medium"
+            >
+              <GitBranch size={12} className="shrink-0" />
+              <span className="leading-none">Worktree</span>
+            </button>
+          </div>
+        </div>
+      )}
 
       {hasWorkspaceModule && (
         <LocalDirPickerDialog

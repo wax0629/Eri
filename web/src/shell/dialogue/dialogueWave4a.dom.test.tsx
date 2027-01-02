@@ -157,19 +157,19 @@ describe('Wave 4A UNKNOWN read-only card, slash commands, fork dialog & context_
     const selectSession = vi.fn();
     const messages: Message[] = [
       { id: 'm_handoff', sessionId: 'ses_w4a', role: 'user', stepNumber: 0, seq: 1, timestamp: '14:00', synthetic: true, syntheticSource: 'handoff', content: 'Handoff summary' },
-      { id: 'm_u0', sessionId: 'ses_w4a', role: 'user', stepNumber: 0, seq: 2, timestamp: '14:00', content: '先看配置', forkTarget: { up_to_seq: 2 } },
+      { id: 'm_u0', sessionId: 'ses_w4a', role: 'user', stepNumber: 0, seq: 2, timestamp: '14:00', content: '## 阶段一\n\n> 先看 **构建配置** 与 `vite.config.ts`，参考 [设计规范](https://example.com/spec)', forkTarget: { up_to_seq: 2 } },
       {
         id: 'm_aborted', sessionId: 'ses_w4a', role: 'assistant', stepNumber: 1, seq: 3, runId: 'run_0', timestamp: '14:00', stopReason: 'aborted', content: '',
         forkTarget: { run_id: 'run_0', step_no: 1 },
         actions: [{ id: 'm_aborted:tool:0', toolName: 'read', category: 'read_only', state: 'running', title: 'read · a.go', argsSummary: 'a.go', argsJson: { path: 'a.go' } }],
       },
-      { id: 'm_u1', sessionId: 'ses_w4a', role: 'user', stepNumber: 0, seq: 4, timestamp: '14:01', content: '检查构建配置', forkTarget: { up_to_seq: 4 } },
-      { id: 'm_a1', sessionId: 'ses_w4a', role: 'assistant', stepNumber: 1, seq: 5, runId: 'run_1', timestamp: '14:01', content: '已完成构建检查。', forkTarget: { run_id: 'run_1', step_no: 1 } },
+      { id: 'm_u1', sessionId: 'ses_w4a', role: 'user', stepNumber: 0, seq: 11, timestamp: '14:01', content: '检查构建配置', forkTarget: { up_to_seq: 11 } },
+      { id: 'm_a1', sessionId: 'ses_w4a', role: 'assistant', stepNumber: 1, seq: 12, runId: 'run_1', timestamp: '14:01', content: '已完成构建检查。', forkTarget: { run_id: 'run_1', step_no: 1 } },
       {
-        id: 'm_a2_unk', sessionId: 'ses_w4a', role: 'assistant', stepNumber: 2, seq: 6, runId: 'run_1', timestamp: '14:02', content: '',
+        id: 'm_a2_unk', sessionId: 'ses_w4a', role: 'assistant', stepNumber: 2, seq: 15, runId: 'run_1', timestamp: '14:02', content: '',
         actions: [{ id: 'act_unk', toolName: 'bash', category: 'side_effect', state: 'UNKNOWN', title: 'bash · deploy', argsSummary: 'deploy', argsJson: { command: 'deploy' } }],
       },
-      { id: 'm_u2_after_unk', sessionId: 'ses_w4a', role: 'user', stepNumber: 0, seq: 7, timestamp: '14:03', content: '继续检查现场', forkTarget: { up_to_seq: 7 } },
+      { id: 'm_u2_after_unk', sessionId: 'ses_w4a', role: 'user', stepNumber: 0, seq: 16, timestamp: '14:03', content: '继续检查现场', forkTarget: { up_to_seq: 16 } },
     ];
     const forkedFromHandoff = makeSession({ parentSessionId: 'ses_B', forkedUpToSeq: 6 });
     renderDialogue({
@@ -213,6 +213,14 @@ describe('Wave 4A UNKNOWN read-only card, slash commands, fork dialog & context_
     expect(dialog).not.toBeNull();
     expect([...dialog!.querySelectorAll('[data-fork-candidate-id]')].map((el) => el.getAttribute('data-fork-candidate-id'))).toEqual(['m_u0', 'm_aborted', 'm_u1', 'm_a1']);
     expect(dialog!.textContent).toContain('已自动过滤 2 个未完成或含中断（UNKNOWN）动作的不可分叉步骤');
+    const u0RowText = dialog!.querySelector('[data-fork-candidate-id="m_u0"]')?.textContent ?? '';
+    const u1RowText = dialog!.querySelector('[data-fork-candidate-id="m_u1"]')?.textContent ?? '';
+    expect(u0RowText).toContain('第 1 轮');
+    expect(u0RowText).not.toContain('#2');
+    expect(u0RowText).toContain('阶段一 先看 构建配置 与 vite.config.ts，参考 设计规范');
+    expect(u0RowText).not.toMatch(/##|\*\*|`|https:\/\/example\.com/);
+    expect(u1RowText).toContain('第 2 轮');
+    expect(u1RowText).not.toContain('#11');
 
     await act(async () => {
       (dialog!.querySelector('[data-fork-candidate-id="m_a1"]') as HTMLButtonElement).click();

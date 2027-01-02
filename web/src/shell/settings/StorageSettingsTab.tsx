@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { Fragment, useCallback, useEffect, useRef, useState, type ReactNode } from 'react';
 import * as Switch from '@radix-ui/react-switch';
 import { ChevronRight, RefreshCw } from 'lucide-react';
 import { isApiErrorStatus } from '../../api/client';
@@ -39,6 +39,20 @@ export interface StorageSettingsViewProps {
   telemetry?: TelemetryCaptureState;
   onToggleTelemetry?: (enabled: boolean) => void;
   onRetryTelemetry?: () => void;
+}
+
+function renderSlashBreakPath(text: string): ReactNode {
+  if (!text || !text.includes('/')) return text;
+  const segments = text.split('/');
+  return segments.map((seg, idx) =>
+    idx < segments.length - 1 ? (
+      <Fragment key={idx}>
+        {seg}/{idx === 0 && seg === '' ? null : <wbr />}
+      </Fragment>
+    ) : (
+      <Fragment key={idx}>{seg}</Fragment>
+    )
+  );
 }
 
 export function StorageSettingsView({
@@ -163,15 +177,15 @@ export function StorageSettingsView({
           </code>
         </div>
 
-        <div className="flex items-center justify-between gap-4 py-3">
+        <div className="flex items-start justify-between gap-4 py-3">
           <span className="shrink-0" style={{ color: 'var(--text-secondary)' }}>
             数据目录
           </span>
           <code
-            className="min-w-0 break-all text-right font-mono text-[12px]"
+            className="min-w-0 break-words text-right font-mono text-[12px]"
             style={{ color: state.health?.home_dir ? 'var(--text-primary)' : 'var(--text-muted)' }}
           >
-            {state.health?.home_dir || '未获取'}
+            {state.health?.home_dir ? renderSlashBreakPath(state.health.home_dir) : '未获取'}
           </code>
         </div>
 
@@ -272,24 +286,46 @@ export function StorageSettingsView({
               <span className="shrink-0" style={{ color: 'var(--text-muted)' }}>
                 已加载模块
               </span>
-              <code
-                className="min-w-0 break-all text-right font-mono text-[11.5px]"
-                style={{ color: modules.length > 0 ? 'var(--text-secondary)' : 'var(--text-muted)' }}
-              >
-                {modules.length > 0 ? modules.join(', ') : '未获取'}
-              </code>
+              {modules.length > 0 ? (
+                <code
+                  className="flex min-w-0 flex-wrap justify-end gap-x-1.5 gap-y-0.5 text-right font-mono text-[11.5px]"
+                  style={{ color: 'var(--text-secondary)' }}
+                >
+                  {modules.map((mod, idx) => (
+                    <span key={mod} className="max-w-full break-words">
+                      {mod}
+                      {idx < modules.length - 1 ? ',' : ''}
+                    </span>
+                  ))}
+                </code>
+              ) : (
+                <code className="font-mono text-[11.5px]" style={{ color: 'var(--text-muted)' }}>
+                  未获取
+                </code>
+              )}
             </div>
 
             <div className="flex items-start justify-between gap-4 py-2.5">
               <span className="shrink-0" style={{ color: 'var(--text-muted)' }}>
                 已启用扩展能力
               </span>
-              <code
-                className="min-w-0 break-all text-right font-mono text-[11.5px]"
-                style={{ color: packs.length > 0 ? 'var(--text-secondary)' : 'var(--text-muted)' }}
-              >
-                {packs.length > 0 ? packs.join(', ') : '无'}
-              </code>
+              {packs.length > 0 ? (
+                <code
+                  className="flex min-w-0 flex-wrap justify-end gap-x-1.5 gap-y-0.5 text-right font-mono text-[11.5px]"
+                  style={{ color: 'var(--text-secondary)' }}
+                >
+                  {packs.map((pack, idx) => (
+                    <span key={pack} className="max-w-full break-words">
+                      {pack}
+                      {idx < packs.length - 1 ? ',' : ''}
+                    </span>
+                  ))}
+                </code>
+              ) : (
+                <code className="font-mono text-[11.5px]" style={{ color: 'var(--text-muted)' }}>
+                  无
+                </code>
+              )}
             </div>
 
             <div className="flex items-center justify-between gap-4 py-2.5">

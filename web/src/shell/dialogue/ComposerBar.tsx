@@ -22,6 +22,7 @@ import {
   Star,
   X,
 } from 'lucide-react';
+import type { CatalogEntry, GroupedModels } from '../../api/types';
 import { useWorkbench, type QueuedSteer } from '../../types/eri';
 import { formatContextWindow, formatWireAPI } from '../workbench/adapters';
 import {
@@ -45,6 +46,91 @@ export interface ComposerBarProps {
   isDocked?: boolean;
   onOpenForkDialog?: () => void;
   openModelMenuNonce?: number;
+}
+
+export function buildCatalogProviderGroups(
+  groupedModels?: GroupedModels | null
+): GroupedModels['providers'] {
+  const favorites = groupedModels?.favorites ?? [];
+  const rawProviders = groupedModels?.providers ?? [];
+  const byProviderId = new Map<
+    string,
+    { provider_id: string; provider_name: string; models: CatalogEntry[]; seenRefs: Set<string> }
+  >();
+
+  for (const group of rawProviders) {
+    const pid = group.provider_id;
+    if (!pid) continue;
+    const seenRefs = new Set<string>();
+    const deduped: CatalogEntry[] = [];
+    for (const entry of group.models ?? []) {
+      if (!seenRefs.has(entry.ref)) {
+        seenRefs.add(entry.ref);
+        deduped.push(entry);
+      }
+    }
+    byProviderId.set(pid, {
+      provider_id: pid,
+      provider_name: group.provider_name || pid,
+      models: deduped,
+      seenRefs,
+    });
+  }
+
+  const favByProvider = new Map<string, CatalogEntry[]>();
+  for (const fav of favorites) {
+    const slashIdx = fav.ref.indexOf('/');
+    const derivedPid =
+      (slashIdx > 0 ? fav.ref.slice(0, slashIdx) : '') ||
+      fav.provider_id ||
+      fav.spec?.provider ||
+      'default';
+    let list = favByProvider.get(derivedPid);
+    if (!list) {
+      list = [];
+      favByProvider.set(derivedPid, list);
+    }
+    list.push(fav);
+  }
+
+  for (const [pid, favEntries] of favByProvider.entries()) {
+    const existing = byProviderId.get(pid);
+    if (existing) {
+      const prepend: CatalogEntry[] = [];
+      for (const entry of favEntries) {
+        if (!existing.seenRefs.has(entry.ref)) {
+          existing.seenRefs.add(entry.ref);
+          prepend.push(entry);
+        }
+      }
+      if (prepend.length > 0) {
+        existing.models = [...prepend, ...existing.models];
+      }
+    } else {
+      const seenRefs = new Set<string>();
+      const deduped: CatalogEntry[] = [];
+      for (const entry of favEntries) {
+        if (!seenRefs.has(entry.ref)) {
+          seenRefs.add(entry.ref);
+          deduped.push(entry);
+        }
+      }
+      byProviderId.set(pid, {
+        provider_id: pid,
+        provider_name: pid,
+        models: deduped,
+        seenRefs,
+      });
+    }
+  }
+
+  return Array.from(byProviderId.values())
+    .filter((g) => g.models.length > 0)
+    .map(({ provider_id, provider_name, models }) => ({
+      provider_id,
+      provider_name,
+      models,
+    }));
 }
 
 export function ComposerBar({
@@ -320,8 +406,9 @@ export function ComposerBar({
   const showDraftContextBar = !activeSession.id && activeMessages.length === 0 && !isRunActive;
 
   const favorites = groupedModels?.favorites ?? [];
-  const providerGroups = (groupedModels?.providers ?? []).filter(
-    (g) => (g.models?.length ?? 0) > 0
+  const providerGroups = useMemo(
+    () => buildCatalogProviderGroups(groupedModels),
+    [groupedModels]
   );
   const hasGroupedCatalog = favorites.length > 0 || providerGroups.length > 0;
 
@@ -735,8 +822,8 @@ export function ComposerBar({
                                   className="flex items-center gap-1 px-2.5 py-1 text-[11px] font-medium"
                                   style={{ color: 'var(--text-muted)' }}
                                 >
-                                  <Star size={12} />
                                   <span>收藏模型</span>
+                                  <Star size={12} className="shrink-0" />
                                 </div>
                                 {favorites.map((entry) =>
                                   renderModelMenuRow({

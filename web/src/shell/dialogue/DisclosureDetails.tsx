@@ -23,6 +23,7 @@ import {
   classifyWebError,
   extractWebDomain,
   sanitizeClickableWebUrl,
+  sanitizeExecErrorMessage,
   sanitizeSafeWebUrl,
 } from '../workbench/adapters';
 import {
@@ -129,9 +130,10 @@ export function useLiveExecTask(
   const effectiveEof = metaConvergedToTerminal
     ? (effectiveTotalBytes !== undefined ? effectiveNextOffset >= effectiveTotalBytes : Boolean(meta.eof))
     : (overlay ? overlay.eof : Boolean(meta.eof));
-  const effectiveErrorMessage = metaConvergedToTerminal
+  const rawErrorMessage = metaConvergedToTerminal
     ? (meta.errorMessage ?? overlay?.errorMessage)
     : (overlay?.errorMessage ?? meta.errorMessage);
+  const effectiveErrorMessage = sanitizeExecErrorMessage(rawErrorMessage, effectiveOutput);
   const hasUnreadOutput =
     effectiveTotalBytes !== undefined && effectiveNextOffset < effectiveTotalBytes;
 
@@ -350,7 +352,8 @@ export function ExecDisclosureDetail({
   const showUnreadGuidance = hasEmptyOutput && !exec.isActiveTask && exec.canRefresh;
   const showInlineError =
     Boolean(exec.effectiveErrorMessage) &&
-    (showUnreadGuidance || (!hasEmptyOutput && exec.effectiveErrorMessage !== exec.effectiveOutput));
+    (showUnreadGuidance ||
+      (!hasEmptyOutput && exec.effectiveErrorMessage!.trim() !== exec.effectiveOutput.trim()));
   const emptyText = showUnreadGuidance
     ? exec.effectiveTotalBytes
       ? `任务已有 ${exec.effectiveTotalBytes} B 输出，点击「刷新输出」拉取日志`

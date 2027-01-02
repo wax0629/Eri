@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState, type FormEvent } from 'react';
 import * as Dialog from '@radix-ui/react-dialog';
-import { FolderGit2, FolderOpen, MessageSquare, X } from 'lucide-react';
+import { FolderOpen, MessageSquare, X } from 'lucide-react';
 import { fsApi, type FsApi } from '../api/fs';
 import { useWorkbench, type Project } from '../types/eri';
 import {
@@ -277,24 +277,9 @@ export function NewProjectDialog({ open, onOpenChange, fsClient = fsApi }: NewPr
 
               {mode === 'bind_dir' && hasWorkspaceModule ? (
                 <div className="space-y-2">
-                  <div className="flex items-center justify-between gap-3 min-w-0">
-                    <span className="shrink-0 text-[12.5px] font-medium" style={{ color: 'var(--text-primary)' }}>
-                      选择本机文件夹
-                    </span>
-                    {(pathInput.trim() || selectedDir) && (
-                      <span
-                        className="flex min-w-0 items-center gap-1 truncate font-mono text-[11.5px]"
-                        style={{ color: 'var(--text-muted)' }}
-                        title={pathInput.trim() || selectedDir?.path}
-                        data-testid="new-project-selected-path"
-                      >
-                        {selectedDir && selectedDir.path === pathInput.trim() && selectedDir.isGitRepo && (
-                          <FolderGit2 size={12} className="shrink-0" style={{ color: 'var(--accent-text)' }} />
-                        )}
-                        <span className="truncate">{pathInput.trim() || selectedDir?.path}</span>
-                      </span>
-                    )}
-                  </div>
+                  <span className="block text-[12.5px] font-medium" style={{ color: 'var(--text-primary)' }}>
+                    选择本机文件夹
+                  </span>
                   <LocalDirBrowser
                     selectedPath={selectedDir?.path}
                     controlledPathInput={pathInput}

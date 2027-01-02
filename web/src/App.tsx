@@ -269,7 +269,7 @@ export function WorkbenchProvider({ children }: { children: ReactNode }) {
       setFocusedDiffActionId(actionId);
       setFocusedFilePath(filePath ?? null);
       setFilesInspectRequest({ actionId, filePath, nonce });
-      notify(`已在 Files 面板打开 ${actionId} 的 Action Diff`);
+      notify(`已在 Files 面板打开 ${actionId} 的本轮改动`);
     },
     [notify]
   );

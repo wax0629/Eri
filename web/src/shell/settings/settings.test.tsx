@@ -875,7 +875,7 @@ describe('General & connection settings tab', () => {
     expect(collapsedHtml).toContain('重新检查');
     expect(collapsedHtml).toContain('已连接');
     expect(collapsedHtml).toContain('v0.3.1');
-    expect(collapsedHtml).toContain('/Users/dev/.eri-custom-home');
+    expect(collapsedHtml).toContain('/Users/<wbr/>dev/<wbr/>.eri-custom-home');
     expect(collapsedHtml).toContain('技术详情');
     expect(collapsedHtml).not.toContain('SQLite WAL');
     expect(collapsedHtml).not.toContain('pkg/modules/workspace');
@@ -890,7 +890,9 @@ describe('General & connection settings tab', () => {
         defaultDetailsOpen
       />,
     );
-    expect(expandedHtml).toContain('core, pkg/modules/workspace, pkg/modules/telemetry');
+    expect(expandedHtml).toContain('core,');
+    expect(expandedHtml).toContain('pkg/modules/workspace,');
+    expect(expandedHtml).toContain('pkg/modules/telemetry');
     expect(expandedHtml).toContain('内嵌单二进制');
 
     const devModeHtml = renderToStaticMarkup(

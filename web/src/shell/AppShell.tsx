@@ -770,7 +770,7 @@ function WorkbenchLayout() {
       {toastMessage && (
         <div
           key={toastMessage}
-          className="eri-toast-enter fixed bottom-5 right-5 z-50 rounded-lg px-3.5 py-2 text-[13px]"
+          className="eri-toast-enter pointer-events-none fixed top-13 right-4 z-50 max-w-[320px] rounded-lg px-3.5 py-2 text-[13px]"
           style={{
             backgroundColor: 'var(--bg-elevated)',
             border: '1px solid var(--border-default)',

@@ -106,16 +106,25 @@ describe('KnowledgeSettingsTab DOM flows', () => {
     expect(container.textContent).toContain('topics/arch.md');
 
     await act(async () => clickButton('新建'));
+    const createStatusSpan = [...container.querySelectorAll('span')].find(
+      (el) => el.textContent === '新建 Markdown 记忆'
+    );
+    expect(createStatusSpan?.getAttribute('style')).toContain('var(--text-muted)');
     await act(async () => {
       setInputValue(container.querySelector<HTMLInputElement>('input[aria-label="记忆文件路径"]')!, 'topics/testing.md');
       setInputValue(container.querySelector<HTMLTextAreaElement>('textarea[aria-label="记忆文件内容"]')!, '# Testing rules\n');
     });
+    const dirtyStatusSpan = [...container.querySelectorAll('span')].find(
+      (el) => el.textContent === '有未保存更改'
+    );
+    expect(dirtyStatusSpan?.getAttribute('style')).toContain('var(--status-warning-text)');
     await act(async () => clickButton('创建并保存'));
 
     expect(client.putMemoryFile).toHaveBeenCalledWith({
       scope: 'project', project_id: 'prj_alpha', path: 'topics/testing.md', content: '# Testing rules\n', create_only: true,
     });
-    expect(container.textContent).toContain('topics/testing.md');
+    expect(container.textContent).toContain('已创建 topics/testing.md');
+    expect(container.textContent).not.toContain('已创建 topics/testing.md（');
   });
 
   it('handles 409 conflict with remote comparison, save_conflict_draft echo, and reload remote', async () => {
@@ -190,7 +199,7 @@ describe('KnowledgeSettingsTab DOM flows', () => {
     expect(textarea().value).toBe('unsaved keep');
 
     await act(async () => container.querySelector<HTMLButtonElement>('button[aria-label="删除 MEMORY.md"]')!.click());
-    await act(async () => clickButton('确认真删'));
+    await act(async () => clickButton('确认删除'));
     expect(container.textContent).toContain('该文件版本已变更，已取消删除');
     expect(container.textContent).toContain('newer remote');
 
@@ -253,9 +262,9 @@ describe('KnowledgeSettingsTab DOM flows', () => {
     await renderTab({ knowledgeClient: client });
     await act(async () => container.querySelector<HTMLButtonElement>('button[aria-label="删除 topics/obsolete.md"]')!.click());
     expect(client.deleteMemoryFile).not.toHaveBeenCalled();
-    expect(container.textContent).toContain('确认彻底删除');
+    expect(container.textContent).toContain('确认永久删除');
 
-    await act(async () => clickButton('确认真删'));
+    await act(async () => clickButton('确认删除'));
     expect(client.deleteMemoryFile).toHaveBeenCalledWith({ scope: 'global', project_id: undefined, path: 'topics/obsolete.md', expected_version: 'sha256:del1' });
     expect(container.querySelector('textarea[aria-label="记忆文件内容"]')).toBeNull();
   });
